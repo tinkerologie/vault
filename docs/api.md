@@ -267,8 +267,10 @@ Job backs up the Flash Drive without age encryption to a Destination that is
 not deduplicated, so `/boot/config` secrets are stored unencrypted.
 `restore_points_on_former_destination` (severity `warning`, one per
 Destination) means Restore Points of the Job are still stored on a
-Destination that is no longer its Primary or a Secondary Destination; Vault
-keeps them there and restores them from there.
+Destination that is no longer its Primary or a Secondary Destination. Vault
+can still restore from them, and the Job's retention policy still applies
+there: after each completed run, Vault deletes the Restore Points there that
+the policy does not keep. If the Job has no retention policy, they stay.
 
 `GET /jobs/{id}` also adds `restore_point_destinations` when the Job has
 Restore Points: one entry per Destination holding them, with

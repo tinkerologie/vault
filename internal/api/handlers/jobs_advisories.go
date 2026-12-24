@@ -7,6 +7,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/flash"
+	"github.com/tinkerologie/vault/internal/runner"
 )
 
 // JobAdvisory is a non-blocking note about a saved Job. Advisories never stop
@@ -55,6 +56,11 @@ func restorePointDestinations(database *db.DB, job db.Job) []restorePointDestina
 // the Job's Restore Points but is no longer its Primary or a Secondary.
 func formerDestinationAdvisories(database *db.DB, job db.Job) []JobAdvisory {
 	current := job.AllStorageDestIDs()
+	fate := "Vault can still restore from them. This Job has no retention policy, so Vault keeps them there."
+	if runner.StaleRetentionApplies(job) {
+		fate = "Vault can still restore from them, and this Job's retention policy still applies there. " +
+			"After each completed run, Vault deletes the Restore Points there that the policy does not keep."
+	}
 	var out []JobAdvisory
 	for _, rd := range restorePointDestinations(database, job) {
 		if slices.Contains(current, rd.StorageDestID) {
@@ -71,8 +77,7 @@ func formerDestinationAdvisories(database *db.DB, job db.Job) []JobAdvisory {
 		out = append(out, JobAdvisory{
 			Code:     advisoryRestorePointsOnFormerDestination,
 			Severity: "warning",
-			Message: fmt.Sprintf("%s still stored on %s, which this Job no longer backs up to. "+
-				"Vault keeps them there and restores them from there.", what, name),
+			Message:  fmt.Sprintf("%s still stored on %s, which this Job no longer backs up to. %s", what, name, fate),
 		})
 	}
 	return out

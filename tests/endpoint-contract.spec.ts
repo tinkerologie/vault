@@ -191,7 +191,7 @@ test('an optional field without a recorded shape says how to record one', () => 
 
 test('a job keeps the Destinations holding its Restore Points and its advisories (#857)', () => {
   const held = [{ storage_dest_id: 3, storage_dest_name: 'Old NAS', restore_point_count: 2 }];
-  const advisories = [{ code: 'restore_points_on_former_destination', severity: 'warning', message: '2 Restore Points are still stored on Old NAS.' }];
+  const advisories = [{ code: 'restore_points_on_former_destination', severity: 'warning', message: "2 Restore Points are still stored on Old NAS, which this Job no longer backs up to. Vault can still restore from them, and this Job's retention policy still applies there. After each completed run, Vault deletes the Restore Points there that the policy does not keep." }];
   const detail = daemonJobDetail({ id: 1, name: 'Moved', items: [] }, { restore_point_destinations: held, advisories });
   expect(detail).toMatchObject({ restore_point_destinations: held, advisories });
   const ep = endpoints['GET /api/v1/jobs/{id}'];
