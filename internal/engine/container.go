@@ -1624,7 +1624,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 			volDest := filepath.Join(destDir, archiveName)
 
 			if srcInfo.IsDir() {
-				entry.RootMode = uint32(srcInfo.Mode().Perm())
+				entry.RootMode = recordedMode(srcInfo)
 				entry.RootUID, entry.RootGID = fileOwner(srcInfo)
 				volExclusions := mapExclusionsToVolume(exclusions, mount.Destination)
 
@@ -3226,7 +3226,7 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 				fileCounter := itemProgressFrom(ctx)
 				fileCounter.addBytes(srcInfo.Size())
 				fileCounter.addFile()
-				entry.Mode = uint32(srcInfo.Mode().Perm())
+				entry.Mode = recordedMode(srcInfo)
 				entry.ModTime = srcInfo.ModTime().UTC().Format(time.RFC3339)
 				if uid, gid := fileOwner(srcInfo); uid >= 0 && gid >= 0 {
 					entry.UID, entry.GID = &uid, &gid

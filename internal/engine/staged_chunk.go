@@ -538,7 +538,7 @@ func buildManifestFromStagedTar(
 			continue
 		}
 
-		mode := uint32(hdr.Mode & 0o7777) // #nosec G115 -- masked to 12 permission bits
+		mode := recordedMode(hdr.FileInfo())
 		modTime := hdr.ModTime.UTC().Format(time.RFC3339)
 		uid, gid := hdr.Uid, hdr.Gid
 		var uidPtr, gidPtr *int
@@ -652,7 +652,7 @@ func chunkSingleFileFromStagedTar(ctx context.Context, root *os.Root, archiveNam
 		}
 		entry := dedup.ManifestEntry{
 			Size:    written,
-			Mode:    uint32(hdr.Mode & 0o7777), // #nosec G115 -- masked to 12 permission bits
+			Mode:    recordedMode(hdr.FileInfo()),
 			ModTime: hdr.ModTime.UTC().Format(time.RFC3339),
 			Chunks:  chunks,
 		}

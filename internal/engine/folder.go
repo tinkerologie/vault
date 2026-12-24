@@ -586,7 +586,7 @@ func (h *FolderHandler) buildChunkedManifest(ctx context.Context, item BackupIte
 			return nil
 		}
 		entry := dedup.ManifestEntry{
-			Mode:    uint32(info.Mode().Perm()),
+			Mode:    recordedMode(info),
 			ModTime: info.ModTime().UTC().Format(time.RFC3339),
 			Size:    info.Size(),
 			IsDir:   info.IsDir(),

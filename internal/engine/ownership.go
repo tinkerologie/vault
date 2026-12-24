@@ -40,6 +40,46 @@ type restoredMeta struct {
 	modTime time.Time
 }
 
+// The bits above rwxrwxrwx as archives and manifests hold them. Go keeps them
+// elsewhere in an os.FileMode.
+const (
+	unixSetgid = 0o2000
+	unixSticky = 0o1000
+)
+
+// recordedMode is the mode to store in a manifest for info: the permissions,
+// and for a directory also setgid and sticky, as Unix numbers them. Releases
+// that do not restore those two take only the permissions from it.
+func recordedMode(info os.FileInfo) uint32 {
+	mode := uint32(info.Mode().Perm())
+	if info.IsDir() {
+		if info.Mode()&os.ModeSetgid != 0 {
+			mode |= unixSetgid
+		}
+		if info.Mode()&os.ModeSticky != 0 {
+			mode |= unixSticky
+		}
+	}
+	return mode
+}
+
+// restoredMode is what to pass to chmod for a recorded mode. A directory gets
+// setgid and sticky back, which only affect who owns or may delete what is in
+// it. A file never gets setuid or setgid: a backup can be imported from storage
+// that others can write, and a restore as root must not hand out privileges.
+func restoredMode(recorded os.FileMode, isDir bool) os.FileMode {
+	mode := recorded.Perm()
+	if isDir {
+		if recorded&unixSetgid != 0 {
+			mode |= os.ModeSetgid
+		}
+		if recorded&unixSticky != 0 {
+			mode |= os.ModeSticky
+		}
+	}
+	return mode
+}
+
 // applyRestoredMeta applies m to path through a handle pinned to its parent, so
 // a directory swapped for a symlink after validation cannot redirect the update
 // outside the restore. base is the restore tree path must stay in; empty means
@@ -62,17 +102,18 @@ func applyRestoredMeta(base, path string, m restoredMeta) {
 		return
 	}
 	isLink := info.Mode()&os.ModeSymlink != 0
-	if m.mode != nil && !isLink {
-		if err := root.Chmod(name, m.mode.Perm()); err != nil {
-			log.Printf("engine: restore: could not set mode on %s: %v", path, err)
-		}
-	}
 	if m.uid >= 0 || m.gid >= 0 {
 		if err := root.Lchown(name, m.uid, m.gid); err != nil {
 			chownWarnOnce.Do(func() {
 				log.Printf("engine: restore: could not set ownership of %s to %d:%d: %v "+
 					"(restored files keep the daemon's own owner; further occurrences are not logged)", path, m.uid, m.gid, err)
 			})
+		}
+	}
+	// After the owner, because a chown can clear the bits above rwxrwxrwx.
+	if m.mode != nil && !isLink {
+		if err := root.Chmod(name, restoredMode(*m.mode, info.IsDir())); err != nil {
+			log.Printf("engine: restore: could not set mode on %s: %v", path, err)
 		}
 	}
 	if !m.modTime.IsZero() {
@@ -144,8 +185,8 @@ func applyVolumeRootMeta(path string, mode uint32, uid, gid int) {
 	if mode == 0 {
 		return
 	}
-	applyMode(path, os.FileMode(mode))
-	applyOwner(path, uid, gid)
+	fileMode := os.FileMode(mode)
+	applyRestoredMeta("", path, restoredMeta{mode: &fileMode, uid: uid, gid: gid})
 }
 
 // setManifestOwner records a path's numeric owner on a dedup manifest entry.
@@ -175,7 +216,7 @@ func volumePointerEntry(source string, sub dedup.ID) dedup.ManifestEntry {
 		log.Printf("engine: chunked: could not record root metadata for volume %s: %v", source, err)
 		return entry
 	}
-	entry.Mode = uint32(info.Mode().Perm())
+	entry.Mode = recordedMode(info)
 	setManifestOwner(&entry, info)
 	return entry
 }
