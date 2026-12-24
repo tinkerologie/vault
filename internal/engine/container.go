@@ -1247,6 +1247,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 	// — docker save is daemon-side and the template is a file copy; both are
 	// safe on a running container.
 	needsStop := wasRunning && !noStop
+	volLinks := newVolumeLinkCollector(item, exclusions)
 	var volChanges map[string]bool
 	// A container that copies data out while running (Database Dump) is
 	// never skipped as unchanged: see liveCopyBeforeStop.
@@ -1261,7 +1262,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 		// via pathChangedSince.
 		var anyChanged bool
 		var err error
-		volChanges, anyChanged, err = anyVolumeChangedSince(ctx, inspect.Mounts, exclusions, includedMounts, appdataOnly, effectivePrefixes, changedSince, prevBySource, prevResolvedBySource)
+		volChanges, anyChanged, err = anyVolumeChangedSince(ctx, inspect.Mounts, exclusions, includedMounts, appdataOnly, effectivePrefixes, changedSince, prevBySource, prevResolvedBySource, volLinks)
 		if err != nil {
 			return nil, err
 		}
@@ -1582,7 +1583,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				changed, cached := volChanges[mount.Source]
 				if !cached {
 					var err error
-					changed, err = pathChangedSinceWithPrev(ctx, readSource, changedSince, prevBySource[mount.Source])
+					changed, err = volLinks.pathChanged(ctx, mount.Destination, readSource, changedSince, prevBySource[mount.Source])
 					if err != nil {
 						return fmt.Errorf("checking volume %s changes: %w", mount.Source, err)
 					}
@@ -1604,9 +1605,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 					entry.BackedUp = false
 					entry.SkipReason = SkipReasonUnchanged
 					manifest = append(manifest, entry)
-					if err := recordUnchangedVolumeLinks(ctx, item, result, mount.Destination, readSource, exclusions); err != nil {
-						return err
-					}
+					volLinks.record(result, mount.Destination)
 					continue
 				}
 			}
@@ -1783,11 +1782,13 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 // listing is treated as NEW (and therefore changed) even when its mtime
 // predates changedSince (issue #320). A nil map degrades to mtime-only.
 //
+// links, which can be nil, notes the symbolic links of the unchanged volumes.
+//
 // Callers use this to decide whether a differential run needs to stop the
 // container at all: when no volume changed, the in-loop per-volume
 // pathChangedSince checks skip every volume anyway, so the stop/restart
 // cycle would be pure downtime with no consistency benefit.
-func anyVolumeChangedSince(ctx context.Context, mounts []container.MountPoint, exclusions []string, includedMounts []string, appdataOnly bool, effectivePrefixes []string, changedSince time.Time, prevBySource map[string]map[string]struct{}, prevResolvedBySource map[string]string) (map[string]bool, bool, error) {
+func anyVolumeChangedSince(ctx context.Context, mounts []container.MountPoint, exclusions []string, includedMounts []string, appdataOnly bool, effectivePrefixes []string, changedSince time.Time, prevBySource map[string]map[string]struct{}, prevResolvedBySource map[string]string, links *volumeLinkCollector) (map[string]bool, bool, error) {
 	changes := make(map[string]bool)
 	anyChanged := false
 	for _, mnt := range mounts {
@@ -1820,7 +1821,7 @@ func anyVolumeChangedSince(ctx context.Context, mounts []container.MountPoint, e
 		changed := true
 		if reuseParentVolumeListing(mnt.Source, resolved, prevResolvedBySource) {
 			var err error
-			changed, err = pathChangedSinceWithPrev(ctx, resolved, changedSince, prevBySource[mnt.Source])
+			changed, err = links.pathChanged(ctx, mnt.Destination, resolved, changedSince, prevBySource[mnt.Source])
 			if err != nil {
 				return nil, false, fmt.Errorf("checking volume %s changes: %w", mnt.Source, err)
 			}
@@ -3047,7 +3048,7 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 		prevBySource := chunkedPrevBySource(parent, inspect.Mounts, repo)
 		// The chunked parent records no symlink resolution, so there is
 		// nothing to compare against and the listing is used as-is.
-		volChanges, anyChanged, err = anyVolumeChangedSince(ctx, inspect.Mounts, exclusions, includedMounts, appdataOnly, effectivePrefixes, changedSince, prevBySource, nil)
+		volChanges, anyChanged, err = anyVolumeChangedSince(ctx, inspect.Mounts, exclusions, includedMounts, appdataOnly, effectivePrefixes, changedSince, prevBySource, nil, nil)
 		if err != nil {
 			return dedup.ID{}, err
 		}

@@ -10,6 +10,10 @@ import (
 	"testing"
 	"time"
 
+	containertypes "github.com/moby/moby/api/types/container"
+	mounttypes "github.com/moby/moby/api/types/mount"
+	"github.com/moby/moby/client"
+
 	"github.com/tinkerologie/vault/internal/dedup"
 )
 
@@ -231,9 +235,56 @@ func TestStagedUnchangedVolumeWithUnreadableParentFails(t *testing.T) {
 	}
 }
 
-func TestSourceLinksSkipsWhatItCannotRead(t *testing.T) {
+// stopHookClient runs onStop when the container is stopped.
+type stopHookClient struct {
+	*mockDockerClient
+	onStop func()
+}
+
+func (c stopHookClient) ContainerStop(ctx context.Context, id string, opts client.ContainerStopOptions) (client.ContainerStopResult, error) {
+	c.onStop()
+	return c.mockDockerClient.ContainerStop(ctx, id, opts)
+}
+
+// A large volume that did not change is not walked again for its links while
+// the container is stopped for another volume. The link disappears at the stop,
+// so only the walk before it can have seen the link.
+func TestUnchangedVolumeLinksAreReadBeforeTheStop(t *testing.T) {
+	media, config := t.TempDir(), t.TempDir()
+	linkFixture(t, media, map[string]string{"movies/latest": "link ./new"})
+	since := time.Now().Add(time.Minute)
+	linkFixture(t, config, map[string]string{"app.conf": "file changed"})
+	if err := os.Chtimes(filepath.Join(config, "app.conf"), since.Add(time.Hour), since.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	mock := chunkedMockWithVolume(t, media)
+	mock.inspectResp.Container.State.Running = true
+	mock.inspectResp.Container.Mounts = append(mock.inspectResp.Container.Mounts,
+		containertypes.MountPoint{Type: mounttypes.TypeBind, Source: config, Destination: "/config"})
+	docker := stopHookClient{mock, func() {
+		if err := os.Remove(filepath.Join(media, "movies/latest")); err != nil {
+			t.Error(err)
+		}
+	}}
+	item := BackupItem{Name: "test", Type: "container", Settings: map[string]any{
+		"appdata_only": false, "id": "abc123", SettingUnchangedVolumeLinks: true,
+		"changed_since": since.UTC().Format(time.RFC3339),
+	}}
+	result, err := (&ContainerHandler{cli: docker}).Backup(t.Context(), item, t.TempDir(), noopProgress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !mock.stopCalled {
+		t.Fatal("the container was not stopped for its changed volume")
+	}
+	if got := result.VolumeLinks["/data"]["movies/latest"].Target; got != "./new" || len(result.VolumeLinks) != 1 {
+		t.Errorf("VolumeLinks = %v, want the link of the unchanged volume", result.VolumeLinks)
+	}
+}
+
+func TestVolumeLinkCollectorSkipsWhatItCannotRead(t *testing.T) {
 	src := t.TempDir()
-	linkFixture(t, src, map[string]string{"good": "link x", "bad": "link y", "skip/inner": "link z"})
+	linkFixture(t, src, map[string]string{"good": "link x", "bad": "link y", "skip/deep/inner": "link z"})
 	orig := readSourceLink
 	readSourceLink = func(root *os.Root, name string) (string, error) {
 		if name == "bad" {
@@ -242,19 +293,32 @@ func TestSourceLinksSkipsWhatItCannotRead(t *testing.T) {
 		return orig(root, name)
 	}
 	t.Cleanup(func() { readSourceLink = orig })
-	links, err := sourceLinks(t.Context(), src, []string{"skip"})
-	if err != nil {
-		t.Fatal(err)
+	since := time.Now().Add(time.Minute)
+	collect := func(ctx context.Context, dir string) (volumeLinkCollector, bool, error) {
+		c := volumeLinkCollector{exclusions: []string{"dee*"}, links: map[string]map[string]dedup.ManifestLink{}}
+		changed, err := c.pathChanged(ctx, "/data", dir, since, nil)
+		return c, changed, err
 	}
-	if len(links) != 1 || links["good"].Target != "x" {
+	c, changed, err := collect(t.Context(), src)
+	if err != nil || changed {
+		t.Fatalf("changed = %v, %v", changed, err)
+	}
+	if links := c.links["/data"]; len(links) != 1 || links["good"].Target != "x" {
 		t.Errorf("links = %v, want only good", links)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := sourceLinks(ctx, src, nil); !errors.Is(err, context.Canceled) {
+	if _, _, err := collect(ctx, src); !errors.Is(err, context.Canceled) {
 		t.Errorf("err = %v, want cancelled", err)
 	}
-	if _, err := sourceLinks(t.Context(), filepath.Join(src, "none"), nil); err == nil {
+	if _, _, err := collect(t.Context(), filepath.Join(src, "none")); err == nil {
 		t.Error("a missing volume gave no error")
+	}
+	// A changed volume is archived with its links, and a file has none.
+	if err := os.Chtimes(src, since.Add(time.Hour), since.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if c, changed, err := collect(t.Context(), src); err != nil || !changed || len(c.links) != 0 {
+		t.Errorf("changed volume: %v, %v, %v", c.links, changed, err)
 	}
 }

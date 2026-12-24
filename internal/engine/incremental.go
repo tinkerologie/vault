@@ -51,6 +51,13 @@ func pathChangedSince(ctx context.Context, path string, changedSince time.Time) 
 // keep their existing mtime-only handling; prevPaths only affects the
 // directory walk.
 func pathChangedSinceWithPrev(ctx context.Context, path string, changedSince time.Time, prevPaths map[string]struct{}) (bool, error) {
+	return walkChangedSince(ctx, path, changedSince, prevPaths, func(string, os.FileInfo) {})
+}
+
+// walkChangedSince is pathChangedSinceWithPrev that also shows visit every
+// entry below a directory, by its relative path. It stops at the first change,
+// so visit has seen the whole tree only when the path is unchanged.
+func walkChangedSince(ctx context.Context, path string, changedSince time.Time, prevPaths map[string]struct{}, visit func(rel string, info os.FileInfo)) (bool, error) {
 	if changedSince.IsZero() {
 		return true, nil
 	}
@@ -91,13 +98,14 @@ func pathChangedSinceWithPrev(ctx context.Context, path string, changedSince tim
 		// is absent from the parent's listing, in which case it is NEW with a
 		// stale timestamp (issue #320). Directories keep their mtime as the
 		// signal, matching pathChangedSince.
-		if !walkInfo.IsDir() && prevPaths != nil {
-			if rel, relErr := filepath.Rel(path, current); relErr == nil && rel != "." {
-				if !parentHolds(prevPaths, rel, walkInfo) {
-					return errPathChanged
-				}
-			}
+		rel, relErr := filepath.Rel(path, current)
+		if relErr != nil || rel == "." {
+			return nil
 		}
+		if !walkInfo.IsDir() && prevPaths != nil && !parentHolds(prevPaths, rel, walkInfo) {
+			return errPathChanged
+		}
+		visit(rel, walkInfo)
 		return nil
 	})
 	if errors.Is(err, errPathChanged) {
