@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -359,6 +361,46 @@ func TestRestoreKeepsOldLinkItCannotReplace(t *testing.T) {
 				t.Errorf("cancelled at check %d: tree = %v", calls, got)
 			}
 		}
+	})
+
+	t.Run("file cancelled while it is written", func(t *testing.T) {
+		repo, _, cleanup := dedup.NewTestRepoForEngine(t)
+		defer cleanup()
+		_, id := linkManifest(t, repo, map[string]string{"x": "file new"})
+		for calls := range 100 {
+			dest := t.TempDir()
+			linkFixture(t, dest, map[string]string{"x": "link ../shared/x"})
+			err := restoreLinkManifest(&cancelAfter{Context: t.Context(), calls: calls}, repo, id, dest, nil)
+			if err == nil {
+				requireLinkTree(t, dest, map[string]string{"x": "file new"})
+				return
+			}
+			if got := linkTree(t, dest); len(got) != 1 || got["x"] != "link ../shared/x" && got["x"] != "file new" {
+				t.Errorf("cancelled at check %d: tree = %v, want the old link or the whole file", calls, got)
+			}
+		}
+		t.Error("the restore never finished")
+	})
+
+	t.Run("archive that ends early", func(t *testing.T) {
+		dest := t.TempDir()
+		linkFixture(t, dest, map[string]string{"x": "link ../shared/x"})
+		var archive bytes.Buffer
+		tw := tar.NewWriter(&archive)
+		if err := tw.WriteHeader(&tar.Header{Name: "x", Typeflag: tar.TypeReg, Mode: 0o644, Size: 100}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte("only a part")); err != nil {
+			t.Fatal(err)
+		}
+		file := filepath.Join(t.TempDir(), "short.tar")
+		if err := os.WriteFile(file, archive.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := untarDirectoryFiltered(t.Context(), file, dest, nil); err == nil {
+			t.Fatal("a short archive was not reported")
+		}
+		requireLinkTree(t, dest, map[string]string{"x": "link ../shared/x"})
 	})
 
 	for _, kind := range []string{"link", "file"} {

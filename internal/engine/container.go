@@ -4571,32 +4571,29 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 				return fmt.Errorf("creating parent dir for %s: %w", target, err)
 			}
 			// The file replaces a link an earlier chain step, or the existing
-			// data, has at this path. It is never written through.
-			f, err := openReplacingLink(cleanDest, target, safeFileMode(header.Mode))
+			// data, has at this path.
+			err := writeOverLink(cleanDest, target, safeFileMode(header.Mode), func(f *os.File) error {
+				hw := sqliteGuard.writer(f)
+				n, err := contextCopy(ctx, hw, io.LimitReader(tr, header.Size))
+				if err != nil {
+					return fmt.Errorf("writing file %s: %w", target, err)
+				}
+				if n != header.Size {
+					return fmt.Errorf("writing file %s: expected %d bytes, wrote %d", target, header.Size, n)
+				}
+				if writes != nil {
+					// Read identity from the descriptor that received the data.
+					writes[header.Name], _ = f.Stat()
+				}
+				if rel, relErr := filepath.Rel(cleanDest, target); relErr == nil {
+					sqliteGuard.note(rel, hw)
+				}
+				return nil
+			})
 			if err != nil {
 				return err
 			}
-			hw := sqliteGuard.writer(f)
-			n, err := contextCopy(ctx, hw, io.LimitReader(tr, header.Size))
-			if err != nil {
-				_ = f.Close()
-				return fmt.Errorf("writing file %s: %w", target, err)
-			}
-			if n != header.Size {
-				_ = f.Close()
-				return fmt.Errorf("writing file %s: expected %d bytes, wrote %d", target, header.Size, n)
-			}
-			if writes != nil {
-				// Read identity from the descriptor that received the data.
-				writes[header.Name], _ = f.Stat()
-			}
-			if err := f.Close(); err != nil {
-				return fmt.Errorf("closing file %s: %w", target, err)
-			}
-			if rel, relErr := filepath.Rel(cleanDest, target); relErr == nil {
-				sqliteGuard.note(rel, hw)
-			}
-			RestoreTallyFrom(ctx).Add(n)
+			RestoreTallyFrom(ctx).Add(header.Size)
 			itemProgressFrom(ctx).addFile()
 			// OpenFile only applies its mode when it creates the file, and
 			// even then the daemon's umask masks it, so a restore over an

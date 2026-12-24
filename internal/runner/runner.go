@@ -4342,7 +4342,7 @@ func (r *Runner) loadParentVolumeListingPaths(parentRP *db.RestorePoint, dest db
 
 func (r *Runner) loadParentVolumeListingPathsWithAdapter(adapter storage.Adapter, parentRP *db.RestorePoint, itemName, passphrase string) (map[string][]string, map[string]string) {
 	out, resolved, unchanged := r.readVolumeListingPaths(adapter, parentRP, itemName, passphrase, nil)
-	if len(out) == 0 {
+	if len(out) == 0 && len(unchanged) == 0 {
 		return nil, nil
 	}
 	for step := *parentRP; len(unchanged) > 0; {
@@ -6743,6 +6743,7 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		runTime           time.Time
 		parentStoragePath string
 	}
+	alreadyImported := r.importedPathLookup(storageDestID)
 	candidates := make([]importCandidate, 0, len(backups))
 	for i, b := range backups {
 		outcome := &result.Outcomes[i]
@@ -6767,6 +6768,10 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		if err != nil {
 			log.Printf("runner: import: skipping %q: %v", rawPath, err)
 			outcome.failManifest(err, pass != "")
+			// Locked or not, a backup that Vault has is not missing.
+			if errors.Is(err, errManifestLocked) && alreadyImported(validPath) {
+				outcome.succeed(ImportStatusAlreadyImported)
+			}
 			continue
 		}
 		// A locked placeholder carries no details: use the decrypted manifest.
@@ -6963,6 +6968,10 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			if err != nil {
 				log.Printf("runner: import: failed to create job %q: %v", jobName, err)
 				continue
+			}
+			if err := r.db.MarkJobUnsaved(job.ID); err != nil {
+				// Later imports then add no items to it.
+				log.Printf("runner: import: failed to mark job %q as unsaved: %v", jobName, err)
 			}
 			jobIsNew = true
 		}

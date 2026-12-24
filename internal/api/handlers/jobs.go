@@ -87,6 +87,16 @@ func dedupManifestToTarIndex(itemName, itemType string, m dedup.Manifest, getSub
 		Archive: itemName,
 		Files:   make([]engine.TarIndexEntry, 0, len(m.Files)+len(m.Links)),
 	}
+	var mounts []string
+	if isContainer {
+		for p, e := range m.Files {
+			if dest, ok := engine.ContainerVolumeDest(p); ok && !engine.IsSkippedVolumeEntry(e) {
+				mounts = append(mounts, dest)
+			} else if dest, ok := engine.ContainerVolumeFileDest(p); ok {
+				mounts = append(mounts, dest)
+			}
+		}
+	}
 	for p, e := range m.Files {
 		if isContainer && engine.IsSyntheticContainerKey(p) {
 			continue
@@ -107,7 +117,7 @@ func dedupManifestToTarIndex(itemName, itemType string, m dedup.Manifest, getSub
 			if engine.IsSkippedVolumeEntry(e) || getSub == nil {
 				continue
 			}
-			idx.Files = append(idx.Files, expandVolumeEntry(dest, e, getSub)...)
+			idx.Files = append(idx.Files, expandVolumeEntry(dest, e, mounts, getSub)...)
 			continue
 		}
 		idx.Files = append(idx.Files, engine.TarIndexEntry{
@@ -135,7 +145,10 @@ func dedupManifestToTarIndex(itemName, itemType string, m dedup.Manifest, getSub
 // A volume whose sub-manifest cannot be read yields no entries: showing nothing
 // is better than showing a pointer entry whose size describes the manifest
 // rather than the volume.
-func expandVolumeEntry(dest string, e dedup.ManifestEntry, getSub subManifestFunc) []engine.TarIndexEntry {
+//
+// A link that a deeper one of mounts covers is left out: picking its path
+// restores that mount's data instead.
+func expandVolumeEntry(dest string, e dedup.ManifestEntry, mounts []string, getSub subManifestFunc) []engine.TarIndexEntry {
 	sub, err := getSub(e.Chunks[0])
 	if err != nil {
 		log.Printf("api: restore contents: volume %s sub-manifest unreadable, omitting from picker: %v", dest, err)
@@ -152,7 +165,9 @@ func expandVolumeEntry(dest string, e dedup.ManifestEntry, getSub subManifestFun
 		})
 	}
 	for p, l := range sub.Links {
-		out = append(out, linkIndexEntry(path.Join(dest, p), l))
+		if full := path.Join(dest, p); engine.ContainerVolumeOwns(dest, full, mounts) {
+			out = append(out, linkIndexEntry(full, l))
+		}
 	}
 	return out
 }
@@ -1087,6 +1102,12 @@ func (h *JobHandler) containerVolumeIndex(adapter storage.Adapter, itemPrefix, i
 	}
 
 	complete := true
+	mounts := make([]string, 0, len(volumes))
+	for _, v := range volumes {
+		if v.Destination != "" {
+			mounts = append(mounts, v.Destination)
+		}
+	}
 	files := make([]engine.TarIndexEntry, 0, len(volumes))
 	for _, v := range volumes {
 		if !v.BackedUp || v.Archive == "" || v.Destination == "" {
@@ -1119,6 +1140,9 @@ func (h *JobHandler) containerVolumeIndex(adapter storage.Adapter, itemPrefix, i
 		}
 		for _, f := range volIdx.Files {
 			f.Path = engine.ContainerVolumePath(v.Destination, f.Path)
+			if f.IsSymlink && !engine.ContainerVolumeOwns(v.Destination, f.Path, mounts) {
+				continue // a deeper mount covers this link, and a pick restores that
+			}
 			files = append(files, f)
 		}
 	}

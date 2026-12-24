@@ -408,6 +408,27 @@ func (d *DB) ListRestorePointsForDest(ctx context.Context, jobID, destID int64) 
 	return rps, rows.Err()
 }
 
+// ListRestorePointPathsForDest returns the storage path of every Restore Point
+// on a Destination, whatever its Job.
+func (d *DB) ListRestorePointPathsForDest(destID int64) ([]string, error) {
+	rows, err := d.Query(`SELECT rp.storage_path FROM restore_points rp
+		 LEFT JOIN jobs j ON j.id = rp.job_id
+		 WHERE COALESCE(NULLIF(rp.storage_dest_id, 0), j.storage_dest_id, 0) = ?`, destID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var paths []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		paths = append(paths, p)
+	}
+	return paths, rows.Err()
+}
+
 // GetLastRestorePointForDest returns the most recent Restore Point for a
 // (Job, Destination) pair, regardless of backup type. Returns sql.ErrNoRows if
 // none exist.

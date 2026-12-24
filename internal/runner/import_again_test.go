@@ -128,6 +128,23 @@ func TestImportAgainRepairsOlderImport(t *testing.T) {
 	}
 }
 
+// Without the passphrase a backup that Vault already has is still not missing.
+func TestImportAgainLockedBackupIsAlreadyImported(t *testing.T) {
+	r, _, destID, scanned := importAgainFixture(t)
+	if n, err := importCount(r, destID, scanned, importAgainPassphrase); err != nil || n != 2 {
+		t.Fatalf("first import = %d, %v", n, err)
+	}
+	for _, pass := range []string{"", "wrong"} {
+		result, err := r.ImportBackups(destID, scanned, pass)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := result.Count(ImportStatusAlreadyImported); got != 2 {
+			t.Errorf("passphrase %q: already imported = %d, want 2; not imported: %+v", pass, got, result.NotImported())
+		}
+	}
+}
+
 func TestImportAgainKeepsChangesToTheJob(t *testing.T) {
 	for name, tc := range map[string]struct {
 		change func(t *testing.T, d *db.DB, job db.Job)
@@ -135,9 +152,7 @@ func TestImportAgainKeepsChangesToTheJob(t *testing.T) {
 		want   []string
 	}{
 		"job saved": {want: []string{"a"}, change: func(t *testing.T, d *db.DB, job db.Job) {
-			if _, err := d.Exec(`UPDATE jobs SET created_at = datetime(created_at, '-1 minute') WHERE id = ?`, job.ID); err != nil {
-				t.Fatal(err)
-			}
+			// Usually within the second in which the import created it.
 			job.Enabled = true
 			if err := d.UpdateJob(job); err != nil {
 				t.Fatal(err)

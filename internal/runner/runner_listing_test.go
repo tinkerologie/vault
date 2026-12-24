@@ -160,6 +160,14 @@ func TestLoadParentVolumeListingPathsOfUnchangedVolume(t *testing.T) {
 			full: `{"source":"/b","archive":"b.tar","is_file":true}`,
 			want: map[string][]string{"/a": {"new-a"}},
 		},
+		"every volume unchanged": {
+			full: `{"source":"/b","archive":"b.tar"}`,
+			edit: func(files map[string]string) {
+				files["job/2/app/volumes.json"] = `[{"source":"/a","skip_reason":"unchanged since reference"},` + unchanged + `]`
+				files["job/3/app/volumes.json"] = files["job/2/app/volumes.json"]
+			},
+			want: map[string][]string{"/a": {"old-a"}, "/b": {"b"}},
+		},
 		"volume the full backup does not know": {full: `{"source":"/other"}`},
 		"volume the full backup excluded":      {full: `{"source":"/b","skip_reason":"matches exclusion pattern"}`},
 		"unreadable listing": {

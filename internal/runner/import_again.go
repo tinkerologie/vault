@@ -3,8 +3,10 @@ package runner
 import (
 	"encoding/json"
 	"log"
+	"sync"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/safepath"
 )
 
 // A Backup Chain or Job can arrive in several imports: a backup that was
@@ -36,6 +38,25 @@ func importedPointFrom(rp db.RestorePoint) importedPoint {
 	return p
 }
 
+// importedPathLookup returns a function that tells whether the Destination has
+// a Restore Point at a storage path. It reads the database on first use.
+func (r *Runner) importedPathLookup(destID int64) func(storagePath string) bool {
+	paths := sync.OnceValue(func() map[string]bool {
+		known := map[string]bool{}
+		stored, err := r.db.ListRestorePointPathsForDest(destID)
+		if err != nil {
+			log.Printf("runner: import: list the restore points of destination %d: %v", destID, err)
+		}
+		for _, p := range stored {
+			if norm, err := safepath.NormalizeRestorePointPath(p); err == nil {
+				known[norm] = true
+			}
+		}
+		return known
+	})
+	return func(storagePath string) bool { return paths()[storagePath] }
+}
+
 func jobItemKey(item db.JobItem) [2]string { return [2]string{item.ItemType, item.ItemName} }
 
 // importedJobItems returns the items an import must not add to an existing Job:
@@ -50,7 +71,7 @@ func (r *Runner) importedJobItems(job db.Job, points []importedPoint) (known map
 			known[jobItemKey(item)] = true
 		}
 	}
-	if !ok || !job.UpdatedAt.Equal(job.CreatedAt) {
+	if !ok || !job.Unsaved() {
 		return nil, false
 	}
 	items, err := r.db.GetJobItems(job.ID)

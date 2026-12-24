@@ -863,43 +863,36 @@ func (h *FolderHandler) restoreChunkedEntries(ctx context.Context, item BackupIt
 		if err := mkdirRestored(filepath.Dir(full), 0o755); err != nil {
 			return nil, err
 		}
-		// A link left at this path is replaced by the file. It is never
-		// written through: openRestoreDestination refuses to follow one.
 		mode := os.FileMode(e.Mode)
 		if mode == 0 {
 			mode = 0o644
 		}
-		out, err := openReplacingLink(cleanDest, full, mode)
+		var written int64
+		err = writeOverLink(cleanDest, full, mode, func(out *os.File) error {
+			hw := sqliteGuard.writer(out)
+			for _, cid := range e.Chunks {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				body, err := get(cid)
+				if err != nil {
+					return err
+				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if _, err := hw.Write(body); err != nil {
+					return err
+				}
+				written += int64(len(body))
+				counter.addBytes(int64(len(body)))
+			}
+			sqliteGuard.note(fp, hw)
+			return nil
+		})
 		if err != nil {
 			return nil, fmt.Errorf("restore %s: %w", fp, err)
 		}
-		var written int64
-		hw := sqliteGuard.writer(out)
-		for _, cid := range e.Chunks {
-			if err := ctx.Err(); err != nil {
-				_ = out.Close()
-				return nil, err
-			}
-			body, err := get(cid)
-			if err != nil {
-				_ = out.Close()
-				return nil, fmt.Errorf("restore %s: %w", fp, err)
-			}
-			if err := ctx.Err(); err != nil {
-				_ = out.Close()
-				return nil, err
-			}
-			if _, err := hw.Write(body); err != nil {
-				_ = out.Close()
-				return nil, err
-			}
-			written += int64(len(body))
-			counter.addBytes(int64(len(body)))
-		}
-		if err := out.Close(); err != nil {
-			return nil, err
-		}
-		sqliteGuard.note(fp, hw)
 		RestoreTallyFrom(ctx).Add(written)
 		counter.addFile()
 		// O_CREATE only applies the mode when it creates the file, so a

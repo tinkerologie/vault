@@ -87,6 +87,13 @@ func containerVolumeIncludes(selection []string, destination string, allDests []
 	return rels, true
 }
 
+// ContainerVolumeOwns reports whether picking the container path p restores it
+// from the volume at destination, and not from a deeper one of allDests.
+func ContainerVolumeOwns(destination, p string, allDests []string) bool {
+	dest := normaliseContainerPath(destination)
+	return deepestDest(normaliseContainerPath(p), allDests, dest) == dest
+}
+
 // containsPath reports whether the normalised directory path parent contains
 // child, comparing whole path segments so /configuration never counts as being
 // inside /config.

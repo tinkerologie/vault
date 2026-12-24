@@ -161,7 +161,11 @@ func TestRestorePointContents_DedupContainerVolumeLinks(t *testing.T) {
 		good := put(dedup.Manifest{
 			Item:  "plex-config",
 			Files: map[string]dedup.ManifestEntry{"logs": {Mode: 0o755, IsDir: true}, "logs/a.log": {Size: 1, Mode: 0o644}},
-			Links: map[string]dedup.ManifestLink{"logs/latest": {Target: "a.log"}, "certs": {Target: "/etc/ssl"}},
+			Links: map[string]dedup.ManifestLink{
+				"logs/latest": {Target: "a.log"}, "certs": {Target: "/etc/ssl"},
+				// Other mounts cover these, so a pick restores the mounts.
+				"app.conf": {Target: "x"}, "cache/old": {Target: "x"},
+			},
 		})
 		// Restores refuse this record, so the volume is left out like one
 		// that cannot be read.
@@ -170,16 +174,20 @@ func TestRestorePointContents_DedupContainerVolumeLinks(t *testing.T) {
 			Files: map[string]dedup.ManifestEntry{"f": {Size: 1, Mode: 0o644}},
 			Links: map[string]dedup.ManifestLink{"../../etc/cron.d": {Target: "/tmp"}},
 		})
+		cache := put(dedup.Manifest{Item: "plex-cache", Files: map[string]dedup.ManifestEntry{"new": {Size: 1, Mode: 0o644}}})
 		return put(dedup.Manifest{Item: "plex", Files: map[string]dedup.ManifestEntry{
-			"__inspect":      {Size: 1, Mode: 0o644},
-			"__vol__/config": {Mode: 0o755, Chunks: []dedup.ID{good}},
-			"__vol__/bad":    {Mode: 0o755, Chunks: []dedup.ID{hostile}},
+			"__inspect":                   {Size: 1, Mode: 0o644},
+			"__vol__/config":              {Mode: 0o755, Chunks: []dedup.ID{good}},
+			"__vol__/config/cache":        {Mode: 0o755, Chunks: []dedup.ID{cache}},
+			"__volfile__/config/app.conf": {Size: 3, Mode: 0o644},
+			"__vol__/bad":                 {Mode: 0o755, Chunks: []dedup.ID{hostile}},
 		}})
 	})
 	jobID, rpID := seedDedupRestorePoint(t, d, dest, "plex", "container", id)
 
 	requireKinds(t, listedKinds(t, h, jobID, rpID, "plex"), map[string]string{
 		"/config/logs": "dir", "/config/logs/a.log": "file", "/config/logs/latest": "link", "/config/certs": "link",
+		"/config/app.conf": "file", "/config/cache/new": "file",
 	})
 }
 

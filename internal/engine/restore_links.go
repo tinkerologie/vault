@@ -123,15 +123,16 @@ func setLinkAside(base, target string) string {
 }
 
 // settleLink ends a replacement: it deletes the link that setLinkAside moved
-// away from target, or puts it back when nothing has taken its place.
-func settleLink(base, target, aside string) {
+// away from target. The link goes back instead when the replacement failed, in
+// place of any part of it that was written, or when nothing is at target.
+func settleLink(base, target, aside string, failed bool) {
 	if aside == "" {
 		return
 	}
 	root, name, err := pinRestoredParent(base, target)
 	if err == nil {
 		defer root.Close()
-		if _, statErr := root.Lstat(name); errors.Is(statErr, fs.ErrNotExist) {
+		if _, statErr := root.Lstat(name); failed || errors.Is(statErr, fs.ErrNotExist) {
 			err = root.Rename(aside, name)
 		} else {
 			err = root.Remove(aside)
@@ -146,18 +147,29 @@ func settleLink(base, target, aside string) {
 // link that is there out of the way.
 func replaceLink(base, target string, create func() error) error {
 	aside := setLinkAside(base, target)
-	defer settleLink(base, target, aside)
-	return create()
+	err := create()
+	settleLink(base, target, aside, err != nil)
+	return err
 }
 
-// openReplacingLink is openRestoreDestination for a file inside base that
-// replaces a link at its path instead of refusing it.
-func openReplacingLink(base, target string, mode os.FileMode) (out *os.File, err error) {
-	err = replaceLink(base, target, func() error {
-		out, err = openRestoreDestination(target, target, mode)
-		return err
+// writeOverLink restores a file inside base: it opens target and runs write. A
+// link at target is replaced, never written through, and comes back when the
+// file cannot be written in full.
+func writeOverLink(base, target string, mode os.FileMode, write func(out *os.File) error) error {
+	return replaceLink(base, target, func() error {
+		out, err := openRestoreDestination(target, target, mode)
+		if err != nil {
+			return err
+		}
+		if err := write(out); err != nil {
+			_ = out.Close()
+			return err
+		}
+		if err := out.Close(); err != nil {
+			return fmt.Errorf("closing file %s: %w", target, err)
+		}
+		return nil
 	})
-	return out, err
 }
 
 // hardLinkOver makes target a hard link to source. A file or link at target is
@@ -289,7 +301,7 @@ func (t *chunkedTree) restoreLinks(ctx context.Context, mounts []string) error {
 	aside := make([]string, len(links))
 	defer func() {
 		for i, l := range links {
-			settleLink(t.base, l.full, aside[i])
+			settleLink(t.base, l.full, aside[i], false)
 		}
 	}()
 	for i, l := range links {
