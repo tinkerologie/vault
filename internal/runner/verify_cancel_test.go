@@ -80,7 +80,7 @@ func TestRunVerifyLoopDedupCancelled(t *testing.T) {
 	cancel()
 	for _, mode := range []VerifyMode{VerifyModeDeep, VerifyModeQuick} {
 		id := c458VerifyRow(t, d, rp.ID)
-		r.runVerifyLoopDedup(ctx, id, rp, mode, dest)
+		r.runVerifyLoopDedup(ctx, id, rp, mode, dest, "")
 		assertVerifyCancelled(t, d, id)
 	}
 }

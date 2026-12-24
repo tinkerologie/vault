@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/dedup"
 )
 
 // TestRestoreSinglePointDedupRouteToChunkedMissingJob exercises the early
@@ -129,6 +130,10 @@ func TestRestoreSinglePointDedupChunkedBadHandlerType(t *testing.T) {
 	r, database, storageDir := setupTestRunner(t)
 	r.serverKey = testServerKey()
 	dest := makeDedupDest(t, database, storageDir)
+	// A restore never creates the repository (#1012).
+	if _, err := dedup.InitRepo(database, adapterFor(t, dest), dest.ID, r.serverKey); err != nil {
+		t.Fatal(err)
+	}
 
 	jobID, _ := database.CreateJob(db.Job{
 		Name: "restore-bad-type-job", BackupTypeChain: "full", StorageDestID: dest.ID,

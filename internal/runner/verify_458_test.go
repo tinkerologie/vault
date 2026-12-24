@@ -131,7 +131,7 @@ func TestRunVerifyLoopDedupFailuresC458(t *testing.T) {
 
 	// Unknown mode is rejected after the closure walk.
 	id = c458VerifyRow(t, d, rp.ID)
-	r.runVerifyLoopDedup(context.Background(), id, rp, VerifyMode("sideways"), dest)
+	r.runVerifyLoopDedup(context.Background(), id, rp, VerifyMode("sideways"), dest, "")
 	if run := c458VerifyResult(t, d, id); !strings.Contains(run.ErrorSummary, "unknown verify mode") {
 		t.Fatalf("unknown mode: %+v", run)
 	}
@@ -141,7 +141,7 @@ func TestRunVerifyLoopDedupFailuresC458(t *testing.T) {
 	none := rp
 	none.ManifestID = nil
 	none.Metadata = `{"item_manifests":{"x":"zz-not-hex","y":"abcd"}}`
-	r.runVerifyLoopDedup(context.Background(), id, none, VerifyModeQuick, dest)
+	r.runVerifyLoopDedup(context.Background(), id, none, VerifyModeQuick, dest, "")
 	if run := c458VerifyResult(t, d, id); !strings.Contains(run.ErrorSummary, "no manifest IDs") {
 		t.Fatalf("no manifests: %+v", run)
 	}
@@ -151,7 +151,7 @@ func TestRunVerifyLoopDedupFailuresC458(t *testing.T) {
 	ghost := rp
 	ghost.ManifestID = make([]byte, 32)
 	ghost.Metadata = ""
-	r.runVerifyLoopDedup(context.Background(), id, ghost, VerifyModeQuick, dest)
+	r.runVerifyLoopDedup(context.Background(), id, ghost, VerifyModeQuick, dest, "")
 	if run := c458VerifyResult(t, d, id); !strings.Contains(run.ErrorSummary, "walking manifest closure") {
 		t.Fatalf("ghost manifest: %+v", run)
 	}
@@ -166,7 +166,7 @@ func TestRunVerifyLoopDedupFailuresC458(t *testing.T) {
 		t.Fatal(err)
 	}
 	id = c458VerifyRow(t, d, rp.ID)
-	r.runVerifyLoopDedup(context.Background(), id, rp, VerifyModeQuick, dest)
+	r.runVerifyLoopDedup(context.Background(), id, rp, VerifyModeQuick, dest, "")
 	// The manifest itself lives in a pack, so the closure walk fails first;
 	// either way the run must fail.
 	if run := c458VerifyResult(t, d, id); run.Status != "failed" {
@@ -179,7 +179,7 @@ func TestRunVerifyLoopDedupFailuresC458(t *testing.T) {
 		t.Fatal(err)
 	}
 	id = c458VerifyRow(t, d, rp.ID)
-	r.runVerifyLoopDedup(context.Background(), id, rp, VerifyModeQuick, dest)
+	r.runVerifyLoopDedup(context.Background(), id, rp, VerifyModeQuick, dest, "")
 	if run := c458VerifyResult(t, d, id); !strings.Contains(run.ErrorSummary, "open dedup repo") {
 		t.Fatalf("missing repo: %+v", run)
 	}
