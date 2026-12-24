@@ -378,6 +378,9 @@ func (r *Runner) stageApprovedContainerChunks(ctx context.Context, plan Approved
 		if err != nil {
 			return nil, approvedRestoreStorageError(ctx, err)
 		}
+		if err := sub.ValidateLinks(); err != nil {
+			return nil, changedApprovedRestore(err)
+		}
 		prepared.manifests[entry.Chunks[0]] = sub
 		for path, file := range sub.Files {
 			if _, err := safepath.NormalizeRelative(path, file.IsDir); err != nil {

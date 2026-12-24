@@ -46,6 +46,12 @@ func createNamedLocalDest(t *testing.T, database *db.DB, name, storageDir string
 	return dest
 }
 
+// importCount runs an import and returns how many backups it imported.
+func importCount(r *Runner, destID int64, backups []map[string]any, passphrase ...string) (int, error) {
+	res, err := r.ImportBackups(destID, backups, passphrase...)
+	return res.Count(ImportStatusImported), err
+}
+
 // seedImportManifests writes a placeholder manifest.json under every
 // backup's storage_path, as the destination scan would have found it.
 // ImportBackups refuses paths without one (#514).
@@ -96,7 +102,7 @@ func TestImportBackups(t *testing.T) {
 		}
 
 		seedImportManifests(t, storageDir, backups)
-		imported, err := r.ImportBackups(dest.ID, backups)
+		imported, err := importCount(r, dest.ID, backups)
 		if err != nil {
 			t.Fatalf("ImportBackups error = %v", err)
 		}
@@ -142,9 +148,9 @@ func TestImportBackups(t *testing.T) {
 		}
 
 		seedImportManifests(t, storageDir, backups)
-		imported1, _ := r.ImportBackups(dest.ID, backups)
+		imported1, _ := importCount(r, dest.ID, backups)
 		seedImportManifests(t, storageDir, backups)
-		imported2, _ := r.ImportBackups(dest.ID, backups)
+		imported2, _ := importCount(r, dest.ID, backups)
 
 		if imported1 != 1 {
 			t.Errorf("first import = %d, want 1", imported1)
@@ -166,7 +172,7 @@ func TestImportBackups(t *testing.T) {
 		}
 
 		seedImportManifests(t, storageDir, backups)
-		imported, _ := r.ImportBackups(dest.ID, backups)
+		imported, _ := importCount(r, dest.ID, backups)
 		if imported != 1 {
 			t.Errorf("imported = %d, want 1", imported)
 		}
@@ -187,7 +193,7 @@ func TestImportBackups(t *testing.T) {
 			{"job_name": "existing-job", "storage_path": "existing-job/1_run", "backup_type": "full"},
 		}
 		seedImportManifests(t, storageDir, backups)
-		imported, _ := r.ImportBackups(dest.ID, backups)
+		imported, _ := importCount(r, dest.ID, backups)
 		if imported != 1 {
 			t.Errorf("imported = %d, want 1", imported)
 		}
@@ -227,7 +233,7 @@ func TestImportBackups(t *testing.T) {
 		}
 
 		seedImportManifests(t, storageDir, backups)
-		imported, err := r.ImportBackups(dest.ID, backups)
+		imported, err := importCount(r, dest.ID, backups)
 		if err != nil {
 			t.Fatalf("ImportBackups error = %v", err)
 		}
@@ -300,7 +306,7 @@ func TestImportBackups(t *testing.T) {
 		}
 
 		seedImportManifests(t, storageDir, backups)
-		if _, err := r.ImportBackups(dest.ID, backups); err != nil {
+		if _, err := importCount(r, dest.ID, backups); err != nil {
 			t.Fatalf("ImportBackups error = %v", err)
 		}
 		job, _ := database.GetJobByName("legacy-job")
@@ -324,7 +330,7 @@ func TestImportBackups(t *testing.T) {
 		}
 
 		// Explicit source=appdata.backup must be refused with ErrAppdataMigrationRequired.
-		if _, err := r.ImportBackups(dest.ID, []map[string]any{
+		if _, err := importCount(r, dest.ID, []map[string]any{
 			{
 				"source":       "appdata.backup",
 				"job_name":     "plex",
@@ -337,7 +343,7 @@ func TestImportBackups(t *testing.T) {
 		}
 
 		// Even without explicit source, ab_* archive path must be refused.
-		if _, err := r.ImportBackups(dest.ID, []map[string]any{
+		if _, err := importCount(r, dest.ID, []map[string]any{
 			{
 				"job_name":     "plex",
 				"storage_path": "ab_20260304_040001/plex.tar.gz",
@@ -377,7 +383,7 @@ func TestImportBackups(t *testing.T) {
 		}
 
 		seedImportManifests(t, storageDir, backups)
-		if _, err := r.ImportBackups(dest.ID, backups); err != nil {
+		if _, err := importCount(r, dest.ID, backups); err != nil {
 			t.Fatalf("ImportBackups error = %v", err)
 		}
 		job, _ := database.GetJobByName("dedup-multi")
@@ -421,7 +427,7 @@ func TestImportBackups(t *testing.T) {
 		}
 
 		seedImportManifests(t, storageDir, backups)
-		if _, err := r.ImportBackups(dest.ID, backups); err != nil {
+		if _, err := importCount(r, dest.ID, backups); err != nil {
 			t.Fatalf("ImportBackups error = %v", err)
 		}
 		job, _ := database.GetJobByName("dedup-single")
@@ -697,7 +703,7 @@ func TestImportBackupsRejectsNewerManifestVersion(t *testing.T) {
 		},
 	}
 	seedImportManifests(t, storageDir, backups)
-	imported, err := r.ImportBackups(dest.ID, backups)
+	imported, err := importCount(r, dest.ID, backups)
 	if err != nil {
 		t.Fatalf("ImportBackups: %v", err)
 	}
@@ -807,7 +813,7 @@ func TestScanAndImportAgeEncryptedManifest(t *testing.T) {
 	}
 
 	// 4. Import using the encrypted placeholder and correct passphrase.
-	imported, err := r.ImportBackups(dest.ID, scanned, passphrase)
+	imported, err := importCount(r, dest.ID, scanned, passphrase)
 	if err != nil {
 		t.Fatalf("ImportBackups: %v", err)
 	}
@@ -901,7 +907,7 @@ func TestScanAndImportDedupEncryptedManifest(t *testing.T) {
 	}
 
 	// Import:
-	imported, err := r.ImportBackups(dest.ID, scanned)
+	imported, err := importCount(r, dest.ID, scanned)
 	if err != nil {
 		t.Fatalf("ImportBackups: %v", err)
 	}
@@ -1088,7 +1094,7 @@ func TestImportEncryptedManifestEdgeCases(t *testing.T) {
 	dest := createNamedLocalDest(t, database, "dest-import-edges", storageDir)
 
 	// 1. Missing storage_path
-	imported, err := r.ImportBackups(dest.ID, []map[string]any{
+	imported, err := importCount(r, dest.ID, []map[string]any{
 		{"encrypted": true, "storage_path": ""},
 	})
 	if err != nil || imported != 0 {
@@ -1096,7 +1102,7 @@ func TestImportEncryptedManifestEdgeCases(t *testing.T) {
 	}
 
 	// 2. Non-existent storage destination ID
-	imported, err = r.ImportBackups(99999, []map[string]any{
+	imported, err = importCount(r, 99999, []map[string]any{
 		{"encrypted": true, "storage_path": "job/run1"},
 	})
 	if err != nil || imported != 0 {
@@ -1104,7 +1110,7 @@ func TestImportEncryptedManifestEdgeCases(t *testing.T) {
 	}
 
 	// 3. Missing manifest.json file
-	imported, err = r.ImportBackups(dest.ID, []map[string]any{
+	imported, err = importCount(r, dest.ID, []map[string]any{
 		{"encrypted": true, "storage_path": "job/nonexistent"},
 	})
 	if err != nil || imported != 0 {
@@ -1119,7 +1125,7 @@ func TestImportEncryptedManifestEdgeCases(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(runDir, "manifest.json"), []byte(`{"version":1}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	imported, err = r.ImportBackups(dest.ID, []map[string]any{
+	imported, err = importCount(r, dest.ID, []map[string]any{
 		{"encrypted": true, "storage_path": "plain-job/run1"},
 	})
 	if err != nil || imported != 0 {
@@ -1153,7 +1159,7 @@ func TestImportEncryptedManifestEdgeCases(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	imported, err = r.ImportBackups(dest.ID, []map[string]any{
+	imported, err = importCount(r, dest.ID, []map[string]any{
 		{"encrypted": true, "storage_path": "bad-json-job/run1"},
 	})
 	if err != nil || imported != 0 {
@@ -1178,7 +1184,7 @@ func TestImportEncryptedManifestEdgeCases(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	imported, err = r.ImportBackups(dest.ID, []map[string]any{
+	imported, err = importCount(r, dest.ID, []map[string]any{
 		{"encrypted": true, "storage_path": "dedup-placeholder-job/run1"},
 	})
 	if err != nil || imported != 1 {

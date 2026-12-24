@@ -414,7 +414,7 @@ A Restore Request run uses the [exact-run stop action](#restore-requests).
 | GET    | `/storage/{id}/dedup-stats`    | Dedup repo statistics (chunks, packs, logical/physical bytes, dedup ratio)                                                                                                                                                                                                                                                                                                             |
 | POST   | `/storage/{id}/gc`             | Run mark-and-sweep GC on the destination's dedup repo                                                                                                                                                                                                                                                                                                                                  |
 | POST   | `/storage/{id}/scan`           | Scan storage for importable backups. Send `passphrase` in the JSON body. Vault returns `400` if the query string contains it                                                                                                                                                                                                                                                           |
-| POST   | `/storage/{id}/import`         | Import backups discovered during scan (preserves dedup manifest IDs)                                                                                                                                                                                                                                                                                                                   |
+| POST   | `/storage/{id}/import`         | Import backups discovered during scan (preserves dedup manifest IDs) — see [Import results](#import-results-storageidimport)                                                                                                                                                                                                                                                           |
 | GET    | `/storage/{id}/db-backups`     | List Vault database backups found under `_vault/` on the destination (newest first)                                                                                                                                                                                                                                                                                                    |
 | POST   | `/storage/{id}/restore-db`     | Restore the Vault database from a `_vault/` backup — see body fields below                                                                                                                                                                                                                                                                                                             |
 | POST   | `/storage/dedup-keys/rewrap`   | After a recovery, re-seal dedup destinations with this server's key using the backup passphrase — see below                                                                                                                                                                                                                                                                            |
@@ -907,6 +907,39 @@ List the available backups first with `GET /storage/{id}/db-backups`.
 Restoring a database preserves the configured API Key and the current Assistant Key set. The daemon keeps Assistant Key revocations alongside `vault.key` so an older snapshot cannot reactivate a revoked key.
 
 The response's `locked_credentials` counts restored storage destinations, replication sources and Notification Channels sealed with a different `vault.key`. See [Stored credentials and vault.key](guides/disaster-recovery.md#stored-credentials-and-vaultkey).
+
+### Import results (`/storage/{id}/import`)
+
+Send the entries from `/storage/{id}/scan` as `backups`, with an optional `passphrase`. The status is `200` when Vault processed the request, also when it imported nothing. `imported`, `already_imported` and the length of `not_imported` add up to `total`, the number of backups you sent.
+
+```json
+{
+  "imported": 1,
+  "total": 3,
+  "already_imported": 1,
+  "not_imported": [
+    {
+      "storage_path": "docs/2026-12-01_020000",
+      "job_name": "docs",
+      "reason": "locked",
+      "message": "This backup is locked. Enter the Backup Passphrase it was made with."
+    }
+  ]
+}
+```
+
+`job_name` is empty when Vault does not know it. `message` is text for people and can change; use `reason` in scripts:
+
+| `reason`             | Meaning                                                                                                            |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `locked`             | No passphrase, or one that does not open the backup. The message says if only the original `vault.key` can open it |
+| `unsupported_format` | A newer Vault made the backup, or it uses a format this version does not support                                   |
+| `not_vault_backup`   | The path holds no valid Vault backup, or the backup does not belong to that Job folder                             |
+| `job_conflict`       | A Job with that name already exists and uses another Destination                                                   |
+| `storage_unreadable` | Vault could not read the Destination, or could not open its deduplicated repository                                |
+| `internal_error`     | Vault could not save the records. The Vault log has the details                                                    |
+
+If the list contains an AppData Backup archive, Vault refuses the whole request with `400`. Use the [guided migration](#appdata-backup-guided-migration).
 
 ### Unlocking dedup destinations (`dedup-keys/rewrap`)
 

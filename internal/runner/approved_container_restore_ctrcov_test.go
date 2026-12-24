@@ -499,6 +499,13 @@ func TestCtrcovStageApprovedContainerChunks(t *testing.T) {
 		{name: "volume path escapes", build: func(t *testing.T, repo *dedup.Repo) map[string]dedup.ManifestEntry {
 			return map[string]dedup.ManifestEntry{"__vol__/config": volume(t, repo, map[string]dedup.ManifestEntry{"../escape": ctrcovPut(t, repo, []byte("x"))})}
 		}, want: ErrReviewedRestoreChanged},
+		{name: "volume link path escapes", build: func(t *testing.T, repo *dedup.Repo) map[string]dedup.ManifestEntry {
+			id, err := repo.PutManifest("volume", dedup.Manifest{Links: map[string]dedup.ManifestLink{"../escape": {Target: "x"}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return map[string]dedup.ManifestEntry{"__vol__/config": {Size: 1, Chunks: []dedup.ID{id}}}
+		}, want: ErrReviewedRestoreChanged},
 		{name: "chunk missing", build: func(*testing.T, *dedup.Repo) map[string]dedup.ManifestEntry {
 			return map[string]dedup.ManifestEntry{engine.ContainerInspectKey: {Size: 1, Chunks: []dedup.ID{{8}}}}
 		}, want: ErrReviewedRestoreChanged},

@@ -329,6 +329,7 @@ func endpointCases() []endpointCase {
 		{name: "POST /api/v1/jobs/{id}/restore-points/{rpid}/write-targets", url: "/api/v1/jobs/1/restore-points/1/write-targets", body: map[string]any{"items": []string{"plex"}}, optional: []string{"items[].reason"}},
 		{name: "POST /api/v1/jobs/{id}/drills [nothing to drill]", url: "/api/v1/jobs/1/drills", body: map[string]any{}, status: http.StatusUnprocessableEntity},
 		{name: "POST /api/v1/storage/test [unreachable]", url: "/api/v1/storage/test", body: map[string]any{"type": "local", "config": `{"path":"/nonexistent/contract"}`}},
+		{name: "POST /api/v1/storage/{id}/import", url: "/api/v1/storage/1/import", body: map[string]any{"backups": []map[string]any{{"job_name": "contract-job", "storage_path": "contract-job"}}}},
 		{name: "POST /api/v1/runs/ack", url: "/api/v1/runs/ack", body: map[string]any{"ids": []int{2}, "reason": "contract"}},
 		{name: "POST /api/v1/anomalies/{id}/ack", url: "/api/v1/anomalies/1/ack", body: map[string]any{"action": "dismiss", "reason": "contract"}, optional: anomalyOptional},
 		{name: "POST /api/v1/ignored-items/", url: "/api/v1/ignored-items", body: map[string]any{"item_type": "container", "item_name": "contract-new"}, status: http.StatusCreated},

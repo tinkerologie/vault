@@ -6586,7 +6586,9 @@ func (r *Runner) CountAppdataBackupSets(dest db.StorageDestination, basePath str
 // (JobItems) so the restore wizard can list snapshots immediately.
 // Optional passphrase allows decrypting age-encrypted manifests if encrypted
 // placeholders are passed (issue #325).
-func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, passphrase ...string) (int, error) {
+// The result has one outcome per submitted backup (#1014). An error means the
+// request was refused and nothing was imported.
+func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, passphrase ...string) (ImportResult, error) {
 	// Refuse any AppData Backup archives up front (#765): they must go through
 	// the guided migration workflow (/api/v1/migrations/appdata) rather than
 	// the incompatible native-container importer.
@@ -6594,7 +6596,7 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		source, _ := b["source"].(string)
 		rawPath, _ := b["storage_path"].(string)
 		if strings.EqualFold(strings.TrimSpace(source), "appdata.backup") || isAppdataArchivePath(rawPath) {
-			return 0, fmt.Errorf("%w: %s", ErrAppdataMigrationRequired, rawPath)
+			return ImportResult{}, fmt.Errorf("%w: %s", ErrAppdataMigrationRequired, rawPath)
 		}
 	}
 
@@ -6659,7 +6661,10 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		return unsealManifest(env, openDedup, pass)
 	}
 
+	result := newImportResult(backups)
+
 	type importCandidate struct {
+		outcome           *ImportOutcome
 		manifest          map[string]any
 		jobName           string
 		storagePath       string
@@ -6671,59 +6676,35 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		parentStoragePath string
 	}
 	candidates := make([]importCandidate, 0, len(backups))
-	for _, b := range backups {
+	for i, b := range backups {
+		outcome := &result.Outcomes[i]
 		// An imported row later authorises retention and job deletion to
 		// recursively delete its storage path, so the client-supplied path
 		// must have the managed <job>/<run> shape and hold a manifest.json on
 		// this destination (#514).
 		rawPath, _ := b["storage_path"].(string)
-		if rawPath == "" {
-			continue
-		}
 		validPath, err := safepath.NormalizeRestorePointPath(rawPath)
 		if err != nil {
 			log.Printf("runner: import: skipping %q: %v", rawPath, err)
+			outcome.failManifest(errManifestInvalid, false)
 			continue
 		}
 		adapter, err := openAdapter()
 		if err != nil {
 			log.Printf("runner: import: destination %d unavailable: %v", storageDestID, err)
+			outcome.failManifest(errManifestUnreadable, false)
 			continue
 		}
-		if err := checkImportPathOwned(adapter, b, validPath, unsealImportManifest); err != nil {
+		manifest, sealed, err := checkImportPathOwned(adapter, b, validPath, unsealImportManifest)
+		if err != nil {
 			log.Printf("runner: import: skipping %q: %v", rawPath, err)
+			outcome.failManifest(err, pass != "")
 			continue
 		}
-
-		if isEnc, _ := b["encrypted"].(bool); isEnc {
-			storagePath := validPath
-			manifestPath := storagePath + "/manifest.json"
-			rc, err := adapter.Read(manifestPath)
-			if err != nil {
-				log.Printf("runner: import: failed to read manifest %s: %v", manifestPath, err)
-				continue
-			}
-			data, err := bounded.ReadAll(rc, bounded.ManifestBytes)
-			_ = rc.Close()
-			if err != nil {
-				log.Printf("runner: import: failed to read %s: %v", manifestPath, err)
-				continue
-			}
-
-			if isEnv, env := detectManifestEnvelope(data); isEnv {
-				plaintext, unsealErr := unsealImportManifest(env)
-				if unsealErr != nil {
-					log.Printf("runner: import: cannot decrypt encrypted backup %s: %v", storagePath, unsealErr)
-					continue
-				}
-				var decryptedManifest map[string]any
-				if err := json.Unmarshal(plaintext, &decryptedManifest); err != nil {
-					log.Printf("runner: import: invalid decrypted manifest %s: %v", manifestPath, err)
-					continue
-				}
-				decryptedManifest["storage_path"] = storagePath
-				b = decryptedManifest
-			}
+		// A locked placeholder carries no details: use the decrypted manifest.
+		if isEnc, _ := b["encrypted"].(bool); isEnc && sealed {
+			b = manifest
+			outcome.JobName, _ = b["job_name"].(string)
 		}
 
 		jobName, _ := b["job_name"].(string)
@@ -6733,15 +6714,19 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		compression, _ := b["compression"].(string)
 		encryption, _ := b["encryption"].(string)
 
-		if jobName == "" || storagePath == "" {
+		if jobName == "" {
+			log.Printf("runner: import: skipping %q: the entry has no job name", storagePath)
+			outcome.failManifest(errManifestInvalid, false)
 			continue
 		}
 		if v, tooNew := manifestVersionTooNew(b); tooNew {
 			log.Printf("runner: import: skipping %q (%s): manifest version %d is newer than this daemon supports (max %d) — upgrade Vault to import this backup", jobName, storagePath, v, manifestVersionCurrent)
+			outcome.failUnsupported()
 			continue
 		}
 		if err := manifestUnsupportedImageFormat(b); err != nil {
 			log.Printf("runner: import: skipping %q (%s): %v", jobName, storagePath, err)
+			outcome.failUnsupported()
 			continue
 		}
 		if backupType == "" {
@@ -6753,6 +6738,7 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		// an existing job must live on this destination.
 		if source, _ := b["source"].(string); source != "appdata.backup" && !jobNameMatchesDir(jobName, path.Dir(storagePath)) {
 			log.Printf("runner: import: skipping %q: job name %q does not match its directory", storagePath, jobName)
+			outcome.failManifest(errManifestInvalid, false)
 			continue
 		}
 
@@ -6789,6 +6775,7 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		}
 
 		candidates = append(candidates, importCandidate{
+			outcome:           outcome,
 			manifest:          b,
 			jobName:           jobName,
 			storagePath:       storagePath,
@@ -6838,7 +6825,6 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 	pathToRP := map[importRPKey]int64{}
 	parentByRPID := map[int64]int64{}
 	var pendingLinks []pendingImportParent
-	imported := 0
 
 	for _, cand := range candidates {
 		b := cand.manifest
@@ -6853,6 +6839,7 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		job, err := r.db.GetJobByName(jobName)
 		if err == nil && !job.UsesStorageDestination(storageDestID) {
 			log.Printf("runner: import: skipping %q: job %q uses another destination", storagePath, jobName)
+			cand.outcome.fail(ImportReasonJobConflict, "A Job with this name already exists and uses another Destination. Rename that Job, then import again.")
 			continue
 		}
 		jobIsNew := false
@@ -6937,20 +6924,25 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		// duplicate checks and parent-chain linking see both pre-existing and
 		// newly-imported rows.
 		if !seededJobs[job.ID] {
-			if existingRPs, listErr := r.db.ListRestorePointsForDest(context.Background(), job.ID, storageDestID); listErr == nil {
-				for _, erp := range existingRPs {
-					pathToRP[importRPKey{jobID: job.ID, storagePath: erp.StoragePath}] = erp.ID
-					if norm, normErr := safepath.NormalizeRestorePointPath(erp.StoragePath); normErr == nil {
-						pathToRP[importRPKey{jobID: job.ID, storagePath: norm}] = erp.ID
-					}
-					if erp.ParentRestorePointID > 0 {
-						parentByRPID[erp.ID] = erp.ParentRestorePointID
-					}
+			existingRPs, listErr := r.db.ListRestorePointsForDest(context.Background(), job.ID, storageDestID)
+			if listErr != nil {
+				// Without them, a backup Vault already has would be imported twice.
+				log.Printf("runner: import: skipping %q: list restore points of job %q: %v", storagePath, jobName, listErr)
+				continue
+			}
+			for _, erp := range existingRPs {
+				pathToRP[importRPKey{jobID: job.ID, storagePath: erp.StoragePath}] = erp.ID
+				if norm, normErr := safepath.NormalizeRestorePointPath(erp.StoragePath); normErr == nil {
+					pathToRP[importRPKey{jobID: job.ID, storagePath: norm}] = erp.ID
+				}
+				if erp.ParentRestorePointID > 0 {
+					parentByRPID[erp.ID] = erp.ParentRestorePointID
 				}
 			}
 			seededJobs[job.ID] = true
 		}
 		if _, duplicate := pathToRP[importRPKey{jobID: job.ID, storagePath: storagePath}]; duplicate {
+			cand.outcome.succeed(ImportStatusAlreadyImported)
 			continue
 		}
 
@@ -7107,7 +7099,7 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			})
 		}
 
-		imported++
+		cand.outcome.succeed(ImportStatusImported)
 	}
 
 	// Second pass for dependent steps whose parent was imported later in the
@@ -7136,7 +7128,7 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		parentByRPID[pending.rpID] = pid
 	}
 
-	if imported > 0 {
+	if imported := result.Count(ImportStatusImported); imported > 0 {
 		// Notify connected clients so the History and Restore pages
 		// refresh after a successful import without requiring a manual
 		// page reload.
@@ -7146,7 +7138,7 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		})
 	}
 
-	return imported, nil
+	return result, nil
 }
 
 // buildImportJobItems extracts JobItem rows from an import manifest. It

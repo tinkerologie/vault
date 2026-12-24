@@ -473,7 +473,7 @@ func TestImportBackupsScopedByStorageDestID(t *testing.T) {
 		"items":        []any{map[string]any{"name": "docs", "type": "folder", "id": "/data"}},
 	}
 
-	n1, err := r.ImportBackups(prim.ID, []map[string]any{backupEntry})
+	n1, err := importCount(r, prim.ID, []map[string]any{backupEntry})
 	if err != nil || n1 != 1 {
 		t.Fatalf("ImportBackups(prim) = %d, %v; want 1", n1, err)
 	}
@@ -486,12 +486,12 @@ func TestImportBackupsScopedByStorageDestID(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Importing the same storage_path from Secondary MUST succeed!
-	n2, err := r.ImportBackups(sec.ID, []map[string]any{backupEntry})
+	n2, err := importCount(r, sec.ID, []map[string]any{backupEntry})
 	if err != nil || n2 != 1 {
 		t.Fatalf("ImportBackups(sec) = %d, %v; want 1", n2, err)
 	}
 	// Re-importing from Secondary MUST skip duplicate!
-	n3, err := r.ImportBackups(sec.ID, []map[string]any{backupEntry})
+	n3, err := importCount(r, sec.ID, []map[string]any{backupEntry})
 	if err != nil || n3 != 0 {
 		t.Fatalf("ImportBackups(sec duplicate) = %d, %v; want 0", n3, err)
 	}

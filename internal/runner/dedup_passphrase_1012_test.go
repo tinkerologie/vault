@@ -79,7 +79,7 @@ func newRecovered1012(t *testing.T, key []byte) recovered1012 {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, err := r.ImportBackups(newDest.ID, found, suppliedPassphrase1012); err != nil || n != 1 {
+	if n, err := importCount(r, newDest.ID, found, suppliedPassphrase1012); err != nil || n != 1 {
 		t.Fatalf("import = %d, %v; want 1", n, err)
 	}
 	jobs, err := database.ListJobs()

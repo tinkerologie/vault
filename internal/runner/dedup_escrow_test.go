@@ -384,7 +384,7 @@ func TestDedupKeyMismatchPaths(t *testing.T) {
 	if locked == 0 {
 		t.Fatalf("scan: %+v, want locked placeholders", found)
 	}
-	if n, err := other.ImportBackups(dest.ID, found); err != nil || n != 0 {
+	if n, err := importCount(other, dest.ID, found); err != nil || n != 0 {
 		t.Fatalf("import of locked backups = %d, %v; want 0 imported", n, err)
 	}
 	// With the passphrase the same scan reads them.

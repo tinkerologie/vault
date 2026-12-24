@@ -393,7 +393,7 @@ func TestRunner_ScanAndImportCompatibilityGatingAndMetadataPropagation(t *testin
 		}
 	}
 
-	imported, err := r.ImportBackups(destID, scanned, passphrase)
+	imported, err := importCount(r, destID, scanned, passphrase)
 	if err != nil {
 		t.Fatalf("ImportBackups(scanned): %v", err)
 	}
@@ -454,7 +454,7 @@ func TestRunner_ScanAndImportCompatibilityGatingAndMetadataPropagation(t *testin
 		},
 		validExtra,
 	}
-	directImported, err := r.ImportBackups(destID, directBatch, passphrase)
+	directImported, err := importCount(r, destID, directBatch, passphrase)
 	if err != nil {
 		t.Fatalf("ImportBackups(directBatch): %v", err)
 	}

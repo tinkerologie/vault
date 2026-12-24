@@ -388,8 +388,9 @@ func (h *FolderHandler) Restore(ctx context.Context, item BackupItem, sourceDir 
 // runner flushes once per backup run after all items complete, to amortise
 // packer flushes across multiple items.
 //
-// Symlinks, sockets, fifos, and other non-regular files are skipped with a
-// log line; the run continues. Directories are recorded with their permission
+// Symbolic links are recorded in Manifest.Links and never followed. Sockets,
+// fifos, and other non-regular files are skipped with a log line; the run
+// continues. Directories are recorded with their permission
 // bits so Restore can recreate them with the same mode. Empty files produce
 // a manifest entry with zero chunks (not an error).
 func (h *FolderHandler) BackupChunked(ctx context.Context, item BackupItem, repo *dedup.Repo, parent *dedup.Manifest, progress ProgressFunc) (dedup.ID, error) {
@@ -569,6 +570,21 @@ func (h *FolderHandler) buildChunkedManifest(ctx context.Context, item BackupIte
 			}
 			return nil
 		}
+		// Links always come from this run's walk, never from the parent.
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, err := readSourceLink(root, rel)
+			if err != nil {
+				log.Printf("engine: chunked: skipping unreadable symlink %s: %v", rel, err)
+				skipped++
+				return nil
+			}
+			if m.Links == nil {
+				m.Links = map[string]dedup.ManifestLink{}
+			}
+			uid, gid := fileOwner(info)
+			m.Links[rel] = newManifestLink(target, info.ModTime(), uid, gid)
+			return nil
+		}
 		entry := dedup.ManifestEntry{
 			Mode:    uint32(info.Mode().Perm()),
 			ModTime: info.ModTime().UTC().Format(time.RFC3339),
@@ -678,7 +694,8 @@ func (h *FolderHandler) buildChunkedManifest(ctx context.Context, item BackupIte
 // deepest) with their recorded mode (defaulting to 0o755 when zero), then
 // files are written in sorted order for determinism. Each file's chunks are
 // fetched in order and concatenated; mtime is preserved via os.Chtimes.
-// Empty files (zero chunks) are created as zero-byte files.
+// Empty files (zero chunks) are created as zero-byte files. Symbolic links are
+// created last, so nothing is written through one (see chunkedTree).
 func (h *FolderHandler) RestoreChunked(ctx context.Context, item BackupItem, repo *dedup.Repo, manifestID dedup.ID, destPath string, progress ProgressFunc) error {
 	if custom, _ := item.Settings["restore_destination"].(string); custom != "" {
 		if _, err := safepath.CheckCustomRestoreDestination(custom); err != nil {
@@ -695,6 +712,16 @@ func (h *FolderHandler) RestoreChunked(ctx context.Context, item BackupItem, rep
 // restoreChunkedTree extracts a manifest into destPath. Callers authorize the
 // destination; container volumes and plugin configs have their own policies.
 func (h *FolderHandler) restoreChunkedTree(ctx context.Context, item BackupItem, repo ContainerRestoreRepository, manifestID dedup.ID, destPath string, progress ProgressFunc) error {
+	tree, err := h.restoreChunkedTreeContent(ctx, item, repo, manifestID, destPath, progress)
+	if err != nil {
+		return err
+	}
+	return tree.finish(ctx)
+}
+
+// restoreChunkedTreeContent is restoreChunkedTree without the last step: the
+// caller must finish the returned tree once nothing more will be written.
+func (h *FolderHandler) restoreChunkedTreeContent(ctx context.Context, item BackupItem, repo ContainerRestoreRepository, manifestID dedup.ID, destPath string, progress ProgressFunc) (*chunkedTree, error) {
 	if destPath == "" {
 		if rd, ok := item.Settings["restore_destination"].(string); ok && rd != "" {
 			destPath = rd
@@ -703,35 +730,39 @@ func (h *FolderHandler) restoreChunkedTree(ctx context.Context, item BackupItem,
 		}
 	}
 	if destPath == "" {
-		return fmt.Errorf("cannot determine restore path: no path in settings or argument")
+		return nil, fmt.Errorf("cannot determine restore path: no path in settings or argument")
 	}
 
 	normalizedDestPath, err := normalizeRestorePath(destPath)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	destPath = normalizedDestPath
 	// Refuse what the item and target alone settle before fetching the
 	// manifest; its files are checked once it is here.
 	if err := refuseBootDriveChunked(item, dedup.Manifest{}, destPath); err != nil {
-		return err
+		return nil, err
 	}
 
 	m, err := repo.GetManifest(manifestID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := refuseBootDriveChunked(item, m, destPath); err != nil {
-		return err
+		return nil, err
+	}
+	// Before the destination is cleared.
+	if err := m.ValidateLinks(); err != nil {
+		return nil, err
 	}
 
 	if err := cleanRestoreDestination(item, destPath, extractRestoreFilePaths(item.Settings)); err != nil {
-		return err
+		return nil, err
 	}
 	return h.restoreChunkedEntries(ctx, item, m, repo.Get, destPath, progress)
 }
 
-func (h *FolderHandler) restoreChunkedEntries(ctx context.Context, item BackupItem, m dedup.Manifest, get func(dedup.ID) ([]byte, error), destPath string, progress ProgressFunc) error {
+func (h *FolderHandler) restoreChunkedEntries(ctx context.Context, item BackupItem, m dedup.Manifest, get func(dedup.ID) ([]byte, error), destPath string, progress ProgressFunc) (*chunkedTree, error) {
 	// Split entries into dirs and files so we can MkdirAll before writing
 	// any file content. Manifest paths originated from filepath.Walk at
 	// backup time so they should be clean relative paths, but the manifest
@@ -755,46 +786,46 @@ func (h *FolderHandler) restoreChunkedEntries(ctx context.Context, item BackupIt
 			files = append(files, p)
 		}
 	}
+	var links []string
+	for p := range m.Links {
+		if include.matches(p) {
+			links = append(links, p)
+		}
+	}
 	if len(includePaths) > 0 {
 		// The picker sends leaf files, so the directories that contain them
 		// never match the filter. Restore their recorded mode and owner too,
 		// instead of leaving them to the file-parent MkdirAll as daemon-owned
 		// 0755 (#442).
-		dirs = append(dirs, manifestAncestorDirs(m.Files, dirs, files)...)
+		dirs = append(dirs, manifestAncestorDirs(m.Files, dirs, slices.Concat(files, links))...)
 	}
 	sort.Strings(dirs)
 	// Directory metadata is applied after every file is written: a directory
 	// restored read-only, or owned by an account the daemon is not, would
 	// otherwise block the writes that still have to happen inside it.
-	type dirMeta struct {
-		full string
-		mode os.FileMode
-		uid  int
-		gid  int
-	}
-	dirMetas := make([]dirMeta, 0, len(dirs))
+	dirMetas := make([]chunkedDirMeta, 0, len(dirs))
 	cleanDest := filepath.Clean(destPath)
 	destPrefix := cleanDest + string(filepath.Separator)
 	for _, d := range dirs {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return nil, ctx.Err()
 		}
 		full, err := safepath.JoinUnderBase(destPath, d, true)
 		if err != nil {
-			return fmt.Errorf("restore mkdir %s: %w", d, err)
+			return nil, fmt.Errorf("restore mkdir %s: %w", d, err)
 		}
 		if (full != cleanDest && !strings.HasPrefix(full, destPrefix)) || strings.Contains(full, "../") || !restorePathSafe(full) {
-			return fmt.Errorf("refusing to restore directory to suspicious path %q", full)
+			return nil, fmt.Errorf("refusing to restore directory to suspicious path %q", full)
 		}
 		if err := resolveWithinBase(destPath, full); err != nil {
-			return fmt.Errorf("restore mkdir %s: %w", d, err)
+			return nil, fmt.Errorf("restore mkdir %s: %w", d, err)
 		}
 		if info, err := os.Lstat(full); err == nil {
 			if info.Mode()&os.ModeSymlink != 0 {
-				return fmt.Errorf("refusing to restore directory %s through symlink at %s", d, full)
+				return nil, fmt.Errorf("refusing to restore directory %s through symlink at %s", d, full)
 			}
 		} else if !os.IsNotExist(err) {
-			return fmt.Errorf("restore mkdir %s: %w", d, err)
+			return nil, fmt.Errorf("restore mkdir %s: %w", d, err)
 		}
 		mode := os.FileMode(m.Files[d].Mode)
 		if mode == 0 {
@@ -804,10 +835,10 @@ func (h *FolderHandler) restoreChunkedEntries(ctx context.Context, item BackupIt
 		// mode is — the files inside still have to be written. The real mode
 		// is applied in the deferred pass at the end.
 		if err := mkdirRestored(full, mode); err != nil {
-			return fmt.Errorf("restore mkdir %s: %w", d, err)
+			return nil, fmt.Errorf("restore mkdir %s: %w", d, err)
 		}
 		uid, gid := m.Files[d].Owner()
-		dirMetas = append(dirMetas, dirMeta{full: full, mode: mode, uid: uid, gid: gid})
+		dirMetas = append(dirMetas, chunkedDirMeta{full: full, mode: mode, uid: uid, gid: gid})
 	}
 
 	sort.Strings(files)
@@ -823,55 +854,58 @@ func (h *FolderHandler) restoreChunkedEntries(ctx context.Context, item BackupIt
 	sqliteGuard := newSQLiteRestoreGuard()
 	for _, fp := range files {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return nil, ctx.Err()
 		}
 		e := m.Files[fp]
 		full, err := safepath.JoinUnderBase(destPath, fp, false)
 		if err != nil {
-			return fmt.Errorf("restore %s: %w", fp, err)
+			return nil, fmt.Errorf("restore %s: %w", fp, err)
 		}
 		if !strings.HasPrefix(full, destPrefix) || strings.Contains(full, "../") || !restorePathSafe(full) {
-			return fmt.Errorf("refusing to restore to suspicious path %q", full)
+			return nil, fmt.Errorf("refusing to restore to suspicious path %q", full)
 		}
 		if err := resolveWithinBase(destPath, full); err != nil {
-			return fmt.Errorf("restore %s: %w", fp, err)
+			return nil, fmt.Errorf("restore %s: %w", fp, err)
 		}
 		if err := mkdirRestored(filepath.Dir(full), 0o755); err != nil {
-			return err
+			return nil, err
 		}
+		// A link left at this path is replaced by the file. It is never
+		// written through: openRestoreDestination refuses to follow one.
+		removeExistingLink(cleanDest, full)
 		mode := os.FileMode(e.Mode)
 		if mode == 0 {
 			mode = 0o644
 		}
 		out, err := openRestoreDestination(full, full, mode)
 		if err != nil {
-			return fmt.Errorf("restore %s: %w", fp, err)
+			return nil, fmt.Errorf("restore %s: %w", fp, err)
 		}
 		var written int64
 		hw := sqliteGuard.writer(out)
 		for _, cid := range e.Chunks {
 			if err := ctx.Err(); err != nil {
 				_ = out.Close()
-				return err
+				return nil, err
 			}
 			body, err := get(cid)
 			if err != nil {
 				_ = out.Close()
-				return fmt.Errorf("restore %s: %w", fp, err)
+				return nil, fmt.Errorf("restore %s: %w", fp, err)
 			}
 			if err := ctx.Err(); err != nil {
 				_ = out.Close()
-				return err
+				return nil, err
 			}
 			if _, err := hw.Write(body); err != nil {
 				_ = out.Close()
-				return err
+				return nil, err
 			}
 			written += int64(len(body))
 			counter.addBytes(int64(len(body)))
 		}
 		if err := out.Close(); err != nil {
-			return err
+			return nil, err
 		}
 		sqliteGuard.note(fp, hw)
 		RestoreTallyFrom(ctx).Add(written)
@@ -888,17 +922,9 @@ func (h *FolderHandler) restoreChunkedEntries(ctx context.Context, item BackupIt
 	// Before any directory goes back to its recorded (possibly read-only)
 	// mode, drop sidecars that would be replayed over a restored database.
 	if err := sqliteGuard.clear(cleanDest); err != nil {
-		return err
+		return nil, err
 	}
-	// Deepest first, so a parent is only finalised once its children are done.
-	for _, d := range slices.Backward(dirMetas) {
-
-		// MkdirAll leaves an existing directory's mode untouched, which an
-		// in-place restore over a previous one relies on this to correct.
-		dirMode := d.mode
-		applyRestoredMeta(cleanDest, d.full, restoredMeta{mode: &dirMode, uid: d.uid, gid: d.gid})
-	}
-	return nil
+	return &chunkedTree{base: cleanDest, manifest: m, links: links, dirs: dirMetas}, nil
 }
 
 // manifestAncestorDirs returns the manifest directory entries that are

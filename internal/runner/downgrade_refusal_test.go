@@ -459,7 +459,7 @@ func TestDowngradeContract_AlwaysRun(t *testing.T) {
 	if len(scanned) != 4 {
 		t.Fatalf("new Vault scanned %d manifests, want 4 (2 digest v3 + 2 archive v2)", len(scanned))
 	}
-	imported, err := rNew.ImportBackups(destID, scanned)
+	imported, err := importCount(rNew, destID, scanned)
 	if err != nil {
 		t.Fatalf("ImportBackups: %v", err)
 	}

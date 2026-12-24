@@ -1983,6 +1983,31 @@
       "status": 200,
       "url": "/api/v1/storage/test"
     },
+    "POST /api/v1/storage/{id}/import": {
+      "body": {
+        "backups": [
+          {
+            "job_name": "contract-job",
+            "storage_path": "contract-job"
+          }
+        ]
+      },
+      "shape": {
+        "already_imported": "number",
+        "imported": "number",
+        "not_imported": [
+          {
+            "job_name": "string",
+            "message": "string",
+            "reason": "string",
+            "storage_path": "string"
+          }
+        ],
+        "total": "number"
+      },
+      "status": 200,
+      "url": "/api/v1/storage/1/import"
+    },
     "PUT /api/v1/jobs/{id}": {
       "body": {
         "enabled": true,

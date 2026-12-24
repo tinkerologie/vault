@@ -1456,6 +1456,31 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       });
     }
 
+    // An import (#1014): a locked backup needs a passphrase, a path that is not
+    // <job>/<run> holds no Vault backup, and the rest are imported. The mock
+    // keeps no history, so nothing is ever already imported.
+    const storageImportMatch = path.match(/\/storage\/(\d+)\/import$/);
+    if (storageImportMatch && method === 'POST') {
+      if (!storageList.some((d) => d.id === Number(storageImportMatch[1]))) {
+        return route.fulfill({ status: 404, json: { error: 'storage destination not found' } });
+      }
+      const payload = (request.postDataJSON() ?? {}) as { backups?: Record<string, unknown>[]; passphrase?: string };
+      const backups = payload.backups ?? [];
+      const notImported = backups.flatMap((b) => {
+        const entry = { storage_path: String(b.storage_path ?? ''), job_name: String(b.job_name ?? '') };
+        if (!/^[^/]+\/[^/]+$/.test(entry.storage_path)) {
+          return [{ ...entry, reason: 'not_vault_backup', message: 'There is no valid Vault backup at this path.' }];
+        }
+        if (b.encrypted && !payload.passphrase) {
+          return [{ ...entry, reason: 'locked', message: 'This backup is locked. Enter the Backup Passphrase it was made with.' }];
+        }
+        return [];
+      });
+      return route.fulfill({
+        json: { imported: backups.length - notImported.length, total: backups.length, already_imported: 0, not_imported: notImported },
+      });
+    }
+
     const storageRestoreDBMatch = path.match(/\/storage\/(\d+)\/restore-db$/);
     if (storageRestoreDBMatch && method === 'POST') {
       return route.fulfill({
