@@ -2123,6 +2123,7 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 		}
 	}
 
+	ctx = withMountTargets(ctx, restoreDest, inspect.mountInfos())
 	// One counter for every volume extracted (#456).
 	ctx, _ = ensureItemProgress(ctx, item.Name, PhaseProcessing, nil)
 	for i, mount := range inspect.Mounts {
@@ -3545,6 +3546,7 @@ func restoreChunkedVolumeContents(ctx context.Context, m dedup.Manifest, repo Co
 	if err := checkVolumeTargetCollisions(restoreDest, inspect.mountInfos()); err != nil {
 		return err
 	}
+	ctx = withMountTargets(ctx, restoreDest, inspect.mountInfos())
 	fh := &FolderHandler{}
 	mountByDest := map[string]mountInfo{}
 	for _, mnt := range inspect.Mounts {
@@ -4547,7 +4549,7 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 			// archive says, because the entries beneath it still have to be
 			// written; the recorded mode is applied in the deferred pass
 			// below, once nothing more will be written inside.
-			if err := mkdirRestored(target, safeFileMode(header.Mode)); err != nil {
+			if err := mkdirOverLink(ctx, cleanDest, target, safeFileMode(header.Mode), len(include) > 0); err != nil {
 				return fmt.Errorf("creating directory %s: %w", target, err)
 			}
 			dirs = append(dirs, dirRestoreMeta{
@@ -4569,8 +4571,7 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 			}
 			// The file replaces a link an earlier chain step, or the existing
 			// data, has at this path. It is never written through.
-			removeExistingLink(cleanDest, target)
-			f, err := openRestoreDestination(target, target, safeFileMode(header.Mode))
+			f, err := openReplacingLink(cleanDest, target, safeFileMode(header.Mode))
 			if err != nil {
 				return err
 			}
@@ -4602,8 +4603,12 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 			fileMode := safeFileMode(header.Mode)
 			applyRestoredMeta(cleanDest, target, restoredMeta{mode: &fileMode, uid: header.Uid, gid: header.Gid, modTime: header.ModTime})
 		case tar.TypeSymlink:
-			if err := restoreSymlink(cleanDest, target, header.Name, header.Linkname, header.Uid, header.Gid); err != nil {
+			created, err := restoreSymlink(cleanDest, target, header.Name, header.Linkname, header.Uid, header.Gid)
+			if err != nil {
 				return err
+			}
+			if created && writes != nil {
+				writes[header.Name], _ = os.Lstat(target)
 			}
 		case tar.TypeLink:
 			linkTarget, err := joinArchiveTarget(destDir, header.Linkname)
@@ -4622,8 +4627,7 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 			if err := mkdirRestored(filepath.Dir(target), 0750); err != nil {
 				return fmt.Errorf("creating parent dir for %s: %w", target, err)
 			}
-			removeExistingNonDir(target) // overwrite semantics for links (#175)
-			if err := os.Link(linkTarget, target); err != nil {
+			if err := hardLinkOver(linkTarget, target); err != nil {
 				return fmt.Errorf("creating hard link %s -> %s: %w", target, linkTarget, err)
 			}
 			if writes != nil {
@@ -4649,21 +4653,6 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 		applyRestoredMeta(cleanDest, d.path, restoredMeta{mode: &dirMode, uid: d.uid, gid: d.gid, modTime: d.modTime})
 	}
 	return nil
-}
-
-// removeExistingNonDir removes an existing file or link at target so a
-// hardlink tar entry can be recreated over it — regular files already get
-// overwrite semantics via O_TRUNC, but os.Link fails
-// with EEXIST, which aborted restores over an existing installation at the
-// first pre-existing link (issue #175). Directories are never removed: a
-// dir-vs-link conflict is surfaced by the subsequent create call instead.
-func removeExistingNonDir(target string) {
-	if !restorePathSafe(target) || strings.Contains(target, "../") || strings.Contains(target, "..\\") {
-		return
-	}
-	if fi, err := os.Lstat(target); err == nil && !fi.IsDir() {
-		_ = os.Remove(target)
-	}
 }
 
 // StopContainers stops the given container IDs in order. It returns the IDs

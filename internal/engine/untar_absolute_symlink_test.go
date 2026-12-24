@@ -225,9 +225,9 @@ func TestTarDirectoryFilteredRecordsSymlinkOwner(t *testing.T) {
 	}
 }
 
-// removeExistingNonDir deliberately leaves directories alone, so a symlink
-// entry landing on an existing directory surfaces the os.Symlink error rather
-// than silently deleting the directory's contents.
+// symlinkPinned deliberately leaves directories alone, so a symlink entry
+// landing on an existing directory reports the conflict rather than silently
+// deleting the directory's contents.
 func TestUntarSymlinkOverExistingDirectoryFails(t *testing.T) {
 	archive := writeTar(t,
 		tarEntry{header: &tar.Header{Typeflag: tar.TypeSymlink, Name: "occupied", Linkname: "elsewhere"}},
