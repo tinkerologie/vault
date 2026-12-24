@@ -157,6 +157,9 @@ type ContainerUpdateOutcome struct {
 	RateLimited, Private bool
 	// ContainerDown reports that the container is not running afterwards.
 	ContainerDown bool
+	// Interrupted reports an update rolled back while the daemon was shutting
+	// down, which says nothing about the new image.
+	Interrupted bool
 	// LeftRenamed reports a container an interrupted update left under its
 	// rollback name.
 	LeftRenamed bool
@@ -607,7 +610,12 @@ func (p *PendingContainerUpdate) Replace(abort context.Context) ContainerUpdateO
 		}
 	}
 	if err != nil {
-		return p.rollback(abort, newID, err)
+		// Docker stops containers during a shutdown too, so any failure then
+		// may be the shutdown's and not the image's.
+		interrupted := abort.Err() != nil
+		out := p.rollback(abort, newID, err)
+		out.Interrupted = interrupted
+		return out
 	}
 
 	_ = p.journal(JournalVerified)
