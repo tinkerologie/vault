@@ -24,6 +24,7 @@ export const PASSPHRASE_FOR_PATHS = 'Enter the Backup Passphrase to see the exac
 const UNRESOLVED_REASONS = {
   backup_metadata_locked: PASSPHRASE_FOR_PATHS,
   passphrase_required: PASSPHRASE_FOR_PATHS,
+  no_recovery_copy: 'Exact paths could not be checked: only the original vault.key opens this Destination.',
   vm_host_unavailable: 'Exact paths could not be checked: the VM host is unavailable.',
   storage_unavailable: 'Exact paths could not be checked: the backup storage is unavailable.',
 }

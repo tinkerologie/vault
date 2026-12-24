@@ -119,13 +119,13 @@ describe('RestoreWizard with a locked Deduplicated Destination (#1013)', () => {
 
   it('stops asking for an encrypted Job when no passphrase can help', async () => {
     api.preflightRestore.mockResolvedValue(answer('no_recovery_copy'))
-    api.restoreWriteTargets.mockResolvedValue({ items: [{ name: 'plex', type: 'container', status: 'unavailable', reason: 'passphrase_required', write_targets: [] }] })
+    api.restoreWriteTargets.mockResolvedValue({ items: [{ name: 'plex', type: 'container', status: 'unavailable', reason: 'no_recovery_copy', write_targets: [] }] })
     await openStep3({ item: PLEX, encryption: 'age' })
     expect(field()).not.toBeNull()
     await runChecks()
     await screen.findByText(/no recovery copy/)
     expect(field()).toBeNull()
-    await waitFor(() => expect(screen.getAllByTestId('restore-targets')[0].textContent).toContain('Exact paths could not be checked'))
+    await waitFor(() => expect(screen.getAllByTestId('restore-targets')[0].textContent).toContain('only the original vault.key opens this Destination'))
     expect(screen.getAllByTestId('restore-targets')[0].textContent).not.toContain('Enter the Backup Passphrase')
   })
 

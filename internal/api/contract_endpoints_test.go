@@ -203,7 +203,7 @@ func seedEndpointDB(t *testing.T, d *db.DB) {
 	must("finish locked run", d.UpdateJobRun(db.JobRun{ID: lockedRun, Status: "success", ItemsDone: 1, SizeBytes: 1 << 20}))
 	_, err = d.CreateRestorePoint(db.RestorePoint{
 		JobRunID: lockedRun, JobID: lockedJob, StorageDestID: lockedID, BackupType: "full", StoragePath: "contract-locked/run",
-		Metadata: `{"item_sizes":{"docs":1024},"item_types":{"docs":"folder"},"item_manifests":{"docs":"` + strings.Repeat("ab", 32) + `"}}`, SizeBytes: 1 << 20,
+		Metadata: `{"item_sizes":{"docs":1024,"plex":1024},"item_types":{"docs":"folder","plex":"container"},"item_manifests":{"docs":"` + strings.Repeat("ab", 32) + `","plex":"` + strings.Repeat("cd", 32) + `"}}`, SizeBytes: 1 << 20,
 	})
 	must("locked restore point", err)
 }
@@ -327,6 +327,7 @@ func endpointCases() []endpointCase {
 		// Only the decryptable check carries a code.
 		{name: "POST /api/v1/jobs/{id}/restore-points/{rpid}/preflight [locked repository]", url: "/api/v1/jobs/2/restore-points/4/preflight", body: map[string]any{"items": []string{"docs"}}, optional: []string{"checks[].code"}},
 		{name: "POST /api/v1/jobs/{id}/restore-points/{rpid}/write-targets", url: "/api/v1/jobs/1/restore-points/1/write-targets", body: map[string]any{"items": []string{"plex"}}, optional: []string{"items[].reason"}},
+		{name: "POST /api/v1/jobs/{id}/restore-points/{rpid}/write-targets [locked repository]", url: "/api/v1/jobs/2/restore-points/4/write-targets", body: map[string]any{"items": []string{"plex"}}},
 		{name: "POST /api/v1/jobs/{id}/drills [nothing to drill]", url: "/api/v1/jobs/1/drills", body: map[string]any{}, status: http.StatusUnprocessableEntity},
 		{name: "POST /api/v1/storage/test [unreachable]", url: "/api/v1/storage/test", body: map[string]any{"type": "local", "config": `{"path":"/nonexistent/contract"}`}},
 		{name: "POST /api/v1/storage/{id}/import", url: "/api/v1/storage/1/import", body: map[string]any{"backups": []map[string]any{{"job_name": "contract-job", "storage_path": "contract-job"}}}},

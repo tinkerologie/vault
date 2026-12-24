@@ -313,9 +313,41 @@ func TestCtrcovReviewChunkedContainerRestore(t *testing.T) {
 		fx := newCtrcovRunnerFixture(t)
 		fx.r.serverKey = bytes.Repeat([]byte{1}, 32)
 		step, _ := fx.dedupPoint(t, bytes.Repeat([]byte{2}, 32), inspectOnly)
-		work, err := fx.r.ReviewContainerRestore(t.Context(), fx.plan(step), "", "", false)
-		if !errors.Is(err, ErrRestorePassphrase) || !work.NeedsPassphrase {
-			t.Fatalf("err = %v, work = %+v", err, work)
+		// Without a recovery copy no passphrase helps, so none is asked for.
+		for _, passphrase := range []string{"", "pw"} {
+			if _, err := fx.r.ReviewContainerRestore(t.Context(), fx.plan(step), "", passphrase, false); !errors.Is(err, ErrRestoreNoRecoveryCopy) {
+				t.Errorf("review with %q: %v", passphrase, err)
+			}
+			if err := fx.r.CheckApprovedRestorePassphrase(t.Context(), fx.plan(step), passphrase); !errors.Is(err, ErrRestoreNoRecoveryCopy) {
+				t.Errorf("approval with %q: %v", passphrase, err)
+			}
+		}
+	})
+	t.Run("recovery copy", func(t *testing.T) {
+		fx := newCtrcovRunnerFixture(t)
+		fx.r.serverKey = bytes.Repeat([]byte{1}, 32)
+		step, _ := fx.dedupPoint(t, bytes.Repeat([]byte{2}, 32), func(repo *dedup.Repo) dedup.Manifest {
+			if _, err := repo.EnsurePassphraseEscrow("pw"); err != nil {
+				t.Fatal(err)
+			}
+			return inspectOnly(repo)
+		})
+		for _, passphrase := range []string{"", "wrong"} {
+			work, err := fx.r.ReviewContainerRestore(t.Context(), fx.plan(step), "", passphrase, false)
+			if !errors.Is(err, ErrRestorePassphrase) || !work.NeedsPassphrase {
+				t.Errorf("review with %q: %v, work = %+v", passphrase, err, work)
+			}
+			if err := fx.r.CheckApprovedRestorePassphrase(t.Context(), fx.plan(step), passphrase); !errors.Is(err, ErrRestorePassphrase) {
+				t.Errorf("approval with %q: %v", passphrase, err)
+			}
+		}
+		// Storage that fails says nothing about the passphrase.
+		escrow := filepath.Join(fx.root, "_vault", "master.escrow.age")
+		if err := errors.Join(os.Remove(escrow), os.Mkdir(escrow, 0o700)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fx.r.ReviewContainerRestore(t.Context(), fx.plan(step), "", "pw", false); !errors.Is(err, ErrApprovedStorageUnavailable) {
+			t.Errorf("unreadable recovery copy: %v", err)
 		}
 	})
 	t.Run("missing manifest", func(t *testing.T) {

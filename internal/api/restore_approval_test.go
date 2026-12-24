@@ -509,6 +509,16 @@ func TestRestoreApprovalRestoresDeduplicatedFolder(t *testing.T) {
 	if !review.Eligible {
 		t.Fatalf("deduplicated folder was ineligible: %v", review.Reasons)
 	}
+	// A server with another key, and no recovery copy: no passphrase helps.
+	other := NewServer(database, ServerConfig{ServerKey: bytes.Repeat([]byte{32}, 32), OperatorProof: operatorproof.New(key, nil)})
+	refused := callRestoreRequest(other, http.MethodPost, path+"/approve", loopbackPeer, "", signedApproval(t, key, operatorproof.Action{
+		Version: 1, Action: "approve", ID: review.ID, ReviewDigest: review.ReviewDigest,
+		Timestamp: time.Now().Unix(), Nonce: strings.Repeat("7", 32), Passphrase: "fixture passphrase",
+	}))
+	if refused.Code != http.StatusFailedDependency || !strings.Contains(refused.Body.String(), "original vault.key") {
+		t.Fatalf("approve on another server: %d %s", refused.Code, refused.Body)
+	}
+
 	proof := signedApproval(t, key, operatorproof.Action{
 		Version: 1, Action: "approve", ID: review.ID, ReviewDigest: review.ReviewDigest,
 		Timestamp: time.Now().Unix(), Nonce: strings.Repeat("6", 32),

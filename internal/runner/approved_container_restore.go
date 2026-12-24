@@ -76,11 +76,8 @@ func (r *Runner) reviewContainerRestore(ctx context.Context, plan ApprovedRestor
 			work.NeedsPassphrase = true
 			repo, err = dedup.OpenRepoWithFallbackContext(ctx, r.db, adapter, plan.Destination.ID, r.serverKey, passphrase)
 		}
-		if errors.Is(err, dedup.ErrServerKeyMismatch) {
-			return work, ErrRestorePassphrase
-		}
 		if err != nil {
-			return work, ErrApprovedStorageUnavailable
+			return work, approvedUnlockError(err)
 		}
 		manifest, err := repo.GetManifest(id)
 		if err != nil {

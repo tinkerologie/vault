@@ -58,7 +58,15 @@ func PreviewWriteTargets(ctx context.Context, database *db.DB, execution *runner
 	// Containers are previewed as if clearing were on, so Clearable says
 	// whether the depth rule lets clearing apply at each volume.
 	in.WriteMode = "replace"
-	op, err := (&Service{db: database, runner: execution}).capture(ctx, in, passphrase)
+	service := &Service{db: database, runner: execution}
+	var op Operation
+	var err error
+	for _, p := range previewPassphrases(ctx, database, execution, in, passphrase) {
+		op, err = service.capture(ctx, in, p)
+		if !errors.Is(err, runner.ErrRestorePassphrase) {
+			break
+		}
+	}
 	if err != nil {
 		result.Reason = previewErrorReason(err)
 		return result
@@ -77,6 +85,27 @@ func PreviewWriteTargets(ctx context.Context, database *db.DB, execution *runner
 	}
 	result.Status = "resolved"
 	return result
+}
+
+// previewPassphrases lists the passphrases the restore itself would try: the
+// saved one opens only a Deduplicated Destination, after the supplied one.
+func previewPassphrases(ctx context.Context, database *db.DB, execution *runner.Runner, in Input, supplied string) []string {
+	point, err := database.GetRestorePointContext(ctx, in.RestorePointID)
+	if err != nil {
+		return []string{supplied} // the capture reports it
+	}
+	if _, deduplicated := runner.ResolveItemManifestID(point, in.ItemName); !deduplicated {
+		return []string{supplied}
+	}
+	saved := execution.ResolvePassphrase()
+	switch {
+	case supplied == "":
+		return []string{saved}
+	case saved == "" || saved == supplied:
+		return []string{supplied}
+	default:
+		return []string{supplied, saved}
+	}
 }
 
 func previewErrorReason(err error) string {

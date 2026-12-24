@@ -80,9 +80,10 @@
     allowUnpinnedImage: false,
     acknowledgeContainerRemap: false,
     passphrase: '',
-    // The passphrase the write-targets lookup may send: set when the field
-    // loses focus, on Enter or when the checks run, never while typing (#926).
-    pathsPassphrase: '',
+    // The passphrase as last entered: set when the field loses focus, on Enter
+    // or when the checks run, never while typing (#926). The write-targets
+    // lookup sends it, and the checks run again when it changes (#1013).
+    committedPassphrase: '',
     // Flash Drive Backups (#797): startArray="no" in the extracted disk.cfg.
     disableAutostart: true,
     preflightResult: null,
@@ -409,20 +410,20 @@
   // An encrypted Restore Point needs the Backup Passphrase before its
   // container and VM configuration can be read (#926).
   function unitNeedsPassphraseForPaths(unit) {
-    return unitRequiresPassphrase(unit) && !getUnitSettings(unit.jobId).pathsPassphrase
+    return unitRequiresPassphrase(unit) && !getUnitSettings(unit.jobId).committedPassphrase
   }
 
   // Lets the write-targets lookup send the passphrase as typed so far.
   function commitPassphrase(jobId) {
     const s = getUnitSettings(jobId)
-    if (s.pathsPassphrase !== s.passphrase) updateUnitSetting(jobId, { pathsPassphrase: s.passphrase })
+    if (s.committedPassphrase !== s.passphrase) updateUnitSetting(jobId, { committedPassphrase: s.passphrase })
   }
 
   // Leaving the field or pressing Enter runs checks that already ran again when
   // the passphrase changed. Typing never does: each check reads storage.
   function passphraseEntered(unit) {
     const s = getUnitSettings(unit.jobId)
-    const changed = s.pathsPassphrase !== s.passphrase
+    const changed = s.committedPassphrase !== s.passphrase
     commitPassphrase(unit.jobId)
     if (changed && s.preflightSig && (s.passphrase || !unitRequiresPassphrase(unit))) void runPreflight(unit)
   }
@@ -434,7 +435,7 @@
     if (!unit?.point || !unitHasServerPaths(unit) || unitNeedsPassphraseForPaths(unit)) return null
     const payload = unitScopePayload(unit)
     delete payload.passphrase
-    const committed = getUnitSettings(unit.jobId).pathsPassphrase
+    const committed = getUnitSettings(unit.jobId).committedPassphrase
     if (committed) payload.passphrase = committed
     return { payload, key: JSON.stringify([unit.point.id, payload]) }
   }
@@ -1466,8 +1467,6 @@
       let preview = null
       if (pathsFromServer && wt?.status === 'done') preview = wt.items.find(p => p.name === item.name && p.type === item.type) || null
       else if (pathsFromServer && wt?.status === 'failed') preview = { status: 'unavailable', reason: 'request_failed' }
-      // Don't ask for a passphrase that cannot open the Destination (#1013).
-      if (s.repositoryLock === 'no_recovery_copy' && /^(passphrase_required|backup_metadata_locked)$/.test(preview?.reason)) preview = { ...preview, reason: 'request_failed' }
       return {
         key: itemKey(item),
         name: itemDisplayLabel(item),
@@ -2276,19 +2275,19 @@
         <!-- Passphrase if age encrypted, or the Deduplicated Destination is locked (#1013) -->
         {#if unitOffersPassphrase(unit)}
           <div>
-            <label for="rw_passphrase_{unit.jobId}" class="block text-sm font-medium text-text-muted mb-2">{requiresPassphrase ? 'Encryption' : 'Backup'} Passphrase ({unit.jobName})</label>
+            <label for="rw_passphrase_{unit.jobId}" class="block text-sm font-medium text-text-muted mb-2">Backup Passphrase ({unit.jobName})</label>
             <div class="w-full sm:w-96">
               <PasswordInput id="rw_passphrase_{unit.jobId}" value={s.passphrase}
                 toggleLabel="Show passphrase"
                 oninput={(e) => updateUnitSetting(unit.jobId, { passphrase: e.target.value })}
                 onblur={() => passphraseEntered(unit)}
                 onkeydown={(e) => { if (e.key === 'Enter') passphraseEntered(unit) }}
-                placeholder={requiresPassphrase ? 'Enter passphrase used to encrypt this backup' : 'Enter the Backup Passphrase'}
+                placeholder={requiresPassphrase ? 'Enter the Backup Passphrase this backup was encrypted with' : 'Enter the Backup Passphrase'}
                 class="w-full px-3 py-2 bg-surface-3 border border-border rounded-lg text-sm text-text placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-vault/50 focus:border-vault" />
             </div>
             <p class="text-xs text-text-dim mt-1">
               {#if requiresPassphrase}
-                This backup uses age encryption. A passphrase is required to decrypt.
+                This backup is encrypted. Its Backup Passphrase is required.
               {:else if s.repositoryLock}
                 Another Server Key made this Deduplicated Destination. Enter the Backup Passphrase that was set when its backups ran.
               {:else}

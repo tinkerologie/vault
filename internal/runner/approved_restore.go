@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/engine"
 )
 
@@ -19,6 +20,8 @@ var (
 	ErrReviewedRestoreChanged     = errors.New("reviewed Restore Request operation changed")
 	ErrApprovedStorageUnavailable = errors.New("could not check the backup storage; try approval again when it is available")
 	ErrRestorePassphrase          = errors.New("enter the correct Backup Passphrase for this Restore Point")
+	// ErrRestoreNoRecoveryCopy means that asking for a passphrase is useless.
+	ErrRestoreNoRecoveryCopy = errors.New("no Backup Passphrase can open this Deduplicated Destination, because it has no recovery copy of its key; only the original vault.key can")
 )
 
 // ApprovedRestore carries one already claimed run. The review service supplies
@@ -132,6 +135,19 @@ func approvedRestoreFailure(err error) string {
 		return "backup_passphrase_rejected"
 	default:
 		return "restore_failed"
+	}
+}
+
+// approvedUnlockError maps a failed open of a dedup repository to the fixed
+// errors a reviewed restore reports.
+func approvedUnlockError(err error) error {
+	switch {
+	case errors.Is(err, dedup.ErrNoPassphraseEscrow):
+		return ErrRestoreNoRecoveryCopy
+	case errors.Is(err, dedup.ErrPassphraseRequired), errors.Is(err, dedup.ErrPassphraseMismatch):
+		return ErrRestorePassphrase
+	default:
+		return ErrApprovedStorageUnavailable
 	}
 }
 

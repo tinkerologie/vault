@@ -326,7 +326,8 @@ them from the Restore Point with the same review a Restore Request uses. A
 custom `destination` remaps them the way the restore does. Folder, plugin and
 ZFS items are left out, so `items` is empty when no container or VM is
 selected. The Restore wizard sends this request beside the preflight, so a
-slow review never delays the checks.
+slow review never delays the checks. For deduplicated items Vault also tries
+the saved Backup Passphrase, as the restore does.
 
 ```json
 {
@@ -382,6 +383,7 @@ slow review never delays the checks.
 - `status` is `unavailable` when the paths could not be resolved before the
   restore. `write_targets` is then empty and `reason` is one of
   `backup_metadata_locked` or `passphrase_required` (supply `passphrase`),
+  `no_recovery_copy` (no passphrase helps, only the original `vault.key`),
   `vm_host_unavailable`, `storage_unavailable`, `destination_disallowed`,
   `not_in_restore_point`, `invalid_selection`, `unsupported_item_type`,
   `unresolved`, `busy`, `cancelled`, `too_many_items`, or a Restore Request
@@ -999,7 +1001,7 @@ Backup, so Vault also returns `400` for a `destination` on the boot drive. A req
 folder carries the warning `flash_start_array_disabled`: Vault always sets
 `startArray="no"` in the extracted `config/disk.cfg`.
 
-Vault returns `400` for invalid inputs or an item known to be absent, `403` for insufficient permission, and `404` for unknown or non-owned requests. A database maintenance conflict returns `409`. A committed change with a failed hybrid flash flush includes `persistence_warning`. Assistant responses omit resolved paths, raw point metadata, credentials, and internal source identifiers. The operator review includes the resolved target path. Enter any required Backup Passphrase in Vault. Use the manual Restore wizard for selected-file restores and explicit container overrides.
+Vault returns `400` for invalid inputs or an item known to be absent, `403` for insufficient permission, and `404` for unknown or non-owned requests. A database maintenance conflict returns `409`. An approval returns `424` when no Backup Passphrase can open the Deduplicated Destination, and a Docker container request then has the reason `no_recovery_copy`. A committed change with a failed hybrid flash flush includes `persistence_warning`. Assistant responses omit resolved paths, raw point metadata, credentials, and internal source identifiers. The operator review includes the resolved target path. Enter any required Backup Passphrase in Vault. Use the manual Restore wizard for selected-file restores and explicit container overrides.
 
 An approved request includes a stable `run_id` and a `run` summary with status, item counts, live progress when available, and readiness checks. Folder application health is `unchecked`. The operator view also shows the verified approval time and Unraid account name when present. A busy Runner leaves the request pending. A change to the reviewed source or write effects invalidates the request. A repeated approval returns the existing Restore Run. After a restart, an unfinished run is marked interrupted. Prepare a new request to retry.
 
