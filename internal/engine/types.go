@@ -23,7 +23,16 @@ type BackupResult struct {
 	Error    string         `json:"error"`
 	Files    []BackupFile   `json:"files"`
 	Meta     map[string]any `json:"meta,omitempty"` // engine-specific metadata (e.g. vm_checkpoint)
+	// VolumeLinks holds the current symbolic links of each container volume
+	// left out of the capture as unchanged, keyed by its path in the
+	// container. Only filled when SettingUnchangedVolumeLinks asks for it.
+	VolumeLinks map[string]map[string]dedup.ManifestLink `json:"-"`
 }
+
+// SettingUnchangedVolumeLinks is the BackupItem.Settings key that makes a
+// classic container capture fill BackupResult.VolumeLinks. The runner sets it
+// when a Deduplicated Destination is delivered from the capture.
+const SettingUnchangedVolumeLinks = "unchanged_volume_links"
 
 // MetaUnchanged is the BackupResult.Meta key an engine sets when a
 // differential or incremental run captured no changed content for the item.
