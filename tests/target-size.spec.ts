@@ -158,6 +158,10 @@ const SCENARIOS: Scenario[] = [
       await expect(dialog.getByText('Step 3 of 4')).toBeVisible();
       // <summary> has no button role, so check the rows the sweep reaches here.
       for (const title of ['Retention Policy', 'Adaptive Backup']) await expect(dialog.locator('summary', { hasText: title })).toBeVisible();
+      // Only an incremental or differential Job offers a scheduled full backup (#1019).
+      await dialog.getByLabel('Backup Type').selectOption('incremental');
+      await dialog.locator('summary', { hasText: 'Scheduled full backup' }).click();
+      await expect(dialog.getByRole('checkbox', { name: 'Run a full backup on a schedule' })).toBeVisible();
     },
     expected: [
       { role: 'button', name: 'Back' },

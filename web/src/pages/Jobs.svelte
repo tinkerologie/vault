@@ -2443,7 +2443,7 @@
               <details class="group">
                 {@render sectionSummary('fullSchedule', 'Scheduled full backup')}
                 <div class="mt-3 pl-6 space-y-3">
-                  <label class="flex items-center gap-2 text-sm text-text-muted">
+                  <label class="flex items-center gap-2 min-h-6 text-sm text-text-muted">
                     <input type="checkbox" checked={fullBackupEnabled} onchange={toggleFullBackupEnabled} class="accent-vault" />
                     Run a full backup on a schedule
                   </label>
