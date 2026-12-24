@@ -274,7 +274,7 @@ func TestImportBackupsRejectsUnmanagedPaths514(t *testing.T) {
 		{"job_name": "h", "storage_path": "Sites/blog"},
 		{"job_name": "ok", "storage_path": "ok/run"},
 	}
-	n, err := r.ImportBackups(dest.ID, backups)
+	n, err := importCount(r, dest.ID, backups)
 	if err != nil {
 		t.Fatalf("ImportBackups: %v", err)
 	}
@@ -286,7 +286,7 @@ func TestImportBackupsRejectsUnmanagedPaths514(t *testing.T) {
 		{"job_name": "f", "source": "appdata.backup", "storage_path": "appdata/plex"},
 		{"job_name": "g", "source": "appdata.backup", "storage_path": "ab_20260101_000000/notes.txt"},
 	} {
-		if _, err := r.ImportBackups(dest.ID, []map[string]any{entry}); !errors.Is(err, ErrAppdataMigrationRequired) {
+		if _, err := importCount(r, dest.ID, []map[string]any{entry}); !errors.Is(err, ErrAppdataMigrationRequired) {
 			t.Errorf("ImportBackups(%v) err = %v, want ErrAppdataMigrationRequired", entry, err)
 		}
 	}
@@ -356,12 +356,12 @@ func TestCheckImportPathOwnedAppdataBackup514(t *testing.T) {
 		"other/plex.tar.gz",
 		"ab_20260101_000000/notes.txt",
 	} {
-		if err := checkImportPathOwned(a, ab, p, noUnseal); err == nil {
+		if _, _, err := checkImportPathOwned(a, ab, p, noUnseal); err == nil {
 			t.Errorf("checkImportPathOwned(%q) = nil, want refusal for retired AppData Backup import", p)
 		}
 	}
 	// Native Vault manifest imports continue to pass ownership checks.
-	if err := checkImportPathOwned(a, map[string]any{"job_name": "native"}, "native/run", noUnseal); err != nil {
+	if _, _, err := checkImportPathOwned(a, map[string]any{"job_name": "native"}, "native/run", noUnseal); err != nil {
 		t.Errorf("checkImportPathOwned(native/run) = %v, want nil", err)
 	}
 }
@@ -519,7 +519,7 @@ func TestCheckImportPathOwnedZip514(t *testing.T) {
 	_, _, root := setupTestRunner(t)
 	write514(t, root, "ab_20260101_000000/tower-flash.zip", "x")
 	a := localAdapter514(t, root)
-	if err := checkImportPathOwned(a, map[string]any{"source": "appdata.backup"}, "ab_20260101_000000/tower-flash.zip", noUnseal); err == nil {
+	if _, _, err := checkImportPathOwned(a, map[string]any{"source": "appdata.backup"}, "ab_20260101_000000/tower-flash.zip", noUnseal); err == nil {
 		t.Fatalf("expected retired AppData Backup zip archive to be refused by generic importer")
 	}
 }
@@ -611,7 +611,7 @@ func TestCleanupDestinationKeepsForgedEnvelopeDirectory(t *testing.T) {
 		t.Fatalf("user file was deleted: %v", err)
 	}
 	// Import reaches the same check, even when the caller omits "encrypted".
-	n, err := r.ImportBackups(dest.ID, []map[string]any{{"job_name": "photos", "storage_path": "photos/2024"}})
+	n, err := importCount(r, dest.ID, []map[string]any{{"job_name": "photos", "storage_path": "photos/2024"}})
 	if err != nil || n != 0 {
 		t.Fatalf("import of a forged envelope = %d, %v", n, err)
 	}

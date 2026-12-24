@@ -114,6 +114,15 @@ func isAppdataArchivePath(p string) bool {
 // on the destination are still becoming restore points.
 var errDestinationAdopting = errors.New("an import or replication sync is running on this destination; try again when it finishes")
 
+// Why a run directory's manifest could not be verified (readRunManifest). They
+// are wrapped around the underlying error, which stays in the chain.
+var (
+	errManifestInvalid     = errors.New("not a valid Vault manifest")
+	errManifestUnreadable  = errors.New("the manifest could not be read from the destination")
+	errManifestLocked      = errors.New("the encrypted manifest is locked")
+	errManifestUnsupported = errors.New("the manifest format is not supported")
+)
+
 // manifestUnsealer decrypts an encrypted manifest envelope, authenticating it.
 type manifestUnsealer func(manifestEnvelope) ([]byte, error)
 
@@ -122,27 +131,44 @@ type manifestUnsealer func(manifestEnvelope) ([]byte, error)
 func unsealManifest(env manifestEnvelope, openDedup func() (*dedup.Repo, error), passphrase string) ([]byte, error) {
 	cipherBytes, err := decodeManifestEnvelope(env)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", errManifestInvalid, err)
 	}
 	switch env.Key {
 	case "dedup":
 		repo, err := openDedup()
 		if err != nil {
-			return nil, err
+			// A key mismatch with a passphrase that was tried but is neither
+			// wrong nor without an escrow means the escrow could not be read.
+			if errors.Is(err, dedup.ErrPassphraseMismatch) || errors.Is(err, dedup.ErrNoPassphraseEscrow) ||
+				(passphrase == "" && errors.Is(err, dedup.ErrServerKeyMismatch)) {
+				return nil, fmt.Errorf("%w: %w", errManifestLocked, err)
+			}
+			return nil, fmt.Errorf("%w: %w", errManifestUnreadable, err)
 		}
-		return repo.DecryptManifest(cipherBytes)
+		plain, err := repo.DecryptManifest(cipherBytes)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", errManifestInvalid, err)
+		}
+		return plain, nil
 	case "age":
 		if passphrase == "" {
-			return nil, errors.New("no Backup Passphrase available")
+			return nil, fmt.Errorf("%w: no Backup Passphrase available", errManifestLocked)
 		}
 		rd, err := crypto.DecryptReader(passphrase, bytes.NewReader(cipherBytes))
 		if err != nil {
-			return nil, err
+			if crypto.IsWrongPassphrase(err) {
+				return nil, fmt.Errorf("%w: %w", errManifestLocked, err)
+			}
+			return nil, fmt.Errorf("%w: %w", errManifestInvalid, err)
 		}
 		defer func() { _ = rd.Close() }()
-		return bounded.ReadAll(rd, bounded.ManifestBytes)
+		plain, err := bounded.ReadAll(rd, bounded.ManifestBytes)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", errManifestInvalid, err)
+		}
+		return plain, nil
 	default:
-		return nil, fmt.Errorf("unknown manifest key scheme %q", env.Key)
+		return nil, fmt.Errorf("%w: unknown manifest key scheme %q", errManifestUnsupported, env.Key)
 	}
 }
 
@@ -157,44 +183,77 @@ func (r *Runner) destManifestUnsealer(adapter storage.Adapter, dest db.StorageDe
 	}
 }
 
-// hasManifest reports whether dir holds a Vault manifest.json. A file with
-// that name alone is not enough evidence (web apps and browser extensions
-// use it too), so the content must be a JSON object with the key set every
-// Vault manifest has (isVaultManifest) whose job_name is the run's parent
-// directory (jobNameMatchesDir). An encrypted envelope must decrypt to the same:
-// its vault_manifest_enc marker is one unauthenticated JSON field, so a manifest
+// hasManifest reports whether dir holds a Vault manifest.json that
+// readRunManifest can verify.
+func hasManifest(adapter storage.Adapter, dir string, unseal manifestUnsealer) bool {
+	_, sealed, err := readRunManifest(adapter, dir, unseal)
+	if err != nil && sealed {
+		log.Printf("runner: not treating %s as a Vault backup: its encrypted manifest could not be verified: %v", dir, err)
+	}
+	return err == nil
+}
+
+// readRunManifest reads and verifies the Vault manifest.json in dir. sealed
+// reports whether it is an encrypted envelope. A file with that name alone is
+// not enough evidence (web apps and browser extensions use it too), so the
+// content must be a JSON object with the key set every Vault manifest has
+// (isVaultManifest) whose job_name is the run's parent directory
+// (jobNameMatchesDir). An encrypted envelope must decrypt to the same: its
+// vault_manifest_enc marker is one unauthenticated JSON field, so a manifest
 // this server cannot decrypt proves nothing and the directory is kept.
 // The whole file is read, because a truncated read would misclassify a real
 // backup, up to bounded.ManifestBytes. A larger file counts as not a manifest,
-// which only ever keeps data.
-func hasManifest(adapter storage.Adapter, dir string, unseal manifestUnsealer) bool {
+// which only ever keeps data. Every error wraps one of the errManifest values.
+func readRunManifest(adapter storage.Adapter, dir string, unseal manifestUnsealer) (m map[string]any, sealed bool, err error) {
 	p := path.Join(dir, "manifest.json")
 	fi, err := adapter.Stat(p)
-	if err != nil || fi.IsDir || fi.Size > bounded.ManifestBytes {
-		return false
+	if err != nil {
+		return nil, false, manifestReadError(err)
+	}
+	if fi.IsDir || fi.Size > bounded.ManifestBytes {
+		return nil, false, fmt.Errorf("%w: %s is a directory or too large", errManifestInvalid, p)
 	}
 	rc, err := adapter.Read(p)
 	if err != nil {
-		return false
+		return nil, false, manifestReadError(err)
 	}
 	data, err := bounded.ReadAll(rc, bounded.ManifestBytes)
 	_ = rc.Close()
 	if err != nil {
-		return false
+		return nil, false, manifestReadError(err)
 	}
-	isEnv, env := detectManifestEnvelope(data)
-	if isEnv {
-		data, err = unseal(env)
-		if err != nil {
-			log.Printf("runner: not treating %s as a Vault backup: its encrypted manifest could not be verified: %v", dir, err)
-			return false
+	sealed, env := detectManifestEnvelope(data)
+	if sealed {
+		if data, err = unseal(env); err != nil {
+			return nil, true, err
 		}
 	}
-	var m map[string]any
-	if json.Unmarshal(data, &m) != nil {
-		return false
+	if err := json.Unmarshal(data, &m); err != nil {
+		return nil, sealed, fmt.Errorf("%w: %w", errManifestInvalid, err)
 	}
-	return isVaultManifest(m) && jobNameMatchesDir(m["job_name"].(string), path.Dir(path.Clean(dir)))
+	if v, ok := m["vault_manifest_enc"].(float64); ok && v > 1 {
+		return nil, sealed, fmt.Errorf("%w: encrypted envelope version %v", errManifestUnsupported, v)
+	}
+	jobName, _ := m["job_name"].(string)
+	if jobName == "" || !jobNameMatchesDir(jobName, path.Dir(path.Clean(dir))) {
+		return nil, sealed, fmt.Errorf("%w: job_name does not match the directory", errManifestInvalid)
+	}
+	if !isVaultManifest(m) {
+		if v, tooNew := manifestVersionTooNew(m); tooNew {
+			return nil, sealed, fmt.Errorf("%w: manifest version %d", errManifestUnsupported, v)
+		}
+		return nil, sealed, fmt.Errorf("%w: required fields are missing", errManifestInvalid)
+	}
+	return m, sealed, nil
+}
+
+// manifestReadError classifies a failure to read manifest.json: a missing or
+// oversized file is no backup, anything else is a storage problem.
+func manifestReadError(err error) error {
+	if storage.IsNotExist(err) || errors.Is(err, bounded.ErrTooLarge) {
+		return fmt.Errorf("%w: %w", errManifestInvalid, err)
+	}
+	return fmt.Errorf("%w: %w", errManifestUnreadable, err)
 }
 
 // jobNameMatchesDir reports whether a manifest's job_name is the directory
@@ -309,15 +368,13 @@ func (r *Runner) removeDedupRepoFiles(adapter storage.Adapter) []error {
 
 // checkImportPathOwned verifies that an import entry's storage path holds
 // Vault-recognised backup data on the destination before a restore point
-// row is created for it. A Vault backup must be a run directory with a
-// manifest.json. AppData Backup archives are refused here (#765) and must
-// use the guided AppData Backup migration workflow.
-func checkImportPathOwned(adapter storage.Adapter, entry map[string]any, storagePath string, unseal manifestUnsealer) error {
+// row is created for it, and returns the verified manifest and whether it is
+// encrypted. A Vault backup must be a run directory with a manifest.json.
+// AppData Backup archives are refused here (#765) and must use the guided
+// AppData Backup migration workflow.
+func checkImportPathOwned(adapter storage.Adapter, entry map[string]any, storagePath string, unseal manifestUnsealer) (manifest map[string]any, sealed bool, err error) {
 	if source, _ := entry["source"].(string); strings.EqualFold(strings.TrimSpace(source), "appdata.backup") || isAppdataArchivePath(storagePath) {
-		return ErrAppdataMigrationRequired
+		return nil, false, ErrAppdataMigrationRequired
 	}
-	if !hasManifest(adapter, storagePath, unseal) {
-		return fmt.Errorf("no verifiable Vault manifest.json at that path on the destination")
-	}
-	return nil
+	return readRunManifest(adapter, storagePath, unseal)
 }

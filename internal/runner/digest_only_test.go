@@ -698,7 +698,7 @@ func TestRunner_ImportBackupsPreservesContainerImageDigestOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ScanStorageManifests error = %v", err)
 	}
-	imported, err := r.ImportBackups(destID, scanned)
+	imported, err := importCount(r, destID, scanned)
 	if err != nil {
 		t.Fatalf("ImportBackups error = %v", err)
 	}

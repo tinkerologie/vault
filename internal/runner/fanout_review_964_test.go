@@ -278,7 +278,7 @@ func TestImportBackupsCreatedJobTakesItemsFromEveryManifest(t *testing.T) {
 			"created_at": "2026-12-02T02:00:00Z", "items": []any{item("a"), item("b")}},
 	}
 	seedImportManifests(t, storageDir, backups)
-	if n, err := r.ImportBackups(dest.ID, backups); err != nil || n != 2 {
+	if n, err := importCount(r, dest.ID, backups); err != nil || n != 2 {
 		t.Fatalf("ImportBackups = %d, %v; want 2", n, err)
 	}
 	job, err := d.GetJobByName("cancelled-first")
