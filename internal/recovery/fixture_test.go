@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -52,9 +53,10 @@ type scenario struct {
 	// _vault-metadata) that must exist too.
 	Metadata []string `json:"metadata,omitempty"`
 	// RelLinks are relative symlinks inside the item (path -> target) that
-	// must be recreated where the OS allows; AbsLinks must always be skipped.
-	RelLinks map[string]string `json:"rel_links,omitempty"`
-	AbsLinks []string          `json:"abs_links,omitempty"`
+	// must be recreated where the OS allows. SkippedLinks are absolute or lead
+	// outside the item (path -> target) and must always be reported instead.
+	RelLinks     map[string]string `json:"rel_links,omitempty"`
+	SkippedLinks map[string]string `json:"skipped_links,omitempty"`
 }
 
 type fixture struct {
@@ -103,6 +105,21 @@ func writeTree(t *testing.T, dir string, files map[string]string) {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// writeLinks creates symbolic links (path -> target), replacing old ones.
+func writeLinks(t *testing.T, dir string, links map[string]string) {
+	t.Helper()
+	for p, target := range links {
+		full := filepath.Join(dir, filepath.FromSlash(p))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(full)
+		if err := os.Symlink(target, full); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -173,21 +190,31 @@ func buildFixture(t *testing.T, root string) fixture {
 	final["new.txt"] = "added in the incremental\n"
 	delete(final, "dir/nested.txt")
 
+	relLinks := map[string]string{
+		"links/rel":      "../plain.txt",
+		"links/folder":   "../dir",
+		"links/dangling": "not/there",
+		"links/moved":    "../new.txt", // retargeted in the incremental
+	}
+	skippedLinks := map[string]string{
+		"links/abs":     "/etc/hosts",
+		"links/outside": "../../outside",
+	}
+
 	steps := []func(string){
 		func(src string) {
 			writeTree(t, src, first)
 			if runtime.GOOS != "windows" {
-				_ = os.MkdirAll(filepath.Join(src, "links"), 0o755)
-				if err := os.Symlink("../plain.txt", filepath.Join(src, "links", "rel")); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Symlink("/etc/hosts", filepath.Join(src, "links", "abs")); err != nil {
-					t.Fatal(err)
-				}
+				writeLinks(t, src, relLinks)
+				writeLinks(t, src, skippedLinks)
+				writeLinks(t, src, map[string]string{"links/moved": "../plain.txt"})
 			}
 		},
 		func(src string) {
 			writeTree(t, src, map[string]string{"plain.txt": final["plain.txt"], "new.txt": final["new.txt"]})
+			if runtime.GOOS != "windows" {
+				writeLinks(t, src, map[string]string{"links/moved": relLinks["links/moved"]})
+			}
 			// Make sure the incremental sees the change even on coarse mtimes.
 			future := time.Now().Add(2 * time.Second)
 			_ = os.Chtimes(filepath.Join(src, "plain.txt"), future, future)
@@ -211,11 +238,13 @@ func buildFixture(t *testing.T, root string) fixture {
 		{Name: "classic encrypted incremental chain", Storage: "classic", Point: "Encrypted Chain/latest",
 			Item: "src", Want: final, Absent: []string{"dir/nested.txt"}, LinuxOnly: linuxOnly,
 			Metadata: []string{metadataDir + "/folder_meta.json"},
-			RelLinks: map[string]string{"links/rel": "../plain.txt"}, AbsLinks: []string{"links/abs"}},
+			RelLinks: relLinks, SkippedLinks: skippedLinks},
 		{Name: "dedup", Storage: "dedup", Point: "Dedup Folder/latest",
-			Item: "src", Want: final, Absent: []string{"dir/nested.txt"}, LinuxOnly: linuxOnly},
+			Item: "src", Want: final, Absent: []string{"dir/nested.txt"}, LinuxOnly: linuxOnly,
+			RelLinks: relLinks, SkippedLinks: skippedLinks},
 		{Name: "dedup with the backup passphrase only", Storage: "dedup", Point: "Dedup Folder/latest", NoKey: true,
-			Item: "src", Want: final, Absent: []string{"dir/nested.txt"}, LinuxOnly: linuxOnly},
+			Item: "src", Want: final, Absent: []string{"dir/nested.txt"}, LinuxOnly: linuxOnly,
+			RelLinks: relLinks, SkippedLinks: skippedLinks},
 	}}
 }
 
@@ -332,6 +361,19 @@ func checkScenario(t *testing.T, root string, sc scenario, safeNames bool) {
 	listed := map[string]bool{}
 	for _, e := range entries {
 		listed[e.Path] = true
+		_, rel := sc.RelLinks[e.Path]
+		_, skipped := sc.SkippedLinks[e.Path]
+		// The file listing of a classic backup does not say which paths are links.
+		if isLink := rel || skipped; e.IsSymlink != isLink && (p.IsDedup() || !isLink) {
+			t.Errorf("Contents: %s: is_symlink = %v", e.Path, e.IsSymlink)
+		}
+	}
+	for _, links := range []map[string]string{sc.RelLinks, sc.SkippedLinks} {
+		for link := range links {
+			if !listed[link] {
+				t.Errorf("Contents is missing the link %q", link)
+			}
+		}
 	}
 	for want := range sc.Want {
 		if !listed[want] {
@@ -374,15 +416,11 @@ func checkScenario(t *testing.T, root string, sc scenario, safeNames bool) {
 			t.Errorf("metadata file %s was not recovered: %v", meta, err)
 		}
 	}
-	skipped := map[string]bool{}
-	for _, sk := range ir.Skipped {
-		skipped[sk.Path] = true
-	}
+	skipped := skippedPaths(ir)
+	wantSkipped := maps.Clone(sc.SkippedLinks)
 	for link, target := range sc.RelLinks {
 		if runtime.GOOS == "windows" {
-			if !skipped[link] {
-				t.Errorf("%s: symlink should be reported as skipped on Windows", link)
-			}
+			wantSkipped[link] = target
 			continue
 		}
 		got, err := os.Readlink(filepath.Join(ir.Dir, filepath.FromSlash(applyRenames(link, ir.Renamed))))
@@ -390,13 +428,18 @@ func checkScenario(t *testing.T, root string, sc scenario, safeNames bool) {
 			t.Errorf("%s: symlink = %q, %v; want -> %q", link, got, err, target)
 		}
 	}
-	for _, link := range sc.AbsLinks {
-		if !skipped[link] {
-			t.Errorf("%s: absolute symlink was not reported as skipped", link)
+	for link, target := range wantSkipped {
+		reason := skipped[link]
+		if !strings.Contains(reason, "symbolic link to "+target) || !strings.Contains(reason, "not recreated") {
+			t.Errorf("%s: reported as %q, want the target %s and why it was not recreated", link, reason, target)
 		}
 		if _, err := os.Lstat(filepath.Join(ir.Dir, filepath.FromSlash(link))); err == nil {
-			t.Errorf("%s: absolute symlink was recreated", link)
+			t.Errorf("%s: symlink was recreated", link)
 		}
+	}
+	// A classic chain reports a path once for each run that holds it.
+	if len(skipped) != len(wantSkipped) {
+		t.Errorf("report has %d skipped paths, want %d: %+v", len(skipped), len(wantSkipped), ir.Skipped)
 	}
 	if want := len(sc.Want) + len(sc.Metadata); ir.Files != want {
 		t.Errorf("report says %d files, want %d (skipped: %+v)", ir.Files, want, ir.Skipped)

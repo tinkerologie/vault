@@ -526,6 +526,11 @@ func (s *Session) extractDedup(x *extractor, repo *dedup.Repo, id dedup.ID, item
 			return fmt.Errorf("%s: rebuilt %d bytes, backup recorded %d", display, n, e.Size)
 		}
 		return nil
+	}, func(display string, l dedup.ManifestLink) error {
+		if x.wanted(display) {
+			x.recreateLink(display, l.Target)
+		}
+		return x.ctx.Err()
 	})
 }
 
@@ -678,12 +683,18 @@ func (x *extractor) untar(r io.Reader, tree treeArchive) error {
 				x.fromTree[display] = true
 			}
 		case tar.TypeSymlink:
-			if reason := x.symlink(display, hdr.Linkname); reason != "" {
-				x.skip(display, "symbolic link to "+hdr.Linkname+": "+reason)
-			}
+			x.recreateLink(display, hdr.Linkname)
 		default:
 			x.skip(display, fmt.Sprintf("special file (tar type %q) not recreated", hdr.Typeflag))
 		}
+	}
+}
+
+// recreateLink applies the link rules to one backed-up symbolic link, classic
+// or deduplicated, and reports the link when it is not recreated.
+func (x *extractor) recreateLink(display, linkname string) {
+	if reason := x.symlink(display, linkname); reason != "" {
+		x.skip(display, "symbolic link to "+linkname+": "+reason)
 	}
 }
 
