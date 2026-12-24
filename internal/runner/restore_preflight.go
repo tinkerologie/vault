@@ -156,7 +156,7 @@ func (r *Runner) PreflightRestore(ctx context.Context, job db.Job, rp db.Restore
 		}
 	}
 
-	if c, ok := r.checkContainerNetworks(ctx, adapter, dest, rp, opts); ok {
+	if c, ok := r.checkContainerNetworks(ctx, dest, rp, opts); ok {
 		add(c)
 	}
 

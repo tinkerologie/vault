@@ -182,13 +182,35 @@ func TestSavedNetworkNeedsGivesUpOnSlowStorage(t *testing.T) {
 	networkReadBudget = 20 * time.Millisecond
 	fx := newCtrcovRunnerFixture(t)
 	rp := classicPoint(t, fx, networkConfig("media", "media"))
-	release := make(chan struct{})
-	defer close(release)
-	adapter := &cancelOnListAdapter{Adapter: b458LocalAdapter(t, fx.root), onList: func(string) { <-release }}
+	release, closed := make(chan struct{}), make(chan struct{})
+	adapter := &closeSpy{Adapter: &cancelOnListAdapter{Adapter: b458LocalAdapter(t, fx.root), onList: func(string) { <-release }}, closed: closed}
 	needs, unread := fx.r.savedNetworkNeeds(t.Context(), adapter, fx.dest, rp, []string{"app"}, "")
 	if len(needs) != 0 || len(unread) != 1 || unread[0] != "app" {
 		t.Fatalf("needs = %v, unread = %v", needs, unread)
 	}
+	// A read that is still running keeps the adapter: closing it would let an
+	// NFS read mount the share again, with nobody left to unmount it.
+	select {
+	case <-closed:
+		t.Fatal("the adapter was closed under a running read")
+	default:
+	}
+	close(release)
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the adapter was never closed")
+	}
+}
+
+type closeSpy struct {
+	storage.Adapter
+	closed chan struct{}
+}
+
+func (a *closeSpy) Close() error {
+	close(a.closed)
+	return nil
 }
 
 // The restore itself succeeds, and History names the network.

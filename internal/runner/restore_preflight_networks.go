@@ -34,6 +34,7 @@ var readDockerNetworks = func(ctx context.Context) (engine.DockerNetworks, error
 	if err != nil {
 		return engine.DockerNetworks{}, err
 	}
+	defer func() { _ = h.Close() }()
 	return h.ReadDockerNetworks(ctx)
 }
 
@@ -42,13 +43,19 @@ var readDockerNetworks = func(ctx context.Context) (engine.DockerNetworks, error
 // a backup, so a new or rebuilt server usually lacks them. It never blocks: the
 // container's data can be restored all the same. The result is false when no
 // container is selected.
-func (r *Runner) checkContainerNetworks(ctx context.Context, adapter storage.Adapter, dest db.StorageDestination, rp db.RestorePoint, opts PreflightRestoreOptions) (PreflightCheck, bool) {
+func (r *Runner) checkContainerNetworks(ctx context.Context, dest db.StorageDestination, rp db.RestorePoint, opts PreflightRestoreOptions) (PreflightCheck, bool) {
 	names := selectedContainers(rp, opts)
 	if len(names) == 0 {
 		return PreflightCheck{}, false
 	}
 	c := PreflightCheck{ID: "networks", Label: "Docker networks"}
 
+	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	if err != nil {
+		log.Printf("runner: preflight: networks: %v", err)
+		c.Status, c.Detail = "skip", "Vault could not open the Destination, so this was not checked."
+		return c, true
+	}
 	needs, unread := r.savedNetworkNeeds(ctx, adapter, dest, rp, names, opts.Passphrase)
 	var warnings []string
 	if len(needs) > 0 {
@@ -113,7 +120,8 @@ func selectedContainers(rp db.RestorePoint, opts PreflightRestoreOptions) []stri
 
 // savedNetworkNeeds reads what each container needs. It leaves out containers
 // that need nothing, and returns the names it could not read in time
-// separately. A read that ignores ctx is left to end by itself.
+// separately. A read that ignores ctx is left to end by itself, so this
+// takes over adapter and closes it after the last read.
 //
 // Reading a deduplicated configuration needs the chunk index. On a new server
 // the first read fills the local cache, as the wizard's write targets do; an
@@ -131,14 +139,19 @@ func (r *Runner) savedNetworkNeeds(ctx context.Context, adapter storage.Adapter,
 	}
 	results := make(chan read, len(names)) // holds every result, so no reader blocks
 	slots := make(chan struct{}, networkCheckReads)
+	var readers sync.WaitGroup
 	for _, name := range names {
-		go func() {
+		readers.Go(func() {
 			slots <- struct{}{}
 			defer func() { <-slots }()
 			need, err := r.savedContainerNeeds(ctx, adapter, openRepo, rp, name, passphrase)
 			results <- read{name, need, err}
-		}()
+		})
 	}
+	go func() {
+		readers.Wait()
+		storage.CloseAdapter(adapter)
+	}()
 	needs := make(map[string]engine.ContainerNetworkNeeds)
 	unread := slices.Clone(names)
 	for range names {

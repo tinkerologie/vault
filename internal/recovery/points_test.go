@@ -34,7 +34,7 @@ func TestFindPointLatestRefusesLockedNewest(t *testing.T) {
 // TestRunFolderTime checks both run-folder layouts parse, so locked runs
 // (whose manifests are unreadable) still sort by time.
 func TestRunFolderTime(t *testing.T) {
-	for _, sp := range []string{"Job/2026-09-21_154834", "Job/35_2026-09-21_154834"} {
+	for _, sp := range []string{"Job/2026-09-21_154834", "Job/35_2026-09-21_154834", "Job/2026-09-21_154834-2", "Job/2026-09-21_154834-r35"} {
 		got, ok := runFolderTime(sp)
 		if !ok || got.Year() != 2026 || got.Minute() != 48 {
 			t.Errorf("runFolderTime(%q) = %v, %v", sp, got, ok)
@@ -53,6 +53,7 @@ func TestRunFolderTime(t *testing.T) {
 // never falls back past it without a word (#1015).
 func TestFindPointExplainsSkippedBackups(t *testing.T) {
 	s := &Session{
+		storageType: "s3",
 		points: []Point{
 			{Job: "J", StoragePath: "J/2026-10-02_020000", CreatedAt: time.Date(2026, 10, 2, 2, 0, 0, 0, time.UTC)},
 			{Job: "K", StoragePath: "K/2026-10-02_020000", CreatedAt: time.Date(2026, 10, 2, 2, 0, 0, 0, time.UTC)},
@@ -77,5 +78,49 @@ func TestFindPointExplainsSkippedBackups(t *testing.T) {
 		if _, err := s.FindPoint(ref); err != nil {
 			t.Errorf("%s = %v, want the readable backup", ref, err)
 		}
+	}
+}
+
+// Only S3 stores "My Job" as "My_Job": elsewhere they are two Jobs.
+func TestFindPointKeepsLocalJobsApart(t *testing.T) {
+	s := &Session{
+		storageType: "local",
+		points:      []Point{{Job: "My Job", StoragePath: "My Job/2026-10-02_020000"}},
+		skipped:     []runner.ImportOutcome{{StoragePath: "My_Job/2026-10-03_020000", JobName: "My_Job", Message: "Upgrade Vault."}},
+	}
+	if _, err := s.FindPoint("My Job/latest"); err != nil {
+		t.Errorf("another Job's backup blocks this one: %v", err)
+	}
+}
+
+// Runs that started in the same second have a suffix, and still have an order.
+func TestFindPointOrdersRunsOfOneSecond(t *testing.T) {
+	const second = "J/2026-10-02_020000"
+	for _, tc := range []struct {
+		good, skipped string
+		refused       bool
+	}{
+		{second, second + "-2", true},
+		{second + "-2", second, false},
+		{second + "-2", second + "-10", true},
+		{second, second + "-r7", true},
+		{second + "-r7", "J/2026-10-01_020000", false},
+		{second, "J/2026-10-03_020000-2", true},
+	} {
+		s := &Session{
+			points:  []Point{{Job: "J", StoragePath: tc.good}},
+			skipped: []runner.ImportOutcome{{StoragePath: tc.skipped, JobName: "J", Message: "Upgrade Vault."}},
+		}
+		if _, err := s.FindPoint("J/latest"); (err != nil) != tc.refused {
+			t.Errorf("good %s, skipped %s: err = %v, want refused = %v", tc.good, tc.skipped, err, tc.refused)
+		}
+	}
+	// A folder with a name of its own is ordered by the manifest's time.
+	s := &Session{
+		points:  []Point{{Job: "J", StoragePath: "J/custom", CreatedAt: time.Date(2026, 10, 9, 0, 0, 0, 0, time.UTC)}},
+		skipped: []runner.ImportOutcome{{StoragePath: second, JobName: "J", Message: "Upgrade Vault."}},
+	}
+	if _, err := s.FindPoint("J/latest"); err != nil {
+		t.Errorf("an older skipped backup blocks a newer one: %v", err)
 	}
 }

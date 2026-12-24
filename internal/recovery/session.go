@@ -50,7 +50,9 @@ type Session struct {
 
 	points  []Point
 	skipped []runner.ImportOutcome
-	repo    *dedup.Repo
+	// storageType is Options.StorageType.
+	storageType string
+	repo        *dedup.Repo
 }
 
 // Open connects to the destination read-only and prepares a scratch
@@ -71,10 +73,11 @@ func Open(opts Options) (*Session, error) {
 		return nil, fmt.Errorf("create scratch directory: %w", err)
 	}
 	s := &Session{
-		adapter:    adapter,
-		tmpDir:     tmpDir,
-		serverKey:  opts.ServerKey,
-		passphrase: opts.Passphrase,
+		adapter:     adapter,
+		tmpDir:      tmpDir,
+		serverKey:   opts.ServerKey,
+		passphrase:  opts.Passphrase,
+		storageType: opts.StorageType,
 	}
 	s.db, err = db.Open(filepath.Join(tmpDir, "recover.db"))
 	if err != nil {
