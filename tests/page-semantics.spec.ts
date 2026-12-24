@@ -532,7 +532,7 @@ test.describe('screen-reader state and names (#529)', () => {
       severity: 'warning', state: 'open', detected_at: '2026-10-01T02:20:00Z',
     }] } }));
     await page.goto('/#/history');
-    const run = page.getByRole('button', { name: 'Docker & Appdata Completed', exact: true });
+    const run = page.locator('#run-901').getByRole('button', { name: 'Docker & Appdata Completed', exact: true });
     await expect(run).toHaveAttribute('aria-expanded', 'false');
     await expect(page.locator('main [role="button"]')).toHaveCount(0);
     expect(await run.locator(WIDGETS).count()).toBe(0);
@@ -546,7 +546,7 @@ test.describe('screen-reader state and names (#529)', () => {
     await expect(run).toHaveAttribute('aria-expanded', 'false');
 
     // The badge's tooltip button opens its tooltip without toggling the run.
-    const card = page.locator('main .rounded-xl', { has: run });
+    const card = page.locator('#run-901');
     const badge = card.getByRole('button', { name: /warning/i });
     await badge.focus();
     await page.keyboard.press('Enter');
