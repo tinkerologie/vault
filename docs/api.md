@@ -944,6 +944,14 @@ While a destination is still sealed with another key, browsing its restore
 points (`GET /jobs/{id}/restore-points/{rpid}/contents`) returns
 **424** with `{"code": "dedup_key_mismatch", "error": "…"}`.
 
+You can still restore or verify a deduplicated restore point from such a
+destination. Send the Backup Passphrase as `passphrase` to
+`POST /jobs/{id}/restore` or `POST /jobs/{id}/restore-points/{rpid}/verify`.
+Vault tries its own key, then this passphrase, then the saved one, and does not
+change the destination's keys. If none opens the destination, the run fails and
+its error says whether the passphrase is wrong, a passphrase is needed, or the
+destination has no recovery copy and needs the original `vault.key`.
+
 ### Restore Requests
 
 In daemon mode, use `PATCH /settings/assistant-keys/{id}` from the Vault host with `{"restore_request":true}` to grant a named Assistant Key permission to prepare, follow and withdraw its own requests. Send `false` to remove the permission and keep recovery inspection. Reconnect the assistant's MCP session after changing permission.

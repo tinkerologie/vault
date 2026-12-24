@@ -149,8 +149,10 @@ func TestImportBackupsReportsLockedDedupBackups(t *testing.T) {
 			}
 		}
 		if !escrowed {
-			if !strings.Contains(wrong.Message, "vault.key") {
-				t.Errorf("no recovery copy: message %q does not name the original vault.key", wrong.Message)
+			for _, got := range []ImportOutcome{none, wrong} {
+				if !strings.Contains(got.Message, "vault.key") {
+					t.Errorf("no recovery copy: message %q does not name the original vault.key", got.Message)
+				}
 			}
 			continue
 		}

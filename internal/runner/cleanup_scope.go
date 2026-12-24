@@ -137,10 +137,9 @@ func unsealManifest(env manifestEnvelope, openDedup func() (*dedup.Repo, error),
 	case "dedup":
 		repo, err := openDedup()
 		if err != nil {
-			// A key mismatch with a passphrase that was tried but is neither
-			// wrong nor without an escrow means the escrow could not be read.
-			if errors.Is(err, dedup.ErrPassphraseMismatch) || errors.Is(err, dedup.ErrNoPassphraseEscrow) ||
-				(passphrase == "" && errors.Is(err, dedup.ErrServerKeyMismatch)) {
+			// A key mismatch with none of these means the escrow or the index
+			// could not be read.
+			if errors.Is(err, dedup.ErrPassphraseRequired) || errors.Is(err, dedup.ErrPassphraseMismatch) || errors.Is(err, dedup.ErrNoPassphraseEscrow) {
 				return nil, fmt.Errorf("%w: %w", errManifestLocked, err)
 			}
 			return nil, fmt.Errorf("%w: %w", errManifestUnreadable, err)
