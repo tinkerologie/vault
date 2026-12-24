@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/tinkerologie/vault/internal/runner"
 )
 
 // TestFindPointLatestRefusesLockedNewest checks "<job>/latest" never falls
@@ -44,5 +46,31 @@ func TestRunFolderTime(t *testing.T) {
 	p := pointFromManifest(map[string]any{"storage_path": "Job/2026-09-21_154834", "encrypted": true, "key": "dedup"})
 	if p.CreatedAt.IsZero() || !p.Locked || p.LockedBy != "dedup" {
 		t.Fatalf("locked point = %+v", p)
+	}
+}
+
+// A backup the scan could not read is named with its reason, and "latest"
+// never falls back past it without a word (#1015).
+func TestFindPointExplainsSkippedBackups(t *testing.T) {
+	s := &Session{
+		points: []Point{
+			{Job: "J", StoragePath: "J/2026-10-02_020000", CreatedAt: time.Date(2026, 10, 2, 2, 0, 0, 0, time.UTC)},
+			{Job: "K", StoragePath: "K/2026-10-02_020000", CreatedAt: time.Date(2026, 10, 2, 2, 0, 0, 0, time.UTC)},
+		},
+		skipped: []runner.ImportOutcome{
+			{StoragePath: "J/2026-10-03_020000", JobName: "J", Message: "Upgrade Vault."},
+			{StoragePath: "K/2026-10-01_020000", JobName: "K", Message: "Upgrade Vault."},
+			{StoragePath: "L/2026-10-01_020000", JobName: "L", Message: "Upgrade Vault."},
+		},
+	}
+	for _, ref := range []string{"J/latest", "J/2026-10-03_020000", "L/latest"} {
+		if _, err := s.FindPoint(ref); err == nil || !strings.Contains(err.Error(), "Upgrade Vault.") {
+			t.Errorf("%s = %v, want the reason", ref, err)
+		}
+	}
+	for _, ref := range []string{"J/2026-10-02_020000", "K/latest"} {
+		if _, err := s.FindPoint(ref); err != nil {
+			t.Errorf("%s = %v, want the readable backup", ref, err)
+		}
 	}
 }

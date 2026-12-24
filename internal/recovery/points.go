@@ -72,12 +72,12 @@ func (s *Session) Points() ([]Point, error) {
 	if s.points != nil {
 		return s.points, nil
 	}
-	raw, err := runner.ScanManifests(s.adapter, s.db, s.destID, s.serverKey, s.passphrase)
+	scan, err := runner.ScanManifests(s.adapter, s.db, s.destID, s.serverKey, s.passphrase)
 	if err != nil {
 		return nil, fmt.Errorf("scan storage for backups: %w", err)
 	}
-	points := make([]Point, 0, len(raw))
-	for _, m := range raw {
+	points := make([]Point, 0, len(scan.Manifests))
+	for _, m := range scan.Manifests {
 		points = append(points, pointFromManifest(m))
 	}
 	sort.SliceStable(points, func(i, j int) bool {
@@ -90,8 +90,15 @@ func (s *Session) Points() ([]Point, error) {
 		}
 		return a.StoragePath < b.StoragePath
 	})
-	s.points = points
+	s.points, s.skipped = points, scan.Skipped
 	return points, nil
+}
+
+// Skipped lists the backups that Points found but cannot offer, each with the
+// reason. Like Points, it scans the storage on first use.
+func (s *Session) Skipped() ([]runner.ImportOutcome, error) {
+	_, err := s.Points()
+	return s.skipped, err
 }
 
 func pointFromManifest(m map[string]any) Point {
@@ -194,6 +201,17 @@ func (s *Session) FindPoint(ref string) (Point, error) {
 				newest = &points[i]
 			}
 		}
+		// Nor fall back past a newer backup that could not be read at all.
+		var latest time.Time
+		if newest != nil {
+			latest, _ = runFolderTime(newest.StoragePath)
+		}
+		for _, b := range s.skipped {
+			t, dated := runFolderTime(b.StoragePath)
+			if (b.JobName == job || path.Dir(b.StoragePath) == job) && dated && t.After(latest) {
+				return Point{}, fmt.Errorf("the newest backup of job %q, %s, cannot be used: %s To use an older backup, name it (run `vault recover list`)", job, b.StoragePath, b.Message)
+			}
+		}
 		switch {
 		case newest == nil:
 			return Point{}, fmt.Errorf("no backups for job %q (run `vault recover list` to see what is available)", job)
@@ -209,6 +227,11 @@ func (s *Session) FindPoint(ref string) (Point, error) {
 				return Point{}, p.lockedError()
 			}
 			return p, nil
+		}
+	}
+	for _, b := range s.skipped {
+		if b.StoragePath == ref {
+			return Point{}, fmt.Errorf("the backup at %q cannot be used: %s", ref, b.Message)
 		}
 	}
 	return Point{}, fmt.Errorf("no backup at %q (run `vault recover list` to see what is available)", ref)

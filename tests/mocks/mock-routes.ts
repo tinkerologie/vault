@@ -130,6 +130,7 @@ export const MOCK_ROUTES: readonly string[] = [
   'POST /api/v1/storage/{id}/health-check',
   'POST /api/v1/storage/{id}/import',
   'POST /api/v1/storage/{id}/restore-db',
+  'POST /api/v1/storage/{id}/scan',
   'POST /api/v1/storage/{id}/test',
   'POST /api/v1/storage/dedup-keys/rewrap',
   'POST /api/v1/storage/detect-dedup',

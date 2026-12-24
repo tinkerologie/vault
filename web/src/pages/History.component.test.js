@@ -388,6 +388,21 @@ describe('Database Dump outcome per item (#844)', () => {
   })
 })
 
+describe('restore warnings (#1004)', () => {
+  it('shows what a successful restore still needs', async () => {
+    const warning = 'Docker network "media" does not exist on this server. Create it before you start plex.'
+    const log = JSON.stringify([
+      { name: 'plex', type: 'container', status: 'ok', warnings: [warning] },
+      { name: 'nginx', type: 'container', status: 'ok' },
+    ])
+    api.getHistory.mockResolvedValue([{ ...failed, status: 'partial', run_type: 'restore', log }])
+    render(History)
+    const list = await screen.findByRole('list', { name: 'Warnings for plex' })
+    expect(within(list).getByText(warning)).toBeTruthy()
+    expect(document.querySelectorAll('[data-item-warnings]')).toHaveLength(1)
+  })
+})
+
 describe('run links (#720)', () => {
   // Newest first, as the API returns them: run 30 is on top and run 1 is last.
   const LOG = JSON.stringify([{ name: 'plex', type: 'container', status: 'completed' }])

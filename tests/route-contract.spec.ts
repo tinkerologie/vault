@@ -50,7 +50,6 @@ const MOCK_UNSERVED: Record<string, string> = {
   'DELETE /api/v1/settings/assistant-keys/{id}': 'needs an issued Assistant Key; the mock lists none',
   'POST /api/v1/recovery/kit': 'a ZIP download that can carry vault.key; no spec exports it',
   // Storage maintenance on real files: no spec drives these.
-  'POST /api/v1/storage/{id}/scan': 'scans backup storage for importable backups; no spec drives it',
   'POST /api/v1/storage/{id}/scan-orphans': 'scans backup storage for orphaned files; no spec drives it',
   'POST /api/v1/storage/{id}/delete-orphans': 'deletes orphaned files; no spec drives it',
   'POST /api/v1/storage/{id}/gc': 'runs dedup garbage collection; no spec drives it',

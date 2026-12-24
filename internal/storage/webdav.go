@@ -943,6 +943,9 @@ func (w *WebDAVAdapter) ReadContext(ctx context.Context, p string) (io.ReadClose
 			if ctxErr != nil {
 				return nil, fmt.Errorf("webdav: read %s: %w", full, ctxErr)
 			}
+			if isWebDAVNotFound(err) {
+				return nil, fmt.Errorf("webdav: read %s: %w: %w", full, fs.ErrNotExist, err)
+			}
 			return nil, fmt.Errorf("webdav: read %s: %w", full, err)
 		}
 	}

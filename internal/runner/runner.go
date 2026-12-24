@@ -3242,6 +3242,8 @@ func (r *Runner) runPublishedRestore(ctx context.Context, cancel context.CancelC
 		diagBefore := runDiag.Snapshot()
 		itemCtx := engine.WithRestoreTrust(engine.WithRestoreTally(ctx, tally), engine.RestoreTrust{AllowHostPrivileges: t.AllowHostPrivileges, AllowUnpinnedImage: t.AllowUnpinnedImage})
 		itemCtx = withFlashKeepAutostart(itemCtx, t.KeepArrayAutostart)
+		warnings := &engine.RestoreWarnings{}
+		itemCtx = engine.WithRestoreWarnings(itemCtx, warnings)
 		var vmReadiness *engine.VMReadinessResult
 		if t.Type == "vm" {
 			vmReadiness = &engine.VMReadinessResult{}
@@ -3262,7 +3264,7 @@ func (r *Runner) runPublishedRestore(ctx context.Context, cancel context.CancelC
 				operatorDiagnostic = approvedRestoreOperatorDiagnostic(restoreErr)
 				restoreErr = errors.New(requestReason)
 			}
-			r.sendRestoreNotification(restorePoint.JobID, t.Name, t.Type, restoreErr)
+			r.sendRestoreNotification(restorePoint.JobID, t.Name, t.Type, restoreErr, warnings.List()...)
 		}
 		elapsed := time.Since(start)
 		itemDiag := diagDelta(diagBefore, runDiag.Snapshot())
@@ -3309,6 +3311,12 @@ func (r *Runner) runPublishedRestore(ctx context.Context, cancel context.CancelC
 		} else {
 			itemsDone++
 			result["status"] = "ok"
+			if list := warnings.List(); len(list) > 0 {
+				result["warnings"] = list
+				for _, w := range list {
+					r.runLog(runID, runLogLevelWarn, w, map[string]any{"item_name": t.Name, "item_type": t.Type})
+				}
+			}
 			event["type"] = "item_restore_done"
 			event["items_done"], event["items_failed"] = itemsDone, itemsFailed
 			r.broadcast(event)
@@ -3648,8 +3656,13 @@ func approvalInUI(err error) error {
 func (r *Runner) restoreItemWithReporter(ctx context.Context, restorePoint db.RestorePoint, itemName, itemType, destination, passphrase string, filePaths []string, cleanDestination bool, reporter restoreProgressReporter) error {
 	// Notify exactly once per item restore, after the whole chain (if any)
 	// has been replayed — not once per chain step.
+	warnings := engine.RestoreWarningsFrom(ctx)
+	if warnings == nil {
+		warnings = &engine.RestoreWarnings{}
+		ctx = engine.WithRestoreWarnings(ctx, warnings)
+	}
 	err := r.restoreItemChain(ctx, restorePoint, itemName, itemType, destination, passphrase, filePaths, cleanDestination, reporter)
-	r.sendRestoreNotification(restorePoint.JobID, itemName, itemType, err)
+	r.sendRestoreNotification(restorePoint.JobID, itemName, itemType, err, warnings.List()...)
 	return err
 }
 
@@ -5504,13 +5517,19 @@ func (r *Runner) sendNotification(job db.Job, status string, done, failed int, s
 }
 
 // sendRestoreNotification records a restore outcome in the Activity Log and
-// dispatches it to the Job's matching Notification Channels.
-func (r *Runner) sendRestoreNotification(jobID int64, itemName, itemType string, err error) {
+// dispatches it to the Job's matching Notification Channels. warnings are what
+// a person must know about a restore that succeeded.
+func (r *Runner) sendRestoreNotification(jobID int64, itemName, itemType string, err error, warnings ...string) {
 	if err != nil {
 		r.logActivity("error", "restore", fmt.Sprintf("Restore failed: %s", itemName),
 			structuredDetails(map[string]any{
 				"item_name": itemName, "item_type": itemType,
 				"error": err.Error(),
+			}))
+	} else if len(warnings) > 0 {
+		r.logActivity("warn", "restore", fmt.Sprintf("Restore completed with warnings: %s", itemName),
+			structuredDetails(map[string]any{
+				"item_name": itemName, "item_type": itemType, "warnings": warnings,
 			}))
 	} else {
 		r.logActivity("info", "restore", fmt.Sprintf("Restore completed: %s", itemName),
@@ -6426,13 +6445,15 @@ func manifestVersionTooNew(m map[string]any) (int, bool) {
 // and returns metadata about each discovered backup run. Optional passphrase
 // allows decrypting age-encrypted manifests during discovery (issue #325).
 func (r *Runner) ScanStorageManifests(dest db.StorageDestination, passphrase ...string) ([]map[string]any, error) {
-	return r.ScanStorageManifestsContext(context.Background(), dest, passphrase...)
+	scan, err := r.ScanStorageManifestsContext(context.Background(), dest, passphrase...)
+	return scan.Manifests, err
 }
 
-// ScanStorageManifestsContext is the context-aware form of ScanStorageManifests.
-func (r *Runner) ScanStorageManifestsContext(ctx context.Context, dest db.StorageDestination, passphrase ...string) ([]map[string]any, error) {
+// ScanStorageManifestsContext is the context-aware form of ScanStorageManifests,
+// and also reports the backups the scan had to leave out.
+func (r *Runner) ScanStorageManifestsContext(ctx context.Context, dest db.StorageDestination, passphrase ...string) (ManifestScan, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return ManifestScan{}, err
 	}
 	var pass string
 	if len(passphrase) > 0 {
@@ -6441,7 +6462,7 @@ func (r *Runner) ScanStorageManifestsContext(ctx context.Context, dest db.Storag
 
 	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
 	if err != nil {
-		return nil, fmt.Errorf("creating storage adapter: %w", err)
+		return ManifestScan{}, fmt.Errorf("creating storage adapter: %w", err)
 	}
 	defer storage.CloseAdapter(adapter)
 
@@ -6452,15 +6473,15 @@ func (r *Runner) ScanStorageManifestsContext(ctx context.Context, dest db.Storag
 // Runner, so the standalone recovery CLI (issue #313) can scan a destination
 // through its own read-only adapter. d and destID are only used to open the
 // dedup repository that decrypts dedup manifest envelopes.
-func ScanManifests(adapter storage.Adapter, d *db.DB, destID int64, serverKey []byte, pass string) ([]map[string]any, error) {
+func ScanManifests(adapter storage.Adapter, d *db.DB, destID int64, serverKey []byte, pass string) (ManifestScan, error) {
 	return ScanManifestsContext(context.Background(), adapter, d, destID, serverKey, pass)
 }
 
 // ScanManifestsContext is the context-aware form of ScanManifests, propagating
 // ctx to dedup repository auto-rebuilds and canceling between manifest walks.
-func ScanManifestsContext(ctx context.Context, adapter storage.Adapter, d *db.DB, destID int64, serverKey []byte, pass string) ([]map[string]any, error) {
+func ScanManifestsContext(ctx context.Context, adapter storage.Adapter, d *db.DB, destID int64, serverKey []byte, pass string) (ManifestScan, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return ManifestScan{}, err
 	}
 	// Every dedup manifest on a destination shares one repository; open it
 	// once. With a mismatched server key the escrow fallback costs a scrypt
@@ -6483,12 +6504,12 @@ func ScanManifestsContext(ctx context.Context, adapter storage.Adapter, d *db.DB
 	topEntries, err := storage.ListContext(ctx, adapter, "")
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
+			return ManifestScan{}, ctxErr
 		}
-		return nil, fmt.Errorf("listing storage root: %w", err)
+		return ManifestScan{}, fmt.Errorf("listing storage root: %w", err)
 	}
 
-	var manifests []map[string]any
+	var scan ManifestScan
 
 	// Walk <job_name>/<run_folder>/manifest.json. The run folder is a plain
 	// timestamp since issue #319 and was <run_id>_<timestamp> before it; the
@@ -6496,22 +6517,24 @@ func ScanManifestsContext(ctx context.Context, adapter storage.Adapter, d *db.DB
 	// both layouts are discovered without a migration.
 	for _, jobDir := range topEntries {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return ManifestScan{}, err
 		}
-		if !jobDir.IsDir {
+		// _vault holds the dedup repository and database backups, never a run.
+		if !jobDir.IsDir || jobDir.Path == dedup.RepoRoot {
 			continue
 		}
 		runEntries, err := storage.ListContext(ctx, adapter, jobDir.Path)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, ctxErr
+				return ManifestScan{}, ctxErr
 			}
 			log.Printf("runner: scan: failed to list %s: %v", jobDir.Path, err)
+			scan.skipJobDir(jobDir.Path)
 			continue
 		}
 		for _, runDir := range runEntries {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return ManifestScan{}, err
 			}
 			if !runDir.IsDir {
 				continue
@@ -6520,17 +6543,23 @@ func ScanManifestsContext(ctx context.Context, adapter storage.Adapter, d *db.DB
 			rc, err := storage.ReadContext(ctx, adapter, manifestPath)
 			if err != nil {
 				if ctxErr := ctx.Err(); ctxErr != nil {
-					return nil, ctxErr
+					return ManifestScan{}, ctxErr
 				}
-				continue // No manifest — skip.
+				if storage.IsNotExist(err) {
+					continue // No manifest: not a backup.
+				}
+				log.Printf("runner: scan: skipping %s: %v", manifestPath, err)
+				scan.skip(runDir.Path, "", manifestReadError(err))
+				continue
 			}
 			data, err := bounded.ReadAll(rc, bounded.ManifestBytes)
 			_ = rc.Close()
 			if err != nil {
 				if ctxErr := ctx.Err(); ctxErr != nil {
-					return nil, ctxErr
+					return ManifestScan{}, ctxErr
 				}
 				log.Printf("runner: scan: skipping %s: %v", manifestPath, err)
+				scan.skip(runDir.Path, "", manifestReadError(err))
 				continue
 			}
 
@@ -6571,7 +6600,7 @@ func ScanManifestsContext(ctx context.Context, adapter storage.Adapter, d *db.DB
 
 				if plaintext == nil {
 					// Decryption not possible or passphrase missing/wrong: return placeholder.
-					manifests = append(manifests, map[string]any{
+					scan.Manifests = append(scan.Manifests, map[string]any{
 						"job_name":     filepath.Base(jobDir.Path),
 						"storage_path": runDir.Path,
 						"encrypted":    true,
@@ -6585,24 +6614,38 @@ func ScanManifestsContext(ctx context.Context, adapter storage.Adapter, d *db.DB
 			}
 
 			var manifest map[string]any
-			if err := json.Unmarshal(data, &manifest); err != nil {
+			err = json.Unmarshal(data, &manifest)
+			if err == nil && manifest == nil {
+				err = errors.New("the manifest is null")
+			}
+			if err != nil {
+				log.Printf("runner: scan: skipping %s: %v", manifestPath, err)
+				scan.skip(runDir.Path, "", errManifestInvalid)
+				continue
+			}
+			jobName, _ := manifest["job_name"].(string)
+			if v, ok := manifest["vault_manifest_enc"].(float64); ok && v > 1 {
+				log.Printf("runner: scan: skipping %s: encrypted envelope version %v is newer than this daemon supports", manifestPath, v)
+				scan.skip(runDir.Path, jobName, errManifestUnsupported)
 				continue
 			}
 			if v, tooNew := manifestVersionTooNew(manifest); tooNew {
 				log.Printf("runner: scan: skipping %s: manifest version %d is newer than this daemon supports (max %d) — upgrade Vault to import this backup", manifestPath, v, manifestVersionCurrent)
+				scan.skip(runDir.Path, jobName, errManifestUnsupported)
 				continue
 			}
 			if err := manifestUnsupportedImageFormat(manifest); err != nil {
 				log.Printf("runner: scan: skipping %s: %v", manifestPath, err)
+				scan.skip(runDir.Path, jobName, errManifestUnsupported)
 				continue
 			}
 			// Add the storage path so the import handler knows where this backup lives.
 			manifest["storage_path"] = runDir.Path
-			manifests = append(manifests, manifest)
+			scan.Manifests = append(scan.Manifests, manifest)
 		}
 	}
 
-	return manifests, nil
+	return scan, nil
 }
 
 // ScanAppdataBackups is retired (#765). Raw AppData Backup archives are no

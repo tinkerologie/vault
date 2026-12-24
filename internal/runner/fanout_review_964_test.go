@@ -145,7 +145,8 @@ func TestCancelledRunRecoveryManifestListsOnlyDeliveredItems(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifests, err := ScanManifests(adapter, d, dest.ID, nil, "")
+	scan, err := ScanManifests(adapter, d, dest.ID, nil, "")
+	manifests := scan.Manifests
 	if err != nil || len(manifests) != 1 {
 		t.Fatalf("ScanManifests = %d manifests, %v; want 1", len(manifests), err)
 	}

@@ -17,6 +17,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
@@ -47,8 +48,9 @@ type Session struct {
 	serverKey  []byte
 	passphrase string
 
-	points []Point
-	repo   *dedup.Repo
+	points  []Point
+	skipped []runner.ImportOutcome
+	repo    *dedup.Repo
 }
 
 // Open connects to the destination read-only and prepares a scratch

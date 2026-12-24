@@ -744,7 +744,7 @@ func (h *StorageHandler) Scan(w http.ResponseWriter, r *http.Request) {
 		path = r.URL.Query().Get("path")
 	}
 
-	manifests, err := h.runner.ScanStorageManifestsContext(r.Context(), dest, req.Passphrase)
+	scan, err := h.runner.ScanStorageManifestsContext(r.Context(), dest, req.Passphrase)
 	if err != nil {
 		respondInternalError(w, err)
 		return
@@ -757,8 +757,12 @@ func (h *StorageHandler) Scan(w http.ResponseWriter, r *http.Request) {
 		log.Printf("Warning: appdata.backup set detection failed: %v", abErr)
 	}
 
+	manifests, skipped := scan.Manifests, scan.Skipped
 	if manifests == nil {
 		manifests = []map[string]any{}
+	}
+	if skipped == nil {
+		skipped = []runner.ImportOutcome{}
 	}
 
 	// Check for the centralized vault database backup at _vault/vault.db.
@@ -777,6 +781,7 @@ func (h *StorageHandler) Scan(w http.ResponseWriter, r *http.Request) {
 
 	resp := map[string]any{
 		"backups":                    manifests,
+		"skipped":                    skipped,
 		"vault_db":                   vaultDB,
 		"appdata_migration_required": appdataSetsFound > 0,
 		"appdata_sets_found":         appdataSetsFound,

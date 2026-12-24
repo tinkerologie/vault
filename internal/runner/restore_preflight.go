@@ -105,8 +105,11 @@ func (r *Runner) PreflightRestore(ctx context.Context, job db.Job, rp db.Restore
 	}
 	defer storage.CloseAdapter(adapter)
 
-	if err := adapter.TestConnection(); err != nil {
-		add(PreflightCheck{ID: "reachable", Label: "Storage reachable", Status: "fail", Detail: err.Error()})
+	// A restore only reads, so list the root rather than call TestConnection:
+	// that proves write access, which a write-protected copy of the backups
+	// does not give (#1005), and can create files or folders.
+	if _, err := storage.ListContext(ctx, adapter, ""); err != nil {
+		add(PreflightCheck{ID: "reachable", Label: "Storage reachable", Status: "fail", Detail: "cannot read the storage: " + err.Error()})
 		return PreflightResult{OK: false, Checks: checks}
 	}
 	add(PreflightCheck{ID: "reachable", Label: "Storage reachable", Status: "ok", Detail: dest.Name})
@@ -151,6 +154,10 @@ func (r *Runner) PreflightRestore(ctx context.Context, job db.Job, rp db.Restore
 		} else {
 			add(checkDestinationSpace(opts.Destination, stagePath, stageFree, staged, requirement, staging))
 		}
+	}
+
+	if c, ok := r.checkContainerNetworks(ctx, adapter, dest, rp, opts); ok {
+		add(c)
 	}
 
 	return PreflightResult{OK: !blocked, Checks: checks}

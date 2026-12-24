@@ -350,3 +350,33 @@ func TestRecoverCommandOutputDetails(t *testing.T) {
 		}
 	}
 }
+
+// `vault recover list` names the backups it cannot offer on stderr, and leaves
+// the JSON on stdout as it was (#1015).
+func TestRecoverListReportsSkippedBackups(t *testing.T) {
+	root := writeRecoverFixture(t)
+	run := filepath.Join(root, "Photos", "2026-10-02_020000")
+	if err := os.MkdirAll(run, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(run, "manifest.json"), []byte("not json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, stderr, err := runRecover(t, "list", "--path", root, "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var points []map[string]any
+	if err := json.Unmarshal([]byte(out), &points); err != nil || len(points) != 1 {
+		t.Fatalf("stdout = %s (%v), want one point", out, err)
+	}
+	if !strings.Contains(stderr, "Photos/2026-10-02_020000: There is no valid Vault backup") {
+		t.Errorf("stderr = %q", stderr)
+	}
+	if _, stderr, err = runRecover(t, "list", "--path", root, "--job", "Docs"); err != nil || strings.Contains(stderr, "Photos") {
+		t.Errorf("--job Docs: stderr = %q, %v", stderr, err)
+	}
+	if out, _, err = runRecover(t, "list", "--path", root, "--job", "Photos"); err != nil || !strings.Contains(out, "No usable Vault backups") {
+		t.Errorf("--job Photos: stdout = %q, %v", out, err)
+	}
+}

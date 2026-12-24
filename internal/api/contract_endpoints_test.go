@@ -87,6 +87,15 @@ func seedEndpointDB(t *testing.T, d *db.DB) {
 		must("storage dir", os.MkdirAll(filepath.Dir(full), 0o755))
 		must("storage file", os.WriteFile(full, []byte("contract"), 0o600))
 	}
+	// A scan offers one of these backups and leaves the other out (#1015).
+	for run, manifest := range map[string]string{
+		"good":  `{"version":2,"job_name":"contract-scan","backup_type":"full"}`,
+		"newer": `{"version":99,"job_name":"contract-scan"}`,
+	} {
+		full := filepath.Join(destDir, "contract-scan", run)
+		must("scan dir", os.MkdirAll(full, 0o755))
+		must("scan manifest", os.WriteFile(filepath.Join(full, "manifest.json"), []byte(manifest), 0o600))
+	}
 	cfg, _ := json.Marshal(map[string]string{"path": destDir})
 	destID, err := d.CreateStorageDestination(db.StorageDestination{Name: "contract-dest", Type: "local", Config: string(cfg)})
 	must("destination", err)
@@ -330,6 +339,7 @@ func endpointCases() []endpointCase {
 		{name: "POST /api/v1/jobs/{id}/restore-points/{rpid}/write-targets [locked repository]", url: "/api/v1/jobs/2/restore-points/4/write-targets", body: map[string]any{"items": []string{"plex"}}},
 		{name: "POST /api/v1/jobs/{id}/drills [nothing to drill]", url: "/api/v1/jobs/1/drills", body: map[string]any{}, status: http.StatusUnprocessableEntity},
 		{name: "POST /api/v1/storage/test [unreachable]", url: "/api/v1/storage/test", body: map[string]any{"type": "local", "config": `{"path":"/nonexistent/contract"}`}},
+		{name: "POST /api/v1/storage/{id}/scan", url: "/api/v1/storage/1/scan", body: map[string]any{}},
 		{name: "POST /api/v1/storage/{id}/import", url: "/api/v1/storage/1/import", body: map[string]any{"backups": []map[string]any{{"job_name": "contract-job", "storage_path": "contract-job"}}}},
 		{name: "POST /api/v1/runs/ack", url: "/api/v1/runs/ack", body: map[string]any{"ids": []int{2}, "reason": "contract"}},
 		{name: "POST /api/v1/anomalies/{id}/ack", url: "/api/v1/anomalies/1/ack", body: map[string]any{"action": "dismiss", "reason": "contract"}, optional: anomalyOptional},

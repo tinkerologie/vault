@@ -90,3 +90,40 @@ func TestStorageImport_ReportsEveryBackup(t *testing.T) {
 		t.Errorf("response = %s, want an empty not_imported list", raw)
 	}
 }
+
+// The scan response lists the backups it leaves out, and an empty list, never
+// null, when there are none (#1015).
+func TestStorageScan_ReportsSkippedBackups(t *testing.T) {
+	t.Parallel()
+	h, destID := newDedupStorageHandler(t, false)
+	dest, err := h.db.GetStorageDestination(destID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct{ Path string }
+	if err := json.Unmarshal([]byte(dest.Config), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	id := strconv.FormatInt(destID, 10)
+	scan := func() string {
+		w := httptest.NewRecorder()
+		h.Scan(w, reqWithID(http.MethodPost, "/api/v1/storage/"+id+"/scan", id, nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d: %s", w.Code, w.Body.String())
+		}
+		return w.Body.String()
+	}
+	if body := scan(); !strings.Contains(body, `"skipped":[]`) || !strings.Contains(body, `"backups":[]`) {
+		t.Errorf("empty scan = %s", body)
+	}
+	run := filepath.Join(cfg.Path, "docs", "run1")
+	if err := os.MkdirAll(run, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(run, "manifest.json"), []byte(`{"version":99,"job_name":"docs"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if body := scan(); !strings.Contains(body, `"storage_path":"docs/run1","job_name":"docs","reason":"unsupported_format"`) {
+		t.Errorf("scan = %s", body)
+	}
+}

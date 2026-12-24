@@ -325,8 +325,8 @@ func TestRunnerContextCancellationBranchesB458(t *testing.T) {
 	if _, err := ScanManifestsContext(rootCtx, rootAdapter, d, dest.ID, r.serverKey, ""); !errors.Is(err, context.Canceled) {
 		t.Errorf("root-list cancel ScanManifestsContext = %v, want context.Canceled", err)
 	}
-	if got, err := ScanManifests(b458LocalAdapter(t, storageDir), d, dest.ID, r.serverKey, ""); err != nil || len(got) != 2 {
-		t.Errorf("ScanManifests wrapper = (%d, %v), want (2, nil)", len(got), err)
+	if got, err := ScanManifests(b458LocalAdapter(t, storageDir), d, dest.ID, r.serverKey, ""); err != nil || len(got.Manifests) != 2 {
+		t.Errorf("ScanManifests wrapper = (%d, %v), want (2, nil)", len(got.Manifests), err)
 	}
 }
 
