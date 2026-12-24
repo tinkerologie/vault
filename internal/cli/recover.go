@@ -304,7 +304,7 @@ func reportSkippedBackups(w io.Writer, s *recovery.Session) (int, error) {
 	}
 	var shown []runner.ImportOutcome
 	for _, b := range skipped {
-		if recoverListJob == "" || b.JobName == recoverListJob {
+		if recoverListJob == "" || recovery.SkippedInJob(b, recoverListJob) {
 			shown = append(shown, b)
 		}
 	}

@@ -692,7 +692,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       // An item that needs a missing Docker network is restored with a warning (#1004).
       log: JSON.stringify([{
         name: 'plex', type: 'container', status: 'ok',
-        warnings: ['Docker network "media" does not exist on this server. Create it before you start plex.'],
+        warnings: ['Docker network "media" does not exist on this server. Create it, or plex cannot start.'],
       }]),
       started_at: '2026-09-30T04:00:00Z',
       completed_at: '2026-09-30T04:02:00Z',

@@ -196,7 +196,7 @@ func hasManifest(adapter storage.Adapter, dir string, unseal manifestUnsealer) b
 // not enough evidence (web apps and browser extensions use it too), so the
 // content must be a JSON object with the key set every Vault manifest has
 // (isVaultManifest) whose job_name is the run's parent directory
-// (jobNameMatchesDir). An encrypted envelope must decrypt to the same: its
+// (JobNameMatchesDir). An encrypted envelope must decrypt to the same: its
 // vault_manifest_enc marker is one unauthenticated JSON field, so a manifest
 // this server cannot decrypt proves nothing and the directory is kept.
 // The whole file is read, because a truncated read would misclassify a real
@@ -233,7 +233,7 @@ func readRunManifest(adapter storage.Adapter, dir string, unseal manifestUnseale
 		return nil, sealed, fmt.Errorf("%w: encrypted envelope version %v", errManifestUnsupported, v)
 	}
 	jobName, _ := m["job_name"].(string)
-	if jobName == "" || !jobNameMatchesDir(jobName, path.Dir(path.Clean(dir))) {
+	if jobName == "" || !JobNameMatchesDir(jobName, path.Dir(path.Clean(dir))) {
 		return nil, sealed, fmt.Errorf("%w: job_name does not match the directory", errManifestInvalid)
 	}
 	if !isVaultManifest(m) {
@@ -254,11 +254,11 @@ func manifestReadError(err error) error {
 	return fmt.Errorf("%w: %w", errManifestUnreadable, err)
 }
 
-// jobNameMatchesDir reports whether a manifest's job_name is the directory
+// JobNameMatchesDir reports whether a manifest's job_name is the directory
 // its run sits in. Vault always writes <job name>/<run>/manifest.json, so a
 // manifest under any other parent is not Vault's. S3 destinations store the
 // name with sanitised segments ("My Job" as "My_Job"), which also matches.
-func jobNameMatchesDir(jobName, parent string) bool {
+func JobNameMatchesDir(jobName, parent string) bool {
 	if jobName == parent {
 		return true
 	}

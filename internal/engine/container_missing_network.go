@@ -8,7 +8,6 @@ import (
 	"maps"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/moby/moby/api/types/network"
@@ -110,12 +109,43 @@ func (d DockerNetworks) Missing(needs ContainerNetworkNeeds) ContainerNetworkNee
 		}
 	}
 	if needs.Container != "" && !slices.ContainsFunc(d.containers, func(c dockerContainerRef) bool {
-		return c.id == needs.Container || slices.Contains(c.names, "/"+strings.TrimPrefix(needs.Container, "/")) ||
-			len(needs.Container) >= shortIDLen && strings.HasPrefix(c.id, needs.Container)
+		return c.hasID(needs.Container) || c.hasName(needs.Container)
 	}) {
 		missing.Container = needs.Container
 	}
 	return missing
+}
+
+// StaleAfterRestore returns the one of names that needs refers to by ID, or
+// "". Restoring that container gives it a new ID, so the reference breaks.
+func (d DockerNetworks) StaleAfterRestore(needs ContainerNetworkNeeds, names []string) string {
+	for _, c := range d.containers {
+		if needs.Container == "" || !c.hasID(needs.Container) {
+			continue
+		}
+		for _, name := range names {
+			if c.hasName(name) {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
+func (c dockerContainerRef) hasID(ref string) bool {
+	return c.id == ref || len(ref) >= shortIDLen && strings.HasPrefix(c.id, ref)
+}
+
+func (c dockerContainerRef) hasName(ref string) bool {
+	return slices.Contains(c.names, "/"+strings.TrimPrefix(ref, "/"))
+}
+
+// shortRef shortens a container ID the way Docker shows it.
+func shortRef(ref string) string {
+	if isHex64(ref) {
+		return ShortID(ref)
+	}
+	return ref
 }
 
 // shortIDLen is the length of the container ID that Docker shows.
@@ -126,14 +156,10 @@ const shortIDLen = 12
 func (n ContainerNetworkNeeds) Warnings(name string) []string {
 	var out []string
 	for _, missing := range n.Networks {
-		out = append(out, fmt.Sprintf("Docker network %q does not exist on this server. Create it before you start %s.", missing, name))
+		out = append(out, fmt.Sprintf("Docker network %q does not exist on this server. Create it, or %s cannot start.", missing, name))
 	}
 	if n.Container != "" {
-		target := n.Container
-		if isHex64(target) {
-			target = ShortID(target)
-		}
-		out = append(out, fmt.Sprintf("%s uses the network of container %q, which does not exist on this server. Set its network again before you start it.", name, target))
+		out = append(out, fmt.Sprintf("%s uses the network of container %q, which does not exist on this server. Set its network again, or it cannot start.", name, shortRef(n.Container)))
 	}
 	return out
 }
@@ -157,46 +183,6 @@ func (h *ContainerHandler) warnMissingNetworks(ctx context.Context, name string,
 		return
 	}
 	for _, w := range found.Missing(needs).Warnings(name) {
-		log.Printf("engine: restore: WARNING %s", w)
 		RestoreWarningsFrom(ctx).add(w)
 	}
-}
-
-// RestoreWarnings collects what a person must know about a restore that
-// succeeded. The runner attaches one per item.
-type RestoreWarnings struct {
-	mu   sync.Mutex
-	list []string
-}
-
-func (w *RestoreWarnings) add(message string) {
-	if w == nil {
-		return
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.list = append(w.list, message)
-}
-
-// List returns the warnings in the order they were raised.
-func (w *RestoreWarnings) List() []string {
-	if w == nil {
-		return nil
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return slices.Clone(w.list)
-}
-
-type restoreWarningsKey struct{}
-
-// WithRestoreWarnings attaches w to ctx.
-func WithRestoreWarnings(ctx context.Context, w *RestoreWarnings) context.Context {
-	return context.WithValue(ctx, restoreWarningsKey{}, w)
-}
-
-// RestoreWarningsFrom returns the collector on ctx, or nil.
-func RestoreWarningsFrom(ctx context.Context) *RestoreWarnings {
-	w, _ := ctx.Value(restoreWarningsKey{}).(*RestoreWarnings)
-	return w
 }

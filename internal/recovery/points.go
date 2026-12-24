@@ -207,8 +207,13 @@ func (s *Session) FindPoint(ref string) (Point, error) {
 			latest, _ = runFolderTime(newest.StoragePath)
 		}
 		for _, b := range s.skipped {
-			t, dated := runFolderTime(b.StoragePath)
-			if (b.JobName == job || path.Dir(b.StoragePath) == job) && dated && t.After(latest) {
+			if !SkippedInJob(b, job) {
+				continue
+			}
+			if runner.JobNameMatchesDir(job, b.StoragePath) { // the whole Job folder
+				return Point{}, fmt.Errorf("the backups of job %q cannot be read: %s", job, b.Message)
+			}
+			if t, dated := runFolderTime(b.StoragePath); dated && t.After(latest) {
 				return Point{}, fmt.Errorf("the newest backup of job %q, %s, cannot be used: %s To use an older backup, name it (run `vault recover list`)", job, b.StoragePath, b.Message)
 			}
 		}
@@ -235,6 +240,14 @@ func (s *Session) FindPoint(ref string) (Point, error) {
 		}
 	}
 	return Point{}, fmt.Errorf("no backup at %q (run `vault recover list` to see what is available)", ref)
+}
+
+// SkippedInJob reports whether b, which the scan left out, belongs to job. An
+// unreadable backup is known only by its folder, and S3 stores "My Job" as
+// "My_Job".
+func SkippedInJob(b runner.ImportOutcome, job string) bool {
+	return b.JobName == job || runner.JobNameMatchesDir(job, b.JobName) ||
+		runner.JobNameMatchesDir(job, path.Dir(b.StoragePath))
 }
 
 // chain returns the restore points to replay, oldest first, to rebuild a

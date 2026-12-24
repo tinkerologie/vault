@@ -36,7 +36,7 @@ func networkDaemon(t *testing.T) {
 		case "/networks":
 			_, _ = io.WriteString(w, `[{"Name":"bridge","Id":"b"},{"Name":"host","Id":"h"},{"Name":"none","Id":"n"},{"Name":"present","Id":"p"}]`)
 		case "/containers/json":
-			_, _ = io.WriteString(w, `[{"Id":"aaaaaaaaaaaabbbb","Names":["/vpn"]}]`)
+			_, _ = io.WriteString(w, `[{"Id":"aaaaaaaaaaaabbbb","Names":["/vpn"]},{"Id":"ccccccccccccdddd","Names":["/app"]}]`)
 		case "/images/load":
 			_, _ = io.Copy(io.Discard, r.Body)
 			_, _ = io.WriteString(w, `{"stream":"Loaded image: fixture/app:backup"}`)
@@ -94,6 +94,7 @@ func TestPreflightReportsMissingNetworks(t *testing.T) {
 		{"container by name", networkConfig("container:vpn"), "ok", nil},
 		{"container by ID", networkConfig("container:aaaaaaaaaaaabbbb"), "ok", nil},
 		{"missing container", networkConfig("container:gone"), "warn", []string{"app", `"gone"`}},
+		{"container restored with it gets a new ID", networkConfig("container:cccccccccccc"), "warn", []string{"by its ID", `"app"`}},
 		{"container restored with it", networkConfig("container:app"), "ok", nil},
 		{"unreadable settings", "not json", "skip", []string{"app"}},
 	} {

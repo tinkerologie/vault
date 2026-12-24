@@ -474,7 +474,6 @@
 
   async function scanStorage() {
     scanning = true
-    skippedBackups = []
     importResult = null
     importFoundLocked = false
     try {

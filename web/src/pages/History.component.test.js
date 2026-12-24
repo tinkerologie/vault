@@ -390,7 +390,7 @@ describe('Database Dump outcome per item (#844)', () => {
 
 describe('restore warnings (#1004)', () => {
   it('shows what a successful restore still needs', async () => {
-    const warning = 'Docker network "media" does not exist on this server. Create it before you start plex.'
+    const warning = 'Docker network "media" does not exist on this server. Create it, or plex cannot start.'
     const log = JSON.stringify([
       { name: 'plex', type: 'container', status: 'ok', warnings: [warning] },
       { name: 'nginx', type: 'container', status: 'ok' },

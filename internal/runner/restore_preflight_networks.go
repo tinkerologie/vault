@@ -67,10 +67,13 @@ func (r *Runner) checkContainerNetworks(ctx context.Context, adapter storage.Ada
 				missing.Container = ""
 			}
 			warnings = append(warnings, missing.Warnings(name)...)
+			if target := found.StaleAfterRestore(needs[name], names); target != "" {
+				warnings = append(warnings, fmt.Sprintf("%s uses the network of container %q by its ID, and this restore gives %q a new ID. Set the network of %s again after the restore.", name, target, target, name))
+			}
 		}
 	}
 	if len(unread) > 0 {
-		warnings = append(warnings, fmt.Sprintf("Not checked, because the saved settings could not be read: %s.", strings.Join(unread, ", ")))
+		warnings = append(warnings, fmt.Sprintf("Vault could not read the saved settings of %s, so it did not check their networks. The restore itself reports a missing network.", strings.Join(unread, ", ")))
 	}
 	switch {
 	case len(warnings) == 0:
@@ -110,8 +113,11 @@ func selectedContainers(rp db.RestorePoint, opts PreflightRestoreOptions) []stri
 
 // savedNetworkNeeds reads what each container needs. It leaves out containers
 // that need nothing, and returns the names it could not read in time
-// separately. A deduplicated read cannot be cancelled, so a slow one is left
-// to end by itself; the caller closing the adapter cuts it short.
+// separately. A read that ignores ctx is left to end by itself.
+//
+// Reading a deduplicated configuration needs the chunk index. On a new server
+// the first read fills the local cache, as the wizard's write targets do; an
+// index too large for the budget leaves the check undone, never wrong.
 func (r *Runner) savedNetworkNeeds(ctx context.Context, adapter storage.Adapter, dest db.StorageDestination, rp db.RestorePoint, names []string, passphrase string) (map[string]engine.ContainerNetworkNeeds, []string) {
 	ctx, cancel := context.WithTimeout(ctx, networkReadBudget)
 	defer cancel()

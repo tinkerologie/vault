@@ -50,6 +50,7 @@ func TestScanReportsTheBackupsItLeavesOut(t *testing.T) {
 	manifest("jobA", "good", `{"version":2,"job_name":"jobA"}`)
 	manifest("jobA", "newer", `{"version":99,"job_name":"Job A"}`)
 	manifest("jobA", "envelope", `{"vault_manifest_enc":2,"key":"future"}`)
+	manifest("jobA", "scheme", `{"vault_manifest_enc":1,"key":"future","algo":"x","payload":"AAAA"}`)
 	manifest("jobA", "image", `{"version":3,"job_name":"jobA","item_image_formats":{"web":"hologram"}}`)
 	manifest("jobA", "text", "not json")
 	manifest("jobA", "null", "null")
@@ -88,6 +89,7 @@ func TestScanReportsTheBackupsItLeavesOut(t *testing.T) {
 	}{
 		"jobA/newer":    {"Job A", ImportReasonUnsupportedFormat},
 		"jobA/envelope": {"jobA", ImportReasonUnsupportedFormat},
+		"jobA/scheme":   {"jobA", ImportReasonUnsupportedFormat},
 		"jobA/image":    {"jobA", ImportReasonUnsupportedFormat},
 		"jobA/text":     {"jobA", ImportReasonNotVaultBackup},
 		"jobA/null":     {"jobA", ImportReasonNotVaultBackup},

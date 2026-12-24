@@ -6596,6 +6596,10 @@ func ScanManifestsContext(ctx context.Context, adapter storage.Adapter, d *db.DB
 							}
 						}
 					}
+				default:
+					log.Printf("runner: scan: skipping %s: unknown manifest key scheme %q", manifestPath, env.Key)
+					scan.skip(runDir.Path, "", errManifestUnsupported)
+					continue
 				}
 
 				if plaintext == nil {
@@ -6852,7 +6856,7 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		// The caller's job name decides which job's retention and cleanup govern
 		// this path, so a Vault backup must keep the job its directory names, and
 		// an existing job must live on this destination.
-		if source, _ := b["source"].(string); source != "appdata.backup" && !jobNameMatchesDir(jobName, path.Dir(storagePath)) {
+		if source, _ := b["source"].(string); source != "appdata.backup" && !JobNameMatchesDir(jobName, path.Dir(storagePath)) {
 			log.Printf("runner: import: skipping %q: job name %q does not match its directory", storagePath, jobName)
 			outcome.failManifest(errManifestInvalid, false)
 			continue
@@ -6884,7 +6888,7 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		var parentStoragePath string
 		if backupType != "full" {
 			if rawParent, ok := b["parent_storage_path"].(string); ok && rawParent != "" {
-				if normParent, pErr := safepath.NormalizeRestorePointPath(rawParent); pErr == nil && normParent != storagePath && jobNameMatchesDir(jobName, path.Dir(normParent)) {
+				if normParent, pErr := safepath.NormalizeRestorePointPath(rawParent); pErr == nil && normParent != storagePath && JobNameMatchesDir(jobName, path.Dir(normParent)) {
 					parentStoragePath = normParent
 				}
 			}

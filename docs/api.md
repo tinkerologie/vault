@@ -323,8 +323,11 @@ The checks only read from the Destination. The `networks` check is present when
 the restore includes a container. Its status is `warn` when a container needs a
 Docker network, or the container whose network it shares, and this server does
 not have it. The status is `skip` when Vault could not read the saved settings
-or ask Docker. It never makes `ok` false. The restore records the same warnings
-in the `warnings` array of the item in the run's `log`.
+or ask Docker. It never makes `ok` false.
+
+A restore starts a container that was running at backup time, and fails when its
+network is missing. It does not start a stopped one. For that item, the run's
+`log` lists missing networks in a `warnings` array.
 
 Write targets accept the same body as preflight and validate it the same way.
 The response has an `items` array with one entry per selected container or

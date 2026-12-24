@@ -56,14 +56,19 @@ func TestFindPointExplainsSkippedBackups(t *testing.T) {
 		points: []Point{
 			{Job: "J", StoragePath: "J/2026-10-02_020000", CreatedAt: time.Date(2026, 10, 2, 2, 0, 0, 0, time.UTC)},
 			{Job: "K", StoragePath: "K/2026-10-02_020000", CreatedAt: time.Date(2026, 10, 2, 2, 0, 0, 0, time.UTC)},
+			{Job: "My Job", StoragePath: "My_Job/2026-10-02_020000", CreatedAt: time.Date(2026, 10, 2, 2, 0, 0, 0, time.UTC)},
 		},
 		skipped: []runner.ImportOutcome{
 			{StoragePath: "J/2026-10-03_020000", JobName: "J", Message: "Upgrade Vault."},
 			{StoragePath: "K/2026-10-01_020000", JobName: "K", Message: "Upgrade Vault."},
 			{StoragePath: "L/2026-10-01_020000", JobName: "L", Message: "Upgrade Vault."},
+			// S3 stores the Job "My Job" in the folder "My_Job".
+			{StoragePath: "My_Job/2026-10-03_020000", JobName: "My_Job", Message: "Upgrade Vault."},
+			// A Job folder that could not be listed.
+			{StoragePath: "Locked_Dir", JobName: "Locked_Dir", Message: "Upgrade Vault."},
 		},
 	}
-	for _, ref := range []string{"J/latest", "J/2026-10-03_020000", "L/latest"} {
+	for _, ref := range []string{"J/latest", "J/2026-10-03_020000", "L/latest", "My Job/latest", "Locked Dir/latest"} {
 		if _, err := s.FindPoint(ref); err == nil || !strings.Contains(err.Error(), "Upgrade Vault.") {
 			t.Errorf("%s = %v, want the reason", ref, err)
 		}
