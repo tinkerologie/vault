@@ -277,7 +277,7 @@ func TestUnchangedVolumeLinksAreReadBeforeTheStop(t *testing.T) {
 	if !mock.stopCalled {
 		t.Fatal("the container was not stopped for its changed volume")
 	}
-	if got := result.VolumeLinks["/data"]["movies/latest"].Target; got != "./new" || len(result.VolumeLinks) != 1 {
+	if got := result.VolumeLinks["/data"].Links["movies/latest"].Target; got != "./new" || len(result.VolumeLinks) != 1 {
 		t.Errorf("VolumeLinks = %v, want the link of the unchanged volume", result.VolumeLinks)
 	}
 }
@@ -295,7 +295,7 @@ func TestVolumeLinkCollectorSkipsWhatItCannotRead(t *testing.T) {
 	t.Cleanup(func() { readSourceLink = orig })
 	since := time.Now().Add(time.Minute)
 	collect := func(ctx context.Context, dir string) (volumeLinkCollector, bool, error) {
-		c := volumeLinkCollector{exclusions: []string{"dee*"}, links: map[string]map[string]dedup.ManifestLink{}}
+		c := volumeLinkCollector{exclusions: []string{"dee*"}, links: map[string]UnchangedVolume{}}
 		changed, err := c.pathChanged(ctx, "/data", dir, since, nil)
 		return c, changed, err
 	}
@@ -303,7 +303,7 @@ func TestVolumeLinkCollectorSkipsWhatItCannotRead(t *testing.T) {
 	if err != nil || changed {
 		t.Fatalf("changed = %v, %v", changed, err)
 	}
-	if links := c.links["/data"]; len(links) != 1 || links["good"].Target != "x" {
+	if links := c.links["/data"].Links; len(links) != 1 || links["good"].Target != "x" {
 		t.Errorf("links = %v, want only good", links)
 	}
 	ctx, cancel := context.WithCancel(t.Context())

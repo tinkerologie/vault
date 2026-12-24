@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/tinkerologie/vault/internal/engine"
 )
 
 // A link that a later run no longer had stays gone after a classic chain is
@@ -42,8 +44,13 @@ func TestClassicChainDropsDeletedLinks(t *testing.T) {
 			// The backup has this very link, but it is refused, so the restore
 			// did not make the one that is here.
 			mustSymlink(t, "../../outside", filepath.Join(out, "refused"))
-			if err := j.restore(t, rp, out); err != nil {
+			warnings := &engine.RestoreWarnings{}
+			ctx := engine.WithRestoreWarnings(t.Context(), warnings)
+			if err := j.r.restoreItemWithReporter(ctx, rp, "src", "folder", out, "", nil, false, restoreProgressReporter{}); err != nil {
 				t.Fatal(err)
+			}
+			if got := warnings.List(); len(got) != 0 {
+				t.Errorf("warnings about a link that this Restore Point does not have: %q", got)
 			}
 			for _, p := range []string{"mine", "refused"} {
 				if _, err := os.Lstat(filepath.Join(out, p)); err != nil {

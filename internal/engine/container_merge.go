@@ -145,6 +145,7 @@ func MergeContainerChainStagingSelected(ctx context.Context, stepDirs []string, 
 		}
 		// Overlay each step's archive, oldest first. A step that did not
 		// archive this volume (unchanged) simply has no matching archive.
+		var newest string
 		for i, dir := range stepDirs {
 			stepBase, ok := perStep[i][base]
 			if !ok {
@@ -165,6 +166,10 @@ func MergeContainerChainStagingSelected(ctx context.Context, stepDirs []string, 
 			if err := untarDirectoryFiltered(ctx, archive, work, include); err != nil {
 				return fmt.Errorf("extracting %s from %s: %w", stepBase, dir, err)
 			}
+			newest = archive
+		}
+		if listing, ok := readStagedListing(newest); ok {
+			RestoreWarningsFrom(ctx).KeepListedLinks(work, listing)
 		}
 		// Re-tar the merged tree as a plain archive; findArchive checks the
 		// plain name first and untarDirectory auto-detects compression.
@@ -176,6 +181,18 @@ func MergeContainerChainStagingSelected(ctx context.Context, stepDirs []string, 
 		}
 	}
 	return nil
+}
+
+// readStagedListing reads the effective listing next to a staged archive. ok is false
+// when there is none, or it cannot be read.
+func readStagedListing(archive string) (listing TarIndex, ok bool) {
+	f, err := os.Open(archive + ListingSuffix) // #nosec G304 — archive is in a vault-controlled staging directory
+	if err != nil {
+		return TarIndex{}, false
+	}
+	defer f.Close()
+	listing, err = ReadTarIndex(f)
+	return listing, err == nil
 }
 
 // stepVolumeDestinations maps each backed-up volume archive of a chain step

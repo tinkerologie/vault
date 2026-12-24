@@ -1,5 +1,7 @@
 // 3-2-1 Backup Rule progress (#885). The rule reads configuration: a copy is a
-// distinct destination an enabled job writes to, plus any replication source.
+// distinct destination an enabled job writes to, as its Primary or a Secondary,
+// plus any replication source. A copy is offsite when the daemon classifies its
+// destination so (`offsite`: the user's override, else the type's default).
 // With no goal chosen it measures the full rule, never the highest goal the
 // setup already meets, so a single-array setup can't read as done. "Met" also
 // needs evidence: items protected, recent runs not failing, storage healthy.
@@ -13,14 +15,16 @@ export const GOAL_LABELS = { local: 'Local only', offsite: 'Local + offsite', fu
 const GAP_PRIORITY = ['offsite', 'local', 'media', 'copies', 'any']
 
 function inputs({ storage, jobs, replicationSources }) {
-  const activeIds = new Set(jobs.filter((j) => j.enabled).map((j) => j.storage_dest_id))
+  const activeIds = new Set(jobs.filter((j) => j.enabled)
+    .flatMap((j) => [j.storage_dest_id, ...(j.secondary_destinations || []).map((d) => d.storage_dest_id)]))
   const active = storage.filter((s) => activeIds.has(s.id))
+  // Media follow the type: an on-site NAS is still a second medium.
   const hasRemote = active.some((s) => s.type !== 'local') || replicationSources.length > 0
   const media = (active.some((s) => s.type === 'local') ? 1 : 0) + (hasRemote ? 1 : 0)
   return {
     copies: Math.min(active.length + replicationSources.length, 3),
-    hasLocal: active.some((s) => s.type === 'local'),
-    hasOffsite: hasRemote,
+    hasLocal: active.some((s) => !s.offsite),
+    hasOffsite: active.some((s) => s.offsite) || replicationSources.length > 0,
     media,
   }
 }

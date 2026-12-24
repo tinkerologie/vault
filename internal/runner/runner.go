@@ -3782,7 +3782,7 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 		// restores only — a partial file-picker restore writes nothing
 		// prunable.
 		if writes != nil {
-			r.pruneChainResurrected(chain, itemName, destination, passphrase, writes)
+			r.pruneChainResurrected(ctx, chain, itemName, destination, passphrase, writes)
 		}
 		return nil
 	}
@@ -3795,7 +3795,7 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 // (deleted or newly excluded after the base full — issue #231). Best-effort:
 // without a listing (pre-listing backups) or without every step's tar index
 // the prune is skipped, preserving the old overlay behaviour.
-func (r *Runner) pruneChainResurrected(chain []db.RestorePoint, itemName, destination, passphrase string, writes map[string]os.FileInfo) {
+func (r *Runner) pruneChainResurrected(ctx context.Context, chain []db.RestorePoint, itemName, destination, passphrase string, writes map[string]os.FileInfo) {
 	newest := chain[len(chain)-1]
 
 	job, err := r.db.GetJob(newest.JobID)
@@ -3817,6 +3817,7 @@ func (r *Runner) pruneChainResurrected(chain []db.RestorePoint, itemName, destin
 		log.Printf("runner: restore point %d has no effective listing — skipping chain prune", newest.ID)
 		return
 	}
+	engine.RestoreWarningsFrom(ctx).KeepListedLinks("", listing)
 
 	indexes := make([]engine.TarIndex, 0, len(chain)-1)
 	for _, step := range chain[:len(chain)-1] {
@@ -6791,6 +6792,7 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		parentStoragePath string
 	}
 	alreadyImported := r.importedPathLookup(storageDestID)
+	chains := &importChains{unseal: unsealImportManifest}
 	candidates := make([]importCandidate, 0, len(backups))
 	for i, b := range backups {
 		outcome := &result.Outcomes[i]
@@ -6821,6 +6823,8 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			}
 			continue
 		}
+		chains.adapter = adapter
+		chains.note(validPath, manifest)
 		// A locked placeholder carries no details: use the decrypted manifest.
 		if isEnc, _ := b["encrypted"].(bool); isEnc && sealed {
 			b = manifest
@@ -6906,6 +6910,14 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			runTime:           runTime,
 			parentStoragePath: parentStoragePath,
 		})
+	}
+
+	// Vault up to v2026.12.00 did not name the parent (#1018).
+	for i := range candidates {
+		cand := &candidates[i]
+		if _, named := cand.manifest["parent_storage_path"]; !named && cand.backupType != "full" {
+			cand.parentStoragePath = chains.parentOf(cand.storagePath)
+		}
 	}
 
 	// Process manifests oldest-first, preferring "full" ahead of dependent
@@ -7046,8 +7058,14 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 				if p := importedPointFrom(erp); p.Imported {
 					earlier = append(earlier, p)
 					importedPoints[erp.ID] = true
-					if erp.ParentRestorePointID == 0 && p.ParentPath != "" {
-						pendingLinks = append(pendingLinks, pendingImportParent{rpID: erp.ID, jobID: job.ID, parentStoragePath: p.ParentPath})
+					parentPath := p.ParentPath
+					if erp.ParentRestorePointID == 0 && parentPath == "" && erp.BackupType != "full" {
+						if norm, normErr := safepath.NormalizeRestorePointPath(erp.StoragePath); normErr == nil {
+							parentPath = chains.parentOf(norm)
+						}
+					}
+					if erp.ParentRestorePointID == 0 && parentPath != "" {
+						pendingLinks = append(pendingLinks, pendingImportParent{rpID: erp.ID, jobID: job.ID, parentStoragePath: parentPath})
 					}
 				}
 				pathToRP[importRPKey{jobID: job.ID, storagePath: erp.StoragePath}] = erp.ID
@@ -7238,6 +7256,7 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 	for _, pending := range pendingLinks {
 		pid, ok := pathToRP[importRPKey{jobID: pending.jobID, storagePath: pending.parentStoragePath}]
 		if !ok || pid <= 0 || pid == pending.rpID {
+			log.Printf("runner: import: restore point %d stays without its parent %q, which is not imported", pending.rpID, pending.parentStoragePath)
 			continue
 		}
 		cyclic := false

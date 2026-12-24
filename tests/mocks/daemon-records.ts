@@ -146,8 +146,12 @@ const STORAGE_DEFAULTS = {
   updated_at: '2026-09-01T00:00:00Z',
 };
 
+/** Backends that count as offsite by default (offsiteBackendTypes in internal/db/models.go). */
+const OFFSITE_TYPES = ['s3', 'sftp', 'webdav', 'smb', 'nfs'];
+
 export function daemonStorage(dest: Rec): Rec {
-  return pick(STORAGE_DEFAULTS, dest);
+  const offsite = dest.counts_as_offsite ?? OFFSITE_TYPES.includes(String(dest.type));
+  return pick(STORAGE_DEFAULTS, { offsite, ...dest });
 }
 
 /** Every field of a Backup Run (db.JobRun) as GET /history and GET /runs/{id} send it. */

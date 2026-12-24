@@ -44,6 +44,11 @@ type TarIndexEntry struct {
 	// holds as a verified SQLite Online Backup snapshot (#791). The next
 	// differential relies on it to skip an unchanged database safely.
 	SQLiteSnapshot bool `json:"sqlite_snapshot,omitempty"`
+	// UID and GID are the numeric owner, in an effective listing only. A
+	// Deduplicated Destination delivered from a staged capture takes them for
+	// the files it carries forward. Nil when not recorded.
+	UID *int `json:"uid,omitempty"`
+	GID *int `json:"gid,omitempty"`
 }
 
 const tarIndexVersion = 1

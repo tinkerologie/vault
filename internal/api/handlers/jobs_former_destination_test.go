@@ -131,9 +131,24 @@ func TestJobAdvisoriesFormerDestinationFallbacks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A Job without a retention policy keeps the points for good.
 	adv := JobAdvisories(d, job, nil)
-	if len(adv) != 1 || !strings.Contains(adv[0].Message, "1 Restore Point is") || !strings.Contains(adv[0].Message, "Destination 9999") {
+	if len(adv) != 1 || strings.Contains(adv[0].Message, "deletes") || !strings.Contains(adv[0].Message, "no retention policy") || !strings.Contains(adv[0].Message, "1 Restore Point is") || !strings.Contains(adv[0].Message, "Destination 9999") {
 		t.Fatalf("advisories = %+v", adv)
+	}
+	// Any retention setting is applied there too, so points can go.
+	for name, set := range map[string]func(*db.Job){
+		"count": func(j *db.Job) { j.RetentionCount = 1 },
+		"days":  func(j *db.Job) { j.RetentionDays = 1 },
+		"ltr":   func(j *db.Job) { j.KeepYearly = 1 },
+	} {
+		withPolicy := job
+		set(&withPolicy)
+		adv := JobAdvisories(d, withPolicy, nil)
+		if len(adv) != 1 || !strings.Contains(adv[0].Message, "Vault can still restore from them, and this Job's retention policy still applies there.") ||
+			!strings.Contains(adv[0].Message, "After each completed run, Vault deletes") {
+			t.Errorf("%s: advisories = %+v", name, adv)
+		}
 	}
 	if got := restorePointDestinations(d, job); len(got) != 1 || got[0].StorageDestName != "" {
 		t.Fatalf("restorePointDestinations = %+v", got)

@@ -1624,7 +1624,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 			volDest := filepath.Join(destDir, archiveName)
 
 			if srcInfo.IsDir() {
-				entry.RootMode = uint32(srcInfo.Mode().Perm())
+				entry.RootMode = recordedMode(srcInfo)
 				entry.RootUID, entry.RootGID = fileOwner(srcInfo)
 				volExclusions := mapExclusionsToVolume(exclusions, mount.Destination)
 
@@ -3226,7 +3226,7 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 				fileCounter := itemProgressFrom(ctx)
 				fileCounter.addBytes(srcInfo.Size())
 				fileCounter.addFile()
-				entry.Mode = uint32(srcInfo.Mode().Perm())
+				entry.Mode = recordedMode(srcInfo)
 				entry.ModTime = srcInfo.ModTime().UTC().Format(time.RFC3339)
 				if uid, gid := fileOwner(srcInfo); uid >= 0 && gid >= 0 {
 					entry.UID, entry.GID = &uid, &gid
@@ -4562,6 +4562,7 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 			if err := mkdirOverLink(ctx, cleanDest, target, safeFileMode(header.Mode), len(include) > 0); err != nil {
 				return fmt.Errorf("creating directory %s: %w", target, err)
 			}
+			RestoreWarningsFrom(ctx).pathRestored(target)
 			dirs = append(dirs, dirRestoreMeta{
 				path:    target,
 				mode:    safeFileMode(header.Mode),
@@ -4602,6 +4603,7 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 			if err != nil {
 				return err
 			}
+			RestoreWarningsFrom(ctx).pathRestored(target)
 			RestoreTallyFrom(ctx).Add(header.Size)
 			itemProgressFrom(ctx).addFile()
 			// OpenFile only applies its mode when it creates the file, and
@@ -4610,7 +4612,7 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 			fileMode := safeFileMode(header.Mode)
 			applyRestoredMeta(cleanDest, target, restoredMeta{mode: &fileMode, uid: header.Uid, gid: header.Gid, modTime: header.ModTime})
 		case tar.TypeSymlink:
-			created, err := restoreSymlink(cleanDest, target, header.Name, header.Linkname, header.Uid, header.Gid)
+			created, err := restoreSymlink(ctx, cleanDest, target, header.Name, header.Linkname, header.Uid, header.Gid)
 			if err != nil {
 				return err
 			}
@@ -4637,6 +4639,7 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 			if err := hardLinkOver(linkTarget, target); err != nil {
 				return fmt.Errorf("creating hard link %s -> %s: %w", target, linkTarget, err)
 			}
+			RestoreWarningsFrom(ctx).pathRestored(target)
 			if writes != nil {
 				writes[header.Name], _ = os.Lstat(target)
 			}

@@ -533,7 +533,8 @@ func (r *Runner) notePrepared(name string, state db.ContainerUpdateState, out en
 
 // rememberOutcome keeps a rolled-back digest (not tried again until the
 // registry offers another) and the image an update replaced (kept until the
-// next update, so this run's Restore Point restores without the registry).
+// next update, so this run's Restore Point restores without the registry). An
+// update cut short by a shutdown is tried again.
 func (r *Runner) rememberOutcome(name string, out engine.ContainerUpdateOutcome) {
 	var save bool
 	state, err := r.db.GetContainerUpdateState(name)
@@ -547,7 +548,7 @@ func (r *Runner) rememberOutcome(name string, out engine.ContainerUpdateOutcome)
 		state.RetainedImageID = out.RetainedImageID
 		save = true
 	case engine.UpdateRolledBack:
-		if out.RemoteDigest != "" {
+		if out.RemoteDigest != "" && !out.Interrupted {
 			state.FailedDigest, state.FailedError, state.FailedAt = out.RemoteDigest, out.Error, autoUpdateNow()
 			save = true
 		}

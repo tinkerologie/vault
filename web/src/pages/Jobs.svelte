@@ -2165,7 +2165,7 @@
                 <li class="text-sm text-warning font-medium flex items-center gap-1.5"><svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.warning}/></svg> {left.count} Restore Point{left.count === 1 ? ' stays' : 's stay'} on {left.name}</li>
               {/each}
             </ul>
-            <p class="text-xs text-text-dim mt-1">This Job will no longer back up there. Vault keeps those Restore Points and can still restore them from there.</p>
+            <p class="text-xs text-text-dim mt-1">This Job will no longer back up there. Vault can still restore from them, and this Job's retention policy still applies there.</p>
           </div>
         {/if}
       </div>
@@ -2443,7 +2443,7 @@
               <details class="group">
                 {@render sectionSummary('fullSchedule', 'Scheduled full backup')}
                 <div class="mt-3 pl-6 space-y-3">
-                  <label class="flex items-center gap-2 text-sm text-text-muted">
+                  <label class="flex items-center gap-2 min-h-6 text-sm text-text-muted">
                     <input type="checkbox" checked={fullBackupEnabled} onchange={toggleFullBackupEnabled} class="accent-vault" />
                     Run a full backup on a schedule
                   </label>

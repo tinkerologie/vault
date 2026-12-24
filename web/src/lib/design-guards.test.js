@@ -31,10 +31,12 @@ export function definedColorTokens(css) {
   return new Set([...css.matchAll(/--color-([a-z0-9-]+)\s*:/g)].map((m) => m[1]))
 }
 
-// A colour utility built on a token-like name: primary/secondary, a numbered
-// surface, or an on-* foreground. Tailwind generates nothing for an undefined
-// token, so the class silently renders transparent (#881).
-const TOKEN_UTILITY = /(?<![\w-])(?:bg|text|border(?:-[trblxy])?|ring|divide|outline|fill|stroke|from|via|to|accent|caret|decoration|placeholder|shadow)-((?:primary|secondary|surface-\d+|on-[a-z]+)(?:-[a-z0-9]+)*)(?:\/\d+)?(?![\w-])/g
+// A colour utility built on a token-like name: any name in one of the theme's
+// token families (vault, surface, text, border, on, hue, status colours, …), or
+// a name other design systems use (primary, secondary, accent). Tailwind
+// generates nothing for an undefined token, so the class silently does nothing
+// (#881, #1019).
+const TOKEN_UTILITY = /(?<![\w-])(?:bg|text|border(?:-[trblxy])?|ring|divide|outline|fill|stroke|from|via|to|accent|caret|decoration|placeholder|shadow)-((?:primary|secondary|accent|vault|surface|text|border|placeholder|on|hue|switch|focus|success|warning|danger|info)(?:-[a-z0-9]+)*)(?:\/\d+)?(?![\w-])/g
 
 /** Token-like colour utilities in `text` whose token `defined` lacks. */
 export function undefinedColorTokens(text, defined) {
@@ -74,6 +76,10 @@ describe('undefinedColorTokens', () => {
   it('flags utilities on tokens the theme does not define (#881)', () => {
     expect(undefinedColorTokens('class="bg-primary/15 border-primary/40 text-on-primary bg-surface-1 ring-surface-9"', defined))
       .toEqual(['bg-primary/15', 'border-primary/40', 'text-on-primary', 'bg-surface-1', 'ring-surface-9'])
+  })
+  it('flags an undefined name in any token family (#1019)', () => {
+    expect(undefinedColorTokens('class="hover:text-vault-hover text-accent bg-danger-soft border-success-text focus:ring-vault-ring/50"', defined))
+      .toEqual(['text-vault-hover', 'text-accent', 'bg-danger-soft', 'border-success-text', 'ring-vault-ring/50'])
   })
   it('accepts defined tokens and unrelated classes', () => {
     expect(undefinedColorTokens('class="bg-surface-2 text-on-vault bg-vault/10 btn-primary primaryActionLabel text-sm border-2"', defined)).toEqual([])

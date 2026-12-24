@@ -188,7 +188,7 @@ func TestPruneChainResurrectedEarlyReturnsC458(t *testing.T) {
 	// Unknown job.
 	ghost := f.child
 	ghost.JobID = 9999
-	f.r.pruneChainResurrected([]db.RestorePoint{ghost}, "item", t.TempDir(), "", nil)
+	f.r.pruneChainResurrected(t.Context(), []db.RestorePoint{ghost}, "item", t.TempDir(), "", nil)
 
 	// Job whose destination cannot build an adapter.
 	badID, err := f.d.CreateStorageDestination(db.StorageDestination{Name: "c458-bogus", Type: "bogus", Config: "{}"})
@@ -201,10 +201,10 @@ func TestPruneChainResurrectedEarlyReturnsC458(t *testing.T) {
 	}
 	bad := f.child
 	bad.JobID = badJob
-	f.r.pruneChainResurrected([]db.RestorePoint{bad}, "item", t.TempDir(), "", nil)
+	f.r.pruneChainResurrected(t.Context(), []db.RestorePoint{bad}, "item", t.TempDir(), "", nil)
 
 	// No listing on the newest step.
-	f.r.pruneChainResurrected(chain, "item", t.TempDir(), "", nil)
+	f.r.pruneChainResurrected(t.Context(), chain, "item", t.TempDir(), "", nil)
 
 	// Listing present but the earlier step has no tar index.
 	writeStorageFiles(t, f.adapter, map[string]string{
@@ -215,7 +215,7 @@ func TestPruneChainResurrectedEarlyReturnsC458(t *testing.T) {
 	if err := os.WriteFile(keepFile, []byte("k"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	f.r.pruneChainResurrected(chain, "item", dst, "", nil)
+	f.r.pruneChainResurrected(t.Context(), chain, "item", dst, "", nil)
 	if _, err := os.Stat(keepFile); err != nil {
 		t.Fatalf("missing index must skip the prune: %v", err)
 	}
@@ -224,7 +224,7 @@ func TestPruneChainResurrectedEarlyReturnsC458(t *testing.T) {
 	writeStorageFiles(t, f.adapter, map[string]string{
 		"c458-prune/1/item/data.tar" + engine.IndexSuffix: c458IndexJSON(t, engine.TarIndexEntry{Path: "x", Size: 1}),
 	})
-	f.r.pruneChainResurrected(chain, "item", filepath.Join(t.TempDir(), "does-not-exist"), "", nil)
+	f.r.pruneChainResurrected(t.Context(), chain, "item", filepath.Join(t.TempDir(), "does-not-exist"), "", nil)
 }
 
 func TestPruneChainResurrectedFolderDestinationC458(t *testing.T) {
@@ -277,7 +277,7 @@ func TestPruneChainResurrectedFolderDestinationC458(t *testing.T) {
 		),
 	})
 
-	f.r.pruneChainResurrected([]db.RestorePoint{f.base, f.child}, "docs", "", "", writes)
+	f.r.pruneChainResurrected(t.Context(), []db.RestorePoint{f.base, f.child}, "docs", "", "", writes)
 
 	if _, err := os.Stat(filepath.Join(dst, "stale.txt")); !os.IsNotExist(err) {
 		t.Errorf("stale.txt should be pruned: %v", err)
@@ -307,7 +307,7 @@ func TestPruneChainResurrectedPluginFallbackPathC458(t *testing.T) {
 	if _, err := os.Stat(engine.PluginPath("c458-no-such-plugin")); err == nil {
 		t.Skip("unexpected plugin dir present on host")
 	}
-	f.r.pruneChainResurrected([]db.RestorePoint{f.base, f.child}, "c458-no-such-plugin", "", "", nil)
+	f.r.pruneChainResurrected(t.Context(), []db.RestorePoint{f.base, f.child}, "c458-no-such-plugin", "", "", nil)
 
 	// No matching job item at all: same name-derived fallback.
 	f2 := c458NewPruneFixture(t, "c458-orphan")
@@ -315,5 +315,5 @@ func TestPruneChainResurrectedPluginFallbackPathC458(t *testing.T) {
 		"c458-prune/1/c458-orphan/data.tar" + engine.IndexSuffix:   c458IndexJSON(t, engine.TarIndexEntry{Path: "a", Size: 1}),
 		"c458-prune/2/c458-orphan/data.tar" + engine.ListingSuffix: c458IndexJSON(t),
 	})
-	f2.r.pruneChainResurrected([]db.RestorePoint{f2.base, f2.child}, "c458-orphan", "", "", nil)
+	f2.r.pruneChainResurrected(t.Context(), []db.RestorePoint{f2.base, f2.child}, "c458-orphan", "", "", nil)
 }

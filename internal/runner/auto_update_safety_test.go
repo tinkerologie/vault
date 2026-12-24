@@ -199,6 +199,16 @@ func TestAutoUpdateRemembersFailedDigestsAndRetainedImages(t *testing.T) {
 	}
 }
 
+// An update that a shutdown cut short did not fail: its digest is tried again.
+func TestAutoUpdateInterruptedByShutdownIsTriedAgain(t *testing.T) {
+	f := newUpdateFixture(t, "one_by_one", "", "", true, [][2]string{{"app", ""}})
+	f.upd.replaced["app"] = engine.ContainerUpdateOutcome{Status: engine.UpdateRolledBack, Error: "shutting down", RemoteDigest: "sha256:good", Interrupted: true}
+	f.run(t)
+	if app, _ := f.d.GetContainerUpdateState("app"); app.FailedDigest != "" {
+		t.Fatalf("FailedDigest = %q, want none", app.FailedDigest)
+	}
+}
+
 // A private image is reported at warning level once a day, as information
 // in between.
 func TestAutoUpdateWarnsAboutAPrivateImageOnceADay(t *testing.T) {

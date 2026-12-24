@@ -44,7 +44,7 @@ The job editor lists the bind mounts and named volumes for each container.
 Copying a SQLite database while an application writes to it can capture the main file from one moment and its `-wal` file from another. SQLite Online Backup avoids this. Vault copies each database on the host with SQLite's own online backup (pure Go, nothing runs inside the container), checks the copy, and stores the clean copy in the archive in place of the live file.
 
 - **When it runs.** On by default for a container with **Keep running** set, because that container is backed up while it writes. Turn off **SQLite Online Backup** on the container to opt out. For a stopped container or a folder item it is an opt-in switch: for folders it sits under **Folder Settings & Exclusions**.
-- **What it finds.** Files named `*.db`, `*.sqlite`, `*.sqlite3` or `*.db3`, or any file with a `-wal` file beside it, that start with the SQLite header. Excluded paths, excluded mounts and read-only mounts are skipped, links are never followed, and each item handles at most 128 databases.
+- **What it finds.** Files named `*.db`, `*.sqlite`, `*.sqlite3` or `*.db3`, or any file with a `-wal` file beside it, that start with the SQLite header. Excluded paths, excluded mounts and read-only mounts are skipped, links are never followed, and each item handles at most 128 databases and checks at most 1,024 candidate files. If an item has more, the rest are backed up as raw files, the run log says so and the Backup Run is a Partial Backup.
 - **How it checks.** Each copy is opened read-only and checked with `PRAGMA integrity_check`, or the faster `PRAGMA quick_check` for databases over 1 GiB, with a 5-minute limit per database. The live database is opened read-only too, so Vault never checkpoints or changes it.
 - **What the archive holds.** The verified copy replaces the database file, and its `-wal`, `-shm` and `-journal` files are left out, so a restored database is consistent on its own with no replay step. In a differential or incremental run, a database whose file and `-wal` did not change is carried by the parent Restore Point instead of being copied again.
 - **When it fails.** A database that cannot be copied (for example, one locked by another process for longer than its wait budget) or that fails its check is backed up as its raw files. The run log names it and the Backup Run is a Partial Backup. The total size of the verified copies is tracked like any Database Dump, so a sudden shrink raises a `db_dump_size_drop` anomaly.
@@ -326,6 +326,10 @@ An incremental or differential restore uses the applicable backup chain from the
 
 The option is hidden for **Full** jobs — every run is already a full — and clearing it turns the extra cadence off.
 
+!!! note "Owner and permission changes"
+
+    Incremental and differential backups find changed files by their modification time. A `chown` or `chmod` does not change that time, so Vault can miss it until the next full backup or until the content of the file changes ([#1020](https://github.com/tinkerologie/vault/issues/1020)).
+
 !!! note "First run of an Incremental or Differential job"
 
     On the very first run there is no parent backup to attach to, so an **Incremental** or **Differential** job automatically performs a **Full** backup and only later runs capture changes. Choosing Incremental or Differential from the start is the correct workflow — there is no need to run a manual Full first.
@@ -563,7 +567,7 @@ Each destination uses a 32-byte secret to set the chunk boundaries. This prevent
 Operational notes:
 
 - Each backup writes a per-item manifest into the dedup repo. The `manifest_id` (or `item_manifests` map for multi-item jobs) is stored on the restore point so restores can resolve chunks.
-- Symbolic links are backed up as links and are not followed. The restore file picker marks them **Symbolic link**, and you can select them like files. Restore Points from Vault 2026.12.00 and earlier have no links; run a new backup to capture them.
+- Symbolic links are backed up as links and are not followed. The restore file picker marks them **Symbolic link**, and you can select them like files. A restore leaves out a link whose relative target leads outside the item; links with an absolute target are restored as they were. This also applies to classic backups. The restore still succeeds, with one warning per item in History and the Activity log that gives the number of links left out and the first few names. Restore Points from Vault 2026.12.00 and earlier have no links; run a new backup to capture them.
 - The Storage card shows live dedup stats (chunks, packs, logical/physical bytes, dedup ratio).
 - `vault dedup gc --dest <id>` and `POST /api/v1/storage/{id}/gc` start garbage collection. Vault reads the manifest of each live restore point and marks its chunks. Vault deletes packs with no marked chunks. If compaction is on, Vault can move the marked chunks to new packs. It deletes the old pack only after it moves all marked chunks. If Vault cannot read a manifest or its metadata, it stops before it deletes data. Repair or delete the affected restore point before you retry. If the Vault service runs, use the API or the Storage page.
 - `vault dedup repair --dest <id>` rebuilds the SQLite index for chunks and packs from the `*.idx` files on storage. Use this command if the local database is lost or damaged and the destination is available. Stop Vault before you run the command.
@@ -574,6 +578,8 @@ On **Storage**, click **Import** on the destination. Click **Scan** in **Import 
 The scan also lists each backup that it found but cannot import, with the reason. For example, a newer Vault made the backup, or Vault cannot read its `manifest.json`. A folder without a `manifest.json` is not a backup, so the scan does not list it.
 
 If Vault cannot import some backups, the dialog stays open and lists each one with the reason. Only those backups stay selected. Correct the passphrase or the storage, then import again. You do not need to scan again.
+
+Incremental and differential backups from Vault 2026.12.00 and earlier do not name the backup they depend on. Vault finds it from the dates of the other backups in the Job folder. If that backup is not imported, or if Vault cannot read a backup that could be the one, Vault does not guess: you cannot restore the dependent backup until you import the missing one. The Vault log names the backup. To repair a Backup Chain that an earlier import left incomplete, import its backups again. Vault cannot detect a backup that was deleted from the middle of such a chain.
 
 ---
 

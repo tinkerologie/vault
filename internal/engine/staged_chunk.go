@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,7 +30,7 @@ type StagedChunkOptions struct {
 	// parent instead of silently disappearing.
 	Incremental bool
 	// VolumeLinks is the capture's BackupResult.VolumeLinks.
-	VolumeLinks map[string]map[string]dedup.ManifestLink
+	VolumeLinks map[string]UnchangedVolume
 }
 
 // ChunkStagedItem streams a frozen classic capture in stageDir into repo with
@@ -173,7 +174,7 @@ func chunkStagedContainer(
 	repo *dedup.Repo,
 	parent *dedup.Manifest,
 	incremental bool,
-	volumeLinks map[string]map[string]dedup.ManifestLink,
+	unchanged map[string]UnchangedVolume,
 	progress ProgressFunc,
 ) (dedup.ID, error) {
 	m := dedup.Manifest{
@@ -295,17 +296,23 @@ func chunkStagedContainer(
 			// forward the parent's volume sub-manifest if one exists.
 			if vol.SkipReason == SkipReasonUnchanged && parent != nil {
 				if prev, ok := parent.Files[key]; ok && len(prev.Chunks) > 0 {
-					if links, ok := volumeLinks[vol.Destination]; ok {
-						id, lErr := carryVolumeWithLinks(repo, prev.Chunks[0], links)
+					if now, ok := unchanged[vol.Destination]; ok {
+						id, lErr := carryVolume(repo, prev.Chunks[0], now)
 						if lErr != nil {
 							return dedup.ID{}, fmt.Errorf("staged container %q: carry forward volume %s: %w", item.Name, vol.Destination, lErr)
 						}
 						prev.Chunks = []dedup.ID{id}
+						if root, ok := now.Files["."]; ok {
+							prev = carriedEntry(prev, root)
+						}
 					}
 					m.Files[key] = prev
 					continue
 				}
 				if prevFile, ok := parent.Files[containerVolFilePrefix+vol.Destination]; ok && len(prevFile.Chunks) > 0 {
+					if now, ok := unchanged[vol.Destination].Files["."]; ok {
+						prevFile = carriedEntry(prevFile, now)
+					}
 					m.Files[containerVolFilePrefix+vol.Destination] = prevFile
 					continue
 				}
@@ -359,22 +366,23 @@ func chunkStagedContainer(
 	return manifestID, nil
 }
 
-// volumeLinkCollector notes the links of the volumes that a classic container
-// capture leaves out as unchanged, keyed by their path in the container. No
-// archive holds them, and the parent manifest of a Deduplicated Destination may
-// predate the link record. It reads them in the walk that decides whether a
+// volumeLinkCollector notes the links, modes and owners of the volumes that a
+// classic container capture leaves out as unchanged, keyed by their path in the
+// container. No archive holds them, the parent manifest of a Deduplicated
+// Destination may predate the link record, and a chmod or chown does not count
+// as a change. It reads them in the walk that decides whether a
 // volume changed, so that no volume is walked again while its container is
 // stopped. A nil collector notes nothing.
 type volumeLinkCollector struct {
 	exclusions []string
-	links      map[string]map[string]dedup.ManifestLink
+	links      map[string]UnchangedVolume
 }
 
 func newVolumeLinkCollector(item BackupItem, exclusions []string) *volumeLinkCollector {
 	if wanted, _ := item.Settings[SettingUnchangedVolumeLinks].(bool); !wanted {
 		return nil
 	}
-	return &volumeLinkCollector{exclusions: exclusions, links: map[string]map[string]dedup.ManifestLink{}}
+	return &volumeLinkCollector{exclusions: exclusions, links: map[string]UnchangedVolume{}}
 }
 
 // pathChanged is pathChangedSinceWithPrev for the volume at destination, whose
@@ -387,13 +395,21 @@ func (c *volumeLinkCollector) pathChanged(ctx context.Context, destination, sour
 	root, err := os.OpenRoot(source)
 	if err != nil {
 		// A file mount has no links. The walk reports anything else.
-		return pathChangedSinceWithPrev(ctx, source, changedSince, prevPaths)
+		changed, err := pathChangedSinceWithPrev(ctx, source, changedSince, prevPaths)
+		if info, statErr := os.Lstat(source); err == nil && !changed && statErr == nil {
+			c.links[destination] = UnchangedVolume{Files: map[string]dedup.ManifestEntry{".": modeAndOwner(info)}}
+		}
+		return changed, err
 	}
 	defer root.Close()
 	exclusions := mapExclusionsToVolume(c.exclusions, destination)
-	links := map[string]dedup.ManifestLink{}
+	links, files := map[string]dedup.ManifestLink{}, map[string]dedup.ManifestEntry{}
+	if info, err := root.Stat("."); err == nil {
+		files["."] = modeAndOwner(info)
+	}
 	changed, err := walkChangedSince(ctx, source, changedSince, prevPaths, func(rel string, info os.FileInfo) {
 		if info.Mode()&os.ModeSymlink == 0 {
+			files[filepath.ToSlash(rel)] = modeAndOwner(info)
 			return
 		}
 		for p := rel; p != "."; p = filepath.Dir(p) {
@@ -410,35 +426,58 @@ func (c *volumeLinkCollector) pathChanged(ctx context.Context, destination, sour
 		links[filepath.ToSlash(rel)] = newManifestLink(target, info.ModTime(), uid, gid)
 	})
 	if err == nil && !changed {
-		c.links[destination] = links
+		c.links[destination] = UnchangedVolume{Links: links, Files: files}
 	}
 	return changed, err
 }
 
-// record adds the links of the unchanged volume at destination to result.
+func modeAndOwner(info os.FileInfo) dedup.ManifestEntry {
+	entry := dedup.ManifestEntry{Mode: recordedMode(info), IsDir: info.IsDir()}
+	setManifestOwner(&entry, info)
+	return entry
+}
+
+// record adds what the walk noted of the unchanged volume at destination to result.
 func (c *volumeLinkCollector) record(result *BackupResult, destination string) {
-	if c == nil || c.links[destination] == nil {
+	if c == nil {
+		return
+	}
+	now, ok := c.links[destination]
+	if !ok {
 		return
 	}
 	if result.VolumeLinks == nil {
-		result.VolumeLinks = map[string]map[string]dedup.ManifestLink{}
+		result.VolumeLinks = map[string]UnchangedVolume{}
 	}
-	result.VolumeLinks[destination] = c.links[destination]
+	result.VolumeLinks[destination] = now
 }
 
-// carryVolumeWithLinks returns the sub-manifest for an unchanged volume: the
-// parent's own when it already has these links, else one with the parent's
-// files and the links of this run.
-func carryVolumeWithLinks(repo *dedup.Repo, parentID dedup.ID, links map[string]dedup.ManifestLink) (dedup.ID, error) {
+// carryVolume returns the sub-manifest for an unchanged volume: the parent's own
+// when nothing differs, else one with the contents of the parent's files and the
+// links, modes and owners of this run.
+func carryVolume(repo *dedup.Repo, parentID dedup.ID, now UnchangedVolume) (dedup.ID, error) {
 	sub, err := repo.GetManifest(parentID)
 	if err != nil {
 		return dedup.ID{}, fmt.Errorf("load parent manifest: %w", err)
 	}
-	if maps.EqualFunc(sub.Links, links, sameManifestLink) {
+	same := maps.EqualFunc(sub.Links, now.Links, sameManifestLink)
+	for rel, prev := range sub.Files {
+		entry, ok := now.Files[rel]
+		if !ok || entry.IsDir != prev.IsDir {
+			continue
+		}
+		carried := carriedEntry(prev, entry)
+		uid, gid := prev.Owner()
+		if newUID, newGID := carried.Owner(); carried.Mode != prev.Mode || newUID != uid || newGID != gid {
+			sub.Files[rel] = carried
+			same = false
+		}
+	}
+	if same {
 		return parentID, nil
 	}
-	sub.Links = links
-	maps.DeleteFunc(sub.Files, func(rel string, _ dedup.ManifestEntry) bool { return atOrBelowLink(links, rel) })
+	sub.Links = now.Links
+	maps.DeleteFunc(sub.Files, func(rel string, _ dedup.ManifestEntry) bool { return atOrBelowLink(now.Links, rel) })
 	id, err := repo.PutManifest(sub.Item, sub)
 	if err != nil {
 		return dedup.ID{}, fmt.Errorf("write manifest: %w", err)
@@ -538,7 +577,7 @@ func buildManifestFromStagedTar(
 			continue
 		}
 
-		mode := uint32(hdr.Mode & 0o7777) // #nosec G115 -- masked to 12 permission bits
+		mode := recordedMode(hdr.FileInfo())
 		modTime := hdr.ModTime.UTC().Format(time.RFC3339)
 		uid, gid := hdr.Uid, hdr.Gid
 		var uidPtr, gidPtr *int
@@ -594,13 +633,23 @@ func buildManifestFromStagedTar(
 				continue
 			}
 			if prev, hasPrev := parent.Files[rel]; hasPrev {
-				m.Files[rel] = prev
+				m.Files[rel] = carriedEntry(prev, listedModeAndOwner(le, prev))
 				totalBytes += prev.Size
 			}
 		}
 	}
 
 	return m, totalBytes, nil
+}
+
+// listedModeAndOwner is the mode and owner that a listing gives for a file. A
+// mode that cannot be read stays the parent's.
+func listedModeAndOwner(le TarIndexEntry, parent dedup.ManifestEntry) dedup.ManifestEntry {
+	entry := dedup.ManifestEntry{Mode: parent.Mode, UID: le.UID, GID: le.GID}
+	if mode, err := strconv.ParseUint(le.Mode, 8, 12); err == nil {
+		entry.Mode = uint32(mode)
+	}
+	return entry
 }
 
 // atOrBelowLink reports whether the clean relative path rel is one of links or
@@ -652,7 +701,7 @@ func chunkSingleFileFromStagedTar(ctx context.Context, root *os.Root, archiveNam
 		}
 		entry := dedup.ManifestEntry{
 			Size:    written,
-			Mode:    uint32(hdr.Mode & 0o7777), // #nosec G115 -- masked to 12 permission bits
+			Mode:    recordedMode(hdr.FileInfo()),
 			ModTime: hdr.ModTime.UTC().Format(time.RFC3339),
 			Chunks:  chunks,
 		}

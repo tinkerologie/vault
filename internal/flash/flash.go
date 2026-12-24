@@ -71,6 +71,7 @@ var safetyRules = []SafetyRule{
 	{".TemporaryItems", "macOS temporary files"},
 	{"*-boot-backup-*.zip", "Earlier flash backup archive"},
 	{"*-flash-backup-*.zip", "Earlier flash backup archive"},
+	{"*-flash-config-*.zip", "Earlier flash backup archive"},
 	{"*.tmp", "Temporary file"},
 	{vaultDir + "/vault.db", "Live Vault database (saved separately)"},
 	{vaultDir + "/vault.db-wal", "Vault database write-ahead log"},

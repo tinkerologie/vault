@@ -40,13 +40,14 @@ func sqliteReference(settings map[string]any) time.Time {
 }
 
 // sqliteMaxDatabasesPerItem bounds how many databases one item snapshots;
-// any beyond it are archived as raw files with a warning.
+// any beyond it are archived as raw files and recorded as a failure.
 const sqliteMaxDatabasesPerItem = 128
 
 var (
 	// sqliteMaxCandidatesPerItem bounds how many candidate files (a SQLite
 	// extension, or a -wal beside them) discovery opens to read a header,
-	// across all of an item's volumes. Discovery stops there, with a warning.
+	// across all of an item's volumes. Discovery stops there, and records a
+	// failure if there are more.
 	sqliteMaxCandidatesPerItem = 1024
 	// sqliteItemTimeBudget bounds the wall time one item spends on SQLite
 	// Online Backup. Databases not snapshotted in time are archived raw and
@@ -321,7 +322,7 @@ type sqliteCandidate struct {
 // each, and returns ctx carrying the set the archive walk applies, plus a
 // release that removes the staged snapshots once the walk is done. A
 // database that cannot be snapshotted, fails its check, or is left over when
-// the item's time or lock-wait budget runs out is archived as its raw files
+// one of the item's limits is reached is archived as its raw files
 // and recorded as a failure (fail-soft Partial Backup).
 func (s *sqliteItemSnapshots) prepareVolume(ctx context.Context, vol sqliteVolume) (context.Context, func()) {
 	noop := func() {}
@@ -336,9 +337,10 @@ func (s *sqliteItemSnapshots) prepareVolume(ctx context.Context, vol sqliteVolum
 	s.sniffed += sniffed
 	s.found += len(cands)
 	if truncated {
-		s.warnings = append(s.warnings, fmt.Sprintf(
-			"SQLite discovery under %s stopped at %d databases or %d candidate files for this item; any further databases were backed up as raw files",
-			vol.Label, sqliteMaxDatabasesPerItem, sqliteMaxCandidatesPerItem))
+		msg := fmt.Sprintf("%s: the item reached its limit of %d databases or %d candidate files, so any further databases were backed up as raw files",
+			vol.Label, sqliteMaxDatabasesPerItem, sqliteMaxCandidatesPerItem)
+		log.Printf("engine: %s: SQLite Online Backup stopped looking for databases: %s", s.itemName, msg)
+		s.failures = append(s.failures, msg)
 	}
 	if len(cands) == 0 {
 		return ctx, noop
@@ -537,8 +539,8 @@ func hasSQLiteJournal(abs string) bool {
 // file beside a -wal; each is confirmed by its header. Nothing else is
 // stat'ed or kept, so memory grows with the candidates, not the volume. The
 // walk honours the volume's exclusions as it goes, never follows links,
-// never enters Vault's staging directory, and stops (truncated) once it has
-// read maxSniff candidates or found maxDBs databases.
+// never enters Vault's staging directory, and stops (truncated) at a candidate
+// past maxSniff, which may be a database, or at a database past maxDBs.
 func discoverSQLiteDatabases(ctx context.Context, vol sqliteVolume, stageRoot string, maxDBs, maxSniff int) (cands []sqliteCandidate, sniffed int, truncated bool) {
 	stage := ""
 	if stageRoot != "" {
@@ -553,7 +555,7 @@ func discoverSQLiteDatabases(ctx context.Context, vol sqliteVolume, stageRoot st
 		if err != nil || shouldExcludePath(rel, vol.Exclusions) {
 			return
 		}
-		if sniffed >= maxSniff || len(cands) >= maxDBs {
+		if sniffed >= maxSniff {
 			truncated = true
 			return
 		}
@@ -565,6 +567,10 @@ func discoverSQLiteDatabases(ctx context.Context, vol sqliteVolume, stageRoot st
 		}
 		head, ok := readSQLiteHeader(p)
 		if !ok {
+			return
+		}
+		if len(cands) >= maxDBs {
+			truncated = true
 			return
 		}
 		slashRel := filepath.ToSlash(rel)

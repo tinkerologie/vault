@@ -324,6 +324,44 @@ func TestContainerUpdateRollsBackWhenUnhealthy(t *testing.T) {
 	assertRolledBack801(t, d, runUpdate801(t, &ContainerHandler{cli: d}), "unhealthy")
 }
 
+// A rollback during a shutdown says so, whatever the health check saw: Docker
+// may be stopping the container as well.
+func TestContainerUpdateRollbackReportsAShutdown(t *testing.T) {
+	for name, exits := range map[string]bool{"health check cut short": false, "container exited": true} {
+		t.Run(name, func(t *testing.T) {
+			d := appDaemon801(t)
+			abort, shutdown := context.WithCancel(context.Background())
+			defer shutdown()
+			d.afterStart = func(c *fakeContainer801) {
+				if c.inspect.Image != newImageID {
+					return
+				}
+				if exits {
+					c.inspect.State.Running, c.inspect.State.Status = false, "exited"
+				}
+				shutdown()
+			}
+			ctx := context.Background()
+			p, _ := (&ContainerHandler{cli: d}).NewUpdater(d).Prepare(ctx, updateTarget801())
+			if err := p.Stop(ctx, abort); err != nil {
+				t.Fatal(err)
+			}
+			if out := p.Replace(abort); out.Status != UpdateRolledBack || !out.Interrupted {
+				t.Fatalf("outcome = %+v, want an interrupted rollback", out)
+			}
+		})
+	}
+	d := appDaemon801(t)
+	d.afterStart = func(c *fakeContainer801) {
+		if c.inspect.Image == newImageID {
+			c.inspect.State.Running, c.inspect.State.Status = false, "exited"
+		}
+	}
+	if out := runUpdate801(t, &ContainerHandler{cli: d}); out.Status != UpdateRolledBack || out.Interrupted {
+		t.Fatalf("outcome = %+v, want a rollback that is the image's fault", out)
+	}
+}
+
 func TestContainerUpdateRollsBackWhenCrashLooping(t *testing.T) {
 	d := appDaemon801(t)
 	orig := updateObserveDefault

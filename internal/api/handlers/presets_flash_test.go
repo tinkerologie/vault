@@ -36,7 +36,7 @@ func TestPresetsFlash(t *testing.T) {
 	if resp.LogsPattern != "logs" {
 		t.Errorf("logs_pattern = %q", resp.LogsPattern)
 	}
-	if len(resp.SafetyExclusions) != 17 || resp.SafetyExclusions[0].Pattern != "prev" {
+	if len(resp.SafetyExclusions) != 18 || resp.SafetyExclusions[0].Pattern != "prev" {
 		t.Errorf("safety_exclusions = %+v", resp.SafetyExclusions)
 	}
 }

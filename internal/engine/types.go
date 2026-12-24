@@ -23,10 +23,20 @@ type BackupResult struct {
 	Error    string         `json:"error"`
 	Files    []BackupFile   `json:"files"`
 	Meta     map[string]any `json:"meta,omitempty"` // engine-specific metadata (e.g. vm_checkpoint)
-	// VolumeLinks holds the current symbolic links of each container volume
-	// left out of the capture as unchanged, keyed by its path in the
-	// container. Only filled when SettingUnchangedVolumeLinks asks for it.
-	VolumeLinks map[string]map[string]dedup.ManifestLink `json:"-"`
+	// VolumeLinks holds the current symbolic links, modes and owners of each
+	// container volume left out of the capture as unchanged, keyed by its path
+	// in the container. Only filled when SettingUnchangedVolumeLinks asks for
+	// it.
+	VolumeLinks map[string]UnchangedVolume `json:"-"`
+}
+
+// UnchangedVolume is what this run found in a container volume whose files did
+// not change, keyed by path in the volume.
+type UnchangedVolume struct {
+	Links map[string]dedup.ManifestLink
+	// Files has only the mode and owner of each file and directory, and those
+	// of the volume's own root, or of a file mount, under ".".
+	Files map[string]dedup.ManifestEntry
 }
 
 // SettingUnchangedVolumeLinks is the BackupItem.Settings key that makes a

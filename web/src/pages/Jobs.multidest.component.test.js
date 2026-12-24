@@ -264,7 +264,7 @@ describe('Jobs page — Multi-Destination Fan-Out (#803)', () => {
     await waitFor(() => {
       expect(warn.textContent).toContain('1 Restore Point stays on Offsite S3')
     })
-    expect(warn.textContent).toContain('restore them from there')
+    expect(warn.textContent).toContain("Vault can still restore from them, and this Job's retention policy still applies there.")
 
     await fireEvent.click(screen.getByRole('button', { name: /^Save Changes$/i }))
     await waitFor(() => {

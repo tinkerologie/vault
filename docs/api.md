@@ -267,8 +267,10 @@ Job backs up the Flash Drive without age encryption to a Destination that is
 not deduplicated, so `/boot/config` secrets are stored unencrypted.
 `restore_points_on_former_destination` (severity `warning`, one per
 Destination) means Restore Points of the Job are still stored on a
-Destination that is no longer its Primary or a Secondary Destination; Vault
-keeps them there and restores them from there.
+Destination that is no longer its Primary or a Secondary Destination. Vault
+can still restore from them, and the Job's retention policy still applies
+there: after each completed run, Vault deletes the Restore Points there that
+the policy does not keep. If the Job has no retention policy, they stay.
 
 `GET /jobs/{id}` also adds `restore_point_destinations` when the Job has
 Restore Points: one entry per Destination holding them, with
@@ -1121,7 +1123,7 @@ All endpoints under `/api/v1/migrations/appdata` are **primary-daemon only**. Re
 | `GET`    | `/api/v1/migrations/appdata/detect`                                               | Detect local AppData Backup plugin configs without mutating state                                                                                                    |
 | `GET`    | `/api/v1/migrations/appdata/sessions`                                             | List persisted Migration Sessions                                                                                                                                    |
 | `POST`   | `/api/v1/migrations/appdata/sessions/discover`                                    | Start or resume a Migration Session (`mode`: `"auto"` or `"manual"`)                                                                                                 |
-| `GET`    | `/api/v1/migrations/appdata/sessions/{id}`                                        | Get full hydrated Migration Session (schedules, sets, artifacts, reviews, validation)                                                                                |
+| `GET`    | `/api/v1/migrations/appdata/sessions/{id}`                                        | Get full hydrated Migration Session (schedules, sets, artifacts, reviews)                                                                                            |
 | `POST`   | `/api/v1/migrations/appdata/sessions/{id}/refresh`                                | Re-scan source config and `ab_*` sets; marks missing sets unavailable without deleting history                                                                       |
 | `POST`   | `/api/v1/migrations/appdata/sessions/{id}/cancel`                                 | Cancel an active background operation for the session                                                                                                                |
 | `POST`   | `/api/v1/migrations/appdata/sessions/{id}/verify`                                 | Verify legacy archive readability and SHA-256 checksums                                                                                                              |
@@ -1134,18 +1136,15 @@ All endpoints under `/api/v1/migrations/appdata` are **primary-daemon only**. Re
 | `POST`   | `/api/v1/migrations/appdata/sessions/{id}/artifacts/{artifactId}/inplace-plan`    | Build a deterministic in-place legacy restore plan and plan hash                                                                                                     |
 | `POST`   | `/api/v1/migrations/appdata/sessions/{id}/artifacts/{artifactId}/inplace-approve` | Issue a time-bounded, single-use approval bound to `plan_hash`                                                                                                       |
 | `POST`   | `/api/v1/migrations/appdata/sessions/{id}/artifacts/{artifactId}/inplace-restore` | Execute an approved in-place legacy restore                                                                                                                          |
-| `POST`   | `/api/v1/migrations/appdata/sessions/{id}/schedules/{scheduleKey}/validate`       | Record fresh backup evidence, isolated restore drill checks, and app-health confirmation                                                                             |
-| `POST`   | `/api/v1/migrations/appdata/sessions/{id}/schedules/{scheduleKey}/unlock`         | Unlock (and optionally enable) a Production Job schedule once all gates pass                                                                                         |
-| `GET`    | `/api/v1/migrations/appdata/sessions/{id}/cutover`                                | Evaluate all five session-wide cutover readiness gates and return the manual cutover checklist                                                                       |
-| `POST`   | `/api/v1/migrations/appdata/sessions/{id}/complete`                               | Mark the Migration Session `completed` when `confirmed: true` and `ready_for_cutover: true`                                                                          |
+| `POST`   | `/api/v1/migrations/appdata/sessions/{id}/complete`                               | Mark the Migration Session `completed`. No checks have to pass first                                                                                                 |
 | `POST`   | `/api/v1/migrations/appdata/repair/scan`                                          | Read-only scan of previous AppData Backup imports (`eligible`, `already_repaired`, `ambiguous`)                                                                      |
 | `POST`   | `/api/v1/migrations/appdata/repair/apply`                                         | Idempotently upgrade eligible previous imports into Legacy History Jobs                                                                                              |
 
 ### Migration Error & Status Semantics
 
 - `200 OK` — Operation succeeded. `POST .../complete` is idempotent once completed (`already_completed: true`).
-- `400 Bad Request` — Invalid input, missing `confirmed: true`, unsupported artifact type, or unsafe destination path.
+- `400 Bad Request` — Invalid input, unsupported artifact type, or unsafe destination path.
 - `403 Forbidden` — Called on a read-only replica or with an Assistant Key.
 - `404 Not Found` — Session, schedule, review, or artifact not found, or auto-discovery found no local config.
-- `409 Conflict` — Naming/destination conflict (`conflicts`), operation cancelled, approval mismatch/expired/consumed, schedule unlock blocked (`unmet_gates`), or cutover completion blocked (`unmet_gates` + `cutover` summary).
+- `409 Conflict` — Naming/destination conflict (`conflicts`), operation cancelled, source unavailable, or approval mismatch/expired/consumed.
 - `422 Unprocessable Entity` — Hostile archive rejected during verification, browsing, or extraction (path traversal, symlink escape, control characters).

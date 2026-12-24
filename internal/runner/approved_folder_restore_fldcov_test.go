@@ -427,16 +427,16 @@ func TestPruneStagedFolderSkipsWithoutCompleteEvidence(t *testing.T) {
 		"no listing":       {{dir: earlier}, {dir: t.TempDir()}},
 		"no earlier index": {{dir: t.TempDir()}, {dir: later}},
 	} {
-		pruneStagedFolder(1, target, steps, write())
+		pruneStagedFolder(t.Context(), 1, target, steps, write())
 		if _, err := os.Stat(victim); err != nil {
 			t.Fatalf("%s: pruned without evidence: %v", name, err)
 		}
 	}
-	pruneStagedFolder(1, filepath.Join(target, "missing"), []preparedFolderStep{{dir: earlier}, {dir: later}}, write())
+	pruneStagedFolder(t.Context(), 1, filepath.Join(target, "missing"), []preparedFolderStep{{dir: earlier}, {dir: later}}, write())
 	if _, err := os.Stat(victim); err != nil {
 		t.Fatalf("missing target pruned: %v", err)
 	}
-	pruneStagedFolder(1, target, []preparedFolderStep{{dir: earlier}, {dir: later}}, write())
+	pruneStagedFolder(t.Context(), 1, target, []preparedFolderStep{{dir: earlier}, {dir: later}}, write())
 	if _, err := os.Stat(victim); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("complete evidence did not prune: %v", err)
 	}

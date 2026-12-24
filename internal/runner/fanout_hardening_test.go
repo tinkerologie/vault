@@ -774,6 +774,33 @@ func TestFanoutBuildProbeItemDedupVsClassic(t *testing.T) {
 	}
 }
 
+// The probe decides whether a Container Group stops, so it must expect a full
+// capture whenever the capture will not stream: also when a Deduplicated
+// Destination is only the last healthy one of several (#1019).
+func TestFanoutProbeItemMatchesStreaming(t *testing.T) {
+	meta, _ := json.Marshal(map[string]any{
+		"item_types":     map[string]string{"app": "container"},
+		"item_manifests": map[string]string{"app": hex.EncodeToString(bytes.Repeat([]byte{0x11}, 32))},
+	})
+	healthy := []*fanoutTarget{{
+		dest: db.StorageDestination{ID: 1, Name: "dedup", DedupEnabled: true},
+		bt:   backupTypeResult{BackupType: "incremental", ParentRP: &db.RestorePoint{ID: 11, CreatedAt: time.Now(), Metadata: string(meta)}},
+	}}
+	item := db.JobItem{ItemName: "app", ItemType: "container", ItemID: "cid", Settings: `{}`}
+	for name, tc := range map[string]struct {
+		job  db.Job
+		want bool
+	}{
+		"only destination":        {db.Job{ID: 1}, true},
+		"other destinations down": {db.Job{ID: 1, SecondaryDestinations: []db.JobDestination{{StorageDestID: 2}}}, false},
+	} {
+		bi := buildFanoutProbeItem(tc.job, item, healthy, nil, nil, "/appdata", false)
+		if _, got := bi.Settings["changed_since"]; got != tc.want {
+			t.Errorf("%s: changed_since set = %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
 type hookContainerBackupHandler struct {
 	onBackup func(ctx context.Context, item engine.BackupItem, destDir string) (*engine.BackupResult, error)
 }

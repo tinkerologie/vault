@@ -38,7 +38,7 @@ func (r *Runner) enforceStaleDestinationRetention(ctx context.Context, jobID, ru
 		log.Printf("runner: stale-destination retention for job %d: read job: %v", jobID, err)
 		return
 	}
-	if !staleRetentionApplies(job) {
+	if !StaleRetentionApplies(job) {
 		return
 	}
 	holding, err := r.db.ListRestorePointDestIDsForJob(ctx, jobID)
@@ -56,9 +56,9 @@ func (r *Runner) enforceStaleDestinationRetention(ctx context.Context, jobID, ru
 	}
 }
 
-// staleRetentionApplies reports whether the Job has a retention policy that
+// StaleRetentionApplies reports whether the Job has a retention policy that
 // stale-Destination retention may enforce.
-func staleRetentionApplies(job db.Job) bool {
+func StaleRetentionApplies(job db.Job) bool {
 	return !job.IsLegacyHistory() &&
 		(ltrPolicyFromJob(job).IsActive() || job.RetentionCount > 0 || job.RetentionDays > 0)
 }
@@ -155,7 +155,7 @@ func (r *Runner) pruneStaleDestination(ctx context.Context, jobID, runID, destID
 		skip(name, reason)
 		return
 	}
-	if !staleRetentionApplies(job) {
+	if !StaleRetentionApplies(job) {
 		return
 	}
 	expired, err := r.staleExpiredRestorePoints(ctx, job, destID)

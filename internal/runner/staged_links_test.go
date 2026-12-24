@@ -221,7 +221,7 @@ func (h *unchangedVolumeHandler) Backup(_ context.Context, item engine.BackupIte
 	if since, _ := item.Settings["changed_since"].(string); since != "" {
 		volume = map[string]any{"source": source, "destination": "/config", "skip_reason": "unchanged since reference"}
 		if wanted, _ := item.Settings[engine.SettingUnchangedVolumeLinks].(bool); wanted {
-			result.VolumeLinks = map[string]map[string]dedup.ManifestLink{"/config": {"link": {Target: "f.txt"}}}
+			result.VolumeLinks = map[string]engine.UnchangedVolume{"/config": {Links: map[string]dedup.ManifestLink{"link": {Target: "f.txt"}}}}
 		}
 	} else {
 		var body bytes.Buffer

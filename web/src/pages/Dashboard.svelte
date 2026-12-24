@@ -1971,8 +1971,8 @@
           <div class="font-semibold text-text">AppData Backup installation detected</div>
           <p class="text-xs text-text-muted">
             {appdataMigrationHasActive
-              ? 'Resume your guided AppData Backup migration to finish validating Production Jobs and cutover.'
-              : 'Import legacy AppData Backup history read-only and reconstruct validated Vault Production Jobs.'}
+              ? 'Resume your guided migration to verify and import your backup sets, then set up Vault Jobs for future backups.'
+              : 'Import your AppData Backup history read-only and set up Vault Jobs for future backups.'}
           </p>
         </div>
       </div>
