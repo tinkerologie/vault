@@ -11,6 +11,7 @@ import (
 	"log"
 	"maps"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -1643,6 +1644,9 @@ func (p *fanoutRun) configureBackupItem(backupItem *engine.BackupItem, item db.J
 			delete(backupItem.Settings, "changed_since")
 		}
 	}
+	if item.ItemType == "container" && slices.ContainsFunc(healthy, func(t *fanoutTarget) bool { return t.dest.DedupEnabled }) {
+		backupItem.Settings[engine.SettingUnchangedVolumeLinks] = true
+	}
 
 	if item.ItemType == "folder" {
 		backupItem.Settings["path"] = settings["path"]
@@ -2223,7 +2227,11 @@ func (r *Runner) deliverStagedItemDedup(
 		r.lastProgressMu.Unlock()
 	}
 
-	mid, err := engine.ChunkStagedItem(ctx, c.engineItem, c.tmpDir, repo, parent, engine.StagedChunkOptions{Incremental: isIncremental}, progress)
+	opts := engine.StagedChunkOptions{Incremental: isIncremental}
+	if c.result != nil {
+		opts.VolumeLinks = c.result.VolumeLinks
+	}
+	mid, err := engine.ChunkStagedItem(ctx, c.engineItem, c.tmpDir, repo, parent, opts, progress)
 	if err != nil {
 		return 0, nil, false, false, fmt.Errorf("chunk staged item: %w", err)
 	}

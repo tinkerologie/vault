@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -26,6 +28,8 @@ type StagedChunkOptions struct {
 	// sidecar (.listing.json) so unchanged files are carried forward from
 	// parent instead of silently disappearing.
 	Incremental bool
+	// VolumeLinks is the capture's BackupResult.VolumeLinks.
+	VolumeLinks map[string]map[string]dedup.ManifestLink
 }
 
 // ChunkStagedItem streams a frozen classic capture in stageDir into repo with
@@ -72,7 +76,7 @@ func ChunkStagedItem(
 	case "plugin":
 		return chunkStagedPlugin(ctx, root, item, repo, parent, incremental, progress)
 	case "container":
-		return chunkStagedContainer(ctx, root, item, repo, parent, incremental, progress)
+		return chunkStagedContainer(ctx, root, item, repo, parent, incremental, opts.VolumeLinks, progress)
 	default:
 		return dedup.ID{}, fmt.Errorf("staged chunk: unsupported chunked item type %q", item.Type)
 	}
@@ -169,6 +173,7 @@ func chunkStagedContainer(
 	repo *dedup.Repo,
 	parent *dedup.Manifest,
 	incremental bool,
+	volumeLinks map[string]map[string]dedup.ManifestLink,
 	progress ProgressFunc,
 ) (dedup.ID, error) {
 	m := dedup.Manifest{
@@ -290,6 +295,13 @@ func chunkStagedContainer(
 			// forward the parent's volume sub-manifest if one exists.
 			if vol.SkipReason == skipReasonUnchanged && parent != nil {
 				if prev, ok := parent.Files[key]; ok && len(prev.Chunks) > 0 {
+					if links, ok := volumeLinks[vol.Destination]; ok {
+						id, lErr := carryVolumeWithLinks(repo, prev.Chunks[0], links)
+						if lErr != nil {
+							return dedup.ID{}, fmt.Errorf("staged container %q: carry forward volume %s: %w", item.Name, vol.Destination, lErr)
+						}
+						prev.Chunks = []dedup.ID{id}
+					}
 					m.Files[key] = prev
 					continue
 				}
@@ -347,8 +359,103 @@ func chunkStagedContainer(
 	return manifestID, nil
 }
 
+// recordUnchangedVolumeLinks notes the links of a volume that a classic capture
+// leaves out as unchanged. No archive holds them, and the parent manifest of a
+// Deduplicated Destination may predate the link record.
+func recordUnchangedVolumeLinks(ctx context.Context, item BackupItem, result *BackupResult, destination, source string, exclusions []string) error {
+	if wanted, _ := item.Settings[SettingUnchangedVolumeLinks].(bool); !wanted {
+		return nil
+	}
+	if info, err := os.Lstat(source); err != nil || !info.IsDir() {
+		return nil
+	}
+	links, err := sourceLinks(ctx, source, mapExclusionsToVolume(exclusions, destination))
+	if err != nil {
+		return fmt.Errorf("reading symbolic links of volume %s: %w", destination, err)
+	}
+	if result.VolumeLinks == nil {
+		result.VolumeLinks = map[string]map[string]dedup.ManifestLink{}
+	}
+	result.VolumeLinks[destination] = links
+	return nil
+}
+
+// sourceLinks reads every link below dir that is not excluded, under the rules
+// of the archive walk: links are not followed, and an unreadable path is
+// logged and skipped.
+func sourceLinks(ctx context.Context, dir string, exclusions []string) (map[string]dedup.ManifestLink, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	links := map[string]dedup.ManifestLink{}
+	err = filepath.Walk(dir, func(p string, info os.FileInfo, walkErr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if walkErr != nil {
+			log.Printf("engine: skipping inaccessible path %s: %v", p, walkErr)
+			return nil
+		}
+		rel, err := filepath.Rel(dir, p)
+		if err != nil {
+			return err
+		}
+		if shouldExcludePath(rel, exclusions) {
+			if info.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return nil
+		}
+		target, err := readSourceLink(root, rel)
+		if err != nil {
+			log.Printf("engine: skipping unreadable symlink %s: %v", rel, err)
+			return nil
+		}
+		uid, gid := fileOwner(info)
+		links[filepath.ToSlash(rel)] = newManifestLink(target, info.ModTime(), uid, gid)
+		return nil
+	})
+	return links, err
+}
+
+// carryVolumeWithLinks returns the sub-manifest for an unchanged volume: the
+// parent's own when it already has these links, else one with the parent's
+// files and the links of this run.
+func carryVolumeWithLinks(repo *dedup.Repo, parentID dedup.ID, links map[string]dedup.ManifestLink) (dedup.ID, error) {
+	sub, err := repo.GetManifest(parentID)
+	if err != nil {
+		return dedup.ID{}, fmt.Errorf("load parent manifest: %w", err)
+	}
+	if maps.EqualFunc(sub.Links, links, sameManifestLink) {
+		return parentID, nil
+	}
+	sub.Links = links
+	maps.DeleteFunc(sub.Files, func(rel string, _ dedup.ManifestEntry) bool { return atOrBelowLink(links, rel) })
+	id, err := repo.PutManifest(sub.Item, sub)
+	if err != nil {
+		return dedup.ID{}, fmt.Errorf("write manifest: %w", err)
+	}
+	return id, nil
+}
+
+// sameManifestLink ignores the modification time, which a restore does not use
+// and which an archive rounds differently from a walk.
+func sameManifestLink(a, b dedup.ManifestLink) bool {
+	uid, gid := a.Owner()
+	otherUID, otherGID := b.Owner()
+	return a.Target == b.Target && uid == otherUID && gid == otherGID
+}
+
 // buildManifestFromStagedTar reads a staged tar (plain, gzip, or zstd) from
 // root and chunks every regular file entry into repo using file-level CDC.
+// Symbolic links are recorded in Manifest.Links as the direct walk does. An
+// incremental archive holds every link whatever its age, so none are carried
+// forward from parent.
 func buildManifestFromStagedTar(
 	ctx context.Context,
 	root *os.Root,
@@ -464,6 +571,11 @@ func buildManifestFromStagedTar(
 			if progress != nil {
 				progress(itemLabel, -1, "chunked "+rel)
 			}
+		case tar.TypeSymlink:
+			if m.Links == nil {
+				m.Links = map[string]dedup.ManifestLink{}
+			}
+			m.Links[rel] = newManifestLink(hdr.Linkname, hdr.ModTime, uid, gid)
 		}
 	}
 
@@ -475,7 +587,7 @@ func buildManifestFromStagedTar(
 			if rel == "" || rel == "." {
 				continue
 			}
-			if _, already := m.Files[rel]; already {
+			if _, already := m.Files[rel]; already || atOrBelowLink(m.Links, rel) {
 				continue
 			}
 			if prev, hasPrev := parent.Files[rel]; hasPrev {
@@ -486,6 +598,22 @@ func buildManifestFromStagedTar(
 	}
 
 	return m, totalBytes, nil
+}
+
+// atOrBelowLink reports whether the clean relative path rel is one of links or
+// lies below one. The parent's entry for such a path describes a file or
+// directory that a link has replaced since.
+func atOrBelowLink(links map[string]dedup.ManifestLink, rel string) bool {
+	for {
+		if _, ok := links[rel]; ok {
+			return true
+		}
+		dir := path.Dir(rel)
+		if dir == rel {
+			return false
+		}
+		rel = dir
+	}
 }
 
 func chunkSingleFileFromStagedTar(ctx context.Context, root *os.Root, archiveName string, repo *dedup.Repo) (dedup.ManifestEntry, error) {

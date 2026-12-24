@@ -1604,6 +1604,9 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 					entry.BackedUp = false
 					entry.SkipReason = skipReasonUnchanged
 					manifest = append(manifest, entry)
+					if err := recordUnchangedVolumeLinks(ctx, item, result, mount.Destination, readSource, exclusions); err != nil {
+						return err
+					}
 					continue
 				}
 			}
