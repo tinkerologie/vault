@@ -806,10 +806,9 @@ func TestRunner_DigestOnlyImageOnlyChangesInChainRestoreDistinctDigests(t *testi
 	}
 	wantDigests := []string{digestA, digestB, digestC, digestC}
 	for i, rp := range rps {
-		// RP2 archived no volume (unchanged), so it holds no volume listing:
-		// Run 3 captures the volume in full, and a run whose every item is
-		// captured in full is recorded as a new chain boundary (#957).
-		if i == 0 || i == 2 {
+		// RP2 archived no volume (unchanged), so Run 3 compares the volume with
+		// the listing in RP1 and the chain goes on.
+		if i == 0 {
 			if rp.BackupType != "full" || rp.ParentRestorePointID != 0 {
 				t.Fatalf("RP%d = %+v, want full parent=0", i+1, rp)
 			}
