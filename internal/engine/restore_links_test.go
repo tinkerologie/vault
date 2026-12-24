@@ -423,6 +423,18 @@ func TestContainerLinksNeverRedirectAnotherMount(t *testing.T) {
 	}
 }
 
+// The file picker sends container paths. A picked link brings back only itself.
+func TestContainerPartialRestoreBringsBackSelectedLink(t *testing.T) {
+	repo, _, cleanup := dedup.NewTestRepoForEngine(t)
+	defer cleanup()
+	host := t.TempDir()
+	m, inspect := nestedVolumes(t, repo, host, t.TempDir())
+	if err := restoreChunkedVolumes(t.Context(), m, repo, inspect, "", []string{"inner/l"}, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	requireLinkTree(t, host, map[string]string{"x": "dir", "x/inner": "dir", "x/inner/l": "link i.txt"})
+}
+
 func TestContainerVolumeLinkConflictIsReported(t *testing.T) {
 	repo, _, cleanup := dedup.NewTestRepoForEngine(t)
 	defer cleanup()

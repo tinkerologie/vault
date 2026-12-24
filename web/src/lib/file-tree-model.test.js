@@ -26,6 +26,22 @@ describe('createFileTreeModel', () => {
     expect(m.posinset[find(m, 'readme.txt')]).toBe(3)
   })
 
+  it('marks symbolic links and sends only the picked one (#1009)', () => {
+    const m = createFileTreeModel([
+      { path: '/config/real.txt', size: 4 },
+      { path: '/config/current', size: 0, is_symlink: true },
+      { path: '/config/other', size: 0, is_symlink: true },
+      { path: '/odd', is_symlink: true },
+      { path: '/odd/file.txt', size: 1 },
+    ])
+    const links = Array.from(m.path).filter((_, i) => m.isLink[i])
+    // A path that also has files below it is a folder, not a link.
+    expect(links).toEqual(['config/current', 'config/other'])
+    m.setAll(false)
+    m.toggle(find(m, 'config/current'))
+    expect(m.selectedPaths()).toEqual(['config/current'])
+  })
+
   it('starts with every file selected and reports tri-state checks', () => {
     const m = createFileTreeModel(FILES)
     const config = find(m, 'config')
