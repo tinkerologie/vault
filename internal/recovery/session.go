@@ -17,6 +17,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
@@ -47,8 +48,11 @@ type Session struct {
 	serverKey  []byte
 	passphrase string
 
-	points []Point
-	repo   *dedup.Repo
+	points  []Point
+	skipped []runner.ImportOutcome
+	// storageType is Options.StorageType.
+	storageType string
+	repo        *dedup.Repo
 }
 
 // Open connects to the destination read-only and prepares a scratch
@@ -69,10 +73,11 @@ func Open(opts Options) (*Session, error) {
 		return nil, fmt.Errorf("create scratch directory: %w", err)
 	}
 	s := &Session{
-		adapter:    adapter,
-		tmpDir:     tmpDir,
-		serverKey:  opts.ServerKey,
-		passphrase: opts.Passphrase,
+		adapter:     adapter,
+		tmpDir:      tmpDir,
+		serverKey:   opts.ServerKey,
+		passphrase:  opts.Passphrase,
+		storageType: opts.StorageType,
 	}
 	s.db, err = db.Open(filepath.Join(tmpDir, "recover.db"))
 	if err != nil {

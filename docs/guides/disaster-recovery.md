@@ -362,6 +362,10 @@ Command Prompt as `.\vault-windows-amd64.exe recover …`.
    vault recover list --path Z:\backups --key C:\keys\vault.key
    ```
 
+   The command also names each backup that it cannot use, with the reason. If
+   the newest backup of a job is one of these, `<job>/latest` stops with an
+   error. Give the `POINT` value of an older backup instead.
+
 2. **Look inside one item** (optional):
 
    ```sh

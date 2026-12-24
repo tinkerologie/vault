@@ -124,7 +124,7 @@ func (r *Runner) reviewContainerRestore(ctx context.Context, plan ApprovedRestor
 			default:
 				continue
 			}
-			*target, err = readApprovedRestoreMetadata(adapter, object, passphrase, min(fileLimit, int64(remaining)))
+			*target, err = readApprovedRestoreMetadata(ctx, adapter, object, passphrase, min(fileLimit, int64(remaining)))
 			if err != nil {
 				return work, fmt.Errorf("reading container metadata %s: %w", name, err)
 			}
@@ -139,7 +139,7 @@ func (r *Runner) reviewContainerRestore(ctx context.Context, plan ApprovedRestor
 	return work, nil
 }
 
-func readApprovedRestoreMetadata(adapter storage.Adapter, file storage.FileInfo, passphrase string, limit int64) ([]byte, error) {
+func readApprovedRestoreMetadata(ctx context.Context, adapter storage.Adapter, file storage.FileInfo, passphrase string, limit int64) ([]byte, error) {
 	name := filepath.Base(file.Path)
 	if filepath.Ext(name) == ".age" && passphrase == "" {
 		return nil, ErrRestorePassphrase
@@ -148,7 +148,7 @@ func readApprovedRestoreMetadata(adapter storage.Adapter, file storage.FileInfo,
 	if file.Size > 2*limit {
 		return nil, bounded.ErrTooLarge
 	}
-	input, err := adapter.Read(file.Path)
+	input, err := storage.ReadContext(ctx, adapter, file.Path)
 	if err != nil {
 		if storage.IsNotExist(err) {
 			return nil, ErrReviewedRestoreChanged

@@ -19,6 +19,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/format"
 	"github.com/tinkerologie/vault/internal/recovery"
+	"github.com/tinkerologie/vault/internal/runner"
 )
 
 // recoverReportName is the pattern of the report written into the extraction
@@ -245,12 +246,21 @@ func runRecoverList(cmd *cobra.Command, _ []string) error {
 		}
 		points = filtered
 	}
+	// On stderr, so the JSON on stdout keeps its shape.
+	skipped, err := reportSkippedBackups(cmd.ErrOrStderr(), s)
+	if err != nil {
+		return err
+	}
 	out := cmd.OutOrStdout()
 	if recoverJSON {
 		return writeJSON(out, points)
 	}
 	if len(points) == 0 {
-		_, _ = fmt.Fprintln(out, "No Vault backups found at this location.")
+		none := "No Vault backups found at this location."
+		if skipped > 0 {
+			none = "No usable Vault backups found at this location."
+		}
+		_, _ = fmt.Fprintln(out, none)
 		return nil
 	}
 	tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
@@ -283,6 +293,30 @@ func runRecoverList(cmd *cobra.Command, _ []string) error {
 	}
 	_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "\nUse a POINT value with --point, or <job>/latest for a job's newest backup.")
 	return nil
+}
+
+// reportSkippedBackups names each backup that the scan found but cannot
+// offer, with the reason, and returns how many it named (#1015).
+func reportSkippedBackups(w io.Writer, s *recovery.Session) (int, error) {
+	skipped, err := s.Skipped()
+	if err != nil {
+		return 0, err
+	}
+	var shown []runner.ImportOutcome
+	for _, b := range skipped {
+		if recoverListJob == "" || s.SkippedInJob(b, recoverListJob) {
+			shown = append(shown, b)
+		}
+	}
+	if len(shown) == 0 {
+		return 0, nil
+	}
+	_, _ = fmt.Fprintf(w, "%d backup(s) or folder(s) could not be listed:\n", len(shown))
+	for _, b := range shown {
+		_, _ = fmt.Fprintf(w, "  %s: %s\n", format.Terminal(b.StoragePath), b.Message)
+	}
+	_, _ = fmt.Fprintln(w)
+	return len(shown), nil
 }
 
 func runRecoverContents(cmd *cobra.Command, _ []string) error {

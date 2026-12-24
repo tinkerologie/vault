@@ -1228,6 +1228,18 @@
                             {#if dump?.error}
                               <p class="ml-6 text-xs text-warning break-words" data-database-dump-error>{dump.error}</p>
                             {/if}
+                            {#if item.warnings?.length > 0}
+                              <!-- A restore that succeeded but needs a next step, such as a
+                                   Docker network that does not exist (#1004). -->
+                              <ul class="ml-6 text-xs text-text-muted space-y-0.5" aria-label={`Warnings for ${item.item_name || item.name || 'item'}`} data-item-warnings>
+                                {#each item.warnings as warning, wi (wi)}
+                                  <li class="flex items-start gap-1.5 break-words">
+                                    <svg aria-hidden="true" class="w-3.5 h-3.5 mt-0.5 shrink-0 text-warning" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.warning}/></svg>
+                                    <span class="min-w-0">{warning}</span>
+                                  </li>
+                                {/each}
+                              </ul>
+                            {/if}
                             {#if dumpWarnings.length > 0}
                               <ul class="ml-6 text-xs text-text-muted space-y-0.5" data-database-dump-warnings>
                                 {#each dumpWarnings as warning, wi (wi)}

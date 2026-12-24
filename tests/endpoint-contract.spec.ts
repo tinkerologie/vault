@@ -212,3 +212,13 @@ test('the mock imports a locked backup only with its passphrase, and once', asyn
   expect(await importWith('opens-it')).toMatchObject({ imported: 1, already_imported: 0, not_imported: [] });
   expect(await importWith('opens-it')).toMatchObject({ imported: 0, already_imported: 1, not_imported: [] });
 });
+
+test('a scan shows the backups it leaves out beside those to import (#1015)', async ({ page }) => {
+  await setupVaultMockApi(page);
+  await page.goto('/#/storage');
+  await page.getByRole('button', { name: 'Import backups' }).first().click();
+  const dialog = page.getByRole('dialog', { name: /Import Backups/ });
+  await expect(dialog.getByRole('alert')).toContainText('1 backup or folder on this storage cannot be imported');
+  await expect(dialog.getByRole('list', { name: 'Backups that cannot be imported' })).toContainText('Upgrade Vault');
+  await expect(dialog.getByRole('button', { name: 'Import 1 Backup' })).toBeVisible();
+});

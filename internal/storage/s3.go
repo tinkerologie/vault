@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	nethttp "net/http"
 	neturl "net/url"
@@ -563,6 +564,9 @@ func (a *S3Adapter) ReadContext(ctx context.Context, p string) (io.ReadCloser, e
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, fmt.Errorf("s3: get %s: %w", key, ctxErr)
 		}
+		if isS3KeyNotFound(err) {
+			return nil, fmt.Errorf("s3: get %s: %w: %w", key, fs.ErrNotExist, err)
+		}
 		return nil, fmt.Errorf("s3: get %s: %w", key, err)
 	}
 	return &cancelOnCloseReader{
@@ -572,6 +576,13 @@ func (a *S3Adapter) ReadContext(ctx context.Context, p string) (io.ReadCloser, e
 			cancel()
 		},
 	}, nil
+}
+
+// isS3KeyNotFound reports whether err says the object is missing. A missing
+// bucket is a 404 too, but it is a storage problem, not a missing object.
+func isS3KeyNotFound(err error) bool {
+	apiErr, ok := errors.AsType[smithy.APIError](err)
+	return ok && (apiErr.ErrorCode() == "NoSuchKey" || apiErr.ErrorCode() == "NotFound")
 }
 
 // cancelOnCloseReader pairs an S3 response body with the context cancel func

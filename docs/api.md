@@ -319,6 +319,16 @@ check has the status `fail` and a `code`. Use `code`, not the `detail` text:
 
 `code` is absent in every other case, for example when storage cannot be read.
 
+The checks only read from the Destination. The `networks` check is present when
+the restore includes a container. Its status is `warn` when a container needs a
+Docker network, or the container whose network it shares, and this server does
+not have it. The status is `skip` when Vault could not read the saved settings
+or ask Docker. It never makes `ok` false.
+
+A restore starts a container that was running at backup time, and fails when its
+network is missing. It does not start a stopped one. For that item, the run's
+`log` lists missing networks in a `warnings` array.
+
 Write targets accept the same body as preflight and validate it the same way.
 The response has an `items` array with one entry per selected container or
 VM. Each entry lists the exact host paths that restore writes. Vault resolves
@@ -909,6 +919,10 @@ List the available backups first with `GET /storage/{id}/db-backups`.
 Restoring a database preserves the configured API Key and the current Assistant Key set. The daemon keeps Assistant Key revocations alongside `vault.key` so an older snapshot cannot reactivate a revoked key.
 
 The response's `locked_credentials` counts restored storage destinations, replication sources and Notification Channels sealed with a different `vault.key`. See [Stored credentials and vault.key](guides/disaster-recovery.md#stored-credentials-and-vaultkey).
+
+### Scan results (`/storage/{id}/scan`)
+
+`backups` lists the backups you can import. `skipped` lists each backup that Vault found but cannot offer, and each Job folder that it could not list. It is an empty array when there are none. An entry has the same fields as an entry in `not_imported`, and its `reason` is `unsupported_format`, `not_vault_backup` or `storage_unreadable`. See [Import results](#import-results-storageidimport). A folder without a `manifest.json` is not a backup, so `skipped` does not list it.
 
 ### Import results (`/storage/{id}/import`)
 

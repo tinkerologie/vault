@@ -2026,6 +2026,32 @@
       "status": 200,
       "url": "/api/v1/storage/1/import"
     },
+    "POST /api/v1/storage/{id}/scan": {
+      "body": {},
+      "shape": {
+        "appdata_migration_required": "boolean",
+        "appdata_sets_found": "number",
+        "backups": [
+          {
+            "backup_type": "string",
+            "job_name": "string",
+            "storage_path": "string",
+            "version": "number"
+          }
+        ],
+        "skipped": [
+          {
+            "job_name": "string",
+            "message": "string",
+            "reason": "string",
+            "storage_path": "string"
+          }
+        ],
+        "vault_db": "null"
+      },
+      "status": 200,
+      "url": "/api/v1/storage/1/scan"
+    },
     "PUT /api/v1/jobs/{id}": {
       "body": {
         "enabled": true,

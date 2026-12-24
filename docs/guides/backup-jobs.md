@@ -506,6 +506,8 @@ The Restore wizard supports selecting items that belong to different backup jobs
 3. **Step 3 (Restore Options & Pre-Flight):**
    - Examine each source job separately. Each job has its own destination overrides, passphrase, clean destination option, and file selection.
    - Vault runs preflight checks for each restore unit before it starts. For staged restores, it estimates space on the configured staging override, an eligible cache pool, or system temp and names the path it probed.
+   - The preflight checks only read from the Destination, so you can restore from read-only storage.
+   - The **Docker networks** check warns you if a selected container needs a network that this server does not have. Vault does not back up or create Docker networks, so create the network before the restore. Without it, Vault restores the container and its data, but the container cannot start. If the container was running at backup time, the restore ends with an error.
    - The estimate uses the recorded sizes of the selected Backup Items when available. If any size is missing, Vault labels the estimate as the whole backup size. Incremental and differential estimates exclude earlier Backup Chain steps.
    - Vault checks an explicit filesystem destination separately and names the existing parent it probed if the path is missing. When staging and the destination share one filesystem, the estimate includes all restored data plus any copies that use staging. Original-location targets, including VM disk and NVRAM paths resolved from the saved domain XML at restore time, remain unchecked.
    - Low-space warnings are advisory. Vault identifies when archived data may expand beyond the recorded sizes and leaves capacity unconfirmed in that case.
@@ -568,6 +570,8 @@ Operational notes:
 - Vault can use destinations with and without deduplication. Set the option when you add a destination. You cannot change the option later.
 
 On **Storage**, click **Import** on the destination. Click **Scan** in **Import Backups**. The `manifest.json` files contain deduplication manifest IDs for each item. Vault uses AES-256-GCM for manifests on deduplicated destinations. Vault uses age for manifests from jobs with age encryption. If Vault finds a manifest it cannot open, enter the Backup Passphrase to import the metadata.
+
+The scan also lists each backup that it found but cannot import, with the reason. For example, a newer Vault made the backup, or Vault cannot read its `manifest.json`. A folder without a `manifest.json` is not a backup, so the scan does not list it.
 
 If Vault cannot import some backups, the dialog stays open and lists each one with the reason. Only those backups stay selected. Correct the passphrase or the storage, then import again. You do not need to scan again.
 

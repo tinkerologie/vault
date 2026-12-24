@@ -146,3 +146,50 @@ describe('Import Backups results (#1014)', () => {
     await vi.waitFor(() => expect(dialog.queryByRole('alert')).toBeNull())
   })
 })
+
+describe('Backups a scan leaves out (#1015)', () => {
+  const NEWER = { storage_path: 'docs/run9', job_name: 'docs', reason: 'unsupported_format', message: 'A newer Vault made this backup.' }
+  const FOLDER = { storage_path: 'music', job_name: '', reason: 'storage_unreadable', message: 'Vault could not read this folder.' }
+
+  async function scanWith(response) {
+    api.scanStorage.mockResolvedValue(response)
+    render(Storage)
+    await fireEvent.click(await screen.findByRole('button', { name: 'Import backups: NAS' }))
+    return within(await screen.findByRole('dialog', { name: /Import Backups/ }))
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    api.listStorage.mockResolvedValue([{
+      id: 1, name: 'NAS', type: 'local', config: '{"path":"/mnt/nas"}', dedup_enabled: true,
+      last_health_check_status: 'ok', breaker_state: 'closed', created_at: '2026-10-01T00:00:00Z',
+    }])
+  })
+
+  it('lists them with their reasons beside the backups that can be imported', async () => {
+    const dialog = await scanWith({ backups: [PHOTOS], skipped: [NEWER, FOLDER] })
+    expect((await dialog.findByRole('alert')).textContent).toContain('2 backups or folders on this storage cannot be imported')
+    const items = within(dialog.getByRole('list', { name: 'Backups that cannot be imported' })).getAllByRole('listitem')
+    expect(items.map((i) => i.textContent)).toEqual([
+      expect.stringMatching(/docs.*docs\/run9.*A newer Vault made this backup\./s),
+      expect.stringMatching(/Unknown Job.*music.*could not read this folder\./s),
+    ])
+    expect(importButton(dialog).textContent).toContain('Import 1 Backup')
+  })
+
+  it('does not say the storage is empty when every backup was left out', async () => {
+    const dialog = await scanWith({ backups: [], skipped: [NEWER] })
+    expect((await dialog.findByRole('alert')).textContent).toContain('1 backup or folder on this storage cannot be imported')
+    expect(dialog.getByText('No backups to import')).toBeTruthy()
+    expect(dialog.queryByText('No native Vault backups found')).toBeNull()
+  })
+
+  it('says nothing when none was left out, and forgets them on a new scan', async () => {
+    const dialog = await scanWith({ backups: [], skipped: [NEWER] })
+    await dialog.findByRole('alert')
+    api.scanStorage.mockResolvedValue({ backups: [], skipped: [] })
+    await fireEvent.click(dialog.getByRole('button', { name: 'Scan' }))
+    expect(await dialog.findByText('No native Vault backups found')).toBeTruthy()
+    expect(dialog.queryByRole('alert')).toBeNull()
+  })
+})

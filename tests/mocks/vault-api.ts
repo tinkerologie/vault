@@ -689,6 +689,11 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       run_type: 'restore',
       status: 'completed',
       backup_type: 'full',
+      // An item that needs a missing Docker network is restored with a warning (#1004).
+      log: JSON.stringify([{
+        name: 'plex', type: 'container', status: 'ok',
+        warnings: ['Docker network "media" does not exist on this server. Create it, or plex cannot start.'],
+      }]),
       started_at: '2026-09-30T04:00:00Z',
       completed_at: '2026-09-30T04:02:00Z',
       items_total: 1,
@@ -951,7 +956,11 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
     // Restore Preflight: the checks only.
     if (path.includes('/preflight')) {
       let supplied = '';
-      try { supplied = request.postDataJSON()?.passphrase || ''; } catch { /* empty body */ }
+      let types: Record<string, string> = {};
+      let items: string[] = [];
+      try { ({ passphrase: supplied = '', item_types: types = {}, items = [] } = request.postDataJSON() || {}); } catch { /* empty body */ }
+      // The daemon checks Docker networks only for containers (#1004).
+      const hasContainer = items.length === 0 || items.some((name) => (types[name] ?? mockWriteTargets(name, '')?.type) === 'container');
       const decryptable = options.lockedRepository
         ? mockRepositoryKeyCheck(options.lockedRepository.passphrase, supplied)
         : { id: 'decryptable', label: 'Decryptable', status: 'skip', detail: 'backup is not encrypted' };
@@ -965,6 +974,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
             { id: 'present', label: 'Backup present on storage', status: 'ok', detail: '1 file' },
             decryptable,
             { id: 'space', label: 'Restore staging space', status: 'ok', detail: '40.0 GiB free at /mnt/cache (cache). Estimated space for the selected items is 20.0 GiB.' },
+            ...(hasContainer ? [{ id: 'networks', label: 'Docker networks', status: 'ok', detail: 'Every Docker network that the selected containers need exists.' }] : []),
           ],
         }),
       });
@@ -1459,6 +1469,26 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
             is_latest: true,
           },
         ]),
+      });
+    }
+
+    // A scan: one backup to import and one that a newer Vault made (#1015).
+    const storageScanMatch = path.match(/\/storage\/(\d+)\/scan$/);
+    if (storageScanMatch && method === 'POST') {
+      if (!storageList.some((d) => d.id === Number(storageScanMatch[1]))) {
+        return route.fulfill({ status: 404, json: { error: 'storage destination not found' } });
+      }
+      return route.fulfill({
+        json: {
+          backups: [{ version: 2, job_name: 'Photos', storage_path: 'Photos/2026-10-01_020000', backup_type: 'full' }],
+          skipped: [{
+            storage_path: 'Photos/2026-10-02_020000', job_name: 'Photos', reason: 'unsupported_format',
+            message: 'This backup uses a format this version of Vault does not support. Upgrade Vault, then import it again.',
+          }],
+          vault_db: null,
+          appdata_migration_required: false,
+          appdata_sets_found: 0,
+        },
       });
     }
 

@@ -37,6 +37,9 @@ type dockerClient interface {
 	// Networks: a Restore Drill into a Drill Target (#856) detaches the
 	// target from every network and reattaches it with its saved settings.
 	NetworkConnect(ctx context.Context, networkID string, options client.NetworkConnectOptions) (client.NetworkConnectResult, error)
+	// NetworkList: a restore checks that the networks a container needs exist
+	// (#1004).
+	NetworkList(ctx context.Context, options client.NetworkListOptions) (client.NetworkListResult, error)
 	NetworkDisconnect(ctx context.Context, networkID string, options client.NetworkDisconnectOptions) (client.NetworkDisconnectResult, error)
 
 	ImageInspect(ctx context.Context, image string, opts ...client.ImageInspectOption) (client.ImageInspectResult, error)

@@ -109,6 +109,8 @@
   let importPassphrase = $state('')
   let scanning = $state(false)
   let scannedBackups = $state([])
+  // Backups the scan found but cannot offer, each with its reason (#1015).
+  let skippedBackups = $state([])
   let appdataNotice = $state({ required: false, setsFound: 0, migrationUrl: '/migration' })
   let selectedBackups = $state(new SvelteSet())
   let vaultDBInfo = $state(null)
@@ -460,6 +462,7 @@
     importBasePath = ''
     importPassphrase = ''
     scannedBackups = []
+    skippedBackups = []
     importResult = null
     importFoundLocked = false
     appdataNotice = { required: false, setsFound: 0, migrationUrl: '/migration' }
@@ -476,6 +479,7 @@
     try {
       const results = await api.scanStorage(importStorageId, importBasePath, importPassphrase)
       scannedBackups = results?.backups || []
+      skippedBackups = results?.skipped || []
       vaultDBInfo = results?.vault_db || null
       appdataNotice = {
         required: Boolean(results?.appdata_migration_required),
@@ -1104,6 +1108,18 @@
 </ConfirmDialog>
 
 <!-- Import Backups Modal -->
+{#snippet backupReasons(label, backups)}
+  <ul aria-label={label} class="max-h-48 overflow-y-auto divide-y divide-border border border-border rounded-lg">
+    {#each backups as backup, i (i)}
+      <li class="px-3 py-2 text-xs">
+        <p class="font-medium text-text break-words">{backup.job_name || 'Unknown Job'}</p>
+        <p class="text-text-dim font-mono break-all">{backup.storage_path}</p>
+        <p class="text-text-muted mt-0.5">{backup.message}</p>
+      </li>
+    {/each}
+  </ul>
+{/snippet}
+
 <Modal show={showImport} title={`Import Backups – ${importStorageName}`} onclose={() => showImport = false}>
   <!-- Subfolder field – always visible so users can rescan with a different path -->
   <div class="mb-4">
@@ -1160,10 +1176,24 @@
     </div>
   {/if}
 
+  {#if !scanning && skippedBackups.length > 0}
+    <div class="mb-4 space-y-2" data-import-skipped>
+      <InlineNotice role="alert">
+        {skippedBackups.length} backup{skippedBackups.length !== 1 ? 's or folders' : ' or folder'} on this storage cannot be imported.
+      </InlineNotice>
+      {@render backupReasons('Backups that cannot be imported', skippedBackups)}
+    </div>
+  {/if}
+
   {#if scanning}
     <Spinner text="Scanning storage for backups..." />
   {:else if scannedBackups.length === 0}
-    <EmptyState title="No native Vault backups found" description="No Vault backup manifests were found at this path. If you are migrating AppData Backup (ab_*) archives, use the Guided Migration workflow instead.">
+    <EmptyState
+      title={skippedBackups.length > 0 ? 'No backups to import' : 'No native Vault backups found'}
+      description={skippedBackups.length > 0
+        ? 'Vault cannot use what it found at this path. The list above gives the reasons.'
+        : 'No Vault backup manifests were found at this path. If you are migrating AppData Backup (ab_*) archives, use the Guided Migration workflow instead.'}
+    >
       {#snippet iconSlot()}
         <svg aria-hidden="true" class="w-12 h-12 text-text-dim" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d={ICONS.folder}/></svg>
       {/snippet}
@@ -1282,15 +1312,7 @@
             {#if importResult.imported > 0}{importResult.imported} imported.{/if}
             {#if importResult.already_imported > 0}{importResult.already_imported} already imported.{/if}
           </InlineNotice>
-          <ul aria-label="Backups not imported" class="max-h-48 overflow-y-auto divide-y divide-border border border-border rounded-lg">
-            {#each left as backup, i (i)}
-              <li class="px-3 py-2 text-xs">
-                <p class="font-medium text-text break-words">{backup.job_name || 'Unknown Job'}</p>
-                <p class="text-text-dim font-mono break-all">{backup.storage_path}</p>
-                <p class="text-text-muted mt-0.5">{backup.message}</p>
-              </li>
-            {/each}
-          </ul>
+          {@render backupReasons('Backups not imported', left)}
         </div>
       {/if}
 

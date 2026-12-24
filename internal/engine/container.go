@@ -2512,6 +2512,11 @@ func (h *ContainerHandler) recreateAndStartContainerID(ctx context.Context, item
 		WorkingDir:   inspect.Config.WorkingDir,
 		ExposedPorts: exposedPorts,
 	}
+	// Docker reports a host name and the image's ports for a container that
+	// shares another container's network, but refuses to create one with them.
+	if container.NetworkMode(inspect.HostConfig.NetworkMode).IsContainer() {
+		containerConfig.Hostname, containerConfig.Domainname, containerConfig.ExposedPorts = "", "", nil
+	}
 
 	// Build host config.
 	binds, templateRewrites, err := containerRestoreBinds(inspect.HostConfig.Binds, restoreDest)
@@ -2660,6 +2665,10 @@ func (h *ContainerHandler) recreateAndStartContainerID(ctx context.Context, item
 	dumpReason := "the restored volume is the newer, consistent copy"
 	if !inspect.State.Running {
 		dumpReason = "the container was not running"
+		// Docker creates a container without checking its networks, and only
+		// a start reports a missing one. Nothing starts this container here,
+		// so say it now (#1004).
+		h.warnMissingNetworks(ctx, containerName, inspect)
 	}
 	// A file-picker restore writes only the selected paths. Replaying the
 	// dump would rewrite the whole database, including data the operator

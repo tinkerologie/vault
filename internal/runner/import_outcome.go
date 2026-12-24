@@ -2,6 +2,8 @@ package runner
 
 import (
 	"errors"
+	"path"
+	"path/filepath"
 
 	"github.com/tinkerologie/vault/internal/dedup"
 )
@@ -120,4 +122,33 @@ func (o *ImportOutcome) failManifest(err error, passphraseGiven bool) {
 
 func (o *ImportOutcome) failUnsupported() {
 	o.fail(ImportReasonUnsupportedFormat, "This backup uses a format this version of Vault does not support. Upgrade Vault, then import it again.")
+}
+
+// ManifestScan is what a storage scan found: the manifests of the backups it
+// can offer, and the backups it had to leave out, each with a reason (#1015).
+type ManifestScan struct {
+	Manifests []map[string]any
+	Skipped   []ImportOutcome
+}
+
+// skip records a backup the scan cannot offer. cause is one of the
+// errManifest* values, so the scan and the import give the same reason. An
+// empty jobName means the manifest could not tell, and the directory names it.
+func (s *ManifestScan) skip(storagePath, jobName string, cause error) {
+	storagePath = filepath.ToSlash(storagePath)
+	if jobName == "" {
+		jobName = path.Base(path.Dir(storagePath))
+	}
+	o := ImportOutcome{StoragePath: storagePath, JobName: jobName}
+	o.failManifest(cause, false)
+	s.Skipped = append(s.Skipped, o)
+}
+
+// skipJobDir records a directory that could not be listed: every backup in it
+// is hidden, and Vault cannot tell whether it holds any.
+func (s *ManifestScan) skipJobDir(dir string) {
+	dir = filepath.ToSlash(dir)
+	o := ImportOutcome{StoragePath: dir, JobName: path.Base(dir)}
+	o.fail(ImportReasonStorageUnreadable, "Vault could not open this folder on the Destination, so any backups in it are not listed. Check that the storage is available, then scan again.")
+	s.Skipped = append(s.Skipped, o)
 }
