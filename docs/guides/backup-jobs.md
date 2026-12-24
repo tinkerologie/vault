@@ -326,6 +326,10 @@ An incremental or differential restore uses the applicable backup chain from the
 
 The option is hidden for **Full** jobs — every run is already a full — and clearing it turns the extra cadence off.
 
+!!! note "Owner and permission changes"
+
+    Incremental and differential backups find changed files by their modification time. A `chown` or `chmod` does not change that time, so Vault can miss it until the next full backup or until the content of the file changes ([#1020](https://github.com/tinkerologie/vault/issues/1020)).
+
 !!! note "First run of an Incremental or Differential job"
 
     On the very first run there is no parent backup to attach to, so an **Incremental** or **Differential** job automatically performs a **Full** backup and only later runs capture changes. Choosing Incremental or Differential from the start is the correct workflow — there is no need to run a manual Full first.
