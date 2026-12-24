@@ -50,7 +50,8 @@ hint while the flash drive is in no backup job.
 A Flash Drive item backs up the whole drive (`/boot`, the default) or the
 configuration only (`/boot/config`). Every Flash Drive Backup leaves out
 earlier Unraid OS images (`prev/`, `previous/`), desktop trash and index
-folders, earlier flash backup ZIPs, `*.tmp` files, and Vault's live and shadow
+folders, earlier flash backup ZIPs (`*-boot-backup-*.zip`,
+`*-flash-backup-*.zip` and `*-flash-config-*.zip`), `*.tmp` files, and Vault's live and shadow
 database files. It keeps `vault.cfg`, `vault.key` and `snapshot-auth.enrolled`.
 The `logs/` folder is left out unless the item includes it. The Job Editor
 shows this list as **Always excluded for safety**.

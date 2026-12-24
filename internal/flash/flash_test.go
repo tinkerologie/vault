@@ -106,7 +106,7 @@ func TestExclusionsFullScope(t *testing.T) {
 	want := []string{
 		"prev", "previous", "System Volume Information", ".Trash-0", ".Trashes",
 		".Spotlight-V100", ".fseventsd", ".TemporaryItems",
-		"*-boot-backup-*.zip", "*-flash-backup-*.zip", "*.tmp",
+		"*-boot-backup-*.zip", "*-flash-backup-*.zip", "*-flash-config-*.zip", "*.tmp",
 		"config/plugins/vault/vault.db",
 		"config/plugins/vault/vault.db-wal",
 		"config/plugins/vault/vault.db-shm",
@@ -133,7 +133,7 @@ func TestExclusionsFullScope(t *testing.T) {
 
 func TestExclusionsConfigScopeRebased(t *testing.T) {
 	got := Options{Scope: ScopeConfig}.Exclusions()
-	for _, w := range []string{"plugins/vault/vault.db-wal", "plugins/vault/vault.db", "*.tmp", "*-flash-backup-*.zip"} {
+	for _, w := range []string{"plugins/vault/vault.db-wal", "plugins/vault/vault.db", "*.tmp", "*-flash-backup-*.zip", "*-flash-config-*.zip"} {
 		if !slices.Contains(got, w) {
 			t.Errorf("config exclusions missing %q (got %v)", w, got)
 		}
@@ -147,8 +147,8 @@ func TestExclusionsConfigScopeRebased(t *testing.T) {
 
 func TestSafetyRulesDisplay(t *testing.T) {
 	rules := SafetyRules()
-	if len(rules) != 17 {
-		t.Fatalf("SafetyRules() has %d entries, want 17", len(rules))
+	if len(rules) != 18 {
+		t.Fatalf("SafetyRules() has %d entries, want 18", len(rules))
 	}
 	for _, r := range rules {
 		if r.Pattern == "" || r.Reason == "" {
