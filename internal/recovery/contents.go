@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -18,11 +19,13 @@ import (
 // '/'-separated. Container volume files are prefixed with the volume's path
 // inside the container, without the leading slash ("config/app.yml").
 type Entry struct {
-	Path    string `json:"path"`
-	Size    int64  `json:"size"`
-	IsDir   bool   `json:"is_dir,omitempty"`
-	Mode    uint32 `json:"mode,omitempty"`
-	ModTime string `json:"modtime,omitempty"`
+	Path  string `json:"path"`
+	Size  int64  `json:"size"`
+	IsDir bool   `json:"is_dir,omitempty"`
+	// IsSymlink marks a symbolic link, which has no size of its own.
+	IsSymlink bool   `json:"is_symlink,omitempty"`
+	Mode      uint32 `json:"mode,omitempty"`
+	ModTime   string `json:"modtime,omitempty"`
 }
 
 // Contents lists the files of one item in a restore point. For a classic
@@ -46,6 +49,9 @@ func (s *Session) Contents(p Point, itemName string) ([]Entry, error) {
 		err = walkDedup(repo, item.Type, m, func(p string, e dedup.ManifestEntry) error {
 			out = append(out, Entry{Path: p, Size: e.Size, IsDir: e.IsDir, Mode: e.Mode & 0o7777, ModTime: e.ModTime})
 			return nil
+		}, func(p string, l dedup.ManifestLink) error {
+			out = append(out, Entry{Path: p, IsSymlink: true, ModTime: l.ModTime})
+			return nil
 		})
 		if err != nil {
 			return nil, err
@@ -60,11 +66,27 @@ func (s *Session) Contents(p Point, itemName string) ([]Entry, error) {
 	return out, nil
 }
 
-// walkDedup visits every restorable path of a dedup item. Folder and plugin
-// manifests map paths to entries directly. A container manifest holds
-// synthetic metadata keys (skipped) and one pointer per volume whose files
-// live in a sub-manifest; those are expanded under the volume's path.
-func walkDedup(repo *dedup.Repo, itemType string, m dedup.Manifest, fn func(string, dedup.ManifestEntry) error) error {
+// walkDedup visits every restorable path of a dedup item: all files and
+// directories with entry, then all symbolic links with link, so that nothing
+// is written after the first link exists. Folder and plugin manifests map
+// paths to entries directly. A container manifest holds synthetic metadata
+// keys (skipped) and one pointer per volume whose files and links live in a
+// sub-manifest; those are expanded under the volume's path. A manifest with an
+// invalid link record is refused before any of its paths are visited.
+func walkDedup(repo *dedup.Repo, itemType string, m dedup.Manifest, entry func(string, dedup.ManifestEntry) error, link func(string, dedup.ManifestLink) error) error {
+	type pendingLink struct {
+		path string
+		link dedup.ManifestLink
+	}
+	var links []pendingLink
+	if itemType != "container" {
+		if err := m.ValidateLinks(); err != nil {
+			return err
+		}
+		for p, l := range m.Links {
+			links = append(links, pendingLink{p, l})
+		}
+	}
 	keys := make([]string, 0, len(m.Files))
 	for k := range m.Files {
 		keys = append(keys, k)
@@ -73,7 +95,7 @@ func walkDedup(repo *dedup.Repo, itemType string, m dedup.Manifest, fn func(stri
 	for _, k := range keys {
 		e := m.Files[k]
 		if itemType != "container" {
-			if err := fn(strings.TrimPrefix(k, "/"), e); err != nil {
+			if err := entry(strings.TrimPrefix(k, "/"), e); err != nil {
 				return err
 			}
 			continue
@@ -82,21 +104,21 @@ func walkDedup(repo *dedup.Repo, itemType string, m dedup.Manifest, fn func(stri
 			// Container metadata is worth having on a new host (the Unraid
 			// template recreates the container); markers without data are not.
 			if name, ok := containerMetadataNames[k]; ok && len(e.Chunks) > 0 {
-				if err := fn(path.Join(metadataDir, name), e); err != nil {
+				if err := entry(path.Join(metadataDir, name), e); err != nil {
 					return err
 				}
 			}
 			continue
 		}
 		if dest, ok := engine.ContainerVolumeFileDest(k); ok {
-			if err := fn(strings.TrimPrefix(dest, "/"), e); err != nil {
+			if err := entry(strings.TrimPrefix(dest, "/"), e); err != nil {
 				return err
 			}
 			continue
 		}
 		dest, ok := engine.ContainerVolumeDest(k)
 		if !ok {
-			if err := fn(strings.TrimPrefix(k, "/"), e); err != nil {
+			if err := entry(strings.TrimPrefix(k, "/"), e); err != nil {
 				return err
 			}
 			continue
@@ -108,8 +130,14 @@ func walkDedup(repo *dedup.Repo, itemType string, m dedup.Manifest, fn func(stri
 		if err != nil {
 			return fmt.Errorf("read volume %s: %w", dest, err)
 		}
+		if err := sub.ValidateLinks(); err != nil {
+			return fmt.Errorf("read volume %s: %w", dest, err)
+		}
 		root := strings.TrimPrefix(dest, "/")
-		if err := fn(root, dedup.ManifestEntry{IsDir: true, Mode: e.Mode, ModTime: e.ModTime}); err != nil {
+		for p, l := range sub.Links {
+			links = append(links, pendingLink{path.Join(root, p), l})
+		}
+		if err := entry(root, dedup.ManifestEntry{IsDir: true, Mode: e.Mode, ModTime: e.ModTime}); err != nil {
 			return err
 		}
 		subKeys := make([]string, 0, len(sub.Files))
@@ -118,9 +146,19 @@ func walkDedup(repo *dedup.Repo, itemType string, m dedup.Manifest, fn func(stri
 		}
 		sort.Strings(subKeys)
 		for _, sk := range subKeys {
-			if err := fn(path.Join(root, sk), sub.Files[sk]); err != nil {
+			if err := entry(path.Join(root, sk), sub.Files[sk]); err != nil {
 				return err
 			}
+		}
+	}
+	// The order a walk of the source gives, as in a classic archive: whether a
+	// link is safe to recreate can depend on the links created before it.
+	slices.SortStableFunc(links, func(a, b pendingLink) int {
+		return slices.Compare(strings.Split(a.path, "/"), strings.Split(b.path, "/"))
+	})
+	for _, l := range links {
+		if err := link(l.path, l.link); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -254,7 +292,7 @@ func (s *Session) classicContents(p Point, item Item) ([]Entry, error) {
 			if tree.isFile {
 				full = tree.prefix
 			}
-			byPath[full] = Entry{Path: full, Size: f.Size, IsDir: f.IsDir, Mode: parseMode(f.Mode), ModTime: f.ModTime}
+			byPath[full] = Entry{Path: full, Size: f.Size, IsDir: f.IsDir, IsSymlink: f.IsSymlink, Mode: parseMode(f.Mode), ModTime: f.ModTime}
 		}
 	}
 	readSidecars := func(step Point, suffix string) (bool, error) {

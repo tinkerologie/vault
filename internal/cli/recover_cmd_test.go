@@ -311,6 +311,7 @@ func TestRecoverCommandOutputDetails(t *testing.T) {
 		index = append(index, map[string]any{"path": name, "size": 1, "mode": "0644"})
 	}
 	_ = tw.WriteHeader(&tar.Header{Name: "abs-link", Typeflag: tar.TypeSymlink, Linkname: "/etc/hosts"})
+	index = append(index, map[string]any{"path": "abs-link", "mode": "0777", "is_symlink": true})
 	_ = tw.Close()
 	_ = os.WriteFile(filepath.Join(run, "src", "data.tar"), buf.Bytes(), 0o644)
 	idx, _ := json.Marshal(map[string]any{"version": 1, "archive": "data.tar", "files": index})
@@ -324,9 +325,12 @@ func TestRecoverCommandOutputDetails(t *testing.T) {
 	if err != nil || !strings.Contains(out, "locked (needs passphrase)") || !strings.Contains(errOut, "1 backup(s) are locked") {
 		t.Fatalf("list = %q / %q, %v", out, errOut, err)
 	}
-	out, _, err = runRecover(t, "contents", "--path", root, "--point", "Many/latest", "--item", "src")
+	out, errOut, err = runRecover(t, "contents", "--path", root, "--point", "Many/latest", "--item", "src")
 	if err != nil || !strings.Contains(out, "dir/\n") {
 		t.Fatalf("contents = %q, %v; want the folder listed with a trailing slash", out, err)
+	}
+	if !strings.Contains(out, "link  abs-link\n") || !strings.Contains(errOut, "21 files, 21 B, 1 links") {
+		t.Errorf("contents = %q / %q; want the link marked and counted apart from the files", out, errOut)
 	}
 
 	out, _, err = runRecover(t, "extract", "--path", root, "--point", "Many/latest", "--to", t.TempDir(), "--safe-names", "on")
