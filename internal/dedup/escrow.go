@@ -50,7 +50,29 @@ var (
 	ErrNoPassphraseEscrow = errors.New("dedup: repository has no backup-passphrase escrow")
 	// ErrPassphraseMismatch means the passphrase does not open the escrow.
 	ErrPassphraseMismatch = errors.New("dedup: backup passphrase does not open this repository's escrow")
+	// ErrPassphraseRequired means the repository has an escrow, but no
+	// passphrase was given to open it with.
+	ErrPassphraseRequired = errors.New("dedup: a backup passphrase is required to open this repository's escrow")
 )
+
+// UnlockHint explains to a person why neither the server key nor a backup
+// passphrase opened a repository, and what to do. It returns "" when err is
+// about something else.
+func UnlockHint(err error) string {
+	const sealed = "This dedup destination was sealed with a different vault.key"
+	switch {
+	case !errors.Is(err, ErrServerKeyMismatch):
+		return ""
+	case errors.Is(err, ErrPassphraseRequired):
+		return sealed + ". Enter the Backup Passphrase that was set when its backups ran, or restore the original vault.key."
+	case errors.Is(err, ErrPassphraseMismatch):
+		return sealed + ", and the Backup Passphrase is wrong. Enter the one that was set when its backups ran, or restore the original vault.key."
+	case errors.Is(err, ErrNoPassphraseEscrow):
+		return sealed + " and has no recovery copy of its key, so a Backup Passphrase cannot open it. Restore the original vault.key."
+	default:
+		return KeyMismatchHint
+	}
+}
 
 // escrowPayload is what the age envelope protects. The repository UUID binds
 // an escrow to its own repository: age authenticates the payload, so a copy
@@ -62,16 +84,14 @@ type escrowPayload struct {
 }
 
 // readEscrow returns the master key held in the escrow. It fails with
-// ErrNoPassphraseEscrow when there is none and ErrPassphraseMismatch when
-// passphrase does not open it (or it belongs to another repository).
+// ErrNoPassphraseEscrow when there is none, ErrPassphraseRequired when
+// passphrase is empty and ErrPassphraseMismatch when passphrase does not open
+// it (or it belongs to another repository).
 func readEscrow(a storage.Adapter, repoUUID, passphrase string) ([]byte, error) {
 	return readEscrowContext(context.Background(), a, repoUUID, passphrase)
 }
 
 func readEscrowContext(ctx context.Context, a storage.Adapter, repoUUID, passphrase string) ([]byte, error) {
-	if passphrase == "" {
-		return nil, ErrNoPassphraseEscrow
-	}
 	rc, err := storage.ReadContext(ctx, a, escrowPath)
 	if err != nil {
 		if storage.IsNotExist(err) {
@@ -80,6 +100,9 @@ func readEscrowContext(ctx context.Context, a storage.Adapter, repoUUID, passphr
 		return nil, fmt.Errorf("dedup: read escrow: %w", err)
 	}
 	defer rc.Close()
+	if passphrase == "" {
+		return nil, ErrPassphraseRequired
+	}
 	plain, err := crypto.DecryptReader(passphrase, rc)
 	if err != nil {
 		if crypto.IsWrongPassphrase(err) {

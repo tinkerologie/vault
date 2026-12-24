@@ -124,7 +124,8 @@ func (r *Runner) RunVerify(rp db.RestorePoint, mode VerifyMode) (int64, error) {
 
 // RunVerifyWithPassphrase executes a verification of one restore point using
 // an optional caller-supplied passphrase to decrypt encrypted metadata such as
-// digest-only container image_ref.json.age descriptors (#665). When passphrase
+// digest-only container image_ref.json.age descriptors (#665), and to open a
+// deduplicated Destination the Server Key does not match (#1012). When passphrase
 // is empty, verification falls back to the host's configured passphrase and
 // reports locked encrypted copies separately from damaged content.
 func (r *Runner) RunVerifyWithPassphrase(rp db.RestorePoint, mode VerifyMode, passphrase string) (int64, error) {
@@ -170,7 +171,7 @@ func (r *Runner) runVerifyLoop(ctx context.Context, verifyID int64, rp db.Restor
 	// (multi-item jobs). The classic per-file path below has neither and
 	// relies on metadata.checksums instead.
 	if len(restorePointTopManifestIDs(rp)) > 0 {
-		r.runVerifyLoopDedup(ctx, verifyID, rp, mode, dest)
+		r.runVerifyLoopDedup(ctx, verifyID, rp, mode, dest, explicitPassphrase)
 		return
 	}
 	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
@@ -325,7 +326,7 @@ func (r *Runner) runVerifyLoop(ctx context.Context, verifyID int64, rp db.Restor
 // as the classic loop so the WebSocket UI consumer needs no branching.
 // `files_checked` reflects packs verified in quick mode and chunks verified
 // in deep mode (chunk granularity is the natural unit for dedup stats).
-func (r *Runner) runVerifyLoopDedup(ctx context.Context, verifyID int64, rp db.RestorePoint, mode VerifyMode, dest db.StorageDestination) {
+func (r *Runner) runVerifyLoopDedup(ctx context.Context, verifyID int64, rp db.RestorePoint, mode VerifyMode, dest db.StorageDestination, explicitPassphrase string) {
 	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
 	if err != nil {
 		r.finishVerify(verifyID, "failed", fmt.Sprintf("storage adapter: %v", err))
@@ -333,13 +334,13 @@ func (r *Runner) runVerifyLoopDedup(ctx context.Context, verifyID int64, rp db.R
 	}
 	defer storage.CloseAdapter(adapter)
 
-	repo, err := r.openExistingDedupRepoContext(ctx, adapter, dest)
+	repo, err := r.openExistingDedupRepoContext(ctx, adapter, dest, explicitPassphrase)
 	if ctx.Err() != nil {
 		r.finishVerifyCancelled(verifyID, 0, 0, 0)
 		return
 	}
 	if err != nil {
-		r.finishVerify(verifyID, "failed", fmt.Sprintf("open dedup repo: %v", err))
+		r.finishVerify(verifyID, "failed", dedupOpenError(err).Error())
 		return
 	}
 
