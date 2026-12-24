@@ -18,6 +18,10 @@ type TarIndex struct {
 	Version int             `json:"version"`
 	Archive string          `json:"archive"` // basename of the archive this index describes
 	Files   []TarIndexEntry `json:"files"`
+	// LinksMarked is set in an effective listing whose symbolic links all
+	// carry IsSymlink. Without it an unmarked entry may be a link, because
+	// earlier releases did not say. Earlier releases ignore the field.
+	LinksMarked bool `json:"links_marked,omitempty"`
 }
 
 // TarIndexEntry is one tar header's user-visible metadata. We deliberately

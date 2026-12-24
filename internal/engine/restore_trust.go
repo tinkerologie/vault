@@ -181,6 +181,16 @@ func enforceRestorePrivileges(ctx context.Context, item BackupItem, ri restoreIn
 	return fmt.Errorf("%w: restoring %s would grant host access from a backup this server cannot vouch for (imported or replicated): %s; nothing was changed. Review these settings, then restart the restore with \"Allow host-level access\" enabled (API: allow_host_privileges)", ErrRestoreNeedsApproval, item.Name, summary)
 }
 
+// enforceBindsAfterLinks repeats enforceRestorePrivileges once the volumes are
+// restored. Docker follows links, and the first check ran before the backup's
+// own links existed: one of them can now lead an ordinary bind to a host path.
+func enforceBindsAfterLinks(ctx context.Context, item BackupItem, inspect restoreInspect) error {
+	if enforceRestorePrivileges(ctx, item, inspect) == nil {
+		return nil
+	}
+	return fmt.Errorf("%w: a symbolic link in the backup of %s leads one of its bind mounts to a host path. The volumes were restored, but the container was not replaced. Review the link, then restart the restore with \"Allow host-level access\" enabled (API: allow_host_privileges)", ErrRestoreNeedsApproval, item.Name)
+}
+
 func enforceStructuredBindPrivileges(ctx context.Context, item BackupItem, mounts []mounttypes.Mount) error {
 	if len(mounts) == 0 {
 		return nil

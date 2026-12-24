@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -281,5 +282,75 @@ func TestStagedContainerDeliversLinksOfUnchangedVolume(t *testing.T) {
 	}
 	if body, err := os.ReadFile(filepath.Join(out, "f.txt")); err != nil || string(body) != "f" {
 		t.Errorf("f.txt = %q, %v", body, err)
+	}
+}
+
+// editListings rewrites every effective listing stored on the Classic
+// Destination, as an earlier release would have written it.
+func (j *stagedLinkJob) editListings(t *testing.T, edit func(file map[string]any)) {
+	t.Helper()
+	var cfg struct {
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal([]byte(j.classic.Config), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	edited := 0
+	err := filepath.WalkDir(cfg.Path, func(p string, _ fs.DirEntry, err error) error {
+		if err != nil || !strings.HasSuffix(p, engine.ListingSuffix) {
+			return err
+		}
+		body, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		var listing map[string]any
+		if err := json.Unmarshal(body, &listing); err != nil {
+			return err
+		}
+		delete(listing, "links_marked")
+		for _, f := range listing["files"].([]any) {
+			edit(f.(map[string]any))
+		}
+		if body, err = json.Marshal(listing); err != nil {
+			return err
+		}
+		edited++
+		return os.WriteFile(p, body, 0o600)
+	})
+	if err != nil || edited == 0 {
+		t.Fatalf("edited %d listings, %v", edited, err)
+	}
+}
+
+// A file that takes the place of a link and keeps an old modification time is
+// captured, whether or not the parent's listing says what was a link.
+func TestChainCapturesOldFileThatReplacedLink(t *testing.T) {
+	for _, chain := range []string{"incremental", "differential"} {
+		for _, parent := range []string{"this release", "earlier release"} {
+			t.Run(chain+"/"+parent, func(t *testing.T) {
+				j := newStagedLinkJob(t, t.TempDir(), chain)
+				at := func(name string) string { return filepath.Join(j.src, name) }
+				mustWrite(t, at("a.txt"), "a")
+				mustSymlink(t, "a.txt", at("link-to-file"))
+				mustSymlink(t, "a.txt", at("sub-link"))
+				j.ageAll(t)
+				firstClassic, firstStaged := j.backup(t, "full")
+				first := treeOf(t, j.src)
+				if parent == "earlier release" {
+					j.editListings(t, func(f map[string]any) { delete(f, "is_symlink") })
+				}
+
+				mustRemove(t, at("link-to-file"))
+				mustWrite(t, at("link-to-file"), "now a file")
+				j.ageAll(t)
+				classic, staged := j.backup(t, chain)
+				want := treeOf(t, j.src)
+				j.requireRestores(t, "classic", classic, want)
+				j.requireRestores(t, "staged", staged, want)
+				j.requireRestores(t, "first classic", firstClassic, first)
+				j.requireRestores(t, "first staged", firstStaged, first)
+			})
+		}
 	}
 }

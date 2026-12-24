@@ -4308,6 +4308,9 @@ func (r closeChainReader) Close() error {
 // changed_since to degrade to a full archive (see applyClassicDiffListing) —
 // never a partial map that would leave the unresolved volume on mtime-only
 // filtering.
+//
+// A volume the parent left out as unchanged has its listing in the earlier
+// step that last archived it, so that one is used.
 func (r *Runner) loadParentVolumeListingPaths(parentRP *db.RestorePoint, dest db.StorageDestination, itemName, passphrase string) (map[string][]string, map[string]string) {
 	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
 	if err != nil {
@@ -4318,10 +4321,40 @@ func (r *Runner) loadParentVolumeListingPaths(parentRP *db.RestorePoint, dest db
 }
 
 func (r *Runner) loadParentVolumeListingPathsWithAdapter(adapter storage.Adapter, parentRP *db.RestorePoint, itemName, passphrase string) (map[string][]string, map[string]string) {
+	out, resolved, unchanged := r.readVolumeListingPaths(adapter, parentRP, itemName, passphrase, nil)
+	if len(out) == 0 {
+		return nil, nil
+	}
+	for step := *parentRP; len(unchanged) > 0; {
+		// Parents are always older, so a lower ID also ends a damaged chain.
+		id := step.ParentRestorePointID
+		if id <= 0 || id >= step.ID {
+			return nil, nil
+		}
+		var err error
+		if step, err = r.db.GetRestorePoint(id); err != nil {
+			return nil, nil
+		}
+		var paths map[string][]string
+		var sources map[string]string
+		if paths, sources, unchanged = r.readVolumeListingPaths(adapter, &step, itemName, passphrase, unchanged); paths == nil {
+			return nil, nil
+		}
+		maps.Copy(out, paths)
+		maps.Copy(resolved, sources)
+	}
+	return out, resolved
+}
+
+// readVolumeListingPaths reads the volume listings one restore point holds,
+// keyed by mount source. With wanted set it reads only those volumes and each
+// must be accounted for. It also returns the volumes the point left out as
+// unchanged. A nil first result means a listing is missing or unreadable.
+func (r *Runner) readVolumeListingPaths(adapter storage.Adapter, parentRP *db.RestorePoint, itemName, passphrase string, wanted map[string]bool) (map[string][]string, map[string]string, map[string]bool) {
 	itemPrefix := path.Join(parentRP.StoragePath, itemName)
 	entries, err := adapter.List(itemPrefix)
 	if err != nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	// Index files by base name so the manifest's archive names resolve to
@@ -4375,7 +4408,7 @@ func (r *Runner) loadParentVolumeListingPathsWithAdapter(adapter storage.Adapter
 	// correlation key — the volume_N index can shift when mounts are reordered.
 	manifestRC, ok := openSidecar("volumes.json")
 	if !ok {
-		return nil, nil
+		return nil, nil, nil
 	}
 	var vols []struct {
 		Source string `json:"source"`
@@ -4385,18 +4418,33 @@ func (r *Runner) loadParentVolumeListingPathsWithAdapter(adapter storage.Adapter
 		// that resolves to itself.
 		ResolvedSource string `json:"resolved_source,omitempty"`
 		Archive        string `json:"archive,omitempty"`
+		IsFile         bool   `json:"is_file,omitempty"`
+		SkipReason     string `json:"skip_reason,omitempty"`
 	}
 	decodeErr := bounded.DecodeJSON(manifestRC, bounded.ManifestBytes, &vols)
 	_ = manifestRC.Close()
 	if decodeErr != nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	out := make(map[string][]string)
 	resolved := make(map[string]string)
+	unchanged := make(map[string]bool)
+	found := make(map[string]bool)
 	for _, v := range vols {
-		if v.Archive == "" {
+		if wanted != nil && !wanted[v.Source] {
 			continue
+		}
+		if v.Archive == "" {
+			if v.SkipReason == engine.SkipReasonUnchanged {
+				unchanged[v.Source] = true
+				found[v.Source] = true
+			}
+			continue
+		}
+		found[v.Source] = true
+		if wanted != nil && v.IsFile {
+			continue // a single file has no listing and needs none
 		}
 		listingRC, ok := openSidecar(v.Archive + engine.ListingSuffix)
 		if !ok {
@@ -4405,22 +4453,22 @@ func (r *Runner) loadParentVolumeListingPathsWithAdapter(adapter storage.Adapter
 			// filtering in the engine — silently dropping a NEW
 			// stale-mtime file. Returning nil makes the caller clear
 			// changed_since and degrade to a full archive instead.
-			return nil, nil
+			return nil, nil, nil
 		}
 		idx, err := engine.ReadTarIndex(listingRC)
 		_ = listingRC.Close()
 		if err != nil {
-			return nil, nil
+			return nil, nil, nil
 		}
 		out[v.Source] = engine.ListingPaths(idx)
 		if v.ResolvedSource != "" {
 			resolved[v.Source] = v.ResolvedSource
 		}
 	}
-	if len(out) == 0 {
-		return nil, nil
+	if len(found) < len(wanted) {
+		return nil, nil, nil
 	}
-	return out, resolved
+	return out, resolved, unchanged
 }
 
 // classicDiffListingType reports whether an item type participates in the

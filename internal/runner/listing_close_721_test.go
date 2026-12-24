@@ -99,7 +99,7 @@ func TestLoadParentVolumeListingPaths_ClosesEncryptedReaders(t *testing.T) {
 		fileName := fmt.Sprintf("file_%d.txt", i)
 		want[src] = []string{fileName}
 		writeEncryptedStorageFile(t, baseAdapter, fmt.Sprintf("%s/%s.listing.json.age", itemPrefix, arch),
-			fmt.Sprintf(`{"version":1,"archive":%q,"files":[{"path":%q}]}`, arch, fileName), passphrase)
+			fmt.Sprintf(`{"version":1,"links_marked":true,"archive":%q,"files":[{"path":%q}]}`, arch, fileName), passphrase)
 	}
 	volsJSON += "]"
 	writeEncryptedStorageFile(t, baseAdapter, itemPrefix+"/volumes.json.age", volsJSON, passphrase)

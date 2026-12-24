@@ -45,7 +45,7 @@ func TestLoadParentVolumeListingPaths(t *testing.T) {
 			name: "resolved sources are returned alongside the paths",
 			files: map[string]string{
 				itemPrefix + "/volumes.json":              `[{"index":0,"source":"` + sourcePath + `","resolved_source":"/mnt/disk1/appdata/foo","destination":"/data","backed_up":true,"archive":"volume_0.tar"}]`,
-				itemPrefix + "/volume_0.tar.listing.json": `{"version":1,"archive":"volume_0.tar","files":[{"path":"old.txt"}]}`,
+				itemPrefix + "/volume_0.tar.listing.json": `{"version":1,"links_marked":true,"archive":"volume_0.tar","files":[{"path":"old.txt"}]}`,
 			},
 			want:         map[string][]string{sourcePath: {"old.txt"}},
 			wantResolved: map[string]string{sourcePath: "/mnt/disk1/appdata/foo"},
@@ -54,7 +54,7 @@ func TestLoadParentVolumeListingPaths(t *testing.T) {
 			name: "manifest and listing resolve to per-volume paths",
 			files: map[string]string{
 				itemPrefix + "/volumes.json":              `[{"index":0,"source":"` + sourcePath + `","destination":"/data","backed_up":true,"archive":"volume_0.tar"}]`,
-				itemPrefix + "/volume_0.tar.listing.json": `{"version":1,"archive":"volume_0.tar","files":[{"path":"old.txt"},{"path":"sub/nested.txt"}]}`,
+				itemPrefix + "/volume_0.tar.listing.json": `{"version":1,"links_marked":true,"archive":"volume_0.tar","files":[{"path":"old.txt"},{"path":"sub/nested.txt"}]}`,
 			},
 			want: map[string][]string{
 				sourcePath: {"old.txt", "sub/nested.txt"},
@@ -64,7 +64,7 @@ func TestLoadParentVolumeListingPaths(t *testing.T) {
 			name: "compressed archive name resolves via manifest",
 			files: map[string]string{
 				itemPrefix + "/volumes.json":                 `[{"index":0,"source":"` + sourcePath + `","destination":"/data","backed_up":true,"archive":"volume_0.tar.gz"}]`,
-				itemPrefix + "/volume_0.tar.gz.listing.json": `{"version":1,"archive":"volume_0.tar.gz","files":[{"path":"old.txt"},{"path":"sub/nested.txt"}]}`,
+				itemPrefix + "/volume_0.tar.gz.listing.json": `{"version":1,"links_marked":true,"archive":"volume_0.tar.gz","files":[{"path":"old.txt"},{"path":"sub/nested.txt"}]}`,
 			},
 			want: map[string][]string{
 				sourcePath: {"old.txt", "sub/nested.txt"},
@@ -95,7 +95,7 @@ func TestLoadParentVolumeListingPaths(t *testing.T) {
 					{"index":0,"source":"` + sourcePath + `","destination":"/data","backed_up":true,"archive":"volume_0.tar"},
 					{"index":1,"source":"/mnt/cache/appdata/bar","destination":"/config","backed_up":true,"archive":"volume_1.tar"}
 				]`,
-				itemPrefix + "/volume_0.tar.listing.json": `{"version":1,"archive":"volume_0.tar","files":[{"path":"old.txt"}]}`,
+				itemPrefix + "/volume_0.tar.listing.json": `{"version":1,"links_marked":true,"archive":"volume_0.tar","files":[{"path":"old.txt"}]}`,
 			},
 			want: nil,
 		},
@@ -130,6 +130,93 @@ func TestLoadParentVolumeListingPaths(t *testing.T) {
 				if gotResolved[src] != resolved {
 					t.Errorf("resolved source for %s = %q, want %q", src, gotResolved[src], resolved)
 				}
+			}
+		})
+	}
+}
+
+// A volume the parent left out as unchanged takes its listing from the step that
+// last archived it. Without that listing the run is a full capture, because a
+// new file with an old modification time would be lost without notice.
+func TestLoadParentVolumeListingPathsOfUnchangedVolume(t *testing.T) {
+	t.Parallel()
+	const (
+		listing   = `{"version":1,"links_marked":true,"files":[{"path":"%s"}]}`
+		archived  = `{"source":"/a","archive":"a.tar"}`
+		unchanged = `{"source":"/b","skip_reason":"unchanged since reference"}`
+	)
+	for name, tc := range map[string]struct {
+		full   string // volume /b in the full backup
+		orphan bool   // the full backup is gone
+		edit   func(files map[string]string)
+		want   map[string][]string
+		source string
+	}{
+		"listing two steps back": {
+			full: `{"source":"/b","resolved_source":"/disk/b","archive":"b.tar"}`,
+			want: map[string][]string{"/a": {"new-a"}, "/b": {"b"}}, source: "/disk/b",
+		},
+		"a single file has no listing": {
+			full: `{"source":"/b","archive":"b.tar","is_file":true}`,
+			want: map[string][]string{"/a": {"new-a"}},
+		},
+		"volume the full backup does not know": {full: `{"source":"/other"}`},
+		"volume the full backup excluded":      {full: `{"source":"/b","skip_reason":"matches exclusion pattern"}`},
+		"unreadable listing": {
+			full: `{"source":"/b","archive":"b.tar"}`,
+			edit: func(files map[string]string) { files["job/1/app/b.tar.listing.json"] = "{" },
+		},
+		"chain without its full backup": {
+			full: `{"source":"/b","archive":"b.tar"}`, orphan: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, d := newTestRunner(t)
+			root := t.TempDir()
+			config := fmt.Sprintf(`{"path":%q}`, root)
+			adapter, err := storage.NewAdapter("local", config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { storage.CloseAdapter(adapter) })
+			files := map[string]string{
+				"job/1/app/volumes.json":       "[" + archived + "," + tc.full + "]",
+				"job/1/app/a.tar.listing.json": fmt.Sprintf(listing, "old-a"),
+				"job/1/app/b.tar.listing.json": fmt.Sprintf(listing, "b"),
+				"job/2/app/volumes.json":       "[" + archived + "," + unchanged + "]",
+				"job/2/app/a.tar.listing.json": fmt.Sprintf(listing, "a"),
+				"job/3/app/volumes.json":       "[" + archived + "," + unchanged + "]",
+				"job/3/app/a.tar.listing.json": fmt.Sprintf(listing, "new-a"),
+			}
+			points := []*db.RestorePoint{{StoragePath: "job/1"}, {StoragePath: "job/2"}, {StoragePath: "job/3"}}
+			if tc.edit != nil {
+				tc.edit(files)
+			}
+			writeStorageFiles(t, adapter, files)
+			destID, err := d.CreateStorageDestination(db.StorageDestination{Name: "d", Type: "local", Config: config})
+			if err != nil {
+				t.Fatal(err)
+			}
+			jobID, err := d.CreateJob(db.Job{Name: "j", StorageDestID: destID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, rp := range points {
+				runID, err := d.CreateJobRun(db.JobRun{JobID: jobID, Status: "completed", BackupType: "full"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				rp.JobID, rp.JobRunID, rp.BackupType = jobID, runID, "incremental"
+				if i > 1 || (i == 1 && !tc.orphan) {
+					rp.ParentRestorePointID = points[i-1].ID
+				}
+				if rp.ID, err = d.CreateRestorePoint(*rp); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, resolved := r.loadParentVolumeListingPaths(points[2], db.StorageDestination{Type: "local", Config: config}, "app", "")
+			if !reflect.DeepEqual(got, tc.want) || resolved["/b"] != tc.source {
+				t.Errorf("listings = %v, resolved = %v; want %v, %q", got, resolved, tc.want, tc.source)
 			}
 		})
 	}
@@ -212,7 +299,7 @@ func TestLoadParentVolumeListingPaths_Encrypted(t *testing.T) {
 			writeEncryptedStorageFile(t, adapter, itemPrefix+"/volumes.json.age",
 				`[{"index":0,"source":"`+sourcePath+`","destination":"/data","backed_up":true,"archive":"volume_0.tar"}]`, passphrase)
 			writeEncryptedStorageFile(t, adapter, itemPrefix+"/volume_0.tar.listing.json.age",
-				`{"version":1,"archive":"volume_0.tar","files":[{"path":"old.txt"},{"path":"sub/nested.txt"}]}`, passphrase)
+				`{"version":1,"links_marked":true,"archive":"volume_0.tar","files":[{"path":"old.txt"},{"path":"sub/nested.txt"}]}`, passphrase)
 
 			dest := db.StorageDestination{Type: "local", Config: storageConfig}
 			parentRP := db.RestorePoint{StoragePath: "chain-test/1_full"}

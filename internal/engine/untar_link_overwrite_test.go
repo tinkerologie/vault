@@ -57,6 +57,15 @@ func TestUntarOverwritesExistingLinks(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// A link where the archive has a regular file.
+	outside := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(outside, []byte("mine"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dest, "data.txt")); err != nil {
+		t.Fatal(err)
+	}
+
 	if err := untarDirectory(context.Background(), archive, dest); err != nil {
 		t.Fatalf("restore over existing links failed: %v", err)
 	}
@@ -68,5 +77,11 @@ func TestUntarOverwritesExistingLinks(t *testing.T) {
 	got, err := os.ReadFile(filepath.Join(dest, "hard.txt"))
 	if err != nil || string(got) != "payload" {
 		t.Errorf("hardlink not replaced: %q err=%v", got, err)
+	}
+	if info, err := os.Lstat(filepath.Join(dest, "data.txt")); err != nil || !info.Mode().IsRegular() {
+		t.Errorf("link not replaced by the file: %v, %v", info, err)
+	}
+	if got, err := os.ReadFile(outside); err != nil || string(got) != "mine" {
+		t.Errorf("file outside = %q, %v; it was written through the link", got, err)
 	}
 }

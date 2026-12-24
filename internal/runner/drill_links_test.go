@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -13,11 +14,15 @@ import (
 	"github.com/tinkerologie/vault/internal/dedup"
 )
 
-// A link named like a database is listed as a link on a Deduplicated
+// A link named like a database is listed as a link on either kind of
 // Destination, and the drill checks only the real database.
-func TestSQLiteRestoreDrillIgnoresDedupLinks(t *testing.T) {
-	for _, itemType := range []string{"folder", "container"} {
-		t.Run(itemType, func(t *testing.T) {
+func TestSQLiteRestoreDrillIgnoresLinks(t *testing.T) {
+	for _, tc := range []struct {
+		itemType   string
+		dedupStore bool
+	}{{"folder", true}, {"container", true}, {"folder", false}, {"container", false}} {
+		itemType := tc.itemType
+		t.Run(fmt.Sprintf("%s/dedup=%v", itemType, tc.dedupStore), func(t *testing.T) {
 			src := t.TempDir()
 			writeSQLiteDB791(t, filepath.Join(src, "app.db"))
 			if err := os.Mkdir(filepath.Join(src, "sub"), 0o750); err != nil {
@@ -33,9 +38,9 @@ func TestSQLiteRestoreDrillIgnoresDedupLinks(t *testing.T) {
 			item, prefix := "appdata", ""
 			if itemType == "container" {
 				item, prefix = "plex", "/config/"
-				backup, d = runSQLiteContainerJob(t, fake, src, true)
+				backup, d = runSQLiteContainerJob(t, fake, src, tc.dedupStore)
 			} else {
-				backup, d = runSQLiteFolderJob791(t, src, true)
+				backup, d = runSQLiteFolderJob791(t, src, tc.dedupStore)
 			}
 			rp, err := d.GetLastRestorePoint(backup.JobID)
 			if err != nil {

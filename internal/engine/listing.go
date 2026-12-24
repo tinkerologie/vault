@@ -52,7 +52,7 @@ func writeEffectiveListing(srcPath, archivePath string, exclusions, skipped []st
 		}
 	}
 
-	idx := TarIndex{Version: tarIndexVersion, Archive: filepath.Base(archivePath)}
+	idx := TarIndex{Version: tarIndexVersion, Archive: filepath.Base(archivePath), LinksMarked: true}
 
 	err := filepath.Walk(srcPath, func(p string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
@@ -85,11 +85,12 @@ func writeEffectiveListing(srcPath, archivePath string, exclusions, skipped []st
 			return nil
 		}
 		idx.Files = append(idx.Files, TarIndexEntry{
-			Path:    slashRel,
-			Size:    info.Size(),
-			Mode:    fmt.Sprintf("%04o", info.Mode().Perm()),
-			ModTime: info.ModTime().UTC().Format("2006-01-02T15:04:05Z07:00"),
-			IsDir:   info.IsDir(),
+			Path:      slashRel,
+			Size:      info.Size(),
+			Mode:      listingMode(info),
+			ModTime:   listingModTime(info),
+			IsDir:     info.IsDir(),
+			IsSymlink: info.Mode()&os.ModeSymlink != 0,
 		})
 		if _, snap := snapshots[slashRel]; snap && !info.IsDir() {
 			idx.Files[len(idx.Files)-1].SQLiteSnapshot = true
@@ -116,18 +117,71 @@ func writeEffectiveListing(srcPath, archivePath string, exclusions, skipped []st
 // entry cannot collide with a real file.
 const sqliteSnapshotListingMark = "/sqlite-snapshot/"
 
+// More marks of the same form. symlinkListingMark prefixes an extra entry for
+// each link. A listing that does not say which entries are links instead holds
+// unmarkedLinksListing, and an extra entry for each path with its metadata.
+const (
+	symlinkListingMark   = "/symlink/"
+	metadataListingMark  = "/metadata/"
+	unmarkedLinksListing = "/unmarked-links"
+)
+
+func listingMode(info os.FileInfo) string {
+	return fmt.Sprintf("%04o", info.Mode().Perm())
+}
+
+func listingModTime(info os.FileInfo) string {
+	return info.ModTime().UTC().Format("2006-01-02T15:04:05Z07:00")
+}
+
+func metadataListingEntry(path string, size int64, mode, modTime string) string {
+	return fmt.Sprintf("%s%d/%s/%s/%s", metadataListingMark, size, mode, modTime, path)
+}
+
 // ListingPaths returns the path set a differential needs from a parent's
-// effective listing: every path, plus a marked entry for each database the
-// parent holds as a SQLite snapshot.
+// effective listing: every path, plus marked entries for the databases the
+// parent holds as SQLite snapshots and for what parentHolds needs to know.
 func ListingPaths(idx TarIndex) []string {
 	paths := make([]string, 0, len(idx.Files))
+	if !idx.LinksMarked {
+		paths = append(paths, unmarkedLinksListing)
+	}
 	for _, f := range idx.Files {
 		paths = append(paths, f.Path)
-		if f.SQLiteSnapshot {
+		switch {
+		case f.SQLiteSnapshot:
 			paths = append(paths, sqliteSnapshotListingMark+f.Path)
+		case f.IsSymlink:
+			paths = append(paths, symlinkListingMark+f.Path)
+		case !idx.LinksMarked && !f.IsDir:
+			paths = append(paths, metadataListingEntry(f.Path, f.Size, f.Mode, f.ModTime))
 		}
 	}
 	return paths
+}
+
+// parentHolds reports whether the parent listing set prev holds rel as the
+// kind of entry info describes, a link or a file. A path that changed from one
+// to the other is new to the chain, whatever its modification time says.
+//
+// A listing from before links were marked cannot tell the two apart. Its size,
+// mode and time can: a file that replaced a link does not have the link's.
+// Anything that differs is captured again, which at worst repeats a file whose
+// mode was changed.
+func parentHolds(prev map[string]struct{}, rel string, info os.FileInfo) bool {
+	if _, held := prev[rel]; !held {
+		return false
+	}
+	isLink := info.Mode()&os.ModeSymlink != 0
+	if prevSnapshotted(prev, rel) {
+		return !isLink
+	}
+	if _, unmarked := prev[unmarkedLinksListing]; unmarked {
+		_, same := prev[metadataListingEntry(rel, info.Size(), listingMode(info), listingModTime(info))]
+		return same
+	}
+	_, wasLink := prev[symlinkListingMark+rel]
+	return wasLink == isLink
 }
 
 // prevListingSet parses the "prev_listing_paths" setting (injected by the

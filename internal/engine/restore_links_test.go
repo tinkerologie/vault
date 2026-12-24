@@ -463,42 +463,70 @@ func TestContainerLinkCannotRedirectBindToHost(t *testing.T) {
 		"backup made by this server": {target: "/etc", trust: RestoreTrust{ArtifactTrusted: true}},
 		"within the shares":          {},
 	} {
-		t.Run(name, func(t *testing.T) {
-			share, err := safepath.ResolveExistingPrefix(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			old := hostDataRoot
-			hostDataRoot = share + "/"
-			t.Cleanup(func() { hostDataRoot = old })
-			if tc.target == "" {
-				tc.target = filepath.Join(share, "media")
-			}
-
-			data := filepath.Join(share, "appdata")
-			repo := newCtrcovRepo()
-			repo.manifests[dedup.ID{30}] = dedup.Manifest{Links: map[string]dedup.ManifestLink{"evil": {Target: tc.target}}}
-			repo.manifests[dedup.ID{40}] = dedup.Manifest{Item: "app", Files: map[string]dedup.ManifestEntry{
-				containerInspectKey: repo.blob(1, ctrcovConfig(t, "/app", "nginx:1", true,
-					[]string{data + ":/data", filepath.Join(data, "evil") + ":/evil"},
-					ctrcovMount{Type: "bind", Source: data, Destination: "/data"})),
-				containerImageMetaKey:        repo.blob(2, ctrcovJSON(t, imageMeta{RepoDigests: []string{"nginx@" + pinDigest}})),
-				containerVolPrefix + "/data": {Chunks: []dedup.ID{{30}}},
-			}}
-			live := &ctrcovLiveContainer{}
-			ctx := WithRestoreTrust(t.Context(), tc.trust)
-			err = (&ContainerHandler{cli: newCtrcovChunkedDaemon(live)}).RestorePreparedChunked(ctx, ctrcovItem(), repo, dedup.ID{40}, "", noopProgress)
-			if tc.refused {
-				if !errors.Is(err, ErrRestoreNeedsApproval) || len(live.removed) != 0 || live.created != 0 {
-					t.Errorf("err = %v, removed = %v, created = %d; want a refusal before the container is replaced", err, live.removed, live.created)
+		for _, classic := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/classic=%v", name, classic), func(t *testing.T) {
+				tc := tc
+				share, err := safepath.ResolveExistingPrefix(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
 				}
-				return
-			}
-			if err != nil || live.created != 1 {
-				t.Errorf("err = %v, created = %d; want the container recreated", err, live.created)
-			}
-		})
+				old := hostDataRoot
+				hostDataRoot = share + "/"
+				t.Cleanup(func() { hostDataRoot = old })
+				if tc.target == "" {
+					tc.target = filepath.Join(share, "media")
+				}
+
+				data := filepath.Join(share, "appdata")
+				repo := newCtrcovRepo()
+				repo.manifests[dedup.ID{30}] = dedup.Manifest{Links: map[string]dedup.ManifestLink{"evil": {Target: tc.target}}}
+				repo.manifests[dedup.ID{40}] = dedup.Manifest{Item: "app", Files: map[string]dedup.ManifestEntry{
+					containerInspectKey: repo.blob(1, ctrcovConfig(t, "/app", "nginx:1", true,
+						[]string{data + ":/data", filepath.Join(data, "evil") + ":/evil"},
+						ctrcovMount{Type: "bind", Source: data, Destination: "/data"})),
+					containerImageMetaKey:        repo.blob(2, ctrcovJSON(t, imageMeta{RepoDigests: []string{"nginx@" + pinDigest}})),
+					containerVolPrefix + "/data": {Chunks: []dedup.ID{{30}}},
+				}}
+				live := &ctrcovLiveContainer{}
+				ctx := WithRestoreTrust(t.Context(), tc.trust)
+				h := &ContainerHandler{cli: newCtrcovChunkedDaemon(live)}
+				if classic {
+					err = h.Restore(ctx, ctrcovItem(), classicLinkBackup(t, repo.chunks[dedup.ID{1}], data, tc.target), noopProgress)
+				} else {
+					err = h.RestorePreparedChunked(ctx, ctrcovItem(), repo, dedup.ID{40}, "", noopProgress)
+				}
+				if tc.refused {
+					if !errors.Is(err, ErrRestoreNeedsApproval) || len(live.removed) != 0 || live.created != 0 {
+						t.Errorf("err = %v, removed = %v, created = %d; want a refusal before the container is replaced", err, live.removed, live.created)
+					}
+					return
+				}
+				if err != nil || live.created != 1 {
+					t.Errorf("err = %v, created = %d; want the container recreated", err, live.created)
+				}
+			})
+		}
 	}
+}
+
+// classicLinkBackup stages a classic container backup whose only volume, at
+// source, holds the link evil.
+func classicLinkBackup(t *testing.T, config []byte, source, target string) string {
+	t.Helper()
+	dir, volume := t.TempDir(), t.TempDir()
+	if err := os.Symlink(target, filepath.Join(volume, "evil")); err != nil {
+		t.Fatal(err)
+	}
+	archive := volumeArchiveBase(source)
+	if err := tarDirectory(t.Context(), volume, filepath.Join(dir, archive), nil, CompressionNone); err != nil {
+		t.Fatal(err)
+	}
+	writeFile458(t, filepath.Join(dir, "config.json"), string(config))
+	writeFile458(t, filepath.Join(dir, "image.tar"), "image")
+	writeFile458(t, filepath.Join(dir, "volumes.json"), string(ctrcovJSON(t, []map[string]any{
+		{"source": source, "destination": "/data", "backed_up": true, "archive": archive},
+	})))
+	return dir
 }
 
 // Every way the file part of a restore can be refused or stopped ends it with

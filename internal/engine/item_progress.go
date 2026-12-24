@@ -133,7 +133,7 @@ func scanTotals(ctx context.Context, item, root string, exclusions []string, cha
 			if prevPaths == nil {
 				return nil
 			}
-			if _, existed := prevPaths[rel]; existed {
+			if parentHolds(prevPaths, rel, info) {
 				return nil
 			}
 		}

@@ -273,9 +273,9 @@ func resolveVolumeArchive(sourceDir, manifestArchive, source string, legacyIndex
 	return "", lastErr
 }
 
-// skipReasonUnchanged marks a differential's volume that was not archived
-// because nothing in it changed: its data lives in an earlier step.
-const skipReasonUnchanged = "unchanged since reference"
+// SkipReasonUnchanged marks a differential's volume that was not archived
+// because nothing in it changed: its data and listing live in an earlier step.
+const SkipReasonUnchanged = "unchanged since reference"
 
 // deliberatelySkipped reports whether the restore point recorded the mount at
 // source -> destination as skipped on purpose — non-appdata, a protected
@@ -291,7 +291,7 @@ func deliberatelySkipped(manifest []volumeManifestEntry, source, destination str
 	dest := filepath.Clean(destination)
 	for _, me := range manifest {
 		if me.Source == source && me.Destination != "" && filepath.Clean(me.Destination) == dest {
-			return !me.BackedUp && me.SkipReason != "" && me.SkipReason != skipReasonUnchanged
+			return !me.BackedUp && me.SkipReason != "" && me.SkipReason != SkipReasonUnchanged
 		}
 	}
 	return false
@@ -1602,7 +1602,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				}
 				if !changed {
 					entry.BackedUp = false
-					entry.SkipReason = skipReasonUnchanged
+					entry.SkipReason = SkipReasonUnchanged
 					manifest = append(manifest, entry)
 					if err := recordUnchangedVolumeLinks(ctx, item, result, mount.Destination, readSource, exclusions); err != nil {
 						return err
@@ -1871,6 +1871,7 @@ func chunkedPrevBySource(parent *dedup.Manifest, mounts []container.MountPoint, 
 		}
 		for p := range sub.Links {
 			set[p] = struct{}{}
+			set[symlinkListingMark+p] = struct{}{}
 		}
 		out[mnt.Source] = set
 	}
@@ -2241,6 +2242,9 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 		}
 		progress(item.Name, 100, "isolated drill restore complete")
 		return nil
+	}
+	if err := enforceBindsAfterLinks(ctx, item, inspect); err != nil {
+		return err
 	}
 	if hasImageRef {
 		containerID, err := h.recreateAndStartContainerID(ctx, item, inspect, restoreDest, sourceDir, progress)
@@ -3456,10 +3460,10 @@ func (h *ContainerHandler) RestorePreparedChunked(ctx context.Context, item Back
 		}
 		return nil
 	}
-	// Docker follows links, and the check above ran before the backup's own
-	// links existed: one of them can now lead an ordinary bind to a host path.
-	if !isolatedDrill && enforceRestorePrivileges(ctx, item, inspect) != nil {
-		return fmt.Errorf("%w: a symbolic link in the backup of %s leads one of its bind mounts to a host path. The volumes were restored, but the container was not replaced. Review the link, then restart the restore with \"Allow host-level access\" enabled (API: allow_host_privileges)", ErrRestoreNeedsApproval, item.Name)
+	if !isolatedDrill {
+		if err := enforceBindsAfterLinks(ctx, item, inspect); err != nil {
+			return err
+		}
 	}
 	if isolatedDrill {
 		sidecarDir, cleanupSidecars, err := writeChunkedRestoreSidecars(RestoreScratch(ctx), repo, m)
@@ -4417,10 +4421,11 @@ func tarDirectoryFilteredReporting(ctx context.Context, srcDir, destPath string,
 			if prevPaths == nil {
 				return nil
 			}
-			if _, exists := prevPaths[rel]; exists {
+			if parentHolds(prevPaths, rel, info) {
 				return nil
 			}
-			// Fall through and archive the new file.
+			// Fall through and archive the new file, or the one that took
+			// the place of a link.
 		}
 
 		header, err := tar.FileInfoHeader(info, "")
@@ -4562,6 +4567,9 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 			if err := mkdirRestored(filepath.Dir(target), 0750); err != nil {
 				return fmt.Errorf("creating parent dir for %s: %w", target, err)
 			}
+			// The file replaces a link an earlier chain step, or the existing
+			// data, has at this path. It is never written through.
+			removeExistingLink(cleanDest, target)
 			f, err := openRestoreDestination(target, target, safeFileMode(header.Mode))
 			if err != nil {
 				return err
