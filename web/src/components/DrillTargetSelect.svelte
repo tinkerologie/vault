@@ -36,7 +36,7 @@
   <div class="pl-6 space-y-1" role="alert">
     <p class="text-xs text-danger">
       The drill targets could not be loaded ({loadError}).{#if value} The drill target {value} is kept.{/if}
-      <button type="button" class="underline text-text hover:text-accent max-lg:min-h-11" aria-label="Retry loading drill targets" onclick={() => onretry()}>Retry</button>
+      <button type="button" class="underline text-text hover:text-vault-text max-lg:min-h-11" aria-label="Retry loading drill targets" onclick={() => onretry()}>Retry</button>
     </p>
   </div>
 {:else if usable.length > 0 || value}
