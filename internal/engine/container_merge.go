@@ -52,6 +52,9 @@ func MergeContainerChainStagingSelected(ctx context.Context, stepDirs []string, 
 			}
 		}
 	}
+	if err := mergeVolumeRoots(stepDirs, outDir); err != nil {
+		return err
+	}
 
 	// Image source: inspect the newest step first.
 	// - If the newest step holds image_ref.json, copy it and stop (never pair
@@ -270,6 +273,45 @@ func canonicalVolumeArchives(stepDir string) (map[string]string, error) {
 		out[canonicalBase] = base
 	}
 	return out, nil
+}
+
+// mergeVolumeRoots completes the merged volumes.json. A step that skipped a
+// volume as unchanged did not record the mode and owner of its root, so they
+// come from the step that last stored it. Without them a restore into a missing
+// folder leaves it 0750 and owned by root.
+func mergeVolumeRoots(stepDirs []string, outDir string) error {
+	merged, present, err := readVolumeManifest(outDir)
+	if err != nil || !present {
+		return err
+	}
+	completed := false
+	for i := range merged {
+		if merged[i].SkipReason != SkipReasonUnchanged || merged[i].RootMode != 0 || merged[i].Source == "" {
+			continue
+		}
+		for _, stepDir := range slices.Backward(stepDirs) {
+			step, _, err := readVolumeManifest(stepDir)
+			if err != nil {
+				return fmt.Errorf("chain step %s: %w", stepDir, err)
+			}
+			if stored, ok := findVolumeManifestEntry(step, merged[i].Source, -1); ok && stored.BackedUp {
+				merged[i].RootMode, merged[i].RootUID, merged[i].RootGID = stored.RootMode, stored.RootUID, stored.RootGID
+				completed = completed || stored.RootMode != 0
+				break
+			}
+		}
+	}
+	if !completed {
+		return nil
+	}
+	data, err := json.Marshal(merged)
+	if err != nil {
+		return fmt.Errorf("encoding merged volumes.json: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(outDir, "volumes.json"), data, 0o600); err != nil {
+		return fmt.Errorf("writing merged volumes.json: %w", err)
+	}
+	return nil
 }
 
 // mergeNewestDatabaseDump copies the newest chain step's Database Dump
