@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -713,4 +714,67 @@ func TestMergeContainerChainStagingDigestAndArchiveSources(t *testing.T) {
 			})
 		}
 	})
+}
+
+// A step that skipped a volume records no mode or owner of its root. The merge
+// takes them from the step that last stored the volume, not from an older one,
+// and leaves every other entry alone.
+func TestMergeContainerChainStagingKeepsVolumeRoots(t *testing.T) {
+	stored := func(source string, mode uint32, uid int) volumeManifestEntry {
+		return volumeManifestEntry{Source: source, Destination: source, BackedUp: true, RootMode: mode, RootUID: uid, RootGID: 100}
+	}
+	skipped := func(source, reason string) volumeManifestEntry {
+		return volumeManifestEntry{Source: source, Destination: source, SkipReason: reason}
+	}
+	steps := [][]volumeManifestEntry{
+		{stored("/a", 0o700, 1), stored("/b", 0o755, 99), stored("/c", 0o755, 99), stored("/legacy", 0, 0), skipped("/shared", "excluded"), stored("/shared", 0o770, 7)},
+		{stored("/a", 0o2775, 99), skipped("/b", SkipReasonUnchanged), stored("/c", 0o755, 99), skipped("/legacy", SkipReasonUnchanged)},
+		{skipped("/a", SkipReasonUnchanged), skipped("/b", SkipReasonUnchanged), skipped("/c", "excluded"), skipped("/legacy", SkipReasonUnchanged), skipped("/new", SkipReasonUnchanged), skipped("/shared", SkipReasonUnchanged), stored("/d", 0o711, 5)},
+	}
+	var dirs []string
+	for _, entries := range steps {
+		dir := t.TempDir()
+		data, err := json.Marshal(entries)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "volumes.json"), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dirs = append(dirs, dir)
+	}
+	out := t.TempDir()
+	if err := MergeContainerChainStaging(t.Context(), dirs, out); err != nil {
+		t.Fatal(err)
+	}
+	merged, _, err := readVolumeManifest(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, e := range merged {
+		got[e.Source] = fmt.Sprintf("%o %d:%d", e.RootMode, e.RootUID, e.RootGID)
+	}
+	want := map[string]string{"/a": "2775 99:100", "/b": "755 99:100", "/c": "0 0:0", "/legacy": "0 0:100", "/new": "0 0:0", "/d": "711 5:100", "/shared": "770 7:100"}
+	if !maps.Equal(got, want) {
+		t.Errorf("merged roots = %v, want %v", got, want)
+	}
+}
+
+// A damaged volumes.json in an older step stops the merge: the root's owner and
+// mode would otherwise be lost without a word.
+func TestMergeContainerChainStagingRefusesDamagedOlderManifest(t *testing.T) {
+	older, newest := t.TempDir(), t.TempDir()
+	for dir, content := range map[string]string{
+		older:  `[{"source":`,
+		newest: `[{"source":"/a","destination":"/a","skip_reason":"` + SkipReasonUnchanged + `"}]`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, "volumes.json"), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	err := MergeContainerChainStaging(t.Context(), []string{older, newest}, t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "earlier chain step") {
+		t.Errorf("error = %v, want one about the damaged step", err)
+	}
 }

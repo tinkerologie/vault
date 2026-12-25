@@ -139,6 +139,12 @@ type volumeManifestEntry struct {
 	RootGID  int    `json:"root_gid,omitempty"`
 }
 
+// leftOut reports whether the backup skipped the mount on purpose, rather than
+// because nothing in it had changed.
+func (me volumeManifestEntry) leftOut() bool {
+	return !me.BackedUp && me.SkipReason != "" && me.SkipReason != SkipReasonUnchanged
+}
+
 // volumeStableKey returns the identity Vault correlates a container mount by
 // across backup, chain merge and restore. The mount's source host path is
 // stable across a container recreation; its position in inspect.Mounts is not.
@@ -291,7 +297,7 @@ func deliberatelySkipped(manifest []volumeManifestEntry, source, destination str
 	dest := filepath.Clean(destination)
 	for _, me := range manifest {
 		if me.Source == source && me.Destination != "" && filepath.Clean(me.Destination) == dest {
-			return !me.BackedUp && me.SkipReason != "" && me.SkipReason != SkipReasonUnchanged
+			return me.leftOut()
 		}
 	}
 	return false
@@ -299,13 +305,23 @@ func deliberatelySkipped(manifest []volumeManifestEntry, source, destination str
 
 // findVolumeManifestEntry resolves the manifest entry for a mount, preferring
 // the stable key and falling back to the mount index so manifests written
-// before #352 still resolve.
+// before #352 still resolve. One host folder can be mounted twice with only one
+// of the mounts excluded, so an entry that was left out on purpose is returned
+// only when the source has no other.
 func findVolumeManifestEntry(manifest []volumeManifestEntry, source string, index int) (volumeManifestEntry, bool) {
 	if source != "" {
-		for _, me := range manifest {
-			if me.Source == source {
+		leftOut := -1
+		for i, me := range manifest {
+			switch {
+			case me.Source != source:
+			case !me.leftOut():
 				return me, true
+			case leftOut < 0:
+				leftOut = i
 			}
+		}
+		if leftOut >= 0 {
+			return manifest[leftOut], true
 		}
 	}
 	// Fall back to the index only for entries that recorded no source at
@@ -2144,7 +2160,7 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 		savedEntry, entryFound := findVolumeManifestEntry(savedManifest, mount.Source, i)
 
 		if deliberatelySkipped(savedManifest, mount.Source, mount.Destination) {
-			log.Printf("engine: restore: skipping volume %s (was excluded: %s)", mount.Source, savedEntry.SkipReason)
+			log.Printf("engine: restore: skipping volume %s at %s — the backup left it out", mount.Source, mount.Destination)
 			continue
 		}
 

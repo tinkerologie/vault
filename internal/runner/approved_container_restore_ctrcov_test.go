@@ -642,3 +642,42 @@ func TestStagingAvoidTargetsSkipsConfigurationOnly(t *testing.T) {
 		t.Fatalf("stagingAvoidTargets = %v, want %v (a configuration-only / bind must not block staging)", got, want)
 	}
 }
+
+// The newest step skipped the volume and did not record its root (#1023). The
+// review and the staged restore must complete it alike: the digest the user
+// approved covers it.
+func TestApprovedContainerChainKeepsVolumeRoot(t *testing.T) {
+	calls := ctrcovDockerDaemon(t)
+	fx := newCtrcovRunnerFixture(t)
+	const mount = `"source":"/mnt/user/appdata/app","destination":"/config"`
+	config := []byte(`{"Name":"/app","Config":{"Image":"fixture/app:backup"},"State":{"Running":true},` +
+		`"Mounts":[{"Type":"bind","Source":"/mnt/user/appdata/app","Destination":"/config"}]}`)
+	base := fx.point(t, "full", "", 0, map[string][]byte{
+		"config.json": config, "image.tar": []byte("fixture image"),
+		"volume_0.tar": fldcovTar(t, []fldcovEntry{{name: "f.txt", body: "f"}}),
+		"volumes.json": []byte(`[{` + mount + `,"backed_up":true,"archive":"volume_0.tar","root_mode":457,"root_uid":-1,"root_gid":-1}]`),
+	})
+	next := fx.point(t, "incr", "", base.Point.ID, map[string][]byte{
+		"config.json":  config,
+		"volumes.json": []byte(`[{` + mount + `,"backed_up":false,"skip_reason":"` + engine.SkipReasonUnchanged + `"}]`),
+	})
+	plan := fx.plan(base, next)
+	out := t.TempDir()
+	work, err := fx.r.ReviewContainerRestore(t.Context(), plan, out, "", false)
+	if err != nil {
+		t.Fatalf("review: %v", err)
+	}
+	if err := work.restore(t.Context(), fx.r, ctrcovApproved(plan, nil), "", restoreProgressReporter{}); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	info, err := os.Stat(filepath.Join(out, "app"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o711 {
+		t.Errorf("volume root mode = %v, want 0711", info.Mode().Perm())
+	}
+	if !slices.Contains(calls(), "start") {
+		t.Errorf("calls = %v", calls())
+	}
+}

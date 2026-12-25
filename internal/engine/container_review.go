@@ -75,6 +75,7 @@ func (h *ContainerHandler) ReviewClassicRestore(ctx context.Context, item Backup
 		return ContainerRestoreReview{}, errors.New("missing required container backup data")
 	}
 	var config, volumes, template, imageRef []byte
+	var volumeSteps [][]byte
 	var imageSource string
 	files := map[string]bool{}
 	for _, step := range steps {
@@ -83,6 +84,7 @@ func (h *ContainerHandler) ReviewClassicRestore(ctx context.Context, item Backup
 		}
 		if step.Volumes != nil {
 			volumes = step.Volumes
+			volumeSteps = append(volumeSteps, step.Volumes)
 		}
 		if step.Template != nil {
 			template = step.Template
@@ -123,6 +125,11 @@ func (h *ContainerHandler) ReviewClassicRestore(ctx context.Context, item Backup
 	manifest, err := decodeContainerVolumes(volumes)
 	if err != nil {
 		return ContainerRestoreReview{}, err
+	}
+	if volumes != nil {
+		if volumes, err = completeVolumeRoots(volumes, volumeSteps); err != nil {
+			return ContainerRestoreReview{}, err
+		}
 	}
 	// A chain restores the newest step's Database Dump and replay marker
 	// only (MergeContainerChainStaging carries them together).
