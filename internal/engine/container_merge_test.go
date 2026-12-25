@@ -760,3 +760,21 @@ func TestMergeContainerChainStagingKeepsVolumeRoots(t *testing.T) {
 		t.Errorf("merged roots = %v, want %v", got, want)
 	}
 }
+
+// A damaged volumes.json in an older step stops the merge: the root's owner and
+// mode would otherwise be lost without a word.
+func TestMergeContainerChainStagingRefusesDamagedOlderManifest(t *testing.T) {
+	older, newest := t.TempDir(), t.TempDir()
+	for dir, content := range map[string]string{
+		older:  `[{"source":`,
+		newest: `[{"source":"/a","destination":"/a","skip_reason":"` + SkipReasonUnchanged + `"}]`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, "volumes.json"), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	err := MergeContainerChainStaging(t.Context(), []string{older, newest}, t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "chain step "+older) {
+		t.Errorf("error = %v, want one that names the damaged step", err)
+	}
+}
