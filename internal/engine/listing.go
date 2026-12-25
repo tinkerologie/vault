@@ -162,8 +162,9 @@ func VolumeRootAccess(mode uint32, uid, gid int) []string {
 // parent listing set prev recorded. A chmod or chown leaves the modification
 // time alone. The change time would show it too, but containers that chown their
 // data at every start update that without changing anything. It is false when
-// the parent did not hold rel or did not record its owner, as releases up to
-// v2026.12.00 did not.
+// the parent did not hold rel or did not record its owner. Releases up to
+// v2026.12.00 did not, and of a directory they recorded only the permissions:
+// those are compared here, and the mode of a file in parentHolds.
 func accessChanged(prev map[string]struct{}, rel string, info os.FileInfo) bool {
 	recorded := accessRecordedListing
 	if rel == "." {
@@ -172,7 +173,11 @@ func accessChanged(prev map[string]struct{}, rel string, info os.FileInfo) bool 
 		return false
 	}
 	if _, ok := prev[recorded]; !ok {
-		return false
+		if _, earlier := prev[unmarkedLinksListing]; !earlier || !info.IsDir() || rel == "." {
+			return false
+		}
+		_, same := prev[accessListingEntry(rel, fmt.Sprintf("%04o", info.Mode().Perm()), -1, -1)]
+		return !same
 	}
 	uid, gid := fileOwner(info)
 	if uid < 0 || gid < 0 {
@@ -203,7 +208,9 @@ func ListingPaths(idx TarIndex) []string {
 			paths = append(paths, sqliteSnapshotListingMark+f.Path)
 		case f.IsSymlink:
 			paths = append(paths, symlinkListingMark+f.Path)
-		case !idx.LinksMarked && !f.IsDir:
+		case !idx.LinksMarked && f.IsDir:
+			paths = append(paths, accessListingEntry(f.Path, f.Mode, -1, -1))
+		case !idx.LinksMarked:
 			paths = append(paths, metadataListingEntry(f.Path, f.Size, f.Mode, f.ModTime))
 		}
 	}

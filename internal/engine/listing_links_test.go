@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -247,4 +248,27 @@ func tarDirectoryFilteredWithPrev(t *testing.T, root, archive string, since time
 	t.Helper()
 	_, err := tarDirectoryFilteredReporting(t.Context(), root, archive, since, nil, CompressionNone, prev)
 	return err
+}
+
+// The listing of an earlier release has no owners and only the permissions of a
+// folder. Those are compared, and setgid does not make every folder differ.
+func TestContainerVolumeSeesFolderModeAgainstEarlierRelease(t *testing.T) {
+	reference := time.Now().Add(-time.Hour)
+	for _, changed := range []bool{false, true} {
+		root := t.TempDir()
+		linkFixture(t, root, map[string]string{"dir": "dir", "shared": "dir", "file": "file f"})
+		chmodTest(t, filepath.Join(root, "shared"), 0o775|os.ModeSetgid)
+		ageTree(t, root, reference.Add(-time.Hour))
+		prev := parentListing(t, root, true)
+		for i, p := range prev {
+			prev[i] = strings.Replace(p, "/2775/", "/0775/", 1)
+		}
+		if changed {
+			chmodTest(t, filepath.Join(root, "dir"), 0o700)
+		}
+		got, err := pathChangedSinceWithPrev(t.Context(), root, reference, pathsToSet(prev))
+		if err != nil || got != changed {
+			t.Errorf("changed = %v, %v; want %v", got, err, changed)
+		}
+	}
 }
