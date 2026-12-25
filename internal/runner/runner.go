@@ -4454,6 +4454,9 @@ func (r *Runner) readVolumeListingPaths(adapter storage.Adapter, parentRP *db.Re
 		Archive        string `json:"archive,omitempty"`
 		IsFile         bool   `json:"is_file,omitempty"`
 		SkipReason     string `json:"skip_reason,omitempty"`
+		RootMode       uint32 `json:"root_mode,omitempty"`
+		RootUID        int    `json:"root_uid,omitempty"`
+		RootGID        int    `json:"root_gid,omitempty"`
 	}
 	decodeErr := bounded.DecodeJSON(manifestRC, bounded.ManifestBytes, &vols)
 	_ = manifestRC.Close()
@@ -4494,7 +4497,11 @@ func (r *Runner) readVolumeListingPaths(adapter storage.Adapter, parentRP *db.Re
 		if err != nil {
 			return nil, nil, nil
 		}
-		out[v.Source] = engine.ListingPaths(idx)
+		paths := engine.ListingPaths(idx)
+		if v.RootMode != 0 {
+			paths = append(paths, engine.VolumeRootAccess(v.RootMode, v.RootUID, v.RootGID)...)
+		}
+		out[v.Source] = paths
 		if v.ResolvedSource != "" {
 			resolved[v.Source] = v.ResolvedSource
 		}

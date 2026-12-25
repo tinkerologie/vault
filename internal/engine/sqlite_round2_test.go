@@ -64,7 +64,7 @@ func (fx carriedFixture) write(t *testing.T) {
 	}
 }
 
-func (fx carriedFixture) prepare(t *testing.T, sq *sqliteItemSnapshots, parent func(string) (bool, bool)) *sqliteVolumeSet {
+func (fx carriedFixture) prepare(t *testing.T, sq *sqliteItemSnapshots, parent parentLookup) *sqliteVolumeSet {
 	t.Helper()
 	ctx, release := sq.prepareVolume(t.Context(), sqliteVolume{Root: fx.root, Label: "/data", ChangedSince: fx.ref, Parent: parent})
 	t.Cleanup(release)

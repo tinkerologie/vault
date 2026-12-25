@@ -259,6 +259,8 @@ func sqliteVolumeSetFrom(ctx context.Context) *sqliteVolumeSet {
 	return s
 }
 
+type parentLookup = func(rel string, info os.FileInfo) (held, snapshot bool)
+
 // sqliteVolume is one directory an item archives.
 type sqliteVolume struct {
 	// Root is the resolved directory the archive walk reads — the same
@@ -275,9 +277,10 @@ type sqliteVolume struct {
 	ChangedSince time.Time
 	// Parent reports how the parent backup held a relative path: held is
 	// false when it did not hold it, snapshot is true when it held a
-	// verified SQLite snapshot there. Nil means there is no parent to
-	// compare with, so every database is snapshotted.
-	Parent func(rel string) (held, snapshot bool)
+	// verified SQLite snapshot there that still fits the file info
+	// describes. Nil means there is no parent to compare with, so every
+	// database is snapshotted.
+	Parent parentLookup
 	// Snapshot is true when Root is a read-only filesystem snapshot taken
 	// while the container was stopped (Snapshot-and-Resume): nothing can
 	// write it, and SQLite cannot create a -shm there.
@@ -640,7 +643,7 @@ func readSQLiteHeader(path string) ([]byte, bool) {
 // with no -wal or -journal beside it. A parent that held the raw files
 // (taken before #791, by a raw fallback, or with the feature off) gets a
 // fresh snapshot, because its copy may depend on a -wal this run would
-// otherwise leave out.
+// otherwise leave out. So does a database whose mode or owner changed.
 func sqliteChangedSince(abs string, info os.FileInfo, rel string, vol sqliteVolume) bool {
 	if vol.ChangedSince.IsZero() || vol.Parent == nil {
 		return true
@@ -651,11 +654,11 @@ func sqliteChangedSince(abs string, info os.FileInfo, rel string, vol sqliteVolu
 	if wal, err := os.Lstat(abs + "-wal"); err == nil && wal.ModTime().After(vol.ChangedSince) {
 		return true
 	}
-	if held, snapshot := vol.Parent(rel); !held || !snapshot {
+	if held, snapshot := vol.Parent(rel, info); !held || !snapshot {
 		return true
 	}
 	for _, sidecar := range []string{"-wal", "-journal"} {
-		if held, _ := vol.Parent(rel + sidecar); held {
+		if held, _ := vol.Parent(rel+sidecar, info); held {
 			return true
 		}
 	}
@@ -770,23 +773,24 @@ func writeArchivedFile(ctx context.Context, root *os.Root, tw *tar.Writer, path,
 
 // parentInListing adapts a parent's effective-listing path set (as
 // ListingPaths builds it) to sqliteVolume.Parent.
-func parentInListing(prev map[string]struct{}) func(string) (bool, bool) {
+func parentInListing(prev map[string]struct{}) parentLookup {
 	if prev == nil {
 		return nil
 	}
-	return func(rel string) (bool, bool) {
+	return func(rel string, info os.FileInfo) (bool, bool) {
 		_, held := prev[rel]
 		_, snapshot := prev[sqliteSnapshotListingMark+rel]
-		return held, held && snapshot
+		return held, held && snapshot && !accessChanged(prev, rel, info)
 	}
 }
 
-// parentInManifest adapts a parent dedup manifest to sqliteVolume.Parent.
-func parentInManifest(parent *dedup.Manifest) func(string) (bool, bool) {
+// parentInManifest adapts a parent dedup manifest to sqliteVolume.Parent. The
+// mode and owner do not matter here: carriedEntry takes them from this run.
+func parentInManifest(parent *dedup.Manifest) parentLookup {
 	if parent == nil {
 		return nil
 	}
-	return func(rel string) (bool, bool) {
+	return func(rel string, _ os.FileInfo) (bool, bool) {
 		e, held := parent.Files[filepath.FromSlash(rel)]
 		return held, held && e.SQLiteSnapshot
 	}

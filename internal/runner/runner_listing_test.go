@@ -10,6 +10,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/crypto"
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/storage"
 	"github.com/tinkerologie/vault/internal/ws"
 )
@@ -68,6 +69,16 @@ func TestLoadParentVolumeListingPaths(t *testing.T) {
 			},
 			want: map[string][]string{
 				sourcePath: {"old.txt", "sub/nested.txt"},
+			},
+		},
+		{
+			name: "the mode and owner of the volume root come from the manifest",
+			files: map[string]string{
+				itemPrefix + "/volumes.json":              `[{"index":0,"source":"` + sourcePath + `","destination":"/data","backed_up":true,"archive":"volume_0.tar","root_mode":493,"root_uid":99,"root_gid":100}]`,
+				itemPrefix + "/volume_0.tar.listing.json": `{"version":1,"links_marked":true,"archive":"volume_0.tar","files":[{"path":"old.txt"}]}`,
+			},
+			want: map[string][]string{
+				sourcePath: append([]string{"old.txt"}, engine.VolumeRootAccess(0o755, 99, 100)...),
 			},
 		},
 		{

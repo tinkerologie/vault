@@ -46,7 +46,8 @@ func pathChangedSince(ctx context.Context, path string, changedSince time.Time) 
 // regular file whose mtime predates changedSince but is ABSENT from prevPaths
 // is a NEW file copied in with a stale timestamp, so the path is reported
 // changed instead of skipped (issue #320). So is a file that replaced a link,
-// or a link that replaced a file (see parentHolds). A nil prevPaths preserves the
+// or a link that replaced a file (see parentHolds), and anything whose mode or
+// owner changed (see accessChanged). A nil prevPaths preserves the
 // mtime-only behaviour of pathChangedSince. Non-directory roots and symlinks
 // keep their existing mtime-only handling; prevPaths only affects the
 // directory walk.
@@ -99,7 +100,13 @@ func walkChangedSince(ctx context.Context, path string, changedSince time.Time, 
 		// stale timestamp (issue #320). Directories keep their mtime as the
 		// signal, matching pathChangedSince.
 		rel, relErr := filepath.Rel(path, current)
-		if relErr != nil || rel == "." {
+		if relErr != nil {
+			return nil
+		}
+		if accessChanged(prevPaths, rel, walkInfo) {
+			return errPathChanged
+		}
+		if rel == "." {
 			return nil
 		}
 		if !walkInfo.IsDir() && prevPaths != nil && !parentHolds(prevPaths, rel, walkInfo) {
