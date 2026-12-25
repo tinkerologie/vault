@@ -727,9 +727,9 @@ func TestMergeContainerChainStagingKeepsVolumeRoots(t *testing.T) {
 		return volumeManifestEntry{Source: source, Destination: source, SkipReason: reason}
 	}
 	steps := [][]volumeManifestEntry{
-		{stored("/a", 0o700, 1), stored("/b", 0o755, 99), stored("/c", 0o755, 99), stored("/legacy", 0, 0)},
+		{stored("/a", 0o700, 1), stored("/b", 0o755, 99), stored("/c", 0o755, 99), stored("/legacy", 0, 0), skipped("/shared", "excluded"), stored("/shared", 0o770, 7)},
 		{stored("/a", 0o2775, 99), skipped("/b", SkipReasonUnchanged), stored("/c", 0o755, 99), skipped("/legacy", SkipReasonUnchanged)},
-		{skipped("/a", SkipReasonUnchanged), skipped("/b", SkipReasonUnchanged), skipped("/c", "excluded"), skipped("/legacy", SkipReasonUnchanged), skipped("/new", SkipReasonUnchanged), stored("/d", 0o711, 5)},
+		{skipped("/a", SkipReasonUnchanged), skipped("/b", SkipReasonUnchanged), skipped("/c", "excluded"), skipped("/legacy", SkipReasonUnchanged), skipped("/new", SkipReasonUnchanged), skipped("/shared", SkipReasonUnchanged), stored("/d", 0o711, 5)},
 	}
 	var dirs []string
 	for _, entries := range steps {
@@ -755,7 +755,7 @@ func TestMergeContainerChainStagingKeepsVolumeRoots(t *testing.T) {
 	for _, e := range merged {
 		got[e.Source] = fmt.Sprintf("%o %d:%d", e.RootMode, e.RootUID, e.RootGID)
 	}
-	want := map[string]string{"/a": "2775 99:100", "/b": "755 99:100", "/c": "0 0:0", "/legacy": "0 0:100", "/new": "0 0:0", "/d": "711 5:100"}
+	want := map[string]string{"/a": "2775 99:100", "/b": "755 99:100", "/c": "0 0:0", "/legacy": "0 0:100", "/new": "0 0:0", "/d": "711 5:100", "/shared": "770 7:100"}
 	if !maps.Equal(got, want) {
 		t.Errorf("merged roots = %v, want %v", got, want)
 	}
@@ -774,7 +774,7 @@ func TestMergeContainerChainStagingRefusesDamagedOlderManifest(t *testing.T) {
 		}
 	}
 	err := MergeContainerChainStaging(t.Context(), []string{older, newest}, t.TempDir())
-	if err == nil || !strings.Contains(err.Error(), "chain step "+older) {
-		t.Errorf("error = %v, want one that names the damaged step", err)
+	if err == nil || !strings.Contains(err.Error(), "earlier chain step") {
+		t.Errorf("error = %v, want one about the damaged step", err)
 	}
 }

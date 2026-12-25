@@ -287,6 +287,25 @@ func TestFindVolumeManifestEntryCorrelatesBySource(t *testing.T) {
 			wantFound: false,
 		},
 		{
+			name: "a mount left out on purpose does not hide the stored one",
+			manifest: []volumeManifestEntry{
+				{Source: "/srv/both", Destination: "/left-out", SkipReason: "excluded"},
+				{Source: "/srv/both", Destination: "/stored", BackedUp: true},
+			},
+			source:    "/srv/both",
+			wantFound: true,
+			wantDest:  "/stored",
+		},
+		{
+			name: "a mount left out on purpose is found when it is the only one",
+			manifest: []volumeManifestEntry{
+				{Source: "/srv/one", Destination: "/left-out", SkipReason: "excluded"},
+			},
+			source:    "/srv/one",
+			wantFound: true,
+			wantDest:  "/left-out",
+		},
+		{
 			name:      "source-less legacy entry falls back to the index",
 			manifest:  []volumeManifestEntry{{Index: 1, Destination: "/legacy", BackedUp: true}},
 			source:    "/srv/whatever",

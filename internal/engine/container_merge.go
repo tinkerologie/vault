@@ -275,43 +275,67 @@ func canonicalVolumeArchives(stepDir string) (map[string]string, error) {
 	return out, nil
 }
 
-// mergeVolumeRoots completes the merged volumes.json. A step that skipped a
-// volume as unchanged did not record the mode and owner of its root, so they
-// come from the step that last stored it. Without them a restore into a missing
-// folder leaves it 0750 and owned by root.
+// mergeVolumeRoots completes the merged volumes.json from the chain's steps.
 func mergeVolumeRoots(stepDirs []string, outDir string) error {
-	merged, present, err := readVolumeManifest(outDir)
-	if err != nil || !present {
+	path := filepath.Join(outDir, "volumes.json")
+	merged, err := os.ReadFile(path) // #nosec G304 — outDir is a vault-controlled staging directory
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("reading merged volumes.json: %w", err)
+	}
+	var steps [][]byte
+	for _, stepDir := range stepDirs {
+		if data, err := os.ReadFile(filepath.Join(stepDir, "volumes.json")); err == nil { // #nosec G304 — stepDir is a vault-controlled staging directory
+			steps = append(steps, data)
+		}
+	}
+	completed, err := completeVolumeRoots(merged, steps)
+	if err != nil {
 		return err
 	}
+	if err := os.WriteFile(path, completed, 0o600); err != nil {
+		return fmt.Errorf("writing merged volumes.json: %w", err)
+	}
+	return nil
+}
+
+// completeVolumeRoots returns volumes, the newest volumes.json of a chain, with
+// the owner and mode of each volume root it lacks. A step that skipped a volume
+// as unchanged did not record them, so they come from the step that last stored
+// it. Without them a restore into a missing folder leaves it 0750 and owned by
+// root. steps are oldest first. With nothing to add, volumes comes back as it
+// is. A reviewed restore compares a digest of the result, so the review and the
+// merge both call this.
+func completeVolumeRoots(volumes []byte, steps [][]byte) ([]byte, error) {
+	var manifest []volumeManifestEntry
+	if err := json.Unmarshal(volumes, &manifest); err != nil {
+		return nil, fmt.Errorf("parsing volumes.json: %w", err)
+	}
 	completed := false
-	for i := range merged {
-		if merged[i].SkipReason != SkipReasonUnchanged || merged[i].RootMode != 0 || merged[i].Source == "" {
+	for i := range manifest {
+		entry := &manifest[i]
+		if entry.SkipReason != SkipReasonUnchanged || entry.RootMode != 0 || entry.Source == "" {
 			continue
 		}
-		for _, stepDir := range slices.Backward(stepDirs) {
-			step, _, err := readVolumeManifest(stepDir)
-			if err != nil {
-				return fmt.Errorf("chain step %s: %w", stepDir, err)
+		for _, data := range slices.Backward(steps) {
+			var step []volumeManifestEntry
+			if err := json.Unmarshal(data, &step); err != nil {
+				return nil, fmt.Errorf("parsing volumes.json of an earlier chain step: %w", err)
 			}
-			if stored, ok := findVolumeManifestEntry(step, merged[i].Source, -1); ok && stored.BackedUp {
-				merged[i].RootMode, merged[i].RootUID, merged[i].RootGID = stored.RootMode, stored.RootUID, stored.RootGID
-				completed = completed || stored.RootMode != 0
+			stored := slices.IndexFunc(step, func(e volumeManifestEntry) bool { return e.BackedUp && e.Source == entry.Source })
+			if stored >= 0 {
+				entry.RootMode, entry.RootUID, entry.RootGID = step[stored].RootMode, step[stored].RootUID, step[stored].RootGID
+				completed = completed || entry.RootMode != 0
 				break
 			}
 		}
 	}
 	if !completed {
-		return nil
+		return volumes, nil
 	}
-	data, err := json.Marshal(merged)
-	if err != nil {
-		return fmt.Errorf("encoding merged volumes.json: %w", err)
-	}
-	if err := os.WriteFile(filepath.Join(outDir, "volumes.json"), data, 0o600); err != nil {
-		return fmt.Errorf("writing merged volumes.json: %w", err)
-	}
-	return nil
+	return json.Marshal(manifest)
 }
 
 // mergeNewestDatabaseDump copies the newest chain step's Database Dump
