@@ -124,14 +124,20 @@ const sqliteSnapshotListingMark = "/sqlite-snapshot/"
 // More marks of the same form. symlinkListingMark prefixes an extra entry for
 // each link. A listing that does not say which entries are links instead holds
 // unmarkedLinksListing, and an extra entry for each path with its metadata.
+// accessListingMark prefixes an extra entry with the mode and owner of a path,
+// and accessRecordedListing says that the listing has them. For the root of a
+// volume, which no listing contains, rootAccessListing says so.
 const (
-	symlinkListingMark   = "/symlink/"
-	metadataListingMark  = "/metadata/"
-	unmarkedLinksListing = "/unmarked-links"
+	symlinkListingMark    = "/symlink/"
+	metadataListingMark   = "/metadata/"
+	unmarkedLinksListing  = "/unmarked-links"
+	accessListingMark     = "/access/"
+	accessRecordedListing = "/access-recorded"
+	rootAccessListing     = "/root-access-recorded"
 )
 
 func listingMode(info os.FileInfo) string {
-	return fmt.Sprintf("%04o", info.Mode().Perm())
+	return fmt.Sprintf("%04o", recordedMode(info))
 }
 
 func listingModTime(info os.FileInfo) string {
@@ -142,16 +148,56 @@ func metadataListingEntry(path string, size int64, mode, modTime string) string 
 	return fmt.Sprintf("%s%d/%s/%s/%s", metadataListingMark, size, mode, modTime, path)
 }
 
+func accessListingEntry(path, mode string, uid, gid int) string {
+	return fmt.Sprintf("%s%s/%d/%d/%s", accessListingMark, mode, uid, gid, path)
+}
+
+// VolumeRootAccess returns the entries to add to ListingPaths for the mode and
+// owner of a volume's own root directory.
+func VolumeRootAccess(mode uint32, uid, gid int) []string {
+	return []string{rootAccessListing, accessListingEntry(".", fmt.Sprintf("%04o", mode), uid, gid)}
+}
+
+// accessChanged reports whether the mode or owner of rel differs from what the
+// parent listing set prev recorded. A chmod or chown leaves the modification
+// time alone. The change time would show it too, but containers that chown their
+// data at every start update that without changing anything. It is false when
+// the parent did not hold rel or did not record its owner, as releases up to
+// v2026.12.00 did not.
+func accessChanged(prev map[string]struct{}, rel string, info os.FileInfo) bool {
+	recorded := accessRecordedListing
+	if rel == "." {
+		recorded = rootAccessListing
+	} else if _, held := prev[rel]; !held {
+		return false
+	}
+	if _, ok := prev[recorded]; !ok {
+		return false
+	}
+	uid, gid := fileOwner(info)
+	if uid < 0 || gid < 0 {
+		return false
+	}
+	_, same := prev[accessListingEntry(rel, listingMode(info), uid, gid)]
+	return !same
+}
+
 // ListingPaths returns the path set a differential needs from a parent's
 // effective listing: every path, plus marked entries for the databases the
-// parent holds as SQLite snapshots and for what parentHolds needs to know.
+// parent holds as SQLite snapshots and for what parentHolds and accessChanged
+// need to know.
 func ListingPaths(idx TarIndex) []string {
 	paths := make([]string, 0, len(idx.Files))
 	if !idx.LinksMarked {
 		paths = append(paths, unmarkedLinksListing)
 	}
+	accessRecorded := false
 	for _, f := range idx.Files {
 		paths = append(paths, f.Path)
+		if f.UID != nil && f.GID != nil {
+			accessRecorded = true
+			paths = append(paths, accessListingEntry(f.Path, f.Mode, *f.UID, *f.GID))
+		}
 		switch {
 		case f.SQLiteSnapshot:
 			paths = append(paths, sqliteSnapshotListingMark+f.Path)
@@ -161,12 +207,18 @@ func ListingPaths(idx TarIndex) []string {
 			paths = append(paths, metadataListingEntry(f.Path, f.Size, f.Mode, f.ModTime))
 		}
 	}
+	if accessRecorded {
+		paths = append(paths, accessRecordedListing)
+	}
 	return paths
 }
 
 // parentHolds reports whether the parent listing set prev holds rel as the
-// kind of entry info describes, a link or a file. A path that changed from one
-// to the other is new to the chain, whatever its modification time says.
+// kind of entry info describes, a link or a file, with the same mode and owner.
+// A path that changed from one kind to the other is new to the chain, whatever
+// its modification time says. For a database held as a SQLite snapshot the mode
+// and owner are left to parentInListing, which asks for a new snapshot: the file
+// itself must not be archived without its sidecars.
 //
 // A listing from before links were marked cannot tell the two apart. Its size,
 // mode and time can: a file that replaced a link does not have the link's.
@@ -185,7 +237,7 @@ func parentHolds(prev map[string]struct{}, rel string, info os.FileInfo) bool {
 		return same
 	}
 	_, wasLink := prev[symlinkListingMark+rel]
-	return wasLink == isLink
+	return wasLink == isLink && !accessChanged(prev, rel, info)
 }
 
 // prevListingSet parses the "prev_listing_paths" setting (injected by the

@@ -502,7 +502,7 @@ func TestSQLiteChangedSinceAndParentHelpers(t *testing.T) {
 	_ = os.Chtimes(p+"-wal", old, old)
 	info, _ := os.Lstat(p)
 	ref := time.Now().Add(-30 * time.Minute)
-	changed := func(parent func(string) (bool, bool)) bool {
+	changed := func(parent parentLookup) bool {
 		return sqliteChangedSince(p, info, "a.db", sqliteVolume{ChangedSince: ref, Parent: parent})
 	}
 	snapParent := &dedup.Manifest{Files: map[string]dedup.ManifestEntry{"a.db": {SQLiteSnapshot: true}}}
@@ -523,6 +523,16 @@ func TestSQLiteChangedSinceAndParentHelpers(t *testing.T) {
 	}
 	if changed(parentInListing(map[string]struct{}{"a.db": {}, sqliteSnapshotListingMark + "a.db": {}})) {
 		t.Error("a listing that marks a clean snapshot keeps it")
+	}
+	uid, gid := fileOwner(info)
+	listed := func(mode string, uid int) map[string]struct{} {
+		return pathsToSet(ListingPaths(TarIndex{LinksMarked: true, Files: []TarIndexEntry{{Path: "a.db", Mode: mode, UID: &uid, GID: &gid, SQLiteSnapshot: true}}}))
+	}
+	if changed(parentInListing(listed(listingMode(info), uid))) {
+		t.Error("a snapshot with the same mode and owner is kept")
+	}
+	if uid >= 0 && (!changed(parentInListing(listed("0100", uid))) || !changed(parentInListing(listed(listingMode(info), uid+1)))) {
+		t.Error("a changed mode or owner needs a fresh snapshot")
 	}
 	if !changed(parentInListing(map[string]struct{}{"a.db": {}})) {
 		t.Error("an unmarked listing entry is a raw copy")

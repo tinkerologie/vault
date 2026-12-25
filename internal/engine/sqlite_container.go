@@ -28,7 +28,7 @@ func containerSQLite(item BackupItem, stageRoot string) *sqliteItemSnapshots {
 // be writing it, so its raw files are already consistent. snapshot is true
 // when resolved is in a read-only Snapshot-and-Resume snapshot taken while
 // the container was stopped.
-func (s *sqliteItemSnapshots) prepareMount(ctx context.Context, itemName string, mnt container.MountPoint, resolved string, exclusions []string, changedSince time.Time, parent func(string) (bool, bool), snapshot bool) (context.Context, func()) {
+func (s *sqliteItemSnapshots) prepareMount(ctx context.Context, itemName string, mnt container.MountPoint, resolved string, exclusions []string, changedSince time.Time, parent parentLookup, snapshot bool) (context.Context, func()) {
 	if s == nil {
 		return ctx, func() {}
 	}

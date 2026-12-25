@@ -328,7 +328,7 @@ The option is hidden for **Full** jobs — every run is already a full — and c
 
 !!! note "Owner and permission changes"
 
-    Incremental and differential backups find changed files by their modification time. A `chown` or `chmod` does not change that time, so Vault can miss it until the next full backup or until the content of the file changes ([#1020](https://github.com/tinkerologie/vault/issues/1020)).
+    Incremental and differential backups also record a changed owner or mode, although a `chown` or `chmod` does not change the modification time. On a Classic Destination, Vault stores such a file again in full. A container that sets the same owner at every start adds nothing to its backups. Vault can see an owner change only when the previous backup recorded the owners, which releases up to 2026.12.00 did not.
 
 !!! note "First run of an Incremental or Differential job"
 
