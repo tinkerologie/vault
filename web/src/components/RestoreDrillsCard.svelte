@@ -30,6 +30,7 @@
   let editing = $state(null)
   let draft = $state('')
   let savingSchedule = $state(false)
+  let draftError = $state('')
   let scheduleError = $state('')
   let startingJob = $state(null)
   let cancelling = $state(false)
@@ -264,10 +265,10 @@
             </div>
             {#if actions && isEditing}
               <div class="px-4 py-3 border-t border-border space-y-3" data-drill-schedule-editor>
-                <DrillScheduleOptions bind:value={draft} disabled={savingSchedule} />
+                <DrillScheduleOptions bind:value={draft} disabled={savingSchedule} onerror={(msg) => (draftError = msg)} />
                 {#if scheduleError}<p class="text-xs text-danger" role="alert">{scheduleError}</p>{/if}
                 <div class="flex items-center gap-2">
-                  <button type="button" class="btn btn-primary text-xs" onclick={() => saveSchedule(g)} disabled={savingSchedule}>
+                  <button type="button" class="btn btn-primary text-xs" onclick={() => saveSchedule(g)} disabled={savingSchedule || !!draftError}>
                     {#if savingSchedule}<InlineSpinner size="sm" />{/if}
                     Save schedule
                   </button>

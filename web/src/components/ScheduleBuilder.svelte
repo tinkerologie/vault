@@ -7,7 +7,10 @@
   // `allowManual` offers "Manual only", which is an empty schedule: the server
   // never runs the job by itself. Only a job's own schedule can be manual; the
   // verification and full-backup schedules are switched off by their checkbox.
-  let { value = $bindable('0 2 * * *'), onchange = () => {}, allowManual = false } = $props()
+  // `onerror` receives a message while the custom box is empty, else ''.
+  // `value` keeps its last expression meanwhile, so the host must refuse to
+  // save while there is an error (#1048). The server judges the others.
+  let { value = $bindable('0 2 * * *'), onchange = () => {}, onerror = () => {}, allowManual = false } = $props()
 
   // Two builders can be mounted at once (verification and full backup), so
   // every id is derived from this instance's id.
@@ -79,6 +82,8 @@
     } else if (frequency === 'yearly') {
       cron = `${min} ${h} ${monthday} ${month} *`
     } else if (frequency === 'custom') {
+      // An emptied box must not become "manual only".
+      if (!customCron.trim()) return
       cron = customCron
     } else {
       cron = `${min} ${h} * * *`
@@ -164,6 +169,14 @@
   }
 
   let customError = $derived(frequency === 'custom' ? cronError(customCron) : null)
+
+  $effect(() => {
+    onerror(frequency === 'custom' && !customCron.trim() ? customError : '')
+  })
+  $effect(() => () => onerror(''))
+
+  // The server found no date the expression matches, such as 31 February.
+  let neverRuns = $derived(preview?.runs.length === 0 && !customError && frequency !== 'manual')
 
   // Human-readable description
   let description = $derived.by(() => {
@@ -412,6 +425,8 @@
           {/each}
         </ul>
       </div>
+    {:else if neverRuns}
+      <p class="pl-6 text-xs text-danger" role="status">This schedule never runs: no date matches it. Vault does not save it.</p>
     {:else if previewFailed && frequency !== 'manual'}
       <p class="pl-6 text-xs text-text-dim">Upcoming run times are unavailable right now. The schedule still runs on the server's clock.</p>
     {/if}

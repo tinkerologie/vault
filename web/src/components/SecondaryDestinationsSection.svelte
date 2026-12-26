@@ -63,8 +63,8 @@
   }
 
   function setField(idx, key, rawValue) {
-    const parsed = Number.parseInt(String(rawValue ?? ''), 10)
-    const val = Number.isFinite(parsed) && parsed >= 0 ? parsed : 0
+    // Kept as typed: numberErrors refuses a value the daemon would (#1048).
+    const val = rawValue === '' ? 0 : Number(rawValue)
     secondaryDestinations = secondaryDestinations.map((d, i) => (i === idx ? { ...d, [key]: val } : d))
   }
 </script>

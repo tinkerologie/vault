@@ -90,3 +90,46 @@ describe('Jobs page with an older copy of a Job (#1046)', () => {
     expect(api.updateJob.mock.calls[1][1]).not.toHaveProperty('if_updated_at')
   })
 })
+
+describe('Job editor with settings that cannot be saved (#1048)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    localStorage.clear()
+    api.listStorage.mockResolvedValue([{ id: 10, name: 'Local', type: 'local' }])
+    api.listJobs.mockResolvedValue([job])
+    api.getJob.mockResolvedValue({ job, items: job.items })
+    api.updateJob.mockResolvedValue({ id: 1 })
+  })
+
+  async function openEditor() {
+    render(Jobs)
+    await fireEvent.click(await screen.findByRole('button', { name: 'Edit job: Docs' }))
+    await screen.findByLabelText('Storage Destination')
+  }
+  const save = () => fireEvent.click(screen.getByRole('button', { name: /^Save Changes$/i }))
+
+  it('refuses a number the daemon would misread and names it', async () => {
+    await openEditor()
+    await fireEvent.input(screen.getByLabelText('Keep Last'), { target: { value: '-1' } })
+    await save()
+    expect((await screen.findAllByText(/Keep Last must be a whole number/)).length).toBeGreaterThan(0)
+    expect(screen.getByLabelText('Keep Last').getAttribute('aria-invalid')).toBe('true')
+    expect(api.updateJob).not.toHaveBeenCalled()
+  })
+
+  it('refuses an emptied custom schedule', async () => {
+    await openEditor()
+    await fireEvent.click(screen.getAllByRole('button', { name: 'Custom' })[0])
+    await fireEvent.input(screen.getByLabelText('Cron expression'), { target: { value: '' } })
+    await save()
+    expect(await screen.findByText(/^Schedule: Enter a cron expression/)).toBeTruthy()
+    expect(api.updateJob).not.toHaveBeenCalled()
+  })
+
+  it('warns about a script that cannot run', async () => {
+    api.updateJob.mockResolvedValue({ id: 1, advisories: [{ code: 'script_unusable', severity: 'warning', message: 'The Pre-Backup Script cannot run: script not found.' }] })
+    await openEditor()
+    await save()
+    expect(await screen.findByText(/Job saved\. The Pre-Backup Script cannot run/)).toBeTruthy()
+  })
+})
