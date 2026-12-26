@@ -449,7 +449,7 @@ While the run checks its Destinations, `GET /runner/status` already reports it a
 | Method | Endpoint                           | Description                                                                                                                                 |
 | ------ | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
 | GET    | `/settings`                        | List settings                                                                                                                               |
-| PUT    | `/settings`                        | Update settings                                                                                                                             |
+| PUT    | `/settings`                        | Update settings; `400` for an unknown setting or a value that it does not accept, and then nothing is saved                                 |
 | GET    | `/settings/encryption`             | Encryption status                                                                                                                           |
 | POST   | `/settings/encryption`             | Set encryption passphrase                                                                                                                   |
 | POST   | `/settings/encryption/verify`      | Verify encryption passphrase                                                                                                                |

@@ -626,7 +626,7 @@ func TestSettingsUpdate_ResponseExcludesEscrowConfirmations(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := httptest.NewRecorder()
-	h.Update(w, httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(`{"my_custom_key":"true"}`)))
+	h.Update(w, httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(`{"backup_rule_enabled":"true"}`)))
 	if w.Code != http.StatusOK || strings.Contains(w.Body.String(), db.DedupEscrowConfirmedPrefix) {
 		t.Fatalf("status %d, body %s", w.Code, w.Body.String())
 	}
@@ -636,7 +636,7 @@ func TestSettingsUpdate_HappyPath(t *testing.T) {
 	t.Parallel()
 	h := newTestSettingsHandler(t)
 
-	body := `{"log_level":"warn","my_custom_key":"hello"}`
+	body := `{"log_level":"warn","retry_max_default":"4"}`
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/settings", strings.NewReader(body))
 	w := httptest.NewRecorder()
 	h.Update(w, req)
@@ -650,9 +650,9 @@ func TestSettingsUpdate_HappyPath(t *testing.T) {
 	if val != "warn" {
 		t.Errorf("log_level = %q, want warn", val)
 	}
-	val2, _ := h.db.GetSetting("my_custom_key", "")
-	if val2 != "hello" {
-		t.Errorf("my_custom_key = %q, want hello", val2)
+	val2, _ := h.db.GetSetting("retry_max_default", "")
+	if val2 != "4" {
+		t.Errorf("retry_max_default = %q, want 4", val2)
 	}
 }
 

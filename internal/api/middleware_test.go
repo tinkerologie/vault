@@ -441,3 +441,17 @@ func TestAPIKeyAuthReportsThrottling(t *testing.T) {
 		t.Errorf("status = %d, want 429", w.Code)
 	}
 }
+
+// Issue #1056: a body over the limit answers 413 and never reaches a handler.
+func TestBodySizeLimitAnswers413(t *testing.T) {
+	reached := false
+	h := BodySizeLimit(10)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true }))
+	for body, want := range map[string]int{"0123456789": http.StatusOK, "0123456789a": http.StatusRequestEntityTooLarge} {
+		reached = false
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body)))
+		if w.Code != want || reached != (want == http.StatusOK) {
+			t.Errorf("%d bytes = %d, handler reached %v; want %d", len(body), w.Code, reached, want)
+		}
+	}
+}

@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -605,62 +607,18 @@ func (h *SettingsHandler) Update(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if lvl, ok := incoming["log_level"]; ok {
-		normalized := strings.ToLower(strings.TrimSpace(lvl))
-		switch normalized {
-		case "warning":
-			incoming["log_level"] = "warn"
-		case "debug", "info", "warn", "error":
-			incoming["log_level"] = normalized
-		default:
-			respondError(w, http.StatusBadRequest, fmt.Sprintf("invalid log_level %q: allowed values are debug, info, warn, error", lvl))
+	for _, k := range slices.Sorted(maps.Keys(incoming)) {
+		rule, known := settingRules[k]
+		if !known {
+			respondError(w, http.StatusBadRequest, fmt.Sprintf("unknown setting %q", k))
 			return
 		}
-	}
-
-	// The external offsite copy acknowledgement (#785) and the Setup
-	// Readiness Checklist's "Hide checklist" choice (#789) and the Restore
-	// Drills switch (#855) are plain booleans, stored canonically so every
-	// reader agrees.
-	for _, key := range []string{health.OffsiteAcknowledgedSetting, health.SetupChecklistDismissedSetting, drill.SettingEnabled} {
-		v, ok := incoming[key]
-		if !ok {
-			continue
-		}
-		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		v, err := rule(incoming[k])
 		if err != nil {
-			respondError(w, http.StatusBadRequest, key+" must be true or false")
+			respondError(w, http.StatusBadRequest, k+" "+err.Error())
 			return
 		}
-		incoming[key] = strconv.FormatBool(b)
-	}
-
-	// Restore Drill throwaway container limits are bounded (#794).
-	for key, parse := range map[string]func(string) (int, error){
-		drill.SettingContainerMemoryMiB:     drill.ParseContainerMemoryMiB,
-		drill.SettingContainerTimeoutMinute: drill.ParseContainerTimeoutMinutes,
-	} {
-		v, ok := incoming[key]
-		if !ok {
-			continue
-		}
-		n, err := parse(v)
-		if err != nil {
-			respondError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		incoming[key] = strconv.Itoa(n)
-	}
-
-	var memLimitMB int64
-	if v, ok := incoming["memory_limit_mb"]; ok {
-		n, err := memlimit.ParseMB(v)
-		if err != nil {
-			respondError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		memLimitMB = n
-		incoming["memory_limit_mb"] = strconv.FormatInt(n, 10)
+		incoming[k] = v
 	}
 
 	h.logLevelMu.Lock()
@@ -681,8 +639,9 @@ func (h *SettingsHandler) Update(w http.ResponseWriter, r *http.Request) {
 	if v, ok := incoming["log_level"]; ok && h.onLogLevelChange != nil {
 		h.onLogLevelChange(v)
 	}
-	if _, ok := incoming["memory_limit_mb"]; ok && h.onMemoryLimitChange != nil {
-		h.onMemoryLimitChange(memLimitMB)
+	if v, ok := incoming["memory_limit_mb"]; ok && h.onMemoryLimitChange != nil {
+		mb, _ := memlimit.ParseMB(v) // Its rule has already accepted it.
+		h.onMemoryLimitChange(mb)
 	}
 	h.logLevelMu.Unlock()
 

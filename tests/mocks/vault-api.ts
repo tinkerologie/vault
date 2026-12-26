@@ -1950,7 +1950,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         return route.fulfill({
           status: 200,
           contentType: 'application/json',
-          body: JSON.stringify({ message: 'Settings saved' }),
+          body: JSON.stringify(settingsState),
         });
       }
 

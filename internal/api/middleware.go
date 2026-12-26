@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -293,11 +294,18 @@ func CompressResponses(next http.Handler) http.Handler {
 	})
 }
 
-// BodySizeLimit returns middleware that limits the request body to maxBytes.
-// Requests exceeding the limit receive a 413 Payload Too Large response.
+// BodySizeLimit returns middleware that limits the request body to maxBytes. A
+// request that declares more gets 413 Content Too Large. One that declares no
+// length is cut off at the limit, and its handler reports the broken body.
 func BodySizeLimit(maxBytes int64) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.ContentLength > maxBytes {
+				respondJSON(w, http.StatusRequestEntityTooLarge, map[string]string{
+					"error": fmt.Sprintf("the request is too large: the limit is %d bytes", maxBytes),
+				})
+				return
+			}
 			if r.Body != nil {
 				r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 			}
