@@ -518,6 +518,29 @@ export function checkMockDrillTargets(items: { item_type?: string; type?: string
   return null;
 }
 
+type MockStoredItem = { item_type?: string; item_name?: string };
+
+/**
+ * The daemon's refusal of two items stored in one backup folder, or null:
+ * jobs.checkSharedStorageFolders (internal/jobs/intake.go, #1045). A clash the
+ * saved Job already has is let through.
+ */
+export function checkMockSharedFolders(items: MockStoredItem[], saved: MockStoredItem[] = []): string | null {
+  const known = saved.map((i) => i.item_name).filter((name, n, all) => all.indexOf(name) !== n);
+  const owners = new Map<string | undefined, MockStoredItem>();
+  for (const item of items) {
+    const owner = owners.get(item.item_name);
+    if (!owner) {
+      owners.set(item.item_name, item);
+    } else if (known.includes(item.item_name)) {
+      known.splice(known.indexOf(item.item_name), 1);
+    } else {
+      return `${owner.item_type} "${owner.item_name}" and ${item.item_type} "${item.item_name}" would be stored in the same backup folder, and one would replace the other; give one of them another name or remove it`;
+    }
+  }
+  return null;
+}
+
 const TREND_PERIOD_BUCKET: Record<string, string> = { '7d': 'run', '30d': 'day', '90d': 'day', '6m': 'week', '1y': 'week' };
 
 /**
@@ -1270,9 +1293,24 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         const drillProblem = payload.items ? checkMockDrillTargets(payload.items, drillTargets) : null;
         if (drillProblem) return route.fulfill({ status: 400, json: { error: drillProblem } });
         if (!existingJob) return route.fulfill({ status: 404, json: { error: 'job not found' } });
-        Object.assign(existingJob, payload);
-        if (payload.items) existingJob.items = payload.items;
+        const sharedFolder = checkMockSharedFolders(payload.items ?? [], existingJob.items);
+        if (sharedFolder) return route.fulfill({ status: 400, json: { error: sharedFolder } });
+        const { if_updated_at: readAt, ...settings } = payload;
+        if (readAt && readAt !== savedJob(existingJob).updated_at) {
+          return route.fulfill({ status: 409, json: { error: 'this job was changed after you opened it, so nothing was saved' } });
+        }
+        Object.assign(existingJob, settings, { updated_at: new Date().toISOString() });
         // The daemon answers with the saved job and its items.
+        return route.fulfill({ json: savedJob(existingJob) });
+      }
+
+      if (method === 'PATCH') {
+        const patch = request.postDataJSON() ?? {};
+        if (Object.keys(patch).some((k) => k !== 'name' && k !== 'enabled')) {
+          return route.fulfill({ status: 400, json: { error: 'only name and enabled can be changed here; use PUT for the other settings' } });
+        }
+        if (!existingJob) return route.fulfill({ status: 404, json: { error: 'not found' } });
+        Object.assign(existingJob, patch, { updated_at: new Date().toISOString() });
         return route.fulfill({ json: savedJob(existingJob) });
       }
 
@@ -1295,6 +1333,8 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         }
         const drillProblem = checkMockDrillTargets(payload.items || [], drillTargets);
         if (drillProblem) return route.fulfill({ status: 400, json: { error: drillProblem } });
+        const sharedFolder = checkMockSharedFolders(payload.items ?? []);
+        if (sharedFolder) return route.fulfill({ status: 400, json: { error: sharedFolder } });
         const createdJob: MockJob = {
           id: nextJobId++,
           name: payload.name,

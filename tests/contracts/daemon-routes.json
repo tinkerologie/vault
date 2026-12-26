@@ -110,6 +110,7 @@
     "HEAD /api/v1/mcp/*",
     "OPTIONS /api/v1/mcp",
     "OPTIONS /api/v1/mcp/*",
+    "PATCH /api/v1/jobs/{id}",
     "PATCH /api/v1/mcp",
     "PATCH /api/v1/mcp/*",
     "PATCH /api/v1/settings/assistant-keys/{id}",

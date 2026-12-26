@@ -743,7 +743,7 @@ func (s *MCPServer) addUpdateJobTool() {
 		// goes through Job Intake, so the merged job is validated and the
 		// scheduler picks up a changed schedule. Passing nil items leaves the
 		// job's items untouched; this tool does not edit them.
-		updated, updatedItems, err := s.intake.Update(input.ID, job, nil)
+		updated, updatedItems, err := s.intake.UpdateUnchanged(input.ID, job, nil, job.UpdatedAt)
 		if err != nil {
 			return nil, nil, intakeError(fmt.Sprintf("updating job %d", input.ID), err)
 		}

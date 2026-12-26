@@ -237,6 +237,41 @@ func (d *DB) UpdateJobDrillSchedule(ctx context.Context, jobID int64, schedule s
 	return nil
 }
 
+// PatchJob sets only the given fields of a Job, so that a caller holding an
+// older copy cannot undo a setting saved since (#1046). check runs under the
+// write lock with the saved Job and must not access the database pool.
+func (d *DB) PatchJob(ctx context.Context, id int64, name *string, enabled *bool, check func(Job) error) (Job, []JobItem, error) {
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return Job{}, nil, fmt.Errorf("begin job patch: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	current, err := getJob(ctx, tx, id)
+	if err != nil {
+		return Job{}, nil, fmt.Errorf("read current job: %w", err)
+	}
+	if err := check(current); err != nil {
+		return Job{}, nil, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE jobs SET name = COALESCE(?, name), enabled = COALESCE(?, enabled), updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+		name, enabled, id); err != nil {
+		return Job{}, nil, fmt.Errorf("patch job: %w", err)
+	}
+	saved, err := getJob(ctx, tx, id)
+	if err != nil {
+		return Job{}, nil, fmt.Errorf("read saved job: %w", err)
+	}
+	items, err := getJobItems(ctx, tx, id)
+	if err != nil {
+		return Job{}, nil, fmt.Errorf("read job items: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return Job{}, nil, fmt.Errorf("commit job patch: %w", err)
+	}
+	return saved, items, nil
+}
+
 // UnlockJobSchedule clears schedule_locked on a migrated Production Job and
 // optionally enables its schedule without bumping updated_at (so validated
 // fresh Backup Runs remain fresh after unlock).

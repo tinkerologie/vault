@@ -5,7 +5,7 @@ vi.mock('../../lib/api.js', () => ({
   api: {
     completeMigrationSession: vi.fn(),
     getJob: vi.fn(),
-    updateJob: vi.fn(),
+    patchJob: vi.fn(),
     runJob: vi.fn(),
   },
 }))
@@ -146,7 +146,7 @@ describe('FinishStep (Step 4: Finish)', () => {
       },
       items: sampleJobItems,
     })
-    api.updateJob.mockResolvedValue({
+    api.patchJob.mockResolvedValue({
       id: 88,
       name: 'AppData Backup',
       enabled: true,
@@ -169,19 +169,7 @@ describe('FinishStep (Step 4: Finish)', () => {
     await fireEvent.click(enableBtn)
 
     await waitFor(() => {
-      expect(api.getJob).toHaveBeenCalledWith(88)
-      expect(api.updateJob).toHaveBeenCalledWith(
-        88,
-        expect.objectContaining({
-          id: 88,
-          name: 'AppData Backup',
-          schedule: '0 3 * * 1',
-          storage_dest_id: 12,
-          items: sampleJobItems,
-          enabled: true,
-        }),
-      )
-      expect(api.updateJob.mock.calls[0][1].job).toBeUndefined()
+      expect(api.patchJob).toHaveBeenCalledWith(88, { enabled: true })
       expect(screen.getByText(/Schedule enabled/i)).toBeTruthy()
     })
     expect(screen.queryByRole('button', { name: /Enable schedule/i })).toBeNull()
@@ -248,7 +236,7 @@ describe('FinishStep (Step 4: Finish)', () => {
       session: { ...sampleSession, status: 'completed' },
       already_completed: false,
     })
-    api.getJob.mockRejectedValue(new Error('Job not found'))
+    api.patchJob.mockRejectedValue(new Error('Job not found'))
     api.runJob.mockRejectedValue(new Error('Daemon busy'))
 
     render(FinishStep, {

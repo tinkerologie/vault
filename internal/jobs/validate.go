@@ -75,12 +75,8 @@ func validateEnum(field, value string) error {
 // invites a caller to run one without the other — which is how a
 // whitespace-only schedule used to reach the scheduler.
 func normalize(job *db.Job) error {
-	job.Name = strings.TrimSpace(job.Name)
-	if job.Name == "" {
-		return invalid("name", "name is required")
-	}
-	if len(job.Name) > MaxJobNameLen {
-		return invalid("name", "name must be %d characters or fewer", MaxJobNameLen)
+	if err := normalizeName(&job.Name); err != nil {
+		return err
 	}
 	// Normalize the schedule in place so a whitespace-only value is stored as
 	// "" (manual-only). Otherwise it would pass validation (ValidateSchedule
@@ -165,6 +161,18 @@ func normalize(job *db.Job) error {
 	job.CompressionLevel = normalizeCompressionLevel(job.Compression, job.CompressionLevel)
 	if err := normalizeSecondaryDestinations(job); err != nil {
 		return err
+	}
+	return nil
+}
+
+// normalizeName trims and checks a Job name in place.
+func normalizeName(name *string) error {
+	*name = strings.TrimSpace(*name)
+	if *name == "" {
+		return invalid("name", "name is required")
+	}
+	if len(*name) > MaxJobNameLen {
+		return invalid("name", "name must be %d characters or fewer", MaxJobNameLen)
 	}
 	return nil
 }

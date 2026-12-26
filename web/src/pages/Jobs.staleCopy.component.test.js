@@ -1,0 +1,92 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { render, screen, fireEvent, waitFor } from '@testing-library/svelte'
+
+const ws = vi.hoisted(() => ({ handler: null }))
+
+vi.mock('../lib/router.svelte.js', () => ({ getRawHash: () => '#/jobs', navigate: vi.fn() }))
+vi.mock('../lib/ws.svelte.js', () => ({
+  onWsMessage: (fn) => {
+    ws.handler = fn
+    return () => {}
+  },
+}))
+vi.mock('../lib/anomalies.svelte.js', () => ({
+  onBaselineUpdated: () => () => {},
+  getAnomalyCounts: () => ({ critical: 0, warning: 0, info: 0 }),
+  formatAnomalyTooltip: () => '',
+}))
+vi.mock('../lib/settings.svelte.js', () => ({ getAnomalyEnabled: () => false }))
+vi.mock('../lib/api.js', () => ({
+  api: {
+    listJobs: vi.fn(),
+    listStorage: vi.fn(),
+    getNextRuns: vi.fn(async () => ({})),
+    getRunnerStatus: vi.fn(async () => ({ active: false, queue: [] })),
+    getJob: vi.fn(),
+    updateJob: vi.fn(),
+    patchJob: vi.fn(),
+    listContainers: vi.fn(async () => ({ items: [], available: true })),
+    listVMs: vi.fn(async () => ({ items: [], available: true })),
+    listFolders: vi.fn(async () => ({ items: [], available: true })),
+    listPlugins: vi.fn(async () => ({ items: [], available: true })),
+    listZFSDatasets: vi.fn(async () => ({ items: [], available: true })),
+    listNotificationChannels: vi.fn(async () => []),
+    getJobDeadMansSwitch: vi.fn(async () => null),
+    previewSchedule: vi.fn(async () => ({ runs: [] })),
+    pathExists: vi.fn(async () => ({ exists: true, is_dir: true })),
+    getAppdataPath: vi.fn(async () => ({ path: '/mnt/user/appdata', default: '/mnt/user/appdata', snapshot_filesystem: '' })),
+    getFlashPreset: vi.fn(async () => ({ logs_pattern: 'logs', safety_exclusions: [] })),
+  },
+  isReplicaMode: () => false,
+}))
+
+import { api } from '../lib/api.js'
+import Jobs from './Jobs.svelte'
+
+const job = {
+  id: 1, name: 'Docs', job_kind: 'standard', enabled: true, schedule: '0 2 * * *', storage_dest_id: 10,
+  secondary_destinations: [], compression: 'zstd', encryption: 'none', backup_type_chain: 'full',
+  retention_count: 7, retention_days: 0, updated_at: '2026-12-01T00:00:00Z',
+  items: [{ item_type: 'folder', item_name: 'docs', item_id: '/mnt/user/docs', settings: '{"path":"/mnt/user/docs"}' }],
+}
+
+// This tab may hold an older copy of a Job than the daemon (#1046).
+describe('Jobs page with an older copy of a Job (#1046)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    localStorage.clear()
+    api.listStorage.mockResolvedValue([{ id: 10, name: 'Local', type: 'local' }])
+    api.listJobs.mockResolvedValue([job])
+    api.getJob.mockResolvedValue({ job, items: job.items })
+    api.patchJob.mockResolvedValue({ id: 1 })
+  })
+
+  it('sends only the switch when a Job is disabled', async () => {
+    render(Jobs)
+    await fireEvent.click(await screen.findByRole('switch', { name: /Docs/ }))
+    await waitFor(() => expect(api.patchJob).toHaveBeenCalledWith(1, { enabled: false }))
+    expect(api.updateJob).not.toHaveBeenCalled()
+  })
+
+  it('reloads the list when a Job changes elsewhere', async () => {
+    render(Jobs)
+    await screen.findByRole('switch', { name: /Docs/ })
+    const before = api.listJobs.mock.calls.length
+    ws.handler({ type: 'config_changed', entity: 'job' })
+    ws.handler({ type: 'config_changed', entity: 'job' })
+    await waitFor(() => expect(api.listJobs).toHaveBeenCalledTimes(before + 1))
+  })
+
+  it('asks before the editor replaces settings saved after it was opened', async () => {
+    api.updateJob.mockRejectedValueOnce(Object.assign(new Error('this job was changed after you opened it, so nothing was saved'), { status: 409 }))
+    api.updateJob.mockResolvedValueOnce({ id: 1 })
+    render(Jobs)
+    await fireEvent.click(await screen.findByRole('button', { name: 'Edit job: Docs' }))
+    await screen.findByLabelText('Storage Destination')
+    await fireEvent.click(screen.getByRole('button', { name: /^Save Changes$/i }))
+    await fireEvent.click(await screen.findByRole('button', { name: 'Save anyway' }))
+    await waitFor(() => expect(api.updateJob).toHaveBeenCalledTimes(2))
+    expect(api.updateJob.mock.calls[0][1].if_updated_at).toBe(job.updated_at)
+    expect(api.updateJob.mock.calls[1][1]).not.toHaveProperty('if_updated_at')
+  })
+})

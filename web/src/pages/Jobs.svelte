@@ -177,7 +177,7 @@
     bulkRunning = true
     try {
       const targets = jobs.filter(j => selectedJobs.has(j.id) && j.enabled !== enable)
-      await Promise.all(targets.map(j => api.updateJob(j.id, { ...j, enabled: enable })))
+      await Promise.all(targets.map(j => api.patchJob(j.id, { enabled: enable })))
       showToast(`${targets.length} job${targets.length !== 1 ? 's' : ''} ${enable ? 'enabled' : 'disabled'}`, 'success')
       selectedJobs = new SvelteSet()
       await loadData()
@@ -770,10 +770,15 @@
     // Feed the shared progress store so the per-row Cancel control knows
     // which job is running/queued even when Dashboard was never opened.
     api.getRunnerStatus().then(s => restoreFromStatus(s)).catch(() => {})
+    let configReload
     const unsubWs = onWsMessage((msg) => {
       handleProgressMessage(msg)
       if (msg.type === 'job_run_started' || msg.type === 'job_run_completed' || msg.type === 'import_completed' || msg.type === 'stale_items_detected') {
         loadData()
+      } else if (msg.type === 'config_changed') {
+        // A bulk change sends one event per Job.
+        clearTimeout(configReload)
+        configReload = setTimeout(loadData, 250)
       } else if (msg.type === 'job_cleanup_complete') {
         // Outcome of the background backup-file sweep after delete-with-files (#111).
         showToast(`Backup files for "${msg.job_name}" deleted`, 'success')
@@ -787,7 +792,7 @@
       }
     })
     const stopUnloadGuard = guardUnload(() => wizardDirty)
-    return () => { unsubWs(); unsubBaseline(); stopUnloadGuard(); wizardHistory.destroy() }
+    return () => { clearTimeout(configReload); unsubWs(); unsubBaseline(); stopUnloadGuard(); wizardHistory.destroy() }
   })
 
   // Silent refresh: keep the existing table on screen while data reloads in
@@ -1010,8 +1015,12 @@
     }
   }
 
-  async function saveJob(andRun = false) {
+  // Set when the Job was saved elsewhere since this editor opened (#1046).
+  let saveConflict = $state(null)
+
+  async function saveJob(andRun = false, overwrite = false) {
     saving = true
+    saveConflict = null
     try {
       const payload = { ...form }
       delete payload.selectedTypes
@@ -1036,6 +1045,7 @@
       payload.retry_delays_override = retryDelaysStr === '' ? null : retryDelaysStr
       let jobId
       if (editing) {
+        if (!overwrite) payload.if_updated_at = editing.updated_at
         await api.updateJob(editing.id, payload)
         jobId = editing.id
         showToast('Job updated successfully', 'success')
@@ -1056,6 +1066,10 @@
       showModal = false
       await loadData()
     } catch (e) {
+      if (editing && !overwrite && e.status === 409 && e.message.startsWith('this job was changed')) {
+        saveConflict = { andRun }
+        return
+      }
       const fieldMsg = nameFieldError(e.message)
       if (fieldMsg) {
         // Show it under Job Name and take the user there.
@@ -1093,7 +1107,7 @@
 
   async function toggleEnabled(job) {
     try {
-      await api.updateJob(job.id, { ...job, enabled: !job.enabled })
+      await api.patchJob(job.id, { enabled: !job.enabled })
       await loadData()
       showToast(`Job ${!job.enabled ? 'enabled' : 'disabled'}`, 'success')
     } catch (e) {
@@ -1186,7 +1200,7 @@
     editingNameId = null
     if (!trimmed || trimmed === job.name) return
     try {
-      await api.updateJob(job.id, { ...job, name: trimmed })
+      await api.patchJob(job.id, { name: trimmed })
       await loadData()
       showToast('Job renamed', 'success')
     } catch (e) {
@@ -3181,6 +3195,16 @@
     {/if}
   {/if}
 </Modal>
+
+<ConfirmDialog
+  show={!!saveConflict}
+  title="Job changed elsewhere"
+  message="This job was saved again after you opened it, in another tab or by an API client. Save anyway to replace those changes with what this form shows, or go back and open the job again to see them."
+  confirmLabel="Save anyway"
+  cancelLabel="Go back"
+  onconfirm={() => saveJob(saveConflict.andRun, true)}
+  oncancel={() => { saveConflict = null }}
+/>
 
 <ConfirmDialog
   show={confirmBulkDelete}

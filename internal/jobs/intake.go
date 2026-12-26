@@ -10,6 +10,7 @@ import (
 	"errors"
 	"log"
 	"strings"
+	"time"
 
 	"github.com/tinkerologie/vault/internal/anomaly"
 	"github.com/tinkerologie/vault/internal/db"
@@ -105,6 +106,13 @@ func (i *Intake) Create(job db.Job, items []db.JobItem) (db.Job, []db.JobItem, e
 // Update replaces the Job at id. Nil items preserve the saved selection and
 // a non-nil slice replaces it. An empty slice clears the selection.
 func (i *Intake) Update(id int64, job db.Job, items []db.JobItem) (db.Job, []db.JobItem, error) {
+	return i.UpdateUnchanged(id, job, items, time.Time{})
+}
+
+// UpdateUnchanged is Update for a caller that read the Job earlier: it returns
+// ErrJobChanged when the Job's updated_at is no longer readAt (#1046). A zero
+// readAt skips the check.
+func (i *Intake) UpdateUnchanged(id int64, job db.Job, items []db.JobItem, readAt time.Time) (db.Job, []db.JobItem, error) {
 	if err := i.checkRequest(&job, items); err != nil {
 		return db.Job{}, nil, err
 	}
@@ -156,7 +164,12 @@ func (i *Intake) Update(id int64, job db.Job, items []db.JobItem) (db.Job, []db.
 			job.VMShutdownFailurePolicy = current.VMShutdownFailurePolicy
 		}
 	}
-	saved, savedItems, err := i.db.UpdateJobWithItems(context.Background(), id, job, items, checkMutation(job, items))
+	saved, savedItems, err := i.db.UpdateJobWithItems(context.Background(), id, job, items, func(state db.JobMutationState) error {
+		if !readAt.IsZero() && state.Current != nil && !state.Current.UpdatedAt.Equal(readAt) {
+			return ErrJobChanged
+		}
+		return checkMutation(job, items)(state)
+	})
 	if errors.Is(err, db.ErrNotFound) {
 		return db.Job{}, nil, ErrJobNotFound
 	}
@@ -165,6 +178,39 @@ func (i *Intake) Update(id int64, job db.Job, items []db.JobItem) (db.Job, []db.
 	}
 	i.applyEffects()
 	return saved, savedItems, nil
+}
+
+// Patch sets a Job's name, its enabled switch, or both, and leaves every other
+// setting as saved (#1046). A nil field is not changed.
+func (i *Intake) Patch(id int64, name *string, enabled *bool) (db.Job, []db.JobItem, error) {
+	if name == nil && enabled == nil {
+		return db.Job{}, nil, invalid("", "name or enabled is required")
+	}
+	if name != nil {
+		if err := normalizeName(name); err != nil {
+			return db.Job{}, nil, err
+		}
+	}
+	saved, items, err := i.db.PatchJob(context.Background(), id, name, enabled, func(current db.Job) error {
+		if enabled == nil || !*enabled {
+			return nil
+		}
+		if current.IsLegacyHistory() {
+			return invalid("enabled", "legacy history jobs cannot be enabled")
+		}
+		if current.IsProductionLocked() {
+			return ErrScheduleLocked
+		}
+		return nil
+	})
+	if errors.Is(err, db.ErrNotFound) {
+		return db.Job{}, nil, ErrJobNotFound
+	}
+	if err != nil {
+		return db.Job{}, nil, err
+	}
+	i.applyEffects()
+	return saved, items, nil
 }
 
 // saveError reports a Notification Channel selection naming a

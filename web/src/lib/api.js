@@ -221,6 +221,9 @@ export const api = {
   getJob: (id) => request('GET', `/jobs/${id}`),
   createJob: (data) => request('POST', '/jobs', data),
   updateJob: (id, data) => request('PUT', `/jobs/${id}`, data),
+  // Sets only name and/or enabled, so an older copy of the Job in this tab
+  // cannot undo other settings (#1046).
+  patchJob: (id, patch) => request('PATCH', `/jobs/${id}`, patch),
   deleteJob: (id, deleteFiles = false) => request('DELETE', `/jobs/${id}${deleteFiles ? '?deleteFiles=true' : ''}`),
   getStaleItems: (id) => request('GET', `/jobs/${id}/stale-items`),
   deleteJobItem: (id, itemId) => request('DELETE', `/jobs/${id}/items/${itemId}`),
