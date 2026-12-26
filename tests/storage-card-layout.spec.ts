@@ -69,3 +69,20 @@ for (const viewport of [
     for (const m of metrics) expect(m.blank, `${m.name} blank space`).toBeLessThanOrEqual(1);
   });
 }
+
+// The footer holds the most when the breaker is open (#1061).
+test('keeps an open circuit breaker inside a phone screen', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const [local] = createInitialMockStorage();
+  await setupVaultMockApi(page, {
+    storage: [{ ...local, breaker_state: 'open', last_health_check_status: 'failed', last_health_check_at: new Date().toISOString() }],
+  });
+  await page.goto('/#/storage');
+  const reset = page.getByRole('button', { name: /^Reset breaker/ });
+  await expect(reset).toBeVisible();
+  for (const button of [reset, page.getByRole('button', { name: /^Test:/ })]) {
+    const box = (await button.boundingBox())!;
+    expect(box.x + box.width).toBeLessThanOrEqual(390);
+  }
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+});

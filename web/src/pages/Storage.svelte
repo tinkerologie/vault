@@ -949,7 +949,7 @@
             </div>
           {/if}
 
-          <div class="flex items-center gap-2 pt-3 border-t border-border" data-storage-card-footer>
+          <div class="flex flex-wrap items-center gap-2 pt-3 border-t border-border" data-storage-card-footer>
             <span class="text-xs text-text-dim whitespace-nowrap" title={formatDate(dest.created_at)}>Added {formatDateCompact(dest.created_at)}</span>
             {#if jobCount > 0}
               <span

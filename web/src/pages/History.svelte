@@ -357,6 +357,8 @@
     return merged
   }
 
+  const MAX_ROWS_TO_REVEAL = 200
+
   // Shows the linked run wherever it is: clears filters that hide it, widens the
   // visible range to reach it, or fetches it when it is outside the loaded history.
   async function revealFocusedRun() {
@@ -373,7 +375,15 @@
       await tick()
       if (focusRunId !== id) return
     }
-    const index = filteredRuns.findIndex(r => r.id === id)
+    let index = filteredRuns.findIndex(r => r.id === id)
+    // Drawing thousands of rows blocks the page, so show only the run's Job.
+    if (index >= MAX_ROWS_TO_REVEAL && selectedJob === 0) {
+      selectedJob = filteredRuns[index].job_id
+      filtersOpen = true
+      await tick()
+      if (focusRunId !== id) return
+      index = filteredRuns.findIndex(r => r.id === id)
+    }
     if (index >= visibleCount) visibleCount = Math.ceil((index + 1) / pageSize) * pageSize
     focusRunId = null
     runNotice = ''

@@ -104,6 +104,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- Dashboard run tiles, calendar, size trend and forecast now cover every Job and say when data could not be loaded. ([#1027](https://github.com/tinkerologie/vault/issues/1027))
+- Anomalies update live, and State "All" lists every state. ([#1028](https://github.com/tinkerologie/vault/issues/1028))
+- Logs says when run logs could not be loaded and that it covers 90 days. ([#1029](https://github.com/tinkerologie/vault/issues/1029))
+- History says when older runs are left out and can load up to 1,000 per Job. ([#1030](https://github.com/tinkerologie/vault/issues/1030))
+- Recent activity stays short, the command palette lists new Jobs, and an empty Dashboard layout is kept. ([#1031](https://github.com/tinkerologie/vault/issues/1031))
+- Storage fits a phone when a circuit breaker is open, and a link to an old run no longer blocks History. ([#1061](https://github.com/tinkerologie/vault/issues/1061))
 - Mounting a Restore Point that cannot be mounted, such as one on a Classic Destination, gives the reason instead of "internal server error". ([#1060](https://github.com/tinkerologie/vault/issues/1060))
 - Cleaning up a Deduplicated Destination no longer deletes backups that you kept when you deleted their Job, or backups that are not imported yet. A second Deduplicated Destination for the same folder is refused, and files are not deleted while another Destination uses the same folder. ([#1044](https://github.com/tinkerologie/vault/issues/1044))
 - Restoring a classic incremental or differential backup no longer fails when a file became a folder or a link between backups, or the reverse. `vault recover` follows the same rule, and a file that takes the place of a folder is now always captured. ([#1032](https://github.com/tinkerologie/vault/issues/1032))

@@ -26,6 +26,7 @@ const serve = async (limit) => [...busy.slice(0, limit), ...quiet]
 
 beforeEach(() => {
   vi.resetAllMocks()
+  Element.prototype.scrollIntoView = vi.fn()
   window.location.hash = '#/history'
   api.listJobs.mockResolvedValue([{ id: 1, name: 'Busy' }, { id: 2, name: 'Quiet' }])
   api.getHistory.mockImplementation(serve)
@@ -68,6 +69,15 @@ describe('History run limit (#1030)', () => {
     expect(await screen.findByText("Couldn't load older runs")).toBeTruthy()
     expect(screen.getByText('202 runs loaded')).toBeTruthy()
     expect(screen.getByRole('button', { name: 'Load up to 1,000 per Job' })).toBeTruthy()
+  })
+
+  // Reaching it in the full list would draw every newer run (#1061).
+  it('opens a linked run far down the list among the runs of its Job', async () => {
+    window.location.hash = '#/history?run=2'
+    render(History)
+    await waitFor(() => expect(document.getElementById('run-2')).toBeTruthy())
+    expect(document.querySelectorAll('[id^="run-"]').length).toBeLessThan(10)
+    expect(window.location.hash).toContain('job=2')
   })
 
   it('makes no claim about a Job whose runs are all loaded', async () => {
