@@ -145,6 +145,51 @@ test.describe('command palette (#691)', () => {
     await expect(page.getByRole('dialog').getByRole('status')).toHaveText('1 result');
   });
 
+  // #1066: Enter on a half-typed search could start a backup.
+  test('Run Job asks first, and only a yes starts the backup', async ({ page }) => {
+    const runs: string[] = [];
+    page.on('request', (r) => { if (/\/jobs\/\d+\/run$/.test(r.url())) runs.push(r.url()); });
+    await page.goto('/#/jobs');
+    const pick = async () => {
+      await page.keyboard.press('Control+k');
+      await search(page).fill('run job');
+      await expect(page.getByRole('option', { name: /^Run Job:/ }).first()).toBeVisible();
+      await page.keyboard.press('Enter');
+    };
+    const dialog = page.getByRole('dialog', { name: 'Run this Job now?' });
+
+    // A second Enter lands on Cancel.
+    await pick();
+    await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(dialog).toBeHidden();
+    await pick();
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+    expect(runs).toEqual([]);
+
+    // Ctrl+K over the confirmation: the next Job is a new question.
+    await pick();
+    await dialog.getByRole('button', { name: 'Run Job' }).focus();
+    await page.keyboard.press('Control+k');
+    await expect(search(page)).toBeFocused();
+    await expect(dialog).toBeHidden();
+    await search(page).fill('run job');
+    await expect(page.getByRole('option', { name: /^Run Job:/ })).toHaveCount(2);
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Enter');
+    await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(dialog).toBeHidden();
+    expect(runs).toEqual([]);
+
+    await pick();
+    await dialog.getByRole('button', { name: 'Run Job' }).click();
+    await expect(page.getByText(/^Started job:/)).toBeVisible();
+    await expect(dialog).toBeHidden();
+    expect(runs).toHaveLength(1);
+  });
+
   test('the sidebar shows the shortcut and opens the palette', async ({ page }) => {
     await page.goto('/#/jobs');
     const hint = page.getByRole('complementary', { name: 'Sidebar' }).getByRole('button', { name: 'Search' });

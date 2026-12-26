@@ -3,6 +3,7 @@
   import { navigate } from '../lib/router.svelte.js'
   import { formatDate } from '../lib/utils.js'
   import { tick, untrack } from 'svelte'
+  import ConfirmDialog from './ConfirmDialog.svelte'
   import Modal from './Modal.svelte'
   import Toast from './Toast.svelte'
   import { shortcutModifier } from '../lib/shortcuts.js'
@@ -30,6 +31,10 @@
   /** @type {Record<number, boolean>} */
   const indexedJobs = {}
   let loading = false
+  // The Job waiting for a yes in the confirmation (#1066).
+  /** @type {{ id: number, name: string } | null} */
+  let jobToRun = $state(null)
+  let startingJob = $state(false)
   let toastMessage = $state('')
   let toastType = $state('info')
   let toastKey = $state(0)
@@ -117,6 +122,33 @@
     } catch (err) { console.error('CommandPalette: loadData failed', err) } finally { loading = false }
   }
 
+  // Ctrl+K also works over the confirmation. A new search drops the open
+  // question, so the next Job gets its own dialog with the focus on Cancel.
+  $effect(() => {
+    if (show && !untrack(() => startingJob)) jobToRun = null
+  })
+
+  function askToRun(job) {
+    if (startingJob) showToast(`Still starting ${jobToRun?.name}. Try again in a moment.`, 'info')
+    else jobToRun = { id: job.id, name: job.name }
+  }
+
+  async function runConfirmedJob() {
+    const job = jobToRun
+    if (!job || startingJob) return
+    startingJob = true
+    try {
+      await api.runJob(job.id)
+      showToast(`Started job: ${job.name}`, 'success')
+    } catch (err) {
+      console.error('CommandPalette: runJob failed', err)
+      showToast(`Failed to start ${job.name}: ${err?.message || err}`, 'error')
+    } finally {
+      startingJob = false
+      jobToRun = null
+    }
+  }
+
   let dynamicCommands = $derived.by(() => {
     const cmds = []
     // Backup items — jump straight to the item's restore view (issue #210 / E9).
@@ -153,15 +185,7 @@
         label: `Run Job: ${job.name}`,
         icon: ICONS.play,
         category: 'Jobs',
-        action: async () => {
-          try {
-            await api.runJob(job.id)
-            showToast(`Started job: ${job.name}`, 'success')
-          } catch (err) {
-            console.error('CommandPalette: runJob failed', err)
-            showToast(`Failed to start ${job.name}: ${err?.message || err}`, 'error')
-          }
-        },
+        action: () => askToRun(job),
       })
     }
     for (const s of storages) {
@@ -272,6 +296,19 @@
     cmd.action()
   }
 </script>
+
+<ConfirmDialog
+  show={jobToRun !== null}
+  title="Run this Job now?"
+  message="The backup starts right away. It can stop containers and shut down VMs, as set in the Job."
+  source={jobToRun ? [{ label: 'Job', value: jobToRun.name }] : []}
+  confirmLabel="Run Job"
+  variant="vault"
+  busy={startingJob}
+  busyLabel="Starting…"
+  onconfirm={runConfirmedJob}
+  oncancel={() => { jobToRun = null }}
+/>
 
 <Modal {show} label="Command palette" placement="top" instant={true} {onclose}>
     <div role="presentation" onkeydown={handleKeydown}>
