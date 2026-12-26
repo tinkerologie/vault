@@ -10,6 +10,7 @@
   import { relTime, relTimeUntil, formatSpeed, formatBytes, largestBackupsByJob, formatInt, formatDate, itemDisplayLabel } from '../lib/utils.js'
   import { getProgress, handleProgressMessage, restoreFromStatus, syncFromStatus } from '../lib/progress.svelte.js'
   import { isJobRunningOrQueued } from '../lib/job-active.js'
+  import ConfirmDialog from '../components/ConfirmDialog.svelte'
   import Skeleton from '../components/Skeleton.svelte'
   import ItemProgress from '../components/ItemProgress.svelte'
   import Toast from '../components/Toast.svelte'
@@ -372,24 +373,34 @@
     }
   }
 
+  // The Jobs named in the confirmation, so that exactly those start (#1066).
+  /** @type {Array<{ id: number, name: string }>} */
+  let jobsToRun = $state([])
+
+  function askRunAll() {
+    if (!runningAll) jobsToRun = enabledJobs.map(({ id, name }) => ({ id, name }))
+  }
+
   async function runAll() {
-    if (runningAll || enabledJobs.length === 0) return
+    if (runningAll || jobsToRun.length === 0) return
     runningAll = true
+    const total = jobsToRun.length
     try {
       let failed = 0
-      for (const j of enabledJobs) {
+      for (const j of jobsToRun) {
         await api.runJob(j.id).catch(() => { failed++ })
       }
-      const started = enabledJobs.length - failed
+      const started = total - failed
       if (failed === 0) {
         showToast(`Started ${started} enabled job${started === 1 ? '' : 's'}`, 'success')
       } else if (started === 0) {
         showToast(`Could not start ${failed} job${failed === 1 ? '' : 's'}`, 'error')
       } else {
-        showToast(`Started ${started} of ${enabledJobs.length} jobs · ${failed} failed`, 'warning')
+        showToast(`Started ${started} of ${total} jobs · ${failed} failed`, 'warning')
       }
     } finally {
       runningAll = false
+      jobsToRun = []
     }
   }
 
@@ -1100,6 +1111,19 @@
 
 <Toast message={toast.message} type={toast.type} key={toast.key} />
 
+<ConfirmDialog
+  show={jobsToRun.length > 0}
+  title="Run all backups now?"
+  message="Every enabled Job is started, one after another. The backups can stop containers and shut down VMs, as set in each Job."
+  source={[{ label: jobsToRun.length === 1 ? '1 enabled Job' : `${jobsToRun.length} enabled Jobs`, value: jobsToRun.map(j => j.name).join(', ') }]}
+  confirmLabel="Run all"
+  variant="vault"
+  busy={runningAll}
+  busyLabel="Starting…"
+  onconfirm={runAll}
+  oncancel={() => { jobsToRun = [] }}
+/>
+
 {#snippet pendingBadge()}
   <span class="ml-auto inline-flex items-center gap-1 text-2xs text-info shrink-0 whitespace-nowrap" title="In a backup job but not captured in a restore point yet — it will be backed up on the next scheduled run">
     <svg aria-hidden="true" class="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.clock}/></svg>
@@ -1681,7 +1705,7 @@
     {@render mHead(CATALOG.quickactions.icon, 'Quick actions')}
     {#if !isReplicaMode()}
       <div class="flex flex-col gap-1.5 mt-auto">
-        <button onclick={runAll} disabled={runningAll || enabledJobs.length === 0} class="text-xs font-medium px-3 py-2 rounded-lg bg-vault text-on-vault hover:bg-vault-dark disabled:opacity-50 transition-colors text-left">
+        <button onclick={askRunAll} disabled={runningAll || enabledJobs.length === 0} class="text-xs font-medium px-3 py-2 rounded-lg bg-vault text-on-vault hover:bg-vault-dark disabled:opacity-50 transition-colors text-left">
           {runningAll ? 'Starting…' : 'Run all backups'}
         </button>
         <div class="flex gap-1.5">

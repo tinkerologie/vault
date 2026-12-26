@@ -50,6 +50,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- **Run all backups** on the Dashboard and **Run Job** in the command palette ask before they start, and name the Jobs. **Run Now** beside a Job still starts at once. ([#1066](https://github.com/tinkerologie/vault/issues/1066))
 - Compress API and web UI responses for browsers that accept it. With a large history the Dashboard and History pages downloaded about 14 MB each time; they now download about 1 MB ([#1026](https://github.com/tinkerologie/vault/issues/1026)).
 - Update the Go, web, CI and pre-commit dependencies, including the SMB, S3, ZFS and VM libraries ([#1000](https://github.com/tinkerologie/vault/pull/1000)).
 - Pin golangci-lint, gosec, govulncheck and goimports in the `Makefile`, so that `make`, the pre-commit hooks, CI and the Ansible build run the same versions. CI now runs `make security-check`, and the scan includes Linux-only files on every host ([#992](https://github.com/tinkerologie/vault/issues/992)).

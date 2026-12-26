@@ -132,6 +132,59 @@ describe('CommandPalette', () => {
     expect(api.getRestorePoints.mock.calls).toEqual([[2]])
   })
 
+  // #1066: a stray Enter on "Run Job" must not start a backup.
+  describe('Run Job', () => {
+    const pick = async () => {
+      const view = await open({ onclose: () => view.rerender({ show: false }) })
+      await fireEvent.input(input(), { target: { value: 'run job' } })
+      await fireEvent.keyDown(input(), { key: 'Enter' })
+      await flush()
+    }
+    beforeEach(() => {
+      api.runJob.mockReset().mockResolvedValue({})
+    })
+
+    it('asks first, names the Job and focuses Cancel', async () => {
+      await pick()
+      expect(screen.queryByRole('listbox')).toBeNull()
+      const dialog = screen.getByRole('dialog', { name: 'Run this Job now?' })
+      expect(within(dialog).getByText('Nightly')).toBeTruthy()
+      expect(document.activeElement).toBe(within(dialog).getByRole('button', { name: 'Cancel' }))
+      expect(api.runJob).not.toHaveBeenCalled()
+    })
+
+    it('starts nothing on Cancel', async () => {
+      await pick()
+      await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+      await flush()
+      expect(screen.queryByRole('dialog')).toBeNull()
+      expect(api.runJob).not.toHaveBeenCalled()
+    })
+
+    it('starts the Job once when confirmed twice', async () => {
+      let done
+      api.runJob.mockReturnValue(new Promise((r) => { done = r }))
+      await pick()
+      const confirm = screen.getByRole('button', { name: 'Run Job' })
+      await fireEvent.click(confirm)
+      await fireEvent.click(confirm)
+      expect(api.runJob.mock.calls).toEqual([[1]])
+      done({})
+      await flush()
+      expect(screen.queryByRole('dialog')).toBeNull()
+      expect(screen.getByText('Started job: Nightly')).toBeTruthy()
+    })
+
+    it('reports a Job that could not start', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {})
+      api.runJob.mockRejectedValue(new Error('daemon busy'))
+      await pick()
+      await fireEvent.click(screen.getByRole('button', { name: 'Run Job' }))
+      await flush()
+      expect(screen.getByText('Failed to start Nightly: daemon busy')).toBeTruthy()
+    })
+  })
+
   it('announces how many results match', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
     await open()
