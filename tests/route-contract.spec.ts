@@ -44,7 +44,6 @@ const MOCK_UNSERVED: Record<string, string> = {
   // Secrets: the mock never hands out a passphrase or mints keys.
   'GET /api/v1/settings/encryption/passphrase': 'returns the backup passphrase; no spec reveals it',
   'POST /api/v1/settings/encryption': 'sets the backup passphrase; no spec sets it',
-  'POST /api/v1/settings/api-key/rotate': 'mints an API key; no spec rotates it',
   'POST /api/v1/settings/assistant-keys': 'mints an Assistant Key; no spec issues one',
   'PATCH /api/v1/settings/assistant-keys/{id}': 'needs an issued Assistant Key; the mock lists none',
   'DELETE /api/v1/settings/assistant-keys/{id}': 'needs an issued Assistant Key; the mock lists none',

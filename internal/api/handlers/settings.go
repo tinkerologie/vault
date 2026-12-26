@@ -59,6 +59,7 @@ type SettingsHandler struct {
 	onMemoryLimitChange  func(int64)
 	cfgPath              string
 	logLevelMu           sync.Mutex
+	apiKeyMu             sync.Mutex // Held while the API key is created, replaced or revoked.
 	databaseMu           *sync.Mutex
 	// probeSnapshotFS reports whether a path is on a single ZFS or btrfs
 	// pool (Snapshot-and-Resume hint, #799); nil uses snapresume.Default.
@@ -1026,11 +1027,29 @@ func (h *SettingsHandler) GetAPIKeyStatus(w http.ResponseWriter, _ *http.Request
 	})
 }
 
-// GenerateAPIKey creates a new API key, stores it sealed + hashed, and
-// returns the plaintext key once. Subsequent reads use GetAPIKey.
+// GenerateAPIKey creates the first API key. It refuses to replace a key that
+// exists, since every client that uses it would lose access: RotateAPIKey does
+// that on purpose. Subsequent reads use GetAPIKey.
 //
 //	POST /api/v1/settings/api-key/generate
 func (h *SettingsHandler) GenerateAPIKey(w http.ResponseWriter, _ *http.Request) {
+	h.apiKeyMu.Lock()
+	defer h.apiKeyMu.Unlock()
+	hash, err := h.db.GetSetting("api_key_hash", docsmeta.DefaultFor("api_key_hash"))
+	if err != nil {
+		respondInternalError(w, fmt.Errorf("reading API key hash: %w", err))
+		return
+	}
+	if hash != "" {
+		respondError(w, http.StatusConflict, "an API key already exists — rotate it to replace it")
+		return
+	}
+	h.issueAPIKey(w)
+}
+
+// issueAPIKey stores a new API key sealed + hashed and responds with it. The
+// caller holds apiKeyMu.
+func (h *SettingsHandler) issueAPIKey(w http.ResponseWriter) {
 	key, err := crypto.GenerateAPIKey()
 	if err != nil {
 		respondInternalError(w, fmt.Errorf("generating API key: %w", err))
@@ -1068,6 +1087,7 @@ func (h *SettingsHandler) GenerateAPIKey(w http.ResponseWriter, _ *http.Request)
 	}
 
 	h.notifyConfigChange()
+	w.Header().Set("Cache-Control", "no-store")
 	respondJSON(w, http.StatusCreated, map[string]string{
 		"api_key": key,
 		"message": "API key generated — you can reveal it later from Settings › Security",
@@ -1077,7 +1097,7 @@ func (h *SettingsHandler) GenerateAPIKey(w http.ResponseWriter, _ *http.Request)
 // GetAPIKey returns the stored API key by unsealing it. This allows the
 // user to view/copy the key from the Settings UI.
 //
-//	GET /api/v1/settings/api-key/reveal
+//	GET /api/v1/settings/api-key/key
 func (h *SettingsHandler) GetAPIKey(w http.ResponseWriter, _ *http.Request) {
 	sealed, _ := h.db.GetSetting("api_key_sealed", docsmeta.DefaultFor("api_key_sealed"))
 	if sealed == "" {
@@ -1103,7 +1123,9 @@ func (h *SettingsHandler) GetAPIKey(w http.ResponseWriter, _ *http.Request) {
 // RotateAPIKey replaces the existing API key with a new random one.
 //
 //	POST /api/v1/settings/api-key/rotate
-func (h *SettingsHandler) RotateAPIKey(w http.ResponseWriter, r *http.Request) {
+func (h *SettingsHandler) RotateAPIKey(w http.ResponseWriter, _ *http.Request) {
+	h.apiKeyMu.Lock()
+	defer h.apiKeyMu.Unlock()
 	// Verify an existing key is set.
 	hash, _ := h.db.GetSetting("api_key_hash", docsmeta.DefaultFor("api_key_hash"))
 	if hash == "" {
@@ -1111,8 +1133,7 @@ func (h *SettingsHandler) RotateAPIKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Generate handles all storage — reuse the handler.
-	h.GenerateAPIKey(w, r)
+	h.issueAPIKey(w)
 }
 
 // RevokeAPIKey removes the stored API key. Remote callers are then refused until
@@ -1120,6 +1141,8 @@ func (h *SettingsHandler) RotateAPIKey(w http.ResponseWriter, r *http.Request) {
 //
 //	DELETE /api/v1/settings/api-key
 func (h *SettingsHandler) RevokeAPIKey(w http.ResponseWriter, _ *http.Request) {
+	h.apiKeyMu.Lock()
+	defer h.apiKeyMu.Unlock()
 	if err := h.db.SetSetting("api_key_hash", ""); err != nil {
 		respondInternalError(w, fmt.Errorf("clearing API key hash: %w", err))
 		return

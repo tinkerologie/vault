@@ -141,13 +141,17 @@ func TestRelayedRequestsAreNotLocal(t *testing.T) {
 	}
 }
 
-// Only Vault's own pages and the allowed origins may show Vault in a frame.
-func TestFrameAncestors(t *testing.T) {
+// Only Vault's own pages and the allowed origins may show Vault in a frame, and
+// no browser may guess a response's type.
+func TestResponseSecurityHeaders(t *testing.T) {
 	srv := NewServer(testDB(t), ServerConfig{Addr: ":0", AllowedOrigins: []string{"https://ha.example"}})
 	for _, path := range []string{"/", "/api/v1/jobs"} {
 		w := serve(srv, boundaryRequest(http.MethodGet, path, loopbackPeer, daemonHost, nil))
 		if got, want := w.Header().Get("Content-Security-Policy"), "frame-ancestors 'self' https://ha.example"; got != want {
 			t.Errorf("GET %s policy = %q, want %q", path, got, want)
+		}
+		if got := w.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Errorf("GET %s X-Content-Type-Options = %q, want nosniff", path, got)
 		}
 	}
 }

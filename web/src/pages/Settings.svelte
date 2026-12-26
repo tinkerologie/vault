@@ -155,6 +155,7 @@
   let apiKeyGenerating = $state(false)
   let apiKeyRevoking = $state(false)
   let confirmApiKeyRevoke = $state(false)
+  let confirmApiKeyRotate = $state(false)
 
   // Ignored Items state (#834)
   /** @type {Array<{ item_type: string, item_name: string, created_at?: string }>} */
@@ -918,6 +919,8 @@
       apiKeyShowing = true
       showToast('API key generated – copy it now', 'success')
     } catch (e) {
+      // 409: another tab or the CLI made a key since this page loaded.
+      if (e.status === 409) apiKeyEnabled = true
       showToast(e.message, 'error')
     } finally {
       apiKeyGenerating = false
@@ -943,6 +946,7 @@
   }
 
   async function rotateApiKey() {
+    confirmApiKeyRotate = false
     apiKeyGenerating = true
     try {
       const res = await api.rotateAPIKey()
@@ -2051,7 +2055,7 @@
                 <p class="text-sm font-medium text-text">Rotate API key</p>
                 <p class="text-xs text-text-muted mt-0.5">Replace with a new key. Existing integrations will need the new key.</p>
               </div>
-              <button onclick={rotateApiKey} disabled={apiKeyGenerating} class="text-sm font-medium text-warning hover:underline transition-colors shrink-0 disabled:opacity-50">
+              <button onclick={() => confirmApiKeyRotate = true} disabled={apiKeyGenerating} class="text-sm font-medium text-warning hover:underline transition-colors shrink-0 disabled:opacity-50">
                 {apiKeyGenerating ? 'Rotating…' : 'Rotate'}
               </button>
             </div>
@@ -2681,6 +2685,15 @@
     </div>
   {/if}
 </div>
+
+<ConfirmDialog
+  show={confirmApiKeyRotate}
+  title="Rotate API key?"
+  message="Vault makes a new key and stops accepting the old one at once. Replication servers, Home Assistant and other clients lose access until you give them the new key."
+  confirmLabel="Rotate"
+  onconfirm={rotateApiKey}
+  oncancel={() => { confirmApiKeyRotate = false }}
+/>
 
 <ConfirmDialog
   show={confirmEncRemoval}

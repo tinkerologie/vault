@@ -463,7 +463,7 @@ While the run checks its Destinations, `GET /runner/status` already reports it a
 | PUT    | `/settings/database`               | Update `snapshot_path` and/or `usb_backup_enabled` (Hybrid mode)                                                                            |
 | GET    | `/settings/api-key`                | API key status (configured / not configured)                                                                                                |
 | GET    | `/settings/api-key/key`            | Read the current API key (local only)                                                                                                       |
-| POST   | `/settings/api-key/generate`       | Generate a new API key (local only, rate-limited)                                                                                           |
+| POST   | `/settings/api-key/generate`       | Generate the first API key; `409` if a key exists (local only, rate-limited)                                                                                           |
 | POST   | `/settings/api-key/rotate`         | Rotate the existing API key (local only, rate-limited)                                                                                      |
 | DELETE | `/settings/api-key`                | Revoke the API key, refusing remote clients until a new one exists (local only)                                                             |
 | GET    | `/settings/assistant-keys`         | List key IDs, names and creation times (daemon mode)                                                                                        |
