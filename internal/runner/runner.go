@@ -3211,6 +3211,7 @@ func (r *Runner) runPublishedRestore(ctx context.Context, cancel context.CancelC
 
 	var (
 		requestReason string
+		cancelled     bool
 		itemsDone     int
 		itemsFailed   int
 		itemResults   []map[string]any
@@ -3222,9 +3223,9 @@ func (r *Runner) runPublishedRestore(ctx context.Context, cancel context.CancelC
 	)
 
 	for _, t := range targets {
-		if errors.Is(context.Cause(ctx), errOperatorRestoreStop) {
+		if restoreStopped(ctx) {
 			itemResults = append(itemResults, map[string]any{"name": t.Name, "type": t.Type, "status": "not_attempted"})
-			requestReason = "stopped_by_operator"
+			cancelled = true
 			continue
 		}
 		reporter := restoreProgressReporter{
@@ -3311,9 +3312,13 @@ func (r *Runner) runPublishedRestore(ctx context.Context, cancel context.CancelC
 			event["vm_readiness"] = vmReadiness
 		}
 		if stopped {
-			requestReason = "stopped_by_operator"
+			cancelled = true
 			result["status"] = "cancelled"
-			r.runLog(runID, runLogLevelWarn, "Restore stopped by operator. The restore location may be partly restored.", nil)
+			message := "Restore cancelled."
+			if errors.Is(context.Cause(ctx), errOperatorRestoreStop) {
+				message = "Restore stopped by operator."
+			}
+			r.runLog(runID, runLogLevelWarn, message+" The restore location may be partly restored.", nil)
 		} else if restoreErr != nil {
 			itemsFailed++
 			result["status"] = "failed"
@@ -3375,8 +3380,8 @@ func (r *Runner) runPublishedRestore(ctx context.Context, cancel context.CancelC
 
 	// Finalise the run.
 	status := "completed"
-	if requestReason == "stopped_by_operator" {
-		status = "cancelled"
+	if cancelled {
+		status, requestReason = "cancelled", "stopped_by_operator"
 	} else if itemsFailed > 0 && itemsDone > 0 {
 		status = "partial"
 	} else if itemsFailed > 0 {
@@ -3683,6 +3688,10 @@ func (r *Runner) restoreItemWithReporter(ctx context.Context, restorePoint db.Re
 		ctx = engine.WithRestoreWarnings(ctx, warnings)
 	}
 	err := r.restoreItemChain(ctx, restorePoint, itemName, itemType, destination, passphrase, filePaths, cleanDestination, reporter)
+	if err != nil && restoreStopped(ctx) {
+		r.logRestoreCancelled(itemName, itemType)
+		return err
+	}
 	r.sendRestoreNotification(restorePoint.JobID, itemName, itemType, err, warnings.List()...)
 	return err
 }
@@ -5578,6 +5587,13 @@ func (r *Runner) sendNotification(job db.Job, status string, done, failed int, s
 		return
 	}
 	r.notifier.Dispatch(msg, notify.Route{JobID: job.ID, NotifyOn: job.NotifyOn})
+}
+
+// logRestoreCancelled records an item whose restore a person cancelled. That is
+// not a failure, so it raises no alert (#1043).
+func (r *Runner) logRestoreCancelled(itemName, itemType string) {
+	r.logActivity("warning", "restore", fmt.Sprintf("Restore cancelled: %s", itemName),
+		structuredDetails(map[string]any{"item_name": itemName, "item_type": itemType}))
 }
 
 // sendRestoreNotification records a restore outcome in the Activity Log and

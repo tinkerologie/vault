@@ -8,8 +8,16 @@ import (
 
 var (
 	errOperatorRestoreStop = errors.New("restore run stopped by the operator")
+	errRestoreCancelled    = errors.New("restore run cancelled")
 	errRestoreWatchdog     = errors.New("restore run stalled")
 )
+
+// restoreStopped reports whether a person ended the restore, with the operator
+// stop or a plain Cancel, rather than the stall watchdog.
+func restoreStopped(ctx context.Context) bool {
+	cause := context.Cause(ctx)
+	return errors.Is(cause, errOperatorRestoreStop) || errors.Is(cause, errRestoreCancelled)
+}
 
 func (r *Runner) publishRestoreCancellation(status *RunStatus, cancel context.CancelCauseFunc) {
 	r.cancelMu.Lock()
@@ -17,7 +25,7 @@ func (r *Runner) publishRestoreCancellation(status *RunStatus, cancel context.Ca
 	r.cancellingRunID = status.RunID
 	r.cancellingJobID = status.JobID
 	r.cancellingRestoreRequest = status.RestoreRequestID
-	r.cancelFn = func() { cancel(nil) }
+	r.cancelFn = func() { cancel(errRestoreCancelled) }
 	r.restoreStopFn = func() { cancel(errOperatorRestoreStop) }
 	if status.RestoreRequestID != "" {
 		r.cancelFn = func() { cancel(errOperatorRestoreStop) }
