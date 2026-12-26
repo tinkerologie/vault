@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -136,6 +137,42 @@ func TestDaemonRouteContract(t *testing.T) {
 			"checked against the Web UI and the Playwright mock by tests/route-contract.spec.ts (#963). Do not edit by hand.",
 		"routes": routes,
 	})
+}
+
+// documentedRoute matches a row of a route table in docs/api.md.
+var documentedRoute = regexp.MustCompile("(?m)^\\| *`?([A-Z]+|Any)`? *\\| *`(/[^`]*)`")
+
+// TestAPIDocsListEveryRoute keeps docs/api.md complete (#1058): each route has a
+// table row, and each row names a route that exists.
+func TestAPIDocsListEveryRoute(t *testing.T) {
+	docs, err := os.ReadFile("../../docs/api.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Parameter names, query strings and a trailing slash don't matter.
+	parameter := regexp.MustCompile(`\{[^}]*\}`)
+	normalize := func(method, path string) string {
+		path, _, _ = strings.Cut(strings.TrimPrefix(path, "/api/v1"), "?")
+		return method + " " + strings.TrimSuffix(parameter.ReplaceAllString(path, "{}"), "/")
+	}
+	documented := map[string]bool{}
+	for _, row := range documentedRoute.FindAllStringSubmatch(string(docs), -1) {
+		documented[normalize(row[1], row[2])] = true
+	}
+	served := map[string]bool{}
+	for _, route := range daemonRoutes(t) {
+		method, path, _ := strings.Cut(route, " ")
+		key, anyMethod := normalize(method, path), normalize("Any", path)
+		served[key], served[anyMethod] = true, true
+		if !documented[key] && !documented[anyMethod] {
+			t.Errorf("docs/api.md has no table row for %s", route)
+		}
+	}
+	for row := range documented {
+		if !served[row] {
+			t.Errorf("docs/api.md lists %s, which the daemon does not serve", row)
+		}
+	}
 }
 
 // TestJSONDiff checks the drift report names each differing path.
