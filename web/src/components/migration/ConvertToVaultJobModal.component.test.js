@@ -7,6 +7,7 @@ vi.mock('../../lib/api.js', () => ({
   api: {
     listStorage: vi.fn(),
     createStorage: vi.fn(),
+    pathExists: vi.fn(async () => ({ exists: true, is_dir: true })),
     testStorageConfig: vi.fn(),
     browse: vi.fn().mockResolvedValue({ path: '/mnt/user/vault-backups', entries: [] }),
     reconstructMigrationJobs: vi.fn(),
@@ -107,6 +108,8 @@ describe('ConvertToVaultJobModal', () => {
     expect(api.createStorage).not.toHaveBeenCalled()
 
     await fireEvent.click(within(createDialog).getByRole('button', { name: /S3/i }))
+    await fireEvent.input(within(createDialog).getByLabelText('Bucket'), { target: { value: 'vault' } })
+    await fireEvent.input(within(createDialog).getByLabelText('Region'), { target: { value: 'us-east-1' } })
     await fireEvent.input(within(createDialog).getByLabelText(/^Name$/i), { target: { value: 'Fresh S3 Vault' } })
     await fireEvent.click(within(createDialog).getByRole('button', { name: /Create Destination/i }))
 

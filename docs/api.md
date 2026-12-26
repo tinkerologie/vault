@@ -144,6 +144,12 @@ Digest-Only Container Backups on classic Destinations (#665, ADR 0018):
 - Restore Point metadata records per-container effective formats (`item_image_formats`: `digest` or `archive`) and canonical digests (`item_image_digests`). Any container transitioning between `archive` and `digest` relative to its parent chain automatically promotes that Backup Run to a Full Backup (`parent_restore_point_id = 0`); mixed always-digest + always-local Jobs stay incremental after the initial Full Backup.
 - Storage manifests stay at `version: 2` for archive-only Backup Runs and bump conditionally to `version: 3` only when a Backup Run contains at least one classic digest-only container item. Older Vault binaries skip `version: 3` on scan/import and refuse digest-only points before mutating Docker or workload volumes. Compatibility-aware readers skip unsupported future image formats with an upgrade warning during scan, import, and Replication sync, and fail fast with an upgrade error on catalogue restore.
 
+`PUT /jobs/{id}` replaces every setting. Send `if_updated_at` with the `updated_at` you read to get `409`, with nothing saved, when the Job was saved again since (#1046). To enable, disable or rename a Job, use `PATCH /jobs/{id}`, which leaves the other settings alone and answers `400` for any other field.
+
+`POST /jobs` and `PUT /jobs/{id}` answer `400` for a schedule that matches no date, such as `0 0 31 2 *`, and for a `retention_*` or `keep_*` number below 0 or above 100000 (#1048).
+
+Two items of a Job that would be stored in one backup folder are refused with `400` on `POST /jobs` and `PUT /jobs/{id}`: items with one `item_name`, whatever their types (#1045). A Job saved before this check can still be edited; its runs back up the first of the two items and end as `partial`, with the other item failed.
+
 Standard Jobs may also attach optional `secondary_destinations` alongside the Primary Destination (`storage_dest_id`) (#803, ADR 0014): each entry specifies `storage_dest_id`, `inherit_retention` (defaults to `true`), and optional per-Destination retention overrides (`retention_count`, `retention_days`, `keep_latest`, `keep_daily`, `keep_weekly`, `keep_monthly`, `keep_yearly`) when `inherit_retention` is `false`. On `PUT /jobs/{id}`, omitting `secondary_destinations` keeps the saved list while an empty array `[]` clears it. Secondary Destinations are rejected on Replicated Jobs and Imported History Jobs, and duplicate or read-only Destinations are rejected with `400`. Each Destination produces its own Restore Point (`storage_dest_id` and `storage_dest_name` on restore point responses, sorted Primary first when copies share a timestamp) and records a per-Destination outcome entry in `destinations` on Job Run responses. WebSocket broadcasts emit `destination_backup_start` and `destination_backup_done` per Destination during multi-Destination fan-out.
 
 | Method | Endpoint                                           | Description                                                                                                                                                                                                                                                                        |
@@ -154,6 +160,7 @@ Standard Jobs may also attach optional `secondary_destinations` alongside the Pr
 | GET    | `/jobs/schedule-preview?schedule=…&count=…`        | Next runs of a cron expression on the server's clock, with its timezone (default 3, max 10)                                                                                                                                                                                        |
 | GET    | `/jobs/{id}`                                       | Get a job and its items                                                                                                                                                                                                                                                            |
 | PUT    | `/jobs/{id}`                                       | Update a Job and return the committed Job and items                                                                                                                                                                                                                                |
+| PATCH  | `/jobs/{id}`                                       | Change only `name`, `enabled` or both, and return the committed Job and items (#1046)                                                                                                                                                                                              |
 | DELETE | `/jobs/{id}`                                       | Delete a job                                                                                                                                                                                                                                                                       |
 | GET    | `/jobs/{id}/history`                               | Job run history (returns `[]` when empty)                                                                                                                                                                                                                                          |
 | GET    | `/jobs/{id}/restore-points`                        | Restore points with chain-health annotations (returns `[]` when empty)                                                                                                                                                                                                             |
@@ -276,6 +283,8 @@ array when there is something to point out. Advisories never block a save
 or a run. `flash_unencrypted_destination` (severity `warning`) means the
 Job backs up the Flash Drive without age encryption to a Destination that is
 not deduplicated, so `/boot/config` secrets are stored unencrypted.
+`script_unusable` (severity `warning`, one per script) means `pre_script` or
+`post_script` is not an existing executable file, so a run cannot start it (#1048).
 `restore_points_on_former_destination` (severity `warning`, one per
 Destination) means Restore Points of the Job are still stored on a
 Destination that is no longer its Primary or a Secondary Destination. Vault
@@ -972,9 +981,13 @@ Restoring a database preserves the configured API Key and the current Assistant 
 
 The response's `locked_credentials` counts restored storage destinations, replication sources and Notification Channels sealed with a different `vault.key`. See [Stored credentials and vault.key](guides/disaster-recovery.md#stored-credentials-and-vaultkey).
 
+`POST /storage` answers `400` when a remote destination has no host (SFTP, SMB, NFS), user (SFTP), share (SMB), export (NFS), URL (WebDAV), bucket or region (S3).
+
 ### Scan results (`/storage/{id}/scan`)
 
 `backups` lists the backups you can import. `skipped` lists each backup that Vault found but cannot offer, and each Job folder that it could not list. It is an empty array when there are none. An entry has the same fields as an entry in `not_imported`, and its `reason` is `unsupported_format`, `not_vault_backup` or `storage_unreadable`. See [Import results](#import-results-storageidimport). A folder without a `manifest.json` is not a backup, so `skipped` does not list it.
+
+`vault_db` is the newest copy of the Vault database under `_vault/`, or `null`. Send its `path` to `/storage/{id}/restore-db` as `storage_path`, with the `passphrase` when `encrypted` is true.
 
 ### Import results (`/storage/{id}/import`)
 

@@ -122,3 +122,26 @@ describe('ScheduleBuilder upcoming runs', () => {
     expect(await screen.findByText(/Upcoming run times are unavailable/, {}, { timeout: 2000 })).toBeTruthy()
   })
 })
+
+describe('ScheduleBuilder with an unusable custom expression (#1048)', () => {
+  it('keeps the schedule and reports the emptied box instead of meaning manual only', async () => {
+    const onchange = vi.fn()
+    const onerror = vi.fn()
+    render(ScheduleBuilder, { props: { value: '15 2 * * *', allowManual: true, onchange, onerror } })
+    await fireEvent.click(screen.getByRole('button', { name: 'Custom' }))
+    const box = screen.getByLabelText('Cron expression')
+    await fireEvent.input(box, { target: { value: '' } })
+    expect(onchange).not.toHaveBeenCalledWith('')
+    expect(onerror).toHaveBeenLastCalledWith(expect.stringMatching(/Enter a cron expression/))
+    // The server accepts names the quick check does not know.
+    await fireEvent.input(box, { target: { value: '0 3 * * MON' } })
+    expect(onchange).toHaveBeenLastCalledWith('0 3 * * MON')
+    expect(onerror).toHaveBeenLastCalledWith('')
+  })
+
+  it('says when no date matches the expression', async () => {
+    api.previewSchedule.mockResolvedValueOnce({ runs: [], timezone: 'UTC', utc_offset: '+00:00' })
+    render(ScheduleBuilder, { props: { value: '0 0 31 2 *' } })
+    expect(await screen.findByText(/This schedule never runs/, {}, { timeout: 2000 })).toBeTruthy()
+  })
+})

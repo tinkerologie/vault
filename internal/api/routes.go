@@ -114,7 +114,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 		// AllowOriginFunc rather than AllowedOrigins: go-chi/cors reads an empty
 		// AllowedOrigins as "allow all", and empty is the default here.
 		AllowOriginFunc: func(_ *http.Request, origin string) bool { return allowedOrigins.has(origin) },
-		AllowedMethods:  []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
+		AllowedMethods:  []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
 		AllowedHeaders:  []string{"Content-Type", "X-API-Key"},
 		MaxAge:          300,
 	}))
@@ -271,6 +271,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 			r.Get("/schedule-preview", jobH.SchedulePreview)
 			r.Get("/{id}", jobH.Get)
 			r.Put("/{id}", jobH.Update)
+			r.Patch("/{id}", jobH.Patch)
 			r.Delete("/{id}", jobH.Delete)
 			r.Get("/{id}/history", jobH.GetHistory)
 			r.Get("/{id}/restore-points", jobH.GetRestorePoints)

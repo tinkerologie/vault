@@ -60,6 +60,7 @@ const routes = [
   ['listJobs', () => api.listJobs(), 'GET', '/api/v1/jobs'],
   ['getJob', () => api.getJob(2), 'GET', '/api/v1/jobs/2'],
   ['createJob', () => api.createJob({ name: 'j' }), 'POST', '/api/v1/jobs', { name: 'j' }],
+  ['patchJob', () => api.patchJob(2, { enabled: false }), 'PATCH', '/api/v1/jobs/2', { enabled: false }],
   ['updateJob', () => api.updateJob(2, { name: 'k' }), 'PUT', '/api/v1/jobs/2', { name: 'k' }],
   ['deleteJob', () => api.deleteJob(2), 'DELETE', '/api/v1/jobs/2'],
   ['deleteJob files', () => api.deleteJob(2, true), 'DELETE', '/api/v1/jobs/2?deleteFiles=true'],

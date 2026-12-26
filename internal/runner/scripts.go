@@ -29,6 +29,26 @@ func scriptContextEnv(job db.Job, runID int64, status string) map[string]string 
 	}
 }
 
+// CheckScript reports why a pre- or post-script could not be started: it must
+// be an absolute path to an existing executable file.
+func CheckScript(script string) error {
+	script = strings.TrimSpace(script)
+	if !filepath.IsAbs(script) {
+		return fmt.Errorf("script must be an absolute path: %s", script)
+	}
+	info, err := os.Stat(script)
+	if err != nil {
+		return fmt.Errorf("script not found: %w", err)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("script is a directory: %s", script)
+	}
+	if info.Mode()&0111 == 0 {
+		return fmt.Errorf("script is not executable: %s", script)
+	}
+	return nil
+}
+
 // runScript executes a script file with a timeout and returns its combined
 // stdout/stderr output. The script must be an absolute path to an existing
 // executable file. Any extra key/value pairs are exported as environment
@@ -39,22 +59,9 @@ func runScript(script string, timeout time.Duration, extraEnv map[string]string)
 		return "", nil
 	}
 
-	// Validate the script path.
 	script = strings.TrimSpace(script)
-	if !filepath.IsAbs(script) {
-		return "", fmt.Errorf("script must be an absolute path: %s", script)
-	}
-
-	info, err := os.Stat(script)
-	if err != nil {
-		return "", fmt.Errorf("script not found: %w", err)
-	}
-	if info.IsDir() {
-		return "", fmt.Errorf("script is a directory: %s", script)
-	}
-	// Check if the file is executable (at least one execute bit set).
-	if info.Mode()&0111 == 0 {
-		return "", fmt.Errorf("script is not executable: %s", script)
+	if err := CheckScript(script); err != nil {
+		return "", err
 	}
 
 	if timeout <= 0 {

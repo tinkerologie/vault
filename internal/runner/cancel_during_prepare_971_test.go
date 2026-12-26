@@ -250,7 +250,7 @@ func TestStaleItemChangesWaitForCommit(t *testing.T) {
 				_ = d.Close()
 			}
 
-			commit()
+			commit(0)
 
 			if len(n.sent) != 1 {
 				t.Fatalf("missing-items notices after commit = %d, want 1", len(n.sent))

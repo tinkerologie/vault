@@ -1,5 +1,6 @@
 <script>
   import { api } from '../lib/api.js'
+  import LoadError from './LoadError.svelte'
   import Modal from './Modal.svelte'
   import { ICONS } from '../lib/icons.js'
 
@@ -11,6 +12,8 @@
   let entries = $state([])
   let currentPath = $state('')
   let loading = $state(false)
+  // Why the folder could not be listed: not the same as an empty one (#1053).
+  let listError = $state('')
   let breadcrumbs = $derived(
     currentPath
       ? currentPath.split('/').filter(Boolean).map((seg, i, arr) => ({
@@ -20,23 +23,29 @@
       : []
   )
 
+  // Returns whether the listing succeeded.
   async function browse(path = '') {
     loading = true
+    listError = ''
     try {
       const res = await api.browseFiles(path)
       entries = res.entries || []
       currentPath = res.path || ''
-    } catch {
+    } catch (e) {
       entries = []
+      currentPath = path
+      listError = e?.message || 'Request failed'
     }
     loading = false
+    return !listError
   }
 
-  function openBrowser() {
+  async function openBrowser() {
     open = true
     // If we have a value, browse to its parent directory.
     const startDir = value ? value.substring(0, value.lastIndexOf('/')) || '' : ''
-    browse(startDir)
+    // The folder may be gone; the root listing always opens somewhere usable.
+    if (!(await browse(startDir)) && startDir) await browse('')
   }
 
   function selectEntry(entry) {
@@ -112,6 +121,8 @@
         <div class="flex-1 overflow-y-auto min-h-[200px] max-h-[400px]">
           {#if loading}
             <div class="flex items-center justify-center py-8 text-text-dim text-sm">Loading...</div>
+          {:else if listError}
+            <div class="p-4"><LoadError title="This folder could not be listed" message={listError} onretry={() => browse(currentPath)} compact /></div>
           {:else if entries.length === 0}
             <div class="flex items-center justify-center py-8 text-text-dim text-sm">Empty directory</div>
           {:else}

@@ -4,12 +4,13 @@
    *
    * Props:
    * - value (bindable): the drill_schedule cron; '' means manual drills only
+   * - onerror: receives why the schedule cannot be saved, or ''
    * - disabled: read-only (a replica never runs drills)
    */
   import ScheduleBuilder from './ScheduleBuilder.svelte'
   import { WEEKLY_DRILL_SCHEDULE } from '../lib/jobForm.js'
 
-  let { value = $bindable(''), disabled = false } = $props()
+  let { value = $bindable(''), disabled = false, onerror = () => {} } = $props()
 
   const uid = $props.id()
   let enabled = $derived((value || '').trim() !== '')
@@ -44,7 +45,7 @@
       Use weekly preset (Sunday 05:00)
     </button>
     <fieldset {disabled} class="bg-surface-3/50 border border-border rounded-lg p-3 disabled:opacity-60">
-      <ScheduleBuilder bind:value />
+      <ScheduleBuilder bind:value {onerror} />
     </fieldset>
   {/if}
 </div>

@@ -250,6 +250,41 @@ func TestRunJob458PostScriptFailureIsLogged(t *testing.T) {
 	if !strings.Contains(d458ActivityText(t, d), "Post-script failed") {
 		t.Error("expected a Post-script failed activity entry")
 	}
+	wantRunLogLine(t, d, run.ID, "Post-script failed: script not found")
+}
+
+func wantRunLogLine(t *testing.T, d *db.DB, runID int64, want string) {
+	t.Helper()
+	entries, err := d.ListRunLogEntries(t.Context(), runID, 0, 500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Level == runLogLevelWarn && strings.Contains(e.Message, want) {
+			return
+		}
+	}
+	t.Errorf("run log has no warning %q: %+v", want, entries)
+}
+
+// The run goes on without a missing item, and its log says which (#1049).
+func TestRunLogNamesSkippedMissingItems(t *testing.T) {
+	r, d := newTestRunner(t)
+	gone := filepath.Join(t.TempDir(), "gone")
+	jobID := d458Seed(t, d, "", d458Job{
+		items: []db.JobItem{
+			d458FolderItem(t, "here"),
+			{ItemType: "folder", ItemName: "gone", ItemID: gone, Settings: `{"path":"` + gone + `"}`},
+		},
+	})
+
+	r.RunJob(jobID)
+
+	run := d458LatestRun(t, d, jobID)
+	if run.Status != "completed" {
+		t.Fatalf("status = %q, want completed (log %q)", run.Status, run.Log)
+	}
+	wantRunLogLine(t, d, run.ID, `Not backed up, because it is missing from this server: folder "gone"`)
 }
 
 // TestRunJob458PartialRunWithVerifyAndRetention covers a two-item run where

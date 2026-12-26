@@ -136,6 +136,7 @@ export const MOCK_ROUTES: readonly string[] = [
   'POST /api/v1/storage/detect-dedup',
   'POST /api/v1/storage/test',
   'PUT /api/v1/dead-mans-switch/',
+  'PATCH /api/v1/jobs/{id}',
   'PUT /api/v1/jobs/{id}',
   'PUT /api/v1/jobs/{id}/dead-mans-switch',
   'PUT /api/v1/notifications/channels/{id}',

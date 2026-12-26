@@ -10,6 +10,7 @@ const api = vi.hoisted(() => ({
   dedupStats: vi.fn(async () => null),
   scanStorage: vi.fn(),
   importBackups: vi.fn(),
+  restoreDB: vi.fn(async () => ({})),
 }))
 
 vi.mock('../lib/api.js', () => ({
@@ -191,5 +192,74 @@ describe('Backups a scan leaves out (#1015)', () => {
     await fireEvent.click(dialog.getByRole('button', { name: 'Scan' }))
     expect(await dialog.findByText('No native Vault backups found')).toBeTruthy()
     expect(dialog.queryByRole('alert')).toBeNull()
+  })
+})
+
+describe('Import Backups for the destination on screen (#1050)', () => {
+  const dest = (id, name) => ({ id, name, type: 'local', config: '{"path":"/mnt/x"}', created_at: '2026-10-01T00:00:00Z' })
+  const open = async (name) => {
+    await fireEvent.click(await screen.findByRole('button', { name: `Import backups: ${name}` }))
+    return within(await screen.findByRole('dialog', { name: new RegExp(`Import Backups.*${name}`) }))
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    api.listStorage.mockResolvedValue([dest(1, 'Slow'), dest(2, 'Fast')])
+  })
+
+  it('ignores a scan of a destination whose dialog was closed', async () => {
+    let finishSlow
+    api.scanStorage.mockImplementation((id) => (id === 1 ? new Promise((r) => { finishSlow = r }) : Promise.resolve({ backups: [MUSIC] })))
+    render(Storage)
+    const slow = await open('Slow')
+    await fireEvent.click(slow.getByRole('button', { name: 'Close' }))
+    await vi.waitFor(() => expect(dialogOpen()).toBe(false))
+    const dialog = await open('Fast')
+    await dialog.findByText(MUSIC.storage_path)
+    finishSlow({ backups: [PHOTOS] })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(dialog.queryByText(PHOTOS.storage_path)).toBeNull()
+    expect(dialog.getByText(MUSIC.storage_path)).toBeTruthy()
+  })
+
+  it('offers an encrypted database copy when there is nothing else to import', async () => {
+    api.scanStorage.mockResolvedValue({ backups: [], vault_db: { path: '_vault/vault.db.latest.age', encrypted: true, modified_at: '2026-10-01T04:00:00Z' } })
+    render(Storage)
+    const dialog = await open('Fast')
+    await fireEvent.click(await dialog.findByText('Restore Full Database'))
+    const button = dialog.getByRole('button', { name: /Vault Database/ })
+    expect(button.disabled).toBe(true)
+    await fireEvent.input(dialog.getByLabelText('Backup Passphrase of this database copy'), { target: { value: 'secret' } })
+    await fireEvent.click(button)
+    const confirm = within(await screen.findByRole('dialog', { name: 'Replace Vault Database' }))
+    await fireEvent.input(confirm.getByRole('textbox'), { target: { value: 'REPLACE' } })
+    await fireEvent.click(confirm.getByRole('button', { name: 'Replace Database' }))
+    await vi.waitFor(() => expect(api.restoreDB).toHaveBeenCalledWith(2, '_vault/vault.db.latest.age', 'secret'))
+  })
+})
+
+describe('Storage list (#1051)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    api.listStorage.mockResolvedValue([{ id: 1, name: 'NAS', type: 'local', config: '{"path":"/mnt/x"}', created_at: '2026-10-01T00:00:00Z' }])
+  })
+
+  it('says when it could not check what uses a destination', async () => {
+    render(Storage)
+    const button = await screen.findByRole('button', { name: 'Delete storage: NAS' })
+    api.getDependentJobs.mockRejectedValueOnce(new Error('db busy'))
+    await fireEvent.click(button)
+    expect((await screen.findByText(/could not check which jobs/)).textContent).toContain('db busy')
+  })
+
+  it('keeps the list on the page while it reloads', async () => {
+    render(Storage)
+    const button = await screen.findByRole('button', { name: 'Test: NAS' })
+    let finish
+    api.listStorage.mockImplementationOnce(() => new Promise((r) => { finish = r }))
+    await fireEvent.click(button)
+    await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+    expect(screen.getByRole('button', { name: 'Delete storage: NAS' })).toBeTruthy()
+    finish([])
   })
 })

@@ -186,7 +186,13 @@
     showModal = true
   }
 
+  let scheduleError = $state('')
+
   async function saveSource() {
+    if (scheduleError) {
+      showToast(scheduleError, 'error')
+      return
+    }
     try {
       const payload = { ...form }
       if (editing) {
@@ -575,7 +581,7 @@
 
       <div>
         <span class="block text-sm font-medium text-text mb-1">Sync Schedule <Tooltip label="Sync Schedule" text="Controls how frequently Vault pulls restore points from the remote Vault server." /></span>
-        <ScheduleBuilder bind:value={form.schedule} />
+        <ScheduleBuilder bind:value={form.schedule} onerror={(msg) => (scheduleError = msg)} />
       </div>
 
       <div class="flex items-center gap-2">

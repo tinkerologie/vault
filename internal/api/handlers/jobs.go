@@ -221,7 +221,7 @@ func respondIntakeError(w http.ResponseWriter, err error, entity string) {
 	switch {
 	case errors.Is(err, jobintake.ErrJobNotFound):
 		respondError(w, http.StatusNotFound, "not found")
-	case errors.Is(err, jobintake.ErrRestoreInProgress), errors.Is(err, jobintake.ErrScheduleLocked), errors.Is(err, jobintake.ErrLegacyHistoryProtected):
+	case errors.Is(err, jobintake.ErrRestoreInProgress), errors.Is(err, jobintake.ErrScheduleLocked), errors.Is(err, jobintake.ErrLegacyHistoryProtected), errors.Is(err, jobintake.ErrJobChanged):
 		respondError(w, http.StatusConflict, err.Error())
 	default:
 		if ve, ok := jobintake.IsValidation(err); ok {
@@ -549,6 +549,9 @@ func (h *JobHandler) Update(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		db.Job
 		Items []db.JobItem `json:"items"`
+		// IfUpdatedAt is the updated_at the caller read. When the Job was
+		// saved again since, the answer is 409 (#1046).
+		IfUpdatedAt time.Time `json:"if_updated_at"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		respondError(w, http.StatusBadRequest, "invalid JSON")
@@ -557,7 +560,38 @@ func (h *JobHandler) Update(w http.ResponseWriter, r *http.Request) {
 	// A PUT that omits items leaves the persisted items in place; Job Intake
 	// applies that rule (and checks source/destination overlap against the
 	// persisted items in that case).
-	job, items, err := h.intake.Update(id, req.Job, req.Items)
+	job, items, err := h.intake.UpdateUnchanged(id, req.Job, req.Items, req.IfUpdatedAt)
+	if err != nil {
+		respondIntakeError(w, err, "job")
+		return
+	}
+	respondJSON(w, http.StatusOK, struct {
+		db.Job
+		Items      []db.JobItem  `json:"items"`
+		Advisories []JobAdvisory `json:"advisories,omitempty"`
+	}{job, items, h.jobAdvisories(job, items)})
+}
+
+// Patch changes a Job's name, its enabled switch, or both, and nothing else
+// (#1046).
+//
+//	PATCH /api/v1/jobs/{id}
+func (h *JobHandler) Patch(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r, "id")
+	if !ok {
+		return
+	}
+	var req struct {
+		Name    *string `json:"name"`
+		Enabled *bool   `json:"enabled"`
+	}
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		respondError(w, http.StatusBadRequest, "only name and enabled can be changed here; use PUT for the other settings")
+		return
+	}
+	job, items, err := h.intake.Patch(id, req.Name, req.Enabled)
 	if err != nil {
 		respondIntakeError(w, err, "job")
 		return

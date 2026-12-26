@@ -78,6 +78,13 @@ func asSMBFile(f *smb2.File, err error) (smbFile, error) {
 }
 
 func NewSMBAdapter(config SMBConfig) (*SMBAdapter, error) {
+	// The user can stay empty: some shares allow guests.
+	if strings.TrimSpace(config.Host) == "" {
+		return nil, errors.New("smb: host is required")
+	}
+	if strings.TrimSpace(config.Share) == "" {
+		return nil, errors.New("smb: share is required")
+	}
 	if config.Port == 0 {
 		config.Port = 445
 	}
