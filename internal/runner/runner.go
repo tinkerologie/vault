@@ -1736,6 +1736,18 @@ func (r *Runner) runAdmittedDedupGC(dest db.StorageDestination, runID string) {
 	}
 	defer storage.CloseAdapter(adapter)
 
+	if err := CheckDedupLocation(r.db, dest); err != nil {
+		log.Printf("gc: refusing to run on %q: %v", dest.Name, err)
+		r.Broadcast(map[string]any{
+			"type":        "dedup_gc_complete",
+			"gc_run_id":   runID,
+			"destination": dest.ID,
+			"status":      "failed",
+			"error":       err.Error(),
+		})
+		return
+	}
+
 	repo, err := r.openExistingDedupRepo(adapter, dest)
 	if err != nil {
 		log.Printf("gc: open repo for %q: %v", dest.Name, err)
@@ -1818,6 +1830,9 @@ func (r *Runner) collectLiveManifestIDs(repo *dedup.Repo, destID int64) ([]dedup
 // data-only pack of a multi-pack container/plugin backup would be swept (silent
 // data loss).
 //
+// Runs on the storage that no restore point names count too: see
+// storedManifestIDs.
+//
 // The result must be complete, because anything missing from it is deleted. Any
 // metadata or manifest that cannot be read is therefore an error that stops GC
 // for the destination: unreclaimed space can be recovered later, swept packs
@@ -1868,6 +1883,17 @@ func CollectLiveManifestIDs(repo *dedup.Repo, d *db.DB, destID int64) ([]dedup.I
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+	known, err := d.ListRestorePointPathsForDest(destID)
+	if err != nil {
+		return nil, err
+	}
+	stored, err := storedManifestIDs(repo.Adapter(), known, repoUnsealer(repo))
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range stored {
+		addTop(id)
 	}
 
 	// Expand top-level manifests through their container-volume sub-manifests
@@ -6270,6 +6296,12 @@ func (r *Runner) reclaimDedupAfterJobDelete(adapter storage.Adapter, jobID int64
 		r.RunDedupGC(dest, fmt.Sprintf("job-delete-%d", jobID))
 		return
 	}
+	// Backups of a Job deleted with "Keep backup files", and those of another
+	// Destination for the same folder, still need the repository (#1044).
+	if err := r.dedupRepoUnused(adapter, dest); err != nil {
+		*errs = append(*errs, fmt.Errorf("dedup repository left in place: %w", err))
+		return
+	}
 	// Last dedup job on this destination — the repo is orphaned. Delete ONLY
 	// the dedup-owned subpaths, never the _vault root: the runner's database
 	// backups (vault.db.<timestamp> + vault.db.latest) share that directory,
@@ -6282,6 +6314,22 @@ func (r *Runner) reclaimDedupAfterJobDelete(adapter storage.Adapter, jobID int64
 	if e := r.db.DeleteDedupState(dest.ID); e != nil {
 		*errs = append(*errs, fmt.Errorf("clear dedup index state: %w", e))
 	}
+}
+
+// dedupRepoUnused returns nil when no backup on the storage uses the repository
+// of a Destination for which the database has none.
+func (r *Runner) dedupRepoUnused(adapter storage.Adapter, dest db.StorageDestination) error {
+	if err := CheckDedupLocation(r.db, dest); err != nil {
+		return err
+	}
+	kept, err := storedManifestIDs(adapter, nil, r.destManifestUnsealer(adapter, dest))
+	if err != nil {
+		return err
+	}
+	if len(kept) > 0 {
+		return errors.New("backups that were kept on this destination still use it")
+	}
+	return nil
 }
 
 // CleanupRestorePointStorageAsync deletes a single restore point's files on
@@ -6403,6 +6451,15 @@ func (r *Runner) CleanupStorageDestination(dest db.StorageDestination) error {
 func (r *Runner) CleanupStorageDestinationHeld(dest db.StorageDestination) error {
 	if dest.IsReadOnlyLegacy() {
 		return fmt.Errorf("%w: read-only legacy storage destination %q cannot have its files deleted", ErrCleanupUnavailable, dest.Name)
+	}
+	// Everything found on the storage is deleted, so it must be this
+	// Destination's own.
+	other, err := DestinationSharing(r.db, dest, func(db.StorageDestination) bool { return true })
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrCleanupUnavailable, err)
+	}
+	if other != "" {
+		return fmt.Errorf("%w: destination %q stores its backups in the same place", ErrCleanupUnavailable, other)
 	}
 	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
 	if err != nil {

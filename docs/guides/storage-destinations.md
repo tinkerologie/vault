@@ -55,6 +55,8 @@ Vault checks the path as typed and again after following symlinks, so a link tha
 - Run directories that contain a Vault `manifest.json`
 - The deduplication repository in `_vault/`
 
+If another Destination uses the same folder, nothing is deleted and you can select **Keep backup files**. Two Deduplicated Destinations cannot use the same folder.
+
 Vault's database backups in `_vault/` are kept, and so is everything else in the folder. If some files could not be removed, the destination is still deleted and the page shows a warning. If Vault cannot open or list the destination, nothing is deleted, the destination is kept, and you can select **Keep backup files**. Deleting a job or a restore point, and retention cleanup, follow the same rules.
 
 ---

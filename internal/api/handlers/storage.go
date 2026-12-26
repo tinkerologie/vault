@@ -163,6 +163,11 @@ func (h *StorageHandler) Create(w http.ResponseWriter, r *http.Request) {
 	}
 	storage.CloseAdapter(adapter)
 
+	if err := runner.CheckDedupLocation(h.db, dest); err != nil {
+		respondDedupLocationError(w, err)
+		return
+	}
+
 	id, err := h.db.CreateStorageDestination(dest)
 	if err != nil {
 		respondWriteError(w, err, "storage destination")
@@ -180,6 +185,14 @@ func (h *StorageHandler) Create(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusCreated, storageResponseWithCapacity(saved))
 	h.broadcastConfigChange("storage")
 	h.notifyConfigChange()
+}
+
+func respondDedupLocationError(w http.ResponseWriter, err error) {
+	if errors.Is(err, runner.ErrDedupLocationShared) {
+		respondError(w, http.StatusConflict, err.Error())
+		return
+	}
+	respondInternalError(w, err)
 }
 
 func (h *StorageHandler) Get(w http.ResponseWriter, r *http.Request) {
@@ -263,12 +276,19 @@ func (h *StorageHandler) Update(w http.ResponseWriter, r *http.Request) {
 			respondError(w, http.StatusBadRequest, mErr.Error())
 			return
 		}
+		before := existing
 		existing.Config = merged
 		// Re-validate; the user may have broken the config blob. Secrets that
 		// stay locked don't block saving other fields.
 		if err := storage.ValidateConfig(existing.Type, existing.Config); err != nil {
 			respondError(w, http.StatusBadRequest, err.Error())
 			return
+		}
+		if !runner.SameStorageLocation(before, existing) {
+			if err := runner.CheckDedupLocation(h.db, existing); err != nil {
+				respondDedupLocationError(w, err)
+				return
+			}
 		}
 	}
 	if patch.BackupDatabaseEnabled != nil {

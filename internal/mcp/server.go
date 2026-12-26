@@ -886,12 +886,18 @@ func (s *MCPServer) addUpdateStorageTool() {
 		if mErr != nil {
 			return nil, nil, mErr
 		}
+		before := dest
 		if input.Config != "" {
 			dest.Config = merged
 		}
 		if input.Type != "" || input.Config != "" {
 			if err := storage.ValidateConfig(dest.Type, dest.Config); err != nil {
 				return nil, nil, fmt.Errorf("invalid storage config: %w", err)
+			}
+			if !runner.SameStorageLocation(before, dest) {
+				if err := runner.CheckDedupLocation(s.db, dest); err != nil {
+					return nil, nil, err
+				}
 			}
 		}
 		if input.HealthCheckOnDemand != nil {

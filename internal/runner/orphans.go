@@ -44,9 +44,9 @@ func (r *Runner) ScanStorageOrphans(dest db.StorageDestination) ([]string, int64
 	// source paths can never be flagged or deleted as orphans when scanning an
 	// original writable destination.
 	var (
-		destLocalRoot     string
-		legacyLocalRoots  []string
-		sameLegacyDestIDs = make(map[int64]struct{})
+		destLocalRoot    string
+		legacyLocalRoots []string
+		sharedDestIDs    = make(map[int64]struct{})
 	)
 	if dest.Type == "local" {
 		if p := extractLocalDestPath(dest.Config); p != "" {
@@ -58,11 +58,12 @@ func (r *Runner) ScanStorageOrphans(dest db.StorageDestination) ([]string, int64
 		return nil, 0, fmt.Errorf("list storage destinations: %w", err)
 	}
 	for _, d := range allDests {
+		// A second Destination for the same folder has its backups here too.
+		if d.ID != dest.ID && SameStorageLocation(d, dest) {
+			sharedDestIDs[d.ID] = struct{}{}
+		}
 		if !d.IsReadOnlyLegacy() {
 			continue
-		}
-		if d.Type == dest.Type && strings.TrimSpace(d.Config) == strings.TrimSpace(dest.Config) {
-			sameLegacyDestIDs[d.ID] = struct{}{}
 		}
 		if destLocalRoot != "" && d.Type == "local" {
 			if p := extractLocalDestPath(d.Config); p != "" {
@@ -95,8 +96,8 @@ func (r *Runner) ScanStorageOrphans(dest db.StorageDestination) ([]string, int64
 			// destination of its own but keeps its files on one, so its paths
 			// count as known everywhere.
 			unbound := job.SourceID != 0 && effDest == 0
-			_, sharedLegacy := sameLegacyDestIDs[effDest]
-			if effDest == dest.ID || unbound || sharedLegacy {
+			_, shared := sharedDestIDs[effDest]
+			if effDest == dest.ID || unbound || shared {
 				known = append(known, strings.Trim(rp.StoragePath, "/"))
 			}
 		}
