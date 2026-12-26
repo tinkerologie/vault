@@ -2608,7 +2608,8 @@
         </div>
       </div>
 
-      <!-- Diagnostics -->
+      <!-- Diagnostics. A replica has none to give: it runs no Jobs (#1057). -->
+      {#if !readOnly}
       <div id="set-diagnostics" data-save-model="none" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
         <div class="px-5 py-4 border-b border-border">
           <h2 class="text-base font-semibold text-text">Diagnostics</h2>
@@ -2634,6 +2635,7 @@
           </button>
         </div>
       </div>
+      {/if}
 
       <!-- About Vault – single merged card -->
       <div id="set-about" data-save-model="none" class="bg-surface-2 border border-border rounded-xl overflow-hidden">

@@ -81,4 +81,15 @@ describe('Settings Server Key and encryption warnings', () => {
     expectDecorativeIcon(note)
     expect(note.className).toMatch(/\btext-warning\b/)
   })
+
+  it('offers the diagnostics bundle on a server but not on a replica (#1057)', async () => {
+    for (const replica of [false, true]) {
+      vi.mocked(isReplicaMode).mockReturnValue(replica)
+      await navigate('/settings/system')
+      const { unmount } = render(Settings)
+      await screen.findByRole('heading', { name: /About/ })
+      expect(screen.queryAllByRole('button', { name: /Download diagnostics/i })).toHaveLength(replica ? 0 : 1)
+      unmount()
+    }
+  })
 })
