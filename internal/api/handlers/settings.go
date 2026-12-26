@@ -3,6 +3,7 @@ package handlers
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,6 +28,7 @@ import (
 	"github.com/tinkerologie/vault/internal/drkit"
 	"github.com/tinkerologie/vault/internal/health"
 	"github.com/tinkerologie/vault/internal/memlimit"
+	"github.com/tinkerologie/vault/internal/restorerequest"
 	"github.com/tinkerologie/vault/internal/safepath"
 	"github.com/tinkerologie/vault/internal/snapresume"
 	"github.com/tinkerologie/vault/internal/tempdir"
@@ -62,6 +64,7 @@ type SettingsHandler struct {
 	cfgPath              string
 	logLevelMu           sync.Mutex
 	apiKeyMu             sync.Mutex // Held while the API key is created, replaced or revoked.
+	encryptionMu         sync.Mutex // Held while the Backup Passphrase is checked and changed.
 	databaseMu           *sync.Mutex
 	// probeSnapshotFS reports whether a path is on a single ZFS or btrfs
 	// pool (Snapshot-and-Resume hint, #799); nil uses snapresume.Default.
@@ -650,24 +653,65 @@ func (h *SettingsHandler) Update(w http.ResponseWriter, r *http.Request) {
 	h.List(w, r)
 }
 
-// SetEncryption sets the global encryption passphrase.
-// The passphrase is stored as a bcrypt hash (for verification) and sealed
-// with the server key (for the runner to use). No plaintext is stored.
+// Codes for a refused Backup Passphrase change (#1068).
+const (
+	codeCurrentPassphraseRequired = "current_passphrase_required"
+	codeCurrentPassphraseWrong    = "current_passphrase_wrong"
+)
+
+// SetEncryption sets the global encryption passphrase, or removes it when the
+// passphrase is empty. The passphrase is stored as a bcrypt hash (for
+// verification) and sealed with the server key (for the runner to use). No
+// plaintext is stored.
+//
+// Once a passphrase is set, a request that doesn't come from the Vault host
+// must also send current_passphrase: an API key can't read the passphrase, so
+// it must not be enough to destroy Vault's copy either (#1068).
 //
 //	POST /api/v1/settings/encryption
 func (h *SettingsHandler) SetEncryption(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Passphrase string `json:"passphrase"`
+		Passphrase        string `json:"passphrase"`
+		CurrentPassphrase string `json:"current_passphrase"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		respondError(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
+
+	// Held from the check to the write, so a passphrase set in between can't
+	// be replaced by a request that was checked before it existed.
+	h.encryptionMu.Lock()
+	defer h.encryptionMu.Unlock()
+
+	if !restorerequest.PrincipalFrom(r.Context()).LocalReview {
+		configured, matches, err := h.checkCurrentPassphrase(req.CurrentPassphrase)
+		if err != nil {
+			respondInternalError(w, err)
+			return
+		}
+		if configured && req.CurrentPassphrase == "" {
+			respondJSON(w, http.StatusForbidden, map[string]string{
+				"error": "send the current Backup Passphrase as current_passphrase, or make this change from the Vault host",
+				"code":  codeCurrentPassphraseRequired,
+			})
+			return
+		}
+		if configured && !matches {
+			respondJSON(w, http.StatusForbidden, map[string]string{
+				"error": "the current Backup Passphrase is wrong",
+				"code":  codeCurrentPassphraseWrong,
+			})
+			return
+		}
+	}
+
 	if req.Passphrase == "" {
 		// Disable encryption: clear hash, sealed value, and any legacy plaintext.
-		_ = h.db.SetSetting("encryption_passphrase_hash", "")
-		_ = h.db.SetSetting("encryption_passphrase_sealed", "")
-		_ = h.db.SetSetting("encryption_passphrase", "") // clean up legacy
+		if err := h.storePassphrase("", ""); err != nil {
+			respondInternalError(w, err)
+			return
+		}
 		respondJSON(w, http.StatusOK, map[string]any{
 			"encryption_enabled": false,
 			"message":            "encryption disabled",
@@ -686,30 +730,60 @@ func (h *SettingsHandler) SetEncryption(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if err := h.db.SetSetting("encryption_passphrase_hash", hash); err != nil {
+	// Seal the passphrase at rest using the server key.
+	sealed := ""
+	if len(h.serverKey) > 0 {
+		sealed, err = crypto.Seal(h.serverKey, req.Passphrase)
+		if err != nil {
+			respondInternalError(w, fmt.Errorf("sealing passphrase: %w", err))
+			return
+		}
+	}
+	if err := h.storePassphrase(hash, sealed); err != nil {
 		respondInternalError(w, err)
 		return
 	}
-
-	// Seal the passphrase at rest using the server key.
-	if len(h.serverKey) > 0 {
-		sealed, sealErr := crypto.Seal(h.serverKey, req.Passphrase)
-		if sealErr != nil {
-			respondInternalError(w, fmt.Errorf("sealing passphrase: %w", sealErr))
-			return
-		}
-		if err := h.db.SetSetting("encryption_passphrase_sealed", sealed); err != nil {
-			respondInternalError(w, err)
-			return
-		}
-	}
-	// Clean up any legacy plaintext.
-	_ = h.db.SetSetting("encryption_passphrase", "")
 
 	respondJSON(w, http.StatusOK, map[string]any{
 		"encryption_enabled": true,
 		"message":            "encryption passphrase set",
 	})
+}
+
+// storePassphrase replaces the stored passphrase as one change, and clears any
+// legacy plaintext.
+func (h *SettingsHandler) storePassphrase(hash, sealed string) error {
+	return h.db.SetSettings(map[string]string{
+		"encryption_passphrase_hash":   hash,
+		"encryption_passphrase_sealed": sealed,
+		"encryption_passphrase":        "",
+	})
+}
+
+// checkCurrentPassphrase reports whether any form of the Backup Passphrase is
+// stored, and whether given matches it. Databases from before the hash existed
+// hold only a sealed or plaintext passphrase. One that this server's key can't
+// open matches nothing.
+func (h *SettingsHandler) checkCurrentPassphrase(given string) (configured, matches bool, err error) {
+	var hash, sealed, legacy string
+	for key, value := range map[string]*string{
+		"encryption_passphrase_hash":   &hash,
+		"encryption_passphrase_sealed": &sealed,
+		"encryption_passphrase":        &legacy,
+	} {
+		if *value, err = h.db.GetSetting(key, docsmeta.DefaultFor(key)); err != nil {
+			return false, false, fmt.Errorf("reading the stored passphrase: %w", err)
+		}
+	}
+	switch {
+	case hash != "":
+		return true, crypto.VerifyPassphrase(given, hash) == nil, nil
+	case sealed != "":
+		current, unsealErr := crypto.Unseal(h.serverKey, sealed)
+		return true, unsealErr == nil && subtle.ConstantTimeCompare([]byte(given), []byte(current)) == 1, nil
+	default:
+		return legacy != "", subtle.ConstantTimeCompare([]byte(given), []byte(legacy)) == 1, nil
+	}
 }
 
 // VerifyEncryption verifies a passphrase against the stored hash.

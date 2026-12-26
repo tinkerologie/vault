@@ -105,6 +105,7 @@ const routes = [
   ['updateSettings', () => api.updateSettings({ a: '1' }), 'PUT', '/api/v1/settings', { a: '1' }],
   ['getEncryptionStatus', () => api.getEncryptionStatus(), 'GET', '/api/v1/settings/encryption'],
   ['setEncryption', () => api.setEncryption('pw'), 'POST', '/api/v1/settings/encryption', { passphrase: 'pw' }],
+  ['setEncryption (current)', () => api.setEncryption('pw', 'old'), 'POST', '/api/v1/settings/encryption', { passphrase: 'pw', current_passphrase: 'old' }],
   ['verifyEncryption', () => api.verifyEncryption('pw'), 'POST', '/api/v1/settings/encryption/verify', { passphrase: 'pw' }],
   ['getEncryptionPassphrase', () => api.getEncryptionPassphrase(), 'GET', '/api/v1/settings/encryption/passphrase'],
   ['getAPIKeyStatus', () => api.getAPIKeyStatus(), 'GET', '/api/v1/settings/api-key'],

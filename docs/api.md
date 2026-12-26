@@ -491,7 +491,7 @@ While the run checks its Destinations, `GET /runner/status` already reports it a
 | GET    | `/settings`                        | List settings                                                                                                                               |
 | PUT    | `/settings`                        | Update settings; `400` for an unknown setting or a value that it does not accept, and then nothing is saved                                 |
 | GET    | `/settings/encryption`             | Encryption status                                                                                                                           |
-| POST   | `/settings/encryption`             | Set encryption passphrase                                                                                                                   |
+| POST   | `/settings/encryption`             | Set, replace or remove (`""`) the Backup Passphrase; see below                                                                              |
 | POST   | `/settings/encryption/verify`      | Verify encryption passphrase                                                                                                                |
 | GET    | `/settings/encryption/passphrase`  | Read the configured passphrase (local only, `Cache-Control: no-store`)                                                                      |
 | GET    | `/settings/server-key`             | Download `vault.key`, the raw 32-byte server key (local only, `Cache-Control: no-store`, rate limited)                                      |
@@ -513,6 +513,8 @@ While the run checks its Destinations, `GET /runner/status` already reports it a
 | DELETE | `/settings/assistant-keys/{id}`    | Revoke the specified key (daemon mode, local only)                                                                                          |
 | PATCH  | `/settings/assistant-keys/{id}`    | Permit or refuse Restore Requests from the key (daemon mode, local only)                                                                    |
 | GET    | `/settings/diagnostics`            | Download a diagnostics ZIP (system info, schema, runs, scheduler, daemon log — credentials redacted)                                        |
+
+`POST /settings/encryption` takes `passphrase`; an empty one removes the Backup Passphrase. Once a passphrase is set, a request that does not come from the Vault host must also send `current_passphrase`. Without it, Vault answers `403` with the `code` `current_passphrase_required`; if it is wrong, the `code` is `current_passphrase_wrong`. Nothing changes in either case. The route is limited to 10 requests a minute per address.
 
 Create returns `201` with `id`, `name`, `created_at` and the one-time `assistant_key` value. The response sets `Cache-Control: no-store`. A duplicate name returns `409`. A database restore in progress also returns `409` to a create or revoke request. Revoke returns `204` and closes that key's MCP sessions.
 

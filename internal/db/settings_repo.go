@@ -33,6 +33,24 @@ func (d *DB) SetSetting(key, value string) error {
 	return err
 }
 
+// SetSettings upserts several settings in one transaction: all of them or none.
+func (d *DB) SetSettings(values map[string]string) error {
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op after Commit
+	for key, value := range values {
+		if _, err := tx.Exec(
+			"INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+			key, value,
+		); err != nil {
+			return fmt.Errorf("saving setting %s: %w", key, err)
+		}
+	}
+	return tx.Commit()
+}
+
 // SFTPHostKeyPinPrefix prefixes the settings keys holding trust-on-first-use
 // SFTP host key fingerprints, one per host:port.
 const SFTPHostKeyPinPrefix = "sftp_host_key_pin:"

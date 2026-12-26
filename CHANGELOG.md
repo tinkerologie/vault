@@ -231,6 +231,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 - Requests relayed by a proxy on the server need the API key, other sites cannot frame Vault, and the folder browser stays inside the allowed folders.
 - The request log no longer keeps an API key that was put in a URL. ([#1065](https://github.com/tinkerologie/vault/issues/1065))
+- Clients that use the API key must send `current_passphrase` to remove or replace the Backup Passphrase with `POST /api/v1/settings/encryption`; otherwise Vault answers `403`. Update remote scripts that do this. The Unraid web UI, an SSH tunnel and setting the first passphrase work as before. ([#1068](https://github.com/tinkerologie/vault/issues/1068))
 - Build releases and CI with Go 1.27.5, which fixes six standard-library vulnerabilities in HTTP, multipart and JSON handling that Vault's code can reach ([#999](https://github.com/tinkerologie/vault/issues/999)).
 - Resolve dangling, chained and `..`-following symlinks in `safepath.ResolveExistingPrefix` (sharing the component-by-component resolver with the Flash Drive `/boot` guard) so path-containment checks fail closed when a symlink points outside an approved root to a not-yet-created path, and open database snapshot targets with no-follow semantics (`O_NOFOLLOW` on Unix) ([#848](https://github.com/tinkerologie/vault/issues/848)).
 - Update `golang.org/x/net` to v0.65.0 and `golang.org/x/crypto` to v0.62.0, fixing GO-2026-7051 and GO-2026-7052 ([#787](https://github.com/tinkerologie/vault/issues/787)).
