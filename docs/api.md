@@ -826,7 +826,7 @@ Vault records `partial` if the remote backup was unsuccessful or incomplete. Oth
 
 Vault links an incremental or differential point to the local copy of the backup that it depends on. If Vault did not copy that backup, Vault does not record the dependent point.
 
-If Vault cannot download or record a point, the sync ends as `partial`. If Vault records nothing, the sync ends as `failed`. Vault updates `last_sync_success_at` only on `success`. A later sync retries the failed copy.
+If Vault cannot download or record a point, the sync ends as `partial`. If Vault records nothing, the sync ends as `failed`. `last_sync_error` names the first job that failed and why. Vault updates `last_sync_success_at` only on `success`. A later sync retries the failed copy.
 
 If the source has no `storage_dest_id`, Vault selects the first storage destination. The first sync saves that choice. Each sync assigns that destination to replicated jobs from this source that have no destination.
 

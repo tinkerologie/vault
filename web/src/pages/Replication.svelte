@@ -31,6 +31,17 @@
   let expandedSource = $state(null)
   let replicatedJobs = $state([])
   let loadingJobs = $state(false)
+  let jobsError = $state('')
+
+  // Where synced backups are stored (#1040). Null until the list has loaded.
+  let destinations = $state(null)
+  let destinationsError = $state('')
+  const writableDestinations = $derived((destinations || []).filter(d => !d.read_only && !d.migration_source))
+
+  function destinationLabel(src) {
+    if (!src.storage_dest_id) return 'Chosen at the first sync'
+    return destinations?.find(d => d.id === src.storage_dest_id)?.name || `Destination #${src.storage_dest_id}`
+  }
 
   let modalTesting = $state(false)
   let modalTestResult = $state(null)
@@ -73,8 +84,18 @@
     toast = { message, type, key: toast.key + 1 }
   }
 
+  async function loadDestinations() {
+    try {
+      destinations = (await api.listStorage()) || []
+      destinationsError = ''
+    } catch (e) {
+      destinationsError = e.message || 'Request failed'
+    }
+  }
+
   onMount(() => {
     loadData()
+    loadDestinations()
     // Subscribe to WS events – refresh when syncs complete
     const unsub = onWsMessage((msg) => {
       if (msg.type === 'replication_sync_completed' || msg.type === 'replication_sync_failed') {
@@ -98,6 +119,8 @@
       const srcs = await api.listReplicationSources()
       sources = srcs || []
       loadError = ''
+      // An open Jobs view follows the sync that just ended (#1040).
+      if (background && expandedSource !== null) void loadJobs(expandedSource, true)
     } catch (e) {
       // A background refresh keeps the list it already has; with nothing
       // loaded yet the error replaces the empty state.
@@ -140,7 +163,10 @@
 
   function openCreate() {
     editing = null
-    form = defaultForm()
+    form = { ...defaultForm(), storage_dest_id: writableDestinations[0]?.id ?? 0 }
+    if (destinations === null) loadDestinations().then(() => {
+      if (!editing && !form.storage_dest_id) form.storage_dest_id = writableDestinations[0]?.id ?? 0
+    })
     modalTestResult = null
     showModal = true
   }
@@ -226,19 +252,25 @@
       return
     }
     expandedSource = id
-    loadingJobs = true
-    try {
-      replicatedJobs = (await api.listReplicatedJobs(id)) || []
-    } catch (e) {
-      showToast(e.message, 'error')
-      replicatedJobs = []
-    } finally {
-      loadingJobs = false
-    }
+    await loadJobs(id)
   }
 
-  const typeLabels = {
-    remote_vault: 'Remote Vault',
+  async function loadJobs(id, background = false) {
+    if (!background) {
+      loadingJobs = true
+      replicatedJobs = []
+      jobsError = ''
+    }
+    try {
+      const list = (await api.listReplicatedJobs(id)) || []
+      if (expandedSource !== id) return
+      replicatedJobs = list
+      jobsError = ''
+    } catch (e) {
+      if (expandedSource === id) jobsError = e.message || 'Request failed'
+    } finally {
+      if (expandedSource === id) loadingJobs = false
+    }
   }
 
   const typeIcons = {
@@ -338,8 +370,8 @@
 
             <div class="mt-4 grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm">
               <div>
-                <span class="text-text-dim text-xs">Type</span>
-                <p class="text-text font-medium">{typeLabels[src.type] || 'Remote Vault'}</p>
+                <span class="text-text-dim text-xs">Storage Destination</span>
+                <p class="text-text font-medium break-words">{destinationLabel(src)}</p>
               </div>
               <div>
                 <span class="text-text-dim text-xs">Schedule</span>
@@ -426,6 +458,8 @@
                   <InlineSpinner size="sm" />
                   Loading replicated jobs...
                 </div>
+              {:else if jobsError}
+                <LoadError compact title="Couldn't load the replicated jobs" message={jobsError} onretry={() => loadJobs(src.id)} />
               {:else if replicatedJobs.length === 0}
                 <p class="text-sm text-text-muted">No jobs replicated yet. Run a sync to pull jobs from the remote server.</p>
               {:else}
@@ -525,6 +559,21 @@
         </div>
 
       <div>
+        <label for="repl-dest" class="block text-sm font-medium text-text mb-1">Storage Destination</label>
+        <select id="repl-dest" bind:value={form.storage_dest_id} aria-describedby="repl-dest-help"
+          class="w-full px-3 py-2 bg-surface-3 border border-border rounded-lg text-text text-sm focus:outline-none focus:ring-2 focus:ring-vault/50 focus:border-vault max-lg:min-h-11">
+          {#if !form.storage_dest_id}<option value={0}>Chosen at the first sync</option>{/if}
+          {#if form.storage_dest_id && !writableDestinations.some(d => d.id === form.storage_dest_id)}
+            <option value={form.storage_dest_id}>{destinationLabel(form)}</option>
+          {/if}
+          {#each writableDestinations as d (d.id)}<option value={d.id}>{d.name}</option>{/each}
+        </select>
+        <p id="repl-dest-help" class="text-xs text-text-dim mt-1">Synced backups are stored here, on this server. It cannot change while backups from this target are stored there.</p>
+        {#if destinationsError}<p role="alert" class="text-xs text-danger mt-1">Couldn't load the Storage Destinations: {destinationsError}</p>
+        {:else if destinations !== null && writableDestinations.length === 0}<p class="text-xs text-warning mt-1">Add a Storage Destination first. A sync needs one to store the backups.</p>{/if}
+      </div>
+
+      <div>
         <span class="block text-sm font-medium text-text mb-1">Sync Schedule <Tooltip label="Sync Schedule" text="Controls how frequently Vault pulls restore points from the remote Vault server." /></span>
         <ScheduleBuilder bind:value={form.schedule} />
       </div>
@@ -552,7 +601,7 @@
 <ConfirmDialog
   show={confirmDelete.show}
   title="Delete Replication Target"
-  message="Are you sure you want to delete '{confirmDelete.name}'? All replicated jobs from this target will also be removed."
+  message="Are you sure you want to delete '{confirmDelete.name}'? Its replicated jobs and their Restore Points are removed from Vault. The backup files stay on the Storage Destination."
   confirmLabel="Delete"
   variant="danger"
   busy={deletingSource}

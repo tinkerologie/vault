@@ -168,7 +168,10 @@ type SyncResult struct {
 	// jobsOK counts jobs whose sync succeeded regardless of whether they
 	// produced new restore points (an in-sync job is a success, not a
 	// failure) — used only for status classification.
-	jobsOK           int
+	jobsOK int
+	// firstFailure names the first job that failed and says why, for the
+	// source's last_sync_error (#1040).
+	firstFailure     string
 	RestorePointsNew int    `json:"restore_points_new"`
 	BytesTransferred int64  `json:"bytes_transferred"`
 	Error            string `json:"error,omitempty"`
@@ -389,6 +392,9 @@ func (s *Syncer) syncRemoteVault(src db.ReplicationSource, progress ProgressFunc
 		if syncErr != nil {
 			logx.Warnf("replication: failed to sync job %q from %q: %v", rj.Name, src.Name, syncErr)
 			result.JobsFailed++
+			if result.firstFailure == "" {
+				result.firstFailure = fmt.Sprintf("%q: %v", rj.Name, syncErr)
+			}
 			continue
 		}
 		result.jobsOK++
@@ -431,12 +437,21 @@ func (s *Syncer) completeSyncStatus(sourceID int64, sourceName string, result *S
 	// so that sync is partial rather than failed.
 	case result.JobsFailed > 0 && result.jobsOK == 0 && result.RestorePointsNew == 0:
 		status = "failed"
-		errMsg = fmt.Sprintf("all %d job(s) failed to sync — see daemon log", result.JobsFailed)
+		errMsg = fmt.Sprintf("all %d job(s) failed to sync", result.JobsFailed)
 		level = "error"
 	case result.JobsFailed > 0:
 		status = "partial"
-		errMsg = fmt.Sprintf("%d job(s) failed to sync — see daemon log", result.JobsFailed)
+		errMsg = fmt.Sprintf("%d job(s) failed to sync", result.JobsFailed)
 		level = "warning"
+	}
+	switch {
+	case errMsg == "":
+	case result.firstFailure == "":
+		errMsg += "; see the daemon log"
+	case result.JobsFailed == 1:
+		errMsg += ". " + result.firstFailure
+	default:
+		errMsg += ". The first one, " + result.firstFailure + ". The daemon log has the others"
 	}
 
 	// Persist the status together with the per-item counters BEFORE
