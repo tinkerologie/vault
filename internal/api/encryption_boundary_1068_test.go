@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/tinkerologie/vault/internal/crypto"
@@ -101,6 +102,40 @@ func TestRemoteClientNeedsCurrentPassphrase(t *testing.T) {
 				t.Error("the accepted change was not stored")
 			}
 		})
+	}
+}
+
+// Overlapping requests that each try to set the first passphrase: one wins, and
+// the others can't replace it. Hashing takes long enough that without the lock
+// they would all pass the check before the first one is stored.
+func TestOverlappingFirstPassphrases(t *testing.T) {
+	f := newEncryptionFixture1068(t)
+	passphrases := []string{current1068, next1068, "copper-lantern-18", "velvet-quarry-63"}
+	status, code := make([]int, len(passphrases)), make([]string, len(passphrases))
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i, p := range passphrases {
+		wg.Go(func() {
+			<-start
+			status[i], code[i] = f.set(t, true, map[string]string{"passphrase": p})
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	accepted := 0
+	for i, p := range passphrases {
+		if status[i] == http.StatusOK {
+			accepted++
+			if err := crypto.VerifyPassphrase(p, f.stored(t)[0]); err != nil {
+				t.Errorf("the accepted passphrase %d is not the stored one", i)
+			}
+		} else if status[i] != http.StatusForbidden || code[i] != "current_passphrase_required" {
+			t.Errorf("request %d = %d %q, want 200 or 403 current_passphrase_required", i, status[i], code[i])
+		}
+	}
+	if accepted != 1 {
+		t.Errorf("%d first passphrases were accepted, want 1", accepted)
 	}
 }
 
