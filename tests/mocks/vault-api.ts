@@ -1755,13 +1755,12 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       if (!anomaly) return route.fulfill({ status: 404, json: { error: 'anomaly not found' } });
       let body: Record<string, unknown> = {};
       try { body = request.postDataJSON() ?? {}; } catch { /* empty body */ }
-      anomaliesList = anomaliesList.filter(a => a.id !== anomalyId);
-      return route.fulfill({
-        json: daemonAnomaly({
-          ...anomaly, state: 'acknowledged', acknowledged_at: '2026-10-07T12:00:00Z',
-          ack_action: body.action ?? 'dismiss', ack_by: body.by ?? '', ack_reason: body.reason ?? '',
-        }),
-      });
+      const acked = {
+        ...anomaly, state: body.action === 'mark_expected' ? 'expected' : 'acknowledged', acknowledged_at: '2026-10-07T12:00:00Z',
+        ack_action: body.action ?? 'dismiss', ack_by: body.by ?? '', ack_reason: body.reason ?? '',
+      };
+      anomaliesList = anomaliesList.map(a => (a.id === anomalyId ? acked : a));
+      return route.fulfill({ json: daemonAnomaly(acked) });
     }
 
     const anomalyMatch = path.match(/\/anomalies\/(\d+)$/);
@@ -1773,10 +1772,14 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
     }
 
     if (path.includes('/anomalies')) {
+      // Open unless a state is named; "all" is every state.
+      const states = url.searchParams.getAll('state').flatMap((s) => s.split(',')).filter(Boolean);
+      if (states.length === 0) states.push('open');
+      const listed = anomaliesList.filter((a) => states.includes('all') || states.includes(String(a.state ?? 'open')));
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ anomalies: anomaliesList.map(daemonAnomaly), next_cursor: '' }),
+        body: JSON.stringify({ anomalies: listed.map(daemonAnomaly), next_cursor: '' }),
       });
     }
 

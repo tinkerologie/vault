@@ -66,7 +66,7 @@ describe('Anomalies page states', () => {
     api.listAnomalies.mockResolvedValue({ anomalies: [], next_cursor: '' })
     render(Anomalies)
     await vi.waitFor(() => expect(api.listAnomalies).toHaveBeenCalled())
-    expect(api.listAnomalies).toHaveBeenCalledWith(expect.objectContaining({ state: undefined, severity: 'critical', since: '-7d' }))
+    expect(api.listAnomalies).toHaveBeenCalledWith(expect.objectContaining({ state: 'all', severity: 'critical', since: '-7d' }))
     expect(/** @type {HTMLSelectElement} */ (screen.getByLabelText('State')).value).toBe('')
   })
 

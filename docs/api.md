@@ -798,6 +798,17 @@ Vault masks secrets in storage responses. Send the masked value to keep the stor
 
 `POST /storage/detect-dedup` takes the same `{id?, type, config}` body and reports whether the storage holds a deduplicated repository: `{"dedup_repository": true|false}`. Disaster Recovery Step 1 calls it before it saves its connection. The check is read-only: it looks for `_vault/repo.json`, which a deduplicated repository always has, and writes nothing. Vault returns `400` for an invalid request or config, `404` for an unknown `id`, `502` with the storage error when the storage cannot be read, and `504` when the check times out. A failed check never reports `false`.
 
+## Anomalies
+
+| Method | Endpoint              | Description                                                                                      |
+| ------ | --------------------- | ------------------------------------------------------------------------------------------------ |
+| GET    | `/anomalies`          | List anomalies as `{"anomalies": [...], "next_cursor": ""}`                                      |
+| GET    | `/anomalies/{id}`     | Read one anomaly                                                                                 |
+| POST   | `/anomalies/{id}/ack` | Close one open anomaly with `{"action": "dismiss"}` or `{"action": "mark_expected"}`             |
+| POST   | `/anomalies/ack-bulk` | The same for `ids`. The response is `{"acknowledged": N, "skipped": N}`                          |
+
+`GET /anomalies` accepts `state` (`open`, `acknowledged`, `resolved`, `expected`; more than one with commas, or `all` for every state), `severity`, `scope_kind`, `scope_id`, `since`, `limit` (1 to 500, default 100), `order=id`, and `cursor`. Without `state` it lists open anomalies only. A reason can have up to 500 characters.
+
 ## Replication
 
 A replication source's `schedule` field takes the same cron expressions as a job's (see [Jobs](#jobs)); an empty string means the source is only synced on demand.
@@ -1065,6 +1076,8 @@ Connect to `/api/v1/ws` for real-time event streaming. Events include:
 - `runner_queue` — current and queued jobs
 - `config_changed` — emitted after any CRUD mutation (jobs, storage, settings, replication) so dashboards refresh derived state
 - `storage_health` — emitted when a destination health check or backup-run recovery updates persisted health (`storage_dest_id`, `status`, `error`, `last_health_check`)
+- `anomaly.raised` / `anomaly.updated` — a new or changed anomaly. `data` is the same object as `GET /anomalies/{id}` returns
+- `anomaly.bulk_resolved` / `anomaly.bulk_acked` — several anomalies closed at once. Reload the list
 - `import_completed` — emitted after a successful Storage → Import run
 
 ### Progress

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -253,6 +254,57 @@ func TestEvaluatorHappyPath(t *testing.T) {
 				}
 				return s
 			}())
+	}
+}
+
+// A live event carries the anomaly in the shape GET /anomalies/{id} serves, so
+// a client can apply it to the list it already shows (#1028).
+func TestAnomalyEventsMatchTheAPIShape(t *testing.T) {
+	d := openTestDB(t)
+	hub := &recordingBroadcaster{}
+	jobID, runID := seedJobAndRun(t, d)
+	ev := newEvaluatorWithBroadcaster(d, hub, &Registry{}, NewFakeClock(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)))
+
+	a := makeTestAnomaly(jobID, runID, "size_bytes")
+	var types []string
+	check := func() {
+		t.Helper()
+		msgs := hub.messages()
+		var event struct {
+			Type string         `json:"type"`
+			Data map[string]any `json:"data"`
+		}
+		if err := json.Unmarshal(msgs[len(msgs)-1], &event); err != nil {
+			t.Fatal(err)
+		}
+		types = append(types, event.Type)
+		row, err := d.GetAnomaly(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		served, err := json.Marshal(row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var want map[string]any
+		if err := json.Unmarshal(served, &want); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(event.Data, want) {
+			t.Errorf("%s data = %v\nwant the API shape %v", event.Type, event.Data, want)
+		}
+	}
+
+	ev.persist(a)
+	check()
+	ev.persist(a)
+	check()
+	if ok, err := ev.Ack(1, "dismiss", "user", "reviewed"); err != nil || !ok {
+		t.Fatalf("Ack = %v, %v", ok, err)
+	}
+	check()
+	if want := []string{"anomaly.raised", "anomaly.updated", "anomaly.updated"}; !reflect.DeepEqual(types, want) {
+		t.Errorf("events = %v, want %v", types, want)
 	}
 }
 

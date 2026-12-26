@@ -5,9 +5,11 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/tinkerologie/vault/internal/anomaly"
 	"github.com/tinkerologie/vault/internal/db"
@@ -86,7 +88,7 @@ func (h *AnomalyHandler) resolveAcker() anomalyAcker {
 //
 // Query params:
 //
-//	state       - repeatable or CSV; defaults to ["open"]
+//	state       - repeatable or CSV; defaults to ["open"]; "all" means every state
 //	severity    - repeatable or CSV
 //	scope_kind  - string
 //	scope_id    - int64
@@ -102,6 +104,9 @@ func (h *AnomalyHandler) List(w http.ResponseWriter, r *http.Request) {
 	states := parseMultiParam(q["state"])
 	if len(states) == 0 {
 		states = []string{"open"}
+	}
+	if slices.Contains(states, "all") {
+		states = nil
 	}
 
 	// Parse severity (multi-value or CSV).
@@ -256,7 +261,7 @@ func (h *AnomalyHandler) Ack(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
-	if len(req.Reason) > maxAckReasonLen {
+	if utf8.RuneCountInString(req.Reason) > maxAckReasonLen {
 		respondError(w, http.StatusUnprocessableEntity, "reason must be 500 characters or fewer")
 		return
 	}
@@ -322,7 +327,7 @@ func (h *AnomalyHandler) AckBulk(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
-	if len(req.Reason) > maxAckReasonLen {
+	if utf8.RuneCountInString(req.Reason) > maxAckReasonLen {
 		respondError(w, http.StatusUnprocessableEntity, "reason must be 500 characters or fewer")
 		return
 	}
