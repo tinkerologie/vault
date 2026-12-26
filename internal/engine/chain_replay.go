@@ -2,11 +2,16 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"unicode/utf8"
 )
+
+// ErrEntriesMissing refuses a partial restore that names files or folders the
+// Restore Point does not hold (#1036).
+var ErrEntriesMissing = errors.New("this Restore Point does not contain")
 
 // ChainReplay is what the steps of one classic chain restore share. Each step
 // is written over the one before it, so an earlier step must not write a path
@@ -99,5 +104,5 @@ func (s tarIncludeSet) missingError() error {
 	if n := len(missing) - 5; n > 0 {
 		missing, more = missing[:5], fmt.Sprintf(" and %d more", n)
 	}
-	return fmt.Errorf("this Restore Point does not contain: %s%s", strings.Join(missing, ", "), more)
+	return fmt.Errorf("%w: %s%s", ErrEntriesMissing, strings.Join(missing, ", "), more)
 }

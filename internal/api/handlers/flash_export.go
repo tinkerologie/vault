@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/flash"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/safepath"
@@ -257,6 +258,8 @@ func (h *FlashExportHandler) stage(w http.ResponseWriter, r *http.Request, rp db
 		respondError(w, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, runner.ErrNotFlashBackup):
 		respondError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, engine.ErrEntriesMissing):
+		respondError(w, http.StatusNotFound, "one or more of the chosen files are not in this Restore Point")
 	case respondDedupLocked(w, err):
 	case errors.Is(err, context.Canceled):
 		log.Printf("api: flash export of restore point %d cancelled by the client", rp.ID)
