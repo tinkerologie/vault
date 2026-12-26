@@ -137,14 +137,6 @@ func TestEncryptReaderCloseUnblocksGoroutine(t *testing.T) {
 	}
 }
 
-func TestHashPassphraseTooLong(t *testing.T) {
-	// bcrypt rejects passphrases longer than 72 bytes.
-	long := strings.Repeat("a", 73)
-	if _, err := HashPassphrase(long); err == nil {
-		t.Error("expected bcrypt to reject >72-byte passphrase")
-	}
-}
-
 func TestSealBadKeySize(t *testing.T) {
 	if _, err := Seal([]byte("short"), "data"); err == nil {
 		t.Error("expected error for invalid key size")

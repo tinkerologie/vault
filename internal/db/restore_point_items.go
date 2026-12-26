@@ -84,6 +84,32 @@ func (rp RestorePoint) ItemSizes() (map[string]int64, bool) {
 	return meta.ItemSizes, true
 }
 
+// ArchivesEncrypted reports whether the classic archives of this Restore Point
+// are encrypted: from the setting it recorded, or from the file names in its
+// checksums for a point written before that. known is false when it recorded
+// neither.
+func (rp RestorePoint) ArchivesEncrypted() (encrypted, known bool) {
+	var meta struct {
+		Encryption string                    `json:"encryption"`
+		Checksums  map[string]map[string]any `json:"checksums"`
+	}
+	if rp.Metadata == "" || json.Unmarshal([]byte(rp.Metadata), &meta) != nil {
+		return false, false
+	}
+	if meta.Encryption != "" {
+		return meta.Encryption == "age", true
+	}
+	for _, files := range meta.Checksums {
+		for name := range files {
+			known = true
+			if strings.HasSuffix(name, ".age") {
+				return true, true
+			}
+		}
+	}
+	return false, known
+}
+
 // RecordedItemTypes returns the type of each item this Restore Point records,
 // so an item that has since left its job can still be browsed and restored
 // (#669). item_types is authoritative; VM checkpoints and manifest items fill

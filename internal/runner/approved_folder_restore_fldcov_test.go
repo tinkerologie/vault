@@ -333,15 +333,21 @@ func TestApprovedFolderChainKeepsFilesWithoutTrustedSidecars(t *testing.T) {
 	incrObjects := f.writeStep(t, "nosidecar/incr", fldcovTar(t, []fldcovEntry{{"new.txt", "new.txt"}}),
 		map[string]engine.TarIndex{"data.tar" + engine.ListingSuffix: fldcovIndex("new.txt")})
 	target := fldcovTarget(t)
+	if err := os.MkdirAll(target.Resolved, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target.Resolved, "old.txt"), []byte("the user's own"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	approved := f.approved(incr, []ApprovedRestoreStep{{Point: full, Objects: fullObjects}, {Point: incr, Objects: incrObjects}}, target)
 	if err := f.restore(t.Context(), approved); err != nil {
 		t.Fatalf("chain restore: %v", err)
 	}
-	// Without the earlier step's index nothing proves old.txt came from this
-	// replay, so the prune must leave it in place.
-	for _, name := range []string{"old.txt", "new.txt"} {
-		if _, err := os.Stat(filepath.Join(target.Resolved, name)); err != nil {
-			t.Fatalf("%s: %v", name, err)
+	// The newest point no longer has old.txt, so the replay does not write it,
+	// and the file that is there now is neither overwritten nor removed.
+	for name, want := range map[string]string{"old.txt": "the user's own", "new.txt": "new.txt"} {
+		if got, err := os.ReadFile(filepath.Join(target.Resolved, name)); err != nil || string(got) != want {
+			t.Fatalf("%s = %q, %v; want %q", name, got, err, want)
 		}
 	}
 }

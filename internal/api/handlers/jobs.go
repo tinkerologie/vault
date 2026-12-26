@@ -221,7 +221,7 @@ func respondIntakeError(w http.ResponseWriter, err error, entity string) {
 	switch {
 	case errors.Is(err, jobintake.ErrJobNotFound):
 		respondError(w, http.StatusNotFound, "not found")
-	case errors.Is(err, jobintake.ErrRestoreInProgress), errors.Is(err, jobintake.ErrScheduleLocked), errors.Is(err, jobintake.ErrLegacyHistoryProtected):
+	case errors.Is(err, jobintake.ErrRestoreInProgress), errors.Is(err, jobintake.ErrScheduleLocked), errors.Is(err, jobintake.ErrLegacyHistoryProtected), errors.Is(err, jobintake.ErrJobChanged):
 		respondError(w, http.StatusConflict, err.Error())
 	default:
 		if ve, ok := jobintake.IsValidation(err); ok {
@@ -549,6 +549,9 @@ func (h *JobHandler) Update(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		db.Job
 		Items []db.JobItem `json:"items"`
+		// IfUpdatedAt is the updated_at the caller read. When the Job was
+		// saved again since, the answer is 409 (#1046).
+		IfUpdatedAt time.Time `json:"if_updated_at"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		respondError(w, http.StatusBadRequest, "invalid JSON")
@@ -557,7 +560,38 @@ func (h *JobHandler) Update(w http.ResponseWriter, r *http.Request) {
 	// A PUT that omits items leaves the persisted items in place; Job Intake
 	// applies that rule (and checks source/destination overlap against the
 	// persisted items in that case).
-	job, items, err := h.intake.Update(id, req.Job, req.Items)
+	job, items, err := h.intake.UpdateUnchanged(id, req.Job, req.Items, req.IfUpdatedAt)
+	if err != nil {
+		respondIntakeError(w, err, "job")
+		return
+	}
+	respondJSON(w, http.StatusOK, struct {
+		db.Job
+		Items      []db.JobItem  `json:"items"`
+		Advisories []JobAdvisory `json:"advisories,omitempty"`
+	}{job, items, h.jobAdvisories(job, items)})
+}
+
+// Patch changes a Job's name, its enabled switch, or both, and nothing else
+// (#1046).
+//
+//	PATCH /api/v1/jobs/{id}
+func (h *JobHandler) Patch(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r, "id")
+	if !ok {
+		return
+	}
+	var req struct {
+		Name    *string `json:"name"`
+		Enabled *bool   `json:"enabled"`
+	}
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		respondError(w, http.StatusBadRequest, "only name and enabled can be changed here; use PUT for the other settings")
+		return
+	}
+	job, items, err := h.intake.Patch(id, req.Name, req.Enabled)
 	if err != nil {
 		respondIntakeError(w, err, "job")
 		return
@@ -871,6 +905,10 @@ func (h *JobHandler) respondMergedChainContents(ctx context.Context, w http.Resp
 			if respondDedupLocked(w, err) {
 				return
 			}
+			if i < len(chain)-1 && itemType == "plugin" && errors.Is(err, errNoIndexSidecar) &&
+				pluginStepHasNoConfig(getAdapter, path.Join(step.StoragePath, itemName)) {
+				continue
+			}
 			log.Printf("api: restore point %d: chain step %d index unavailable: %v", chain[len(chain)-1].ID, step.ID, err) // #nosec G706 //nolint:gosec // IDs are validated int64s, err is from an admin-configured adapter
 			respondError(w, http.StatusNotFound, fmt.Sprintf(
 				"index for chain step %d is missing or unreadable; file browsing is unavailable for this restore point", step.ID))
@@ -904,6 +942,31 @@ func (h *JobHandler) respondMergedChainContents(ctx context.Context, w http.Resp
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
 	respondJSON(w, http.StatusOK, engine.TarIndex{Version: 1, Archive: itemName, Files: files})
+}
+
+// pluginStepHasNoConfig reports whether a classic plugin backup holds only the
+// installer. It then has no index because there is nothing to list, not because
+// the index was lost (#1025).
+func pluginStepHasNoConfig(getAdapter func() (storage.Adapter, error), itemPrefix string) bool {
+	adapter, err := getAdapter()
+	if err != nil {
+		return false
+	}
+	entries, err := adapter.List(itemPrefix)
+	if err != nil {
+		return false
+	}
+	installer := false
+	for _, e := range entries {
+		name := path.Base(e.Path)
+		if strings.HasPrefix(name, "config.tar") {
+			return false
+		}
+		if strings.HasSuffix(strings.TrimSuffix(name, ".age"), ".plg") {
+			installer = true
+		}
+	}
+	return installer
 }
 
 // itemType resolves an item's type ("container", "folder", "plugin", …).
@@ -1800,12 +1863,13 @@ func (h *JobHandler) parseRestoreScope(w http.ResponseWriter, r *http.Request) (
 
 // previewWriteTargets resolves each selected container and VM restore's host
 // paths with the review the restore itself applies. Other item types are
-// left out: the wizard already knows their location. Reviews run in order on
+// left out: the wizard already knows their location, unless several items go
+// to one custom location and each gets its own folder there. Reviews run in order on
 // one goroutine; when the budget ends the reply goes out at once, even if a
 // review ignores cancellation, and every unfinished item reports cancelled.
 func (h *JobHandler) previewWriteTargets(ctx context.Context, scope restoreScope) []restorerequest.ItemWriteTargets {
 	// A ZFS dataset destination selects only ZFS items, so none reach here.
-	destination := scope.opts.Destination
+	destinations := runner.RestoreDestinations(scope.opts.Destination, restoreTargetNames(scope.targets))
 	unavailable := func(target restoreTarget, reason string) restorerequest.ItemWriteTargets {
 		return restorerequest.ItemWriteTargets{Name: target.Name, Type: target.Type, Status: "unavailable",
 			Reason: reason, WriteTargets: []restorerequest.WriteTarget{}}
@@ -1833,7 +1897,7 @@ func (h *JobHandler) previewWriteTargets(ctx context.Context, scope restoreScope
 				return
 			}
 			results <- review(ctx, h.db, h.runner, restorerequest.Input{
-				JobID: scope.job.ID, RestorePointID: scope.point.ID, ItemName: target.Name, ItemType: target.Type, Destination: destination,
+				JobID: scope.job.ID, RestorePointID: scope.point.ID, ItemName: target.Name, ItemType: target.Type, Destination: destinations[target.Name],
 			}, scope.passphrase)
 		}
 	}()
@@ -1851,12 +1915,30 @@ collect:
 	for i := done; i < reviewed; i++ {
 		items[i] = unavailable(selected[i], "cancelled")
 	}
+	if scope.opts.Destination != "" && len(destinations) > 1 {
+		for _, target := range scope.targets {
+			if target.Type != "folder" && target.Type != "plugin" {
+				continue
+			}
+			folder := destinations[target.Name]
+			items = append(items, restorerequest.ItemWriteTargets{Name: target.Name, Type: target.Type, Status: "resolved",
+				WriteTargets: []restorerequest.WriteTarget{{Kind: "folder", Path: folder, Clearable: engine.CanClearRestoreTarget(folder)}}})
+		}
+	}
 	return items
 }
 
 type restoreTarget struct {
 	Name string
 	Type string
+}
+
+func restoreTargetNames(targets []restoreTarget) []string {
+	names := make([]string, 0, len(targets))
+	for _, t := range targets {
+		names = append(names, t.Name)
+	}
+	return names
 }
 
 // resolveNamedRestoreTargets resolves each requested name to a type. When
@@ -2147,8 +2229,17 @@ func (h *JobHandler) Restore(w http.ResponseWriter, r *http.Request) {
 
 	// The boot-drive boundary is enforced again inside the runner; checking
 	// here answers the caller straight away instead of failing the run.
+	destinations := runner.RestoreDestinations(req.Destination, restoreTargetNames(targets))
 	for _, t := range targets {
-		if err := h.runner.CheckFlashRestoreTarget(*found, t.Name, t.Type, req.Destination); err != nil {
+		if err := h.runner.CheckOriginalLocation(id, t.Name, t.Type, req.Destination); err != nil {
+			if errors.Is(err, runner.ErrAmbiguousRestoreItem) {
+				respondError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			respondInternalError(w, err)
+			return
+		}
+		if err := h.runner.CheckFlashRestoreTarget(*found, t.Name, t.Type, destinations[t.Name]); err != nil {
 			respondFlashRestoreError(w, err)
 			return
 		}

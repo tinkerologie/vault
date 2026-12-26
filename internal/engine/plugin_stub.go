@@ -48,3 +48,8 @@ func (h *PluginHandler) RestoreChunked(_ context.Context, _ BackupItem, _ *dedup
 func PluginPath(_ string) string {
 	return ""
 }
+
+// PluginInstallerOnly is a stub on non-Linux platforms.
+func PluginInstallerOnly(_ string) (string, bool) {
+	return "", false
+}

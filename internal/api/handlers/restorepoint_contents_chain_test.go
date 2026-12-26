@@ -166,3 +166,38 @@ func TestRestorePointContents_ChainStepMissingIndexFailsClosed(t *testing.T) {
 		t.Fatalf("status = %d, want 404 (fail closed); body: %s", w.Code, w.Body.String())
 	}
 }
+
+// A plugin that had no configuration when an earlier step ran has no index
+// there. That step is skipped; one whose archive lost its index still fails.
+func TestRestorePointContents_PluginStepWithoutConfig(t *testing.T) {
+	t.Parallel()
+	h, storageRoot, jobID, _, incID := chainContentsFixture(t)
+	if _, err := h.db.AddJobItem(db.JobItem{JobID: jobID, ItemType: "plugin", ItemName: "fooitem"}); err != nil {
+		t.Fatal(err)
+	}
+	fullDir := filepath.Join(storageRoot, "rp-chain-full", "fooitem")
+	if err := os.MkdirAll(fullDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(fullDir, name), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeContentsSidecar(t, storageRoot, "rp-chain-inc", "fooitem", []engine.TarIndexEntry{{Path: "c.txt", Size: 3}})
+
+	if w := getContents(t, h, jobID, incID); w.Code != http.StatusNotFound {
+		t.Errorf("a step without an installer: status = %d, want 404", w.Code)
+	}
+	write("fooitem.plg")
+	w := getContents(t, h, jobID, incID)
+	var got engine.TarIndex
+	if err := json.NewDecoder(w.Body).Decode(&got); err != nil || w.Code != http.StatusOK || len(got.Files) != 1 {
+		t.Fatalf("status = %d, files = %+v, %v; want c.txt", w.Code, got.Files, err)
+	}
+	write("config.tar.zst")
+	if w := getContents(t, h, jobID, incID); w.Code != http.StatusNotFound {
+		t.Errorf("an archive without its index: status = %d, want 404", w.Code)
+	}
+}

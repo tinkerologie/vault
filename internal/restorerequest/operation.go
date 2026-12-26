@@ -249,7 +249,7 @@ func (op *Operation) captureTarget(ctx context.Context, database *db.DB) error {
 	for _, item := range items {
 		if item.ItemType == "folder" && item.ItemName == op.Item.ItemName {
 			inJob = true
-			if original {
+			if original && !runner.AmbiguousOriginalLocation(items, item.ItemName, item.ItemType) {
 				settings, err := item.ParsedSettings()
 				if err == nil {
 					target, _ = settings["path"].(string)

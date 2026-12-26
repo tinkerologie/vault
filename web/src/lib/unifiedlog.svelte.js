@@ -82,6 +82,9 @@ export function createUnifiedLogStore(initial = {}) {
   let _pendingRunLogs = [] // leftover run-log lines from a split terminal expansion (#328 r4 #5)
   let _fullHistoryLoaded = false // the buffer is (or is intended to become) the whole history (#328)
   let _disposed = false
+  // Runs whose log request failed, so the page can say that lines are missing
+  // (#1029). Key = run id.
+  let _failedRunLogs = $state({})
   // Cancels this visit's requests when the page is left (#915); resume()
   // starts a new one.
   let _abort = new AbortController()
@@ -101,6 +104,7 @@ export function createUnifiedLogStore(initial = {}) {
     _expanded = {}
     _seen = {}
     _pendingRunLogs = []
+    _failedRunLogs = {}
     _pruned = false
     _fullHistoryLoaded = false
     _contextSeq++
@@ -346,6 +350,7 @@ export function createUnifiedLogStore(initial = {}) {
       if (fresh) {
         _expanded = {}
         _pendingRunLogs = []
+        _failedRunLogs = {}
         _pruned = false
         _fullHistoryLoaded = false
         _contextSeq++
@@ -715,7 +720,8 @@ export function createUnifiedLogStore(initial = {}) {
   // the repo's ceiling): the run's terminal summary is its NEWEST line, and a
   // head-first fetch would never reach it for runs longer than the limit — the
   // console would show the run as mid-flight forever (#328). A failed request
-  // leaves its runs to their activity summary rows; the next poll retries.
+  // leaves its runs to their activity summary rows and counts them in
+  // failedRunLogs; the next poll retries those on the newest page.
   async function fetchRunLogsForBatch(terminalActivityEntries) {
     // A run deleted since (retention, purge) has no log to ask for: its activity
     // row stands in for it.
@@ -725,21 +731,25 @@ export function createUnifiedLogStore(initial = {}) {
     const chunks = []
     for (let i = 0; i < runIds.length; i += RUN_LOG_BATCH_MAX_IDS) chunks.push(runIds.slice(i, i + RUN_LOG_BATCH_MAX_IDS))
     await Promise.all(chunks.map(async chunk => {
+      let ids = chunk
       try {
         // A response capped at the daemon's line limit names the runs it left
         // out in remaining_ids; ask for those next, while each answer makes
         // progress.
-        let ids = chunk
         while (ids.length) {
           const res = await api.getRunLogsBatch(ids, { limit: 1000, ...signal() })
           const runs = Object.entries(res?.runs || {})
           for (const [runId, run] of runs) {
             if (run?.entries?.length) results[runId] = run.entries
+            delete _failedRunLogs[runId]
           }
           const remaining = (res?.remaining_ids || []).map(String)
           ids = runs.length && remaining.length < ids.length ? remaining : []
         }
-      } catch { /* partial failure ok */ }
+      } catch {
+        // Leaving the page cancels its requests; that is not a failure.
+        if (!_disposed) for (const id of ids) _failedRunLogs[id] = true
+      }
     }))
     return results
   }
@@ -891,6 +901,7 @@ export function createUnifiedLogStore(initial = {}) {
     get loadingOlder() { return _loadingOlder },
     get historyStopped() { return _historyStopped },
     get error() { return _error },
+    get failedRunLogs() { return Object.keys(_failedRunLogs).length },
     setError(v) { _error = v },
     get hasMore() { return _hasMore },
     get pruned() { return _pruned },

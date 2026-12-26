@@ -427,6 +427,9 @@ func (m *Manager) MountRestorePointTo(ctx context.Context, jobID, rpID int64, ta
 	}
 
 	rp, rpErr := m.db.GetRestorePoint(rpID)
+	if rpErr == nil && rp.JobID != jobID {
+		return nil, fmt.Errorf("mount: restore point %d of job %d: %w", rpID, jobID, db.ErrNotFound)
+	}
 	destID := job.StorageDestID
 	if rpErr == nil {
 		destID = db.EffectiveStorageDestID(rp, job)
@@ -438,7 +441,7 @@ func (m *Manager) MountRestorePointTo(ctx context.Context, jobID, rpID int64, ta
 	}
 
 	if !dest.DedupEnabled {
-		return nil, errors.New("mount: only deduplicated backups support random-access FUSE mounting")
+		return nil, &RefusedError{Reason: reasonClassic}
 	}
 
 	if rpErr != nil {
@@ -461,7 +464,7 @@ func (m *Manager) MountRestorePointTo(ctx context.Context, jobID, rpID int64, ta
 	repo, err := dedup.OpenRepoWithFallbackContext(ctx, m.db, adapter, dest.ID, m.serverKey, runner.ResolvePassphraseFrom(m.db, m.serverKey))
 	if err != nil {
 		if hint := dedup.UnlockHint(err); hint != "" {
-			return nil, fmt.Errorf("mount: open dedup repo: %s: %w", hint, err)
+			return nil, &RefusedError{Reason: hint, Err: err}
 		}
 		return nil, fmt.Errorf("mount: open dedup repo: %w", err)
 	}
@@ -505,7 +508,7 @@ func (m *Manager) MountRestorePointTo(ctx context.Context, jobID, rpID int64, ta
 	}
 
 	if len(manifests) == 0 {
-		return nil, errors.New("mount: no manifests found in restore point")
+		return nil, &RefusedError{Reason: reasonNoManifests}
 	}
 
 	// Create a preliminary session row in DB to obtain a unique ID

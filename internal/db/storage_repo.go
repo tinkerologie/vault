@@ -742,8 +742,7 @@ func (d *DB) LocateDedupChunksContext(ctx context.Context, storageID int64, chun
 			}
 			batch := chunkIDs[start:end]
 			placeholders := "?" + strings.Repeat(",?", len(batch)-1)
-			args := make([]any, 0, 1+len(batch))
-			args = append(args, storageID)
+			args := []any{storageID}
 			for _, cid := range batch {
 				args = append(args, cid)
 			}

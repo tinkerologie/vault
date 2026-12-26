@@ -1,4 +1,5 @@
 <script>
+  import { onDestroy } from 'svelte'
   import PasswordInput from '../components/PasswordInput.svelte'
   import { api } from '../lib/api.js'
   import { createStepFocus } from '../lib/dialog.js'
@@ -106,6 +107,10 @@
       await discardConnection(saved)
       return
     }
+    if (left) {
+      await discardConnection(saved)
+      return
+    }
     dest = saved
     dedupNotice = notice
     backups = found
@@ -122,6 +127,16 @@
     if (saved.id === dest?.id) return
     await api.deleteStorage(saved.id).catch(() => {})
   }
+
+  // Leaving before a restore starts removes the connection too (#1042). Once
+  // one has started, the restored database decides which Destinations exist,
+  // and the id can name another one.
+  let left = false
+  let restoreStarted = false
+  onDestroy(() => {
+    left = true
+    if (dest && !restoreStarted) api.deleteStorage(dest.id).catch(() => {})
+  })
 
   async function verifyPassword() {
     passError = ''
@@ -148,6 +163,7 @@
 
   async function doRestore() {
     restoring = true
+    restoreStarted = true
     try {
       const restored = await api.restoreDB(dest.id, selected.path, selected.encrypted ? passphrase : '')
       lockedCredentials = restored?.locked_credentials || 0
@@ -312,12 +328,12 @@
       {/if}
       <fieldset class="space-y-2">
         <legend class="sr-only">Backups found on your storage</legend>
-        {#each backups as b (b.path)}
+        {#each backups as b, i (b.path)}
           <label class="flex items-start gap-3 p-3 rounded-lg border cursor-pointer transition-colors
             {cardClass(selected === b)}">
             <input type="radio" name="recover-snapshot" class="accent-vault mt-1" value={b} bind:group={selected} />
             <span class="min-w-0">
-              <span class="block text-sm font-medium text-text">{b.is_latest ? 'Most recent backup' : fmtWhen(b.timestamp)}</span>
+              <span class="block text-sm font-medium text-text">{i === 0 ? 'Most recent backup' : fmtWhen(b.timestamp)}</span>
               <span class="block text-xs text-text-muted mt-0.5 truncate">{b.name} · {formatBytes(b.size)}{b.encrypted ? ' · encrypted' : ''}</span>
             </span>
           </label>
@@ -329,7 +345,7 @@
           <p class="text-sm text-text mb-3">
             This replaces this Vault's current (empty) settings
             with the backup
-            {selected.is_latest ? 'from your most recent backup' : `from ${formatDateTime(selected.timestamp)}`}.
+            {selected === backups[0] ? 'from your most recent backup' : `from ${formatDateTime(selected.timestamp)}`}.
             Your backed-up files on storage are not touched.
           </p>
           <div class="flex items-center gap-3">

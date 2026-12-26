@@ -1,10 +1,12 @@
 package handlers
 
 import (
+	"errors"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -85,14 +87,22 @@ func (h *BrowseHandler) mergeExtraRoots(mounts []ZFSMountInfo) {
 // The include_zfs query parameter only controls whether ZFS roots appear in the
 // top-level root listing.
 func (h *BrowseHandler) normalizePath(path string) (string, error) {
-	roots := browseAllowedRoots
-	if len(h.extraAllowedRoots) > 0 {
-		combined := make([]string, 0, len(browseAllowedRoots)+len(h.extraAllowedRoots))
-		combined = append(combined, browseAllowedRoots...)
-		combined = append(combined, h.extraAllowedRoots...)
-		roots = combined
+	return safepath.NormalizeAbsoluteUnderRoots(path, h.allowedRoots())
+}
+
+func (h *BrowseHandler) allowedRoots() []string {
+	return slices.Concat(browseAllowedRoots, h.extraAllowedRoots)
+}
+
+// staysInRoots reports whether path is still under an allowed root after its
+// symlinks are followed. Exclusive Shares under /mnt/user pass, because they
+// link to a pool. A path that doesn't exist passes too: nothing is read, and
+// the caller reports it as missing.
+func (h *BrowseHandler) staysInRoots(path string) bool {
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return true
 	}
-	return safepath.NormalizeAbsoluteUnderRoots(path, roots)
+	return safepath.ResolvesUnderRoots(path, h.allowedRoots())
 }
 
 // ValidatePath applies the same allowed-root policy used by browse and
@@ -143,6 +153,10 @@ func (h *BrowseHandler) List(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusForbidden, "path is outside allowed roots")
 		return
 	}
+	if !h.staysInRoots(normalizedPath) {
+		respondError(w, http.StatusForbidden, "this folder is a symbolic link to a place outside /mnt and /boot, so Vault does not open it")
+		return
+	}
 
 	entries, err := h.listEntries(normalizedPath, r.URL.Query().Get("files") == "true")
 	if err != nil {
@@ -171,7 +185,7 @@ func (h *BrowseHandler) Exists(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	normalized, err := h.normalizePath(qpath)
-	if err != nil {
+	if err != nil || !h.staysInRoots(normalized) {
 		// Outside allowed roots is reported as not-exists rather than
 		// 403 so the UI surface is uniform — the caller doesn't need to
 		// distinguish "blocked by safepath" from "actually missing"; in
@@ -290,7 +304,7 @@ func (h *BrowseHandler) listEntries(path string, includeFiles bool) ([]dirEntry,
 		if strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
-		entryPath, err := safepath.JoinUnderBase(path, e.Name(), false)
+		entryPath, err := safepath.JoinEntry(path, e.Name(), false)
 		if err != nil {
 			continue
 		}

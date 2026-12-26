@@ -458,6 +458,19 @@ describe('Migration page (4-step linear wizard)', () => {
     expect(api.completeMigrationSession).not.toHaveBeenCalled()
   })
 
+  it('starts a completed session at Scan & Verify when its history and Vault Jobs were removed (#1059)', async () => {
+    api.detectAppdataMigration.mockResolvedValue({ detected: false, sources: [] })
+    api.listAppdataMigrationSessions.mockResolvedValue({
+      sessions: [{ id: 7, source_kind: 'manual', status: 'completed', needs_attention: false, summary: sampleSession.summary }],
+    })
+    api.getAppdataMigrationSession.mockResolvedValue({ ...sampleSession, status: 'completed' })
+    render(Migration)
+    await fireEvent.click(await screen.findByRole('button', { name: /Past migrations \(1\)/i }))
+    await fireEvent.click(screen.getByRole('button', { name: /^Open$/i }))
+    await waitFor(() => expect(screen.getByRole('button', { name: /Scan & Verify/i }).getAttribute('aria-current')).toBe('step'))
+    expect(screen.queryByRole('heading', { name: /Migration Complete/i })).toBeNull()
+  })
+
   it('shows Convert to Vault Job on previous sessions without a linked Vault Job and converts via the shared modal', async () => {
     const unlinkedSession = {
       ...sampleSession,

@@ -78,6 +78,15 @@ func walkDedup(repo *dedup.Repo, itemType string, m dedup.Manifest, entry func(s
 		path string
 		link dedup.ManifestLink
 	}
+	// A recovery destination, and Windows in particular, may not take a name
+	// that is not valid UTF-8, so its files come back under a readable one.
+	names := newReadableNames()
+	writeEntry, writeLink := entry, link
+	entry = func(name string, e dedup.ManifestEntry) error { return writeEntry(names.show(name), e) }
+	link = func(name string, l dedup.ManifestLink) error {
+		l.Target = names.target(name, l.Target)
+		return writeLink(names.show(name), l)
+	}
 	var links []pendingLink
 	if itemType != "container" {
 		if err := m.ValidateLinks(); err != nil {
@@ -92,6 +101,16 @@ func walkDedup(repo *dedup.Repo, itemType string, m dedup.Manifest, entry func(s
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	if itemType != "container" {
+		stored := make([]string, 0, len(keys)+len(links))
+		for _, k := range keys {
+			stored = append(stored, strings.TrimPrefix(k, "/"))
+		}
+		for _, l := range links {
+			stored = append(stored, l.path)
+		}
+		names.add(stored)
+	}
 	for _, k := range keys {
 		e := m.Files[k]
 		if itemType != "container" {
@@ -134,9 +153,15 @@ func walkDedup(repo *dedup.Repo, itemType string, m dedup.Manifest, entry func(s
 			return fmt.Errorf("read volume %s: %w", dest, err)
 		}
 		root := strings.TrimPrefix(dest, "/")
+		stored := make([]string, 0, len(sub.Files)+len(sub.Links))
 		for p, l := range sub.Links {
 			links = append(links, pendingLink{path.Join(root, p), l})
+			stored = append(stored, path.Join(root, p))
 		}
+		for p := range sub.Files {
+			stored = append(stored, path.Join(root, p))
+		}
+		names.add(stored)
 		if err := entry(root, dedup.ManifestEntry{IsDir: true, Mode: e.Mode, ModTime: e.ModTime}); err != nil {
 			return err
 		}

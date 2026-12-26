@@ -26,7 +26,10 @@
   let folders = $state([])
   /** @type {Array<{ jobId: number, jobName: string, date: string }>} */
   let latestPoints = $state([])
-  let loaded = $state(false)
+  // Jobs whose latest Restore Point was looked up.
+  /** @type {Record<number, boolean>} */
+  const indexedJobs = {}
+  let loading = false
   let toastMessage = $state('')
   let toastType = $state('info')
   let toastKey = $state(0)
@@ -55,15 +58,12 @@
   // "pm" or "PM" (#715).
   const TYPE_LABELS = { container: 'Container', vm: 'VM', folder: 'Folder' }
 
-  // Load dynamic data when palette opens
+  // Load the lists each time the palette opens, so it offers what exists now
+  // (#1031). The previous lists stay until the new ones arrive.
   $effect(() => {
-    if (show && !loaded) {
-      loadData()
-    }
+    if (show) untrack(loadData)
   })
 
-  // Apart from the load above: it reads `loaded`, and clearing the query when the
-  // load finishes would wipe what was typed in the meantime.
   $effect(() => {
     if (show) {
       query = ''
@@ -72,10 +72,12 @@
   })
 
   async function loadData() {
+    if (loading) return
+    loading = true
     try {
       const [j, s, c, v, f] = await Promise.all([
-        api.listJobs().catch((err) => { console.error('CommandPalette: listJobs failed', err); return [] }),
-        api.listStorage().catch((err) => { console.error('CommandPalette: listStorage failed', err); return [] }),
+        api.listJobs().catch((err) => { console.error('CommandPalette: listJobs failed', err); return jobs }),
+        api.listStorage().catch((err) => { console.error('CommandPalette: listStorage failed', err); return storages }),
         api.listContainers().catch(() => []),
         api.listVMs().catch(() => []),
         api.listFolders().catch(() => []),
@@ -86,25 +88,33 @@
       containers = c?.items || []
       vms = v?.items || []
       folders = f?.items || []
-      loaded = true
-      // Restore-point index: the single most-recent point per job (run once and
-      // cached). getRestorePoints returns points newest-first, so [0] is the
+      latestPoints = latestPoints.flatMap((point) => {
+        const job = jobs.find((j) => j.id === point.jobId)
+        return job ? [{ ...point, jobName: job.name }] : []
+      })
+      // Restore-point index: the single most-recent point per job (looked up once
+      // per job and cached). getRestorePoints returns points newest-first, so [0] is the
       // latest. Capped at a small concurrency so opening the palette on an
       // install with many jobs can't burst one request per job at once.
       const points = []
+      const missing = jobs.filter((job) => !indexedJobs[job.id])
       const CONCURRENCY = 4
-      for (let i = 0; i < jobs.length; i += CONCURRENCY) {
+      for (let i = 0; i < missing.length; i += CONCURRENCY) {
         const chunk = await Promise.all(
-          jobs.slice(i, i + CONCURRENCY).map(job =>
+          missing.slice(i, i + CONCURRENCY).map(job =>
             api.getRestorePoints(job.id)
-              .then(rps => (rps && rps[0]) ? { jobId: job.id, jobName: job.name, date: rps[0].created_at } : null)
+              .then(rps => {
+                if (!rps?.[0]) return null
+                indexedJobs[job.id] = true
+                return { jobId: job.id, jobName: job.name, date: rps[0].created_at }
+              })
               .catch(() => null)
           )
         )
         points.push(...chunk)
       }
-      latestPoints = points.filter(Boolean)
-    } catch (err) { console.error('CommandPalette: loadData failed', err) }
+      latestPoints = [...latestPoints, ...points.filter(Boolean)]
+    } catch (err) { console.error('CommandPalette: loadData failed', err) } finally { loading = false }
   }
 
   let dynamicCommands = $derived.by(() => {

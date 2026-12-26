@@ -45,11 +45,13 @@
   const shortcutMod = shortcutModifier()
 
   function handleGlobalKeydown(e) {
-    if ((e.metaKey || e.ctrlKey) && e.key === 'k') {
+    // Caps Lock makes the key 'K' without Shift, and 'l' with it (#1031).
+    const key = e.key?.toLowerCase()
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && key === 'k') {
       e.preventDefault()
       showCommandPalette = !showCommandPalette
     }
-    if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key === 'L') {
+    if ((e.metaKey || e.ctrlKey) && e.shiftKey && key === 'l') {
       e.preventDefault()
       cycleTheme()
     }

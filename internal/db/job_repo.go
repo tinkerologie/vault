@@ -224,10 +224,15 @@ func (d *DB) UpdateJob(job Job) error {
 	return err
 }
 
+// nextJobVersion is the updated_at of a saved Job. The editor compares it to see
+// whether the Job changed since it was read (#1046), so two saves within one
+// second must not share it.
+const nextJobVersion = `COALESCE(MAX(datetime('now'), datetime(updated_at, '+1 second')), CURRENT_TIMESTAMP)`
+
 // UpdateJobDrillSchedule sets only a Job's drill_schedule (#855), for the
 // Disaster Recovery page. The caller validates the expression.
 func (d *DB) UpdateJobDrillSchedule(ctx context.Context, jobID int64, schedule string) error {
-	res, err := d.ExecContext(ctx, `UPDATE jobs SET drill_schedule = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, schedule, jobID)
+	res, err := d.ExecContext(ctx, `UPDATE jobs SET drill_schedule = ?, updated_at = `+nextJobVersion+` WHERE id = ?`, schedule, jobID)
 	if err != nil {
 		return fmt.Errorf("update drill schedule of job %d: %w", jobID, err)
 	}
@@ -235,6 +240,41 @@ func (d *DB) UpdateJobDrillSchedule(ctx context.Context, jobID int64, schedule s
 		return ErrNotFound
 	}
 	return nil
+}
+
+// PatchJob sets only the given fields of a Job, so that a caller holding an
+// older copy cannot undo a setting saved since (#1046). check runs under the
+// write lock with the saved Job and must not access the database pool.
+func (d *DB) PatchJob(ctx context.Context, id int64, name *string, enabled *bool, check func(Job) error) (Job, []JobItem, error) {
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return Job{}, nil, fmt.Errorf("begin job patch: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	current, err := getJob(ctx, tx, id)
+	if err != nil {
+		return Job{}, nil, fmt.Errorf("read current job: %w", err)
+	}
+	if err := check(current); err != nil {
+		return Job{}, nil, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE jobs SET name = COALESCE(?, name), enabled = COALESCE(?, enabled), updated_at = `+nextJobVersion+` WHERE id = ?`,
+		name, enabled, id); err != nil {
+		return Job{}, nil, fmt.Errorf("patch job: %w", err)
+	}
+	saved, err := getJob(ctx, tx, id)
+	if err != nil {
+		return Job{}, nil, fmt.Errorf("read saved job: %w", err)
+	}
+	items, err := getJobItems(ctx, tx, id)
+	if err != nil {
+		return Job{}, nil, fmt.Errorf("read job items: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return Job{}, nil, fmt.Errorf("commit job patch: %w", err)
+	}
+	return saved, items, nil
 }
 
 // UnlockJobSchedule clears schedule_locked on a migrated Production Job and
@@ -275,7 +315,7 @@ func updateJob(ctx context.Context, q jobSQL, job Job) (sql.Result, error) {
 		vm_shutdown_timeout_seconds=?, vm_shutdown_failure_policy=?, auto_update_containers=?,
 		auto_update_observe_seconds=?,
 		drill_schedule=?,
-		updated_at=CURRENT_TIMESTAMP WHERE id=?`,
+		updated_at=`+nextJobVersion+` WHERE id=?`,
 		job.Name, job.Description, job.Enabled, job.Schedule, job.BackupTypeChain,
 		job.RetentionCount, job.RetentionDays, job.Compression, job.CompressionLevel, job.Encryption, job.ContainerMode,
 		job.VMMode, job.PreScript, job.PostScript, job.NotifyOn, job.VerifyBackup, nullableID(job.StorageDestID),
@@ -796,7 +836,7 @@ func (d *DB) PurgeEligibleRuns(keepDays int) (int64, error) {
 	return res.RowsAffected()
 }
 
-// ListRecentRuns returns the most recent job runs across all jobs.
+// ListRecentRuns returns the most recent job runs across all jobs, newest first.
 func (d *DB) ListRecentRuns(limit int) ([]JobRun, error) {
 	rows, err := d.Query(
 		`SELECT id, job_id, status, backup_type, COALESCE(run_type, 'backup'), started_at, completed_at, log,
@@ -804,7 +844,7 @@ func (d *DB) ListRecentRuns(limit int) ([]JobRun, error) {
 		CASE WHEN completed_at IS NOT NULL THEN CAST((julianday(completed_at) - julianday(started_at)) * 86400 AS INTEGER) ELSE NULL END,
 		retry_of_run_id, COALESCE(retry_attempt, 0), retry_next_at, stalled_at, COALESCE(stall_reason, ''),
 		acknowledged_at, acknowledged_by, acknowledge_reason, stop_requested_at, stopped_by
-		FROM job_runs ORDER BY started_at DESC LIMIT ?`, limit,
+		FROM job_runs ORDER BY started_at DESC, id DESC LIMIT ?`, limit,
 	)
 	if err != nil {
 		return nil, err
@@ -1001,13 +1041,13 @@ func (d *DB) GetJobRuns(jobID int64, limit int) ([]JobRun, error) {
 
 // GetJobRunsSince returns a job's runs started at or after `since`, with only
 // the lightweight fields callers like the history trend need (id, status,
-// started_at, completed_at, size_bytes) — notably NOT the inline log payload.
+// run_type, started_at, completed_at, size_bytes) — notably NOT the inline log payload.
 // The time filter is applied in SQL via datetime() normalisation so it is
 // correct regardless of how each row's timestamp was stored, and bounding by
 // `since` avoids loading the full run history into memory.
 func (d *DB) GetJobRunsSince(jobID int64, since time.Time) ([]JobRun, error) {
 	rows, err := d.Query(
-		`SELECT id, job_id, status, started_at, completed_at, size_bytes
+		`SELECT id, job_id, status, COALESCE(NULLIF(run_type, ''), 'backup'), started_at, completed_at, size_bytes
 		FROM job_runs
 		WHERE job_id = ? AND datetime(started_at) >= datetime(?)
 		ORDER BY started_at DESC`,
@@ -1020,7 +1060,7 @@ func (d *DB) GetJobRunsSince(jobID int64, since time.Time) ([]JobRun, error) {
 	var runs []JobRun
 	for rows.Next() {
 		var run JobRun
-		if err := rows.Scan(&run.ID, &run.JobID, &run.Status, &run.StartedAt, &run.CompletedAt, &run.SizeBytes); err != nil {
+		if err := rows.Scan(&run.ID, &run.JobID, &run.Status, &run.RunType, &run.StartedAt, &run.CompletedAt, &run.SizeBytes); err != nil {
 			return nil, fmt.Errorf("scanning job run for job %d: %w", jobID, err)
 		}
 		runs = append(runs, run)

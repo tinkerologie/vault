@@ -93,6 +93,8 @@ describe('purgeLogsSummary', () => {
       { label: 'Log entries', value: '1,234' },
     ])
     expect(consequences[0]).toBe('All 1,234 activity log entries are permanently deleted.')
+    // Run logs are found through activity entries, so the page loses them too (#1029).
+    expect(consequences[1]).toContain('log lines no longer show on this page')
     expect(consequences).toContain('This cannot be undone.')
   })
 

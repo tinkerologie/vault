@@ -12,6 +12,7 @@ import (
 	"io"
 	"log"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -359,9 +360,7 @@ func (r *Runner) runVerifyLoopDedup(ctx context.Context, verifyID int64, rp db.R
 		r.finishVerify(verifyID, "failed", fmt.Sprintf("walking manifest closure: %v", err))
 		return
 	}
-	allChunks := make([]dedup.ID, 0, len(manifestChunks)+len(dataChunks))
-	allChunks = append(allChunks, manifestChunks...)
-	allChunks = append(allChunks, dataChunks...)
+	allChunks := slices.Concat(manifestChunks, dataChunks)
 
 	var (
 		filesChecked int

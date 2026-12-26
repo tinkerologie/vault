@@ -988,11 +988,12 @@ func (r *Runner) listLiveContainers() ([]engine.BackupItem, error) {
 //
 // It changes nothing until the run commits to going ahead (#971): the item
 // changes and the missing-items notice are applied by commit, which the
-// caller runs once the run is recorded.
-func (r *Runner) filterStaleItems(ctx context.Context, job db.Job, items []db.JobItem, backupType string, opts runOptions, targets []fanoutTarget) (kept []db.JobItem, commit func(), ok bool) {
+// caller runs with the run's ID once the run is recorded, so that the run log
+// names what was left out (#1049).
+func (r *Runner) filterStaleItems(ctx context.Context, job db.Job, items []db.JobItem, backupType string, opts runOptions, targets []fanoutTarget) (kept []db.JobItem, commit func(runID int64), ok bool) {
 	jobID := job.ID
 	originalItemCount := len(items)
-	var staleNames []string
+	var staleNames, staleLabels []string
 	inv := r.gatherInventory()
 	var staleIDs, reappearedIDs []int64
 	var pruned []db.JobItem
@@ -1015,6 +1016,7 @@ func (r *Runner) filterStaleItems(ctx context.Context, job db.Job, items []db.Jo
 			}
 			staleIDs = append(staleIDs, item.ID)
 			staleNames = append(staleNames, item.ItemName)
+			staleLabels = append(staleLabels, fmt.Sprintf("%s %q", item.ItemType, item.ItemName))
 			staleInfo = append(staleInfo, map[string]any{
 				"item_id":   item.ID,
 				"item_type": item.ItemType,
@@ -1028,15 +1030,21 @@ func (r *Runner) filterStaleItems(ctx context.Context, job db.Job, items []db.Jo
 		}
 		kept = append(kept, item)
 	}
-	commit = func() {
+	commit = func(runID int64) {
 		for _, item := range pruned {
 			if err := r.db.DeleteJobItem(item.ID); err != nil {
 				log.Printf("runner: job %d: auto-remove deleted container %q (id %d): %v", jobID, item.ItemName, item.ID, err)
 				continue
 			}
+			r.runLog(runID, runLogLevelInfo,
+				fmt.Sprintf("Removed container %q from the Job: it has been missing since %s", item.ItemName, *item.MissingSince),
+				map[string]any{"item_name": item.ItemName, "item_type": item.ItemType})
 			log.Printf("runner: job %d: auto-removed container %q absent since %s (exceeded grace period)", jobID, item.ItemName, *item.MissingSince)
 		}
 		if len(staleIDs) > 0 {
+			r.runLog(runID, runLogLevelWarn,
+				fmt.Sprintf("Not backed up, because it is missing from this server: %s", strings.Join(staleLabels, ", ")),
+				map[string]any{"missing_items": staleNames})
 			if err := r.db.MarkJobItemsMissing(staleIDs, time.Now().UTC().Format(time.RFC3339)); err != nil {
 				log.Printf("runner: job %d: mark stale items: %v", jobID, err)
 			}
@@ -1067,7 +1075,7 @@ func (r *Runner) filterStaleItems(ctx context.Context, job db.Job, items []db.Jo
 		if !r.withdrawRunStartCancel(ctx) {
 			return nil, nil, false
 		}
-		commit()
+		commit(0) // errMsg names the items
 		failed := db.JobRun{
 			JobID:        job.ID,
 			Status:       "failed",
@@ -1242,6 +1250,24 @@ func (r *Runner) reconcileAutoIncludeContainers(job db.Job, items *[]db.JobItem)
 		tracked[c.Name] = true
 	}
 }
+
+// warnPluginInstallerOnly says in the run log that a plugin has no
+// configuration folder, so a backup of its installer alone is not taken for a
+// backup of its settings (#1025).
+func (r *Runner) warnPluginInstallerOnly(runID int64, item db.JobItem) {
+	name := item.ItemID
+	if name == "" {
+		name = item.ItemName
+	}
+	if dir, only := pluginInstallerOnly(name); only {
+		r.runLog(runID, runLogLevelWarn,
+			fmt.Sprintf("%s has no configuration folder (%s): only its installer is backed up", item.ItemName, dir),
+			map[string]any{"item_name": item.ItemName, "item_type": item.ItemType, "config_dir": dir})
+	}
+}
+
+// pluginInstallerOnly is a var so tests can stand in for the flash drive.
+var pluginInstallerOnly = engine.PluginInstallerOnly
 
 // newHandler instantiates the engine handler for the given backup item type.
 // Shared by the classic (stageItemLocally / restoreStagedItem) and chunked
@@ -1718,6 +1744,18 @@ func (r *Runner) runAdmittedDedupGC(dest db.StorageDestination, runID string) {
 	}
 	defer storage.CloseAdapter(adapter)
 
+	if err := CheckDedupLocation(r.db, dest); err != nil {
+		log.Printf("gc: refusing to run on %q: %v", dest.Name, err)
+		r.Broadcast(map[string]any{
+			"type":        "dedup_gc_complete",
+			"gc_run_id":   runID,
+			"destination": dest.ID,
+			"status":      "failed",
+			"error":       err.Error(),
+		})
+		return
+	}
+
 	repo, err := r.openExistingDedupRepo(adapter, dest)
 	if err != nil {
 		log.Printf("gc: open repo for %q: %v", dest.Name, err)
@@ -1800,6 +1838,9 @@ func (r *Runner) collectLiveManifestIDs(repo *dedup.Repo, destID int64) ([]dedup
 // data-only pack of a multi-pack container/plugin backup would be swept (silent
 // data loss).
 //
+// Runs on the storage that no restore point names count too: see
+// storedManifestIDs.
+//
 // The result must be complete, because anything missing from it is deleted. Any
 // metadata or manifest that cannot be read is therefore an error that stops GC
 // for the destination: unreclaimed space can be recovered later, swept packs
@@ -1850,6 +1891,21 @@ func CollectLiveManifestIDs(repo *dedup.Repo, d *db.DB, destID int64) ([]dedup.I
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+	known, err := d.ListRestorePointPathsForDest(destID)
+	if err != nil {
+		return nil, err
+	}
+	dest, err := d.GetStorageDestination(destID)
+	if err != nil {
+		return nil, err
+	}
+	stored, err := storedManifestIDs(repo.Adapter(), dest.Type, known, repoUnsealer(repo))
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range stored {
+		addTop(id)
 	}
 
 	// Expand top-level manifests through their container-volume sub-manifests
@@ -2117,9 +2173,7 @@ func (r *Runner) verifyChunkedItem(ctx context.Context, runID int64, item engine
 	}
 
 	sessionChunks := repo.SessionWrittenChunks()
-	targetChunks := make([]dedup.ID, 0, len(manifestChunks)+len(sessionChunks))
-	targetChunks = append(targetChunks, manifestChunks...)
-	targetChunks = append(targetChunks, sessionChunks...)
+	targetChunks := slices.Concat(manifestChunks, sessionChunks)
 
 	var (
 		bytesDone     int64
@@ -3144,6 +3198,7 @@ func (r *Runner) runPublishedRestore(ctx context.Context, cancel context.CancelC
 	for _, t := range targets {
 		targetNames = append(targetNames, t.Name)
 	}
+	itemDestinations := RestoreDestinations(destination, targetNames)
 
 	r.broadcast(map[string]any{
 		"type":               "job_run_started",
@@ -3192,6 +3247,7 @@ func (r *Runner) runPublishedRestore(ctx context.Context, cancel context.CancelC
 
 	var (
 		requestReason string
+		cancelled     bool
 		itemsDone     int
 		itemsFailed   int
 		itemResults   []map[string]any
@@ -3203,9 +3259,9 @@ func (r *Runner) runPublishedRestore(ctx context.Context, cancel context.CancelC
 	)
 
 	for _, t := range targets {
-		if errors.Is(context.Cause(ctx), errOperatorRestoreStop) {
+		if restoreStopped(ctx) {
 			itemResults = append(itemResults, map[string]any{"name": t.Name, "type": t.Type, "status": "not_attempted"})
-			requestReason = "stopped_by_operator"
+			cancelled = true
 			continue
 		}
 		reporter := restoreProgressReporter{
@@ -3252,12 +3308,14 @@ func (r *Runner) runPublishedRestore(ctx context.Context, cancel context.CancelC
 		var restoreErr error
 		var operatorDiagnostic string
 		if approved == nil {
-			restoreErr = r.restoreItemWithReporter(itemCtx, restorePoint, t.Name, t.Type, destination, passphrase, t.FilePaths, t.CleanDestination, reporter)
+			restoreErr = r.restoreItemWithReporter(itemCtx, restorePoint, t.Name, t.Type, itemDestinations[t.Name], passphrase, t.FilePaths, t.CleanDestination, reporter)
 		} else {
 			itemCtx = context.WithValue(itemCtx, approvedRestoreKey{}, true)
 			restoreErr = approved.Plan.Work.restore(itemCtx, r, approved, passphrase, reporter)
 		}
-		stopped := errors.Is(context.Cause(ctx), errOperatorRestoreStop) && errors.Is(restoreErr, context.Canceled)
+		// Whatever a wizard restore reports after a stop follows from the
+		// stop: closing the storage connection, for one, gives its own error.
+		stopped := restoreErr != nil && restoreStopped(ctx) && (approved == nil || errors.Is(restoreErr, context.Canceled))
 		if approved != nil && !stopped {
 			if restoreErr != nil {
 				requestReason = approvedRestoreFailure(restoreErr)
@@ -3290,9 +3348,13 @@ func (r *Runner) runPublishedRestore(ctx context.Context, cancel context.CancelC
 			event["vm_readiness"] = vmReadiness
 		}
 		if stopped {
-			requestReason = "stopped_by_operator"
+			cancelled = true
 			result["status"] = "cancelled"
-			r.runLog(runID, runLogLevelWarn, "Restore stopped by operator. The restore location may be partly restored.", nil)
+			message := "Restore cancelled."
+			if errors.Is(context.Cause(ctx), errOperatorRestoreStop) {
+				message = "Restore stopped by operator."
+			}
+			r.runLog(runID, runLogLevelWarn, message+" The restore location may be partly restored.", nil)
 		} else if restoreErr != nil {
 			itemsFailed++
 			result["status"] = "failed"
@@ -3354,8 +3416,8 @@ func (r *Runner) runPublishedRestore(ctx context.Context, cancel context.CancelC
 
 	// Finalise the run.
 	status := "completed"
-	if requestReason == "stopped_by_operator" {
-		status = "cancelled"
+	if cancelled {
+		status, requestReason = "cancelled", "stopped_by_operator"
 	} else if itemsFailed > 0 && itemsDone > 0 {
 		status = "partial"
 	} else if itemsFailed > 0 {
@@ -3662,6 +3724,10 @@ func (r *Runner) restoreItemWithReporter(ctx context.Context, restorePoint db.Re
 		ctx = engine.WithRestoreWarnings(ctx, warnings)
 	}
 	err := r.restoreItemChain(ctx, restorePoint, itemName, itemType, destination, passphrase, filePaths, cleanDestination, reporter)
+	if err != nil && restoreStopped(ctx) {
+		r.logRestoreCancelled(itemName, itemType)
+		return err
+	}
 	r.sendRestoreNotification(restorePoint.JobID, itemName, itemType, err, warnings.List()...)
 	return err
 }
@@ -3674,6 +3740,9 @@ func (r *Runner) restoreItemChain(ctx context.Context, restorePoint db.RestorePo
 		return fmt.Errorf("%w: restore point %d is an unrepaired AppData Backup import; repair it via guided migration first", ErrLegacyRestoreUnsupported, restorePoint.ID)
 	}
 	if err := checkRestorePointImageFormatSupported(restorePoint, itemName); err != nil {
+		return err
+	}
+	if err := r.CheckOriginalLocation(restorePoint.JobID, itemName, itemType, destination); err != nil {
 		return err
 	}
 	flashOpts, isFlash, err := r.FlashRestorePoint(restorePoint, itemName, itemType)
@@ -3752,6 +3821,12 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 			writes = make(map[string]os.FileInfo)
 			ctx = engine.WithRestoreWrites(ctx, writes)
 		}
+		// Every step is written over the one before it, up to the newest
+		// point, whose listing says what is still there (#1032).
+		replay := engine.NewChainReplay(r.chainListing(chain[len(chain)-1], itemName, passphrase))
+		if err := replay.CheckSelection(filePaths); err != nil {
+			return err
+		}
 		replayedSteps := 0
 		for i, rp := range chain {
 			// Skip steps that conclusively did not capture this item (e.g. the
@@ -3764,7 +3839,7 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 				map[string]any{"step": i + 1, "steps": len(chain), "backup_type": rp.BackupType, "restore_point_id": rp.ID})
 			log.Printf("runner: restoring chain step %d/%d (type=%s, id=%d)",
 				i+1, len(chain), rp.BackupType, rp.ID)
-			if err := r.restoreSinglePoint(ctx, rp, itemName, itemType, destination, passphrase, filePaths, cleanDestination && replayedSteps == 0, reporter); err != nil {
+			if err := r.restoreSinglePoint(engine.WithChainStep(ctx, replay, i == len(chain)-1), rp, itemName, itemType, destination, passphrase, filePaths, cleanDestination && replayedSteps == 0, reporter); err != nil {
 				return fmt.Errorf("restoring chain step %d (id=%d): %w", i+1, rp.ID, err)
 			}
 			replayedSteps++
@@ -3788,6 +3863,29 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 	}
 	settleApprovalsIfNoneApply(ctx, itemType)
 	return r.restoreSinglePoint(ctx, restorePoint, itemName, itemType, destination, passphrase, filePaths, cleanDestination, reporter)
+}
+
+// chainListing reads the effective listing of a chain's newest point, or nil
+// when it has none that can be read.
+func (r *Runner) chainListing(newest db.RestorePoint, itemName, passphrase string) *engine.TarIndex {
+	job, err := r.db.GetJob(newest.JobID)
+	if err != nil {
+		return nil
+	}
+	dest, err := r.db.GetStorageDestination(db.EffectiveStorageDestID(newest, job))
+	if err != nil {
+		return nil
+	}
+	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	if err != nil {
+		return nil
+	}
+	defer storage.CloseAdapter(adapter)
+	listing, ok := r.readItemSidecar(adapter, newest, itemName, engine.ListingSuffix, passphrase)
+	if !ok {
+		return nil
+	}
+	return &listing
 }
 
 // pruneChainResurrected removes files that the classic chain overlay wrote
@@ -5182,7 +5280,10 @@ func (r *Runner) stageRestorePointItemFrom(ctx context.Context, job db.Job, dest
 // storage.RestorePartSize and job.EffectiveUploadConcurrency().
 func (r *Runner) downloadRestoreFile(ctx context.Context, adapter storage.Adapter, fi storage.FileInfo, tmpDir, passphrase, compression string, expected map[string]string, onBytes func(int64), partSize int64, concurrency int) error {
 	storageName := filepath.Base(fi.Path)
-	encrypted := strings.HasSuffix(storageName, ".age") && passphrase != ""
+	encrypted := strings.HasSuffix(storageName, ".age")
+	if encrypted && passphrase == "" {
+		return errors.New("this backup is encrypted: enter the Backup Passphrase that was set when it was made")
+	}
 
 	if !encrypted && fi.Size >= 2*partSize && !r.objectIsCompressed(adapter, fi.Path) {
 		return r.downloadParallelPlain(ctx, adapter, fi, tmpDir, expected, onBytes, partSize, concurrency)
@@ -5522,6 +5623,13 @@ func (r *Runner) sendNotification(job db.Job, status string, done, failed int, s
 		return
 	}
 	r.notifier.Dispatch(msg, notify.Route{JobID: job.ID, NotifyOn: job.NotifyOn})
+}
+
+// logRestoreCancelled records an item whose restore a person cancelled. That is
+// not a failure, so it raises no alert (#1043).
+func (r *Runner) logRestoreCancelled(itemName, itemType string) {
+	r.logActivity("warning", "restore", fmt.Sprintf("Restore cancelled: %s", itemName),
+		structuredDetails(map[string]any{"item_name": itemName, "item_type": itemType}))
 }
 
 // sendRestoreNotification records a restore outcome in the Activity Log and
@@ -6223,6 +6331,12 @@ func (r *Runner) reclaimDedupAfterJobDelete(adapter storage.Adapter, jobID int64
 		r.RunDedupGC(dest, fmt.Sprintf("job-delete-%d", jobID))
 		return
 	}
+	// Backups of a Job deleted with "Keep backup files", and those of another
+	// Destination for the same folder, still need the repository (#1044).
+	if err := r.dedupRepoUnused(adapter, dest); err != nil {
+		*errs = append(*errs, fmt.Errorf("dedup repository left in place: %w", err))
+		return
+	}
 	// Last dedup job on this destination — the repo is orphaned. Delete ONLY
 	// the dedup-owned subpaths, never the _vault root: the runner's database
 	// backups (vault.db.<timestamp> + vault.db.latest) share that directory,
@@ -6235,6 +6349,22 @@ func (r *Runner) reclaimDedupAfterJobDelete(adapter storage.Adapter, jobID int64
 	if e := r.db.DeleteDedupState(dest.ID); e != nil {
 		*errs = append(*errs, fmt.Errorf("clear dedup index state: %w", e))
 	}
+}
+
+// dedupRepoUnused returns nil when no backup on the storage uses the repository
+// of a Destination for which the database has none.
+func (r *Runner) dedupRepoUnused(adapter storage.Adapter, dest db.StorageDestination) error {
+	if err := CheckDedupLocation(r.db, dest); err != nil {
+		return err
+	}
+	kept, err := storedManifestIDs(adapter, dest.Type, nil, r.destManifestUnsealer(adapter, dest))
+	if err != nil {
+		return err
+	}
+	if len(kept) > 0 {
+		return errors.New("backups that were kept on this destination still use it")
+	}
+	return nil
 }
 
 // CleanupRestorePointStorageAsync deletes a single restore point's files on
@@ -6356,6 +6486,15 @@ func (r *Runner) CleanupStorageDestination(dest db.StorageDestination) error {
 func (r *Runner) CleanupStorageDestinationHeld(dest db.StorageDestination) error {
 	if dest.IsReadOnlyLegacy() {
 		return fmt.Errorf("%w: read-only legacy storage destination %q cannot have its files deleted", ErrCleanupUnavailable, dest.Name)
+	}
+	// Everything found on the storage is deleted, so it must be this
+	// Destination's own.
+	other, err := DestinationSharing(r.db, dest, func(db.StorageDestination) bool { return true })
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrCleanupUnavailable, err)
+	}
+	if other != "" {
+		return fmt.Errorf("%w: destination %q stores its backups in the same place", ErrCleanupUnavailable, other)
 	}
 	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
 	if err != nil {
@@ -7188,6 +7327,9 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		}
 		if _, ok := knownItems[job.ID]; ok {
 			rpMeta[importMetaCreatedJob] = true
+		}
+		if v, ok := b["encryption"].(string); ok && v != "" {
+			rpMeta["encryption"] = v
 		}
 		if v, ok := b["item_sizes"].(map[string]any); ok && len(v) > 0 {
 			rpMeta["item_sizes"] = v

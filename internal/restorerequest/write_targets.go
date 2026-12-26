@@ -11,10 +11,10 @@ import (
 	"github.com/tinkerologie/vault/internal/safepath"
 )
 
-// WriteTarget is one host location a container or VM restore writes.
+// WriteTarget is one host location a restore writes.
 type WriteTarget struct {
-	// Kind is volume, file or template for a container, and disk, nvram
-	// or domain for a VM.
+	// Kind is volume, file or template for a container, disk, nvram or
+	// domain for a VM, and folder for a folder or plugin.
 	Kind string `json:"kind"`
 	// Path is the exact host path. A domain definition has none.
 	Path string `json:"path,omitempty"`

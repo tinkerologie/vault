@@ -396,6 +396,49 @@ func TestMergeContainerChainKeepsReorderedVolumesSeparate(t *testing.T) {
 	}
 }
 
+// A path of a volume that was a file and became a folder, or the reverse, is
+// merged as the newest step has it (#1032).
+func TestMergeContainerChainWithPathsThatChangedType(t *testing.T) {
+	t.Parallel()
+	archive := volumeArchiveBase("/srv/config")
+	newStep := func(files map[string]string) string {
+		step, tree := t.TempDir(), t.TempDir()
+		for name, body := range files {
+			if err := os.MkdirAll(filepath.Join(tree, filepath.Dir(name)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(tree, name), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tarDirectory(t.Context(), tree, filepath.Join(step, archive), nil, CompressionNone); err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteEffectiveListing(tree, filepath.Join(step, archive), nil); err != nil {
+			t.Fatal(err)
+		}
+		return step
+	}
+	steps := []string{
+		newStep(map[string]string{"to-dir": "file", "to-file/in": "x", "gone": "x"}),
+		newStep(map[string]string{"to-dir/in": "x", "to-file": "file", "gone/in": "x"}),
+		newStep(map[string]string{"to-dir/in": "newest", "to-file": "newest"}),
+	}
+	out := t.TempDir()
+	if err := MergeContainerChainStaging(t.Context(), steps, out); err != nil {
+		t.Fatal(err)
+	}
+	names := listTarEntries(t, filepath.Join(out, archive))
+	for _, want := range []string{"to-dir/in", "to-file"} {
+		if !containsName(names, want) {
+			t.Errorf("merged archive misses %s: %v", want, names)
+		}
+	}
+	if len(names) != 3 {
+		t.Errorf("merged archive has %v, want to-dir, to-dir/in and to-file", names)
+	}
+}
+
 // writeStepVolume tars a one-file tree into stepDir under the given archive
 // base name, the way one chain step's backup would have written it.
 func writeStepVolume(t *testing.T, stepDir, archiveBase, fileName string) {

@@ -5,11 +5,13 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -84,7 +86,7 @@ func requestPath(r *http.Request) string {
 		return "/"
 	}
 
-	if strings.Contains(r.URL.Path, crypto.AssistantKeyPrefix) {
+	if crypto.ContainsKey(r.URL.Path) {
 		return "[redacted path]"
 	}
 	return r.URL.Path
@@ -239,6 +241,19 @@ func CrossOriginGuard(allowed originSet) func(http.Handler) http.Handler {
 	}
 }
 
+// FrameAncestors lets only Vault's own pages and the listed origins show Vault in
+// a frame. The Unraid page isn't affected: its frame holds a document that
+// Unraid's web server sends, not this daemon.
+func FrameAncestors(allowed []string) func(http.Handler) http.Handler {
+	policy := strings.Join(append([]string{"frame-ancestors 'self'"}, allowed...), " ")
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Security-Policy", policy)
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
 // ExtendWriteDeadline returns route-scoped middleware that pushes the
 // connection's write deadline out to now+d for one request, so a legitimately
 // slow handler can outlive the server-wide WriteTimeout without raising it for
@@ -263,11 +278,34 @@ func ExtendWriteDeadline(d time.Duration) func(http.Handler) http.Handler {
 	}
 }
 
-// BodySizeLimit returns middleware that limits the request body to maxBytes.
-// Requests exceeding the limit receive a 413 Payload Too Large response.
+// CompressResponses compresses JSON and the web UI's text files for clients
+// that accept it: with a large history a page needs more than 10 MB of JSON
+// (#1026). Downloads and event streams have other content types and pass
+// through unchanged. A partial response must keep its bytes, so a request with
+// a Range is never compressed.
+func CompressResponses(next http.Handler) http.Handler {
+	compressed := middleware.Compress(5, "application/json", "text/html", "text/css", "text/javascript", "image/svg+xml")(next)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		compressed.ServeHTTP(w, r)
+	})
+}
+
+// BodySizeLimit returns middleware that limits the request body to maxBytes. A
+// request that declares more gets 413 Content Too Large. One that declares no
+// length is cut off at the limit, and its handler reports the broken body.
 func BodySizeLimit(maxBytes int64) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.ContentLength > maxBytes {
+				respondJSON(w, http.StatusRequestEntityTooLarge, map[string]string{
+					"error": fmt.Sprintf("the request is too large: the limit is %d bytes", maxBytes),
+				})
+				return
+			}
 			if r.Body != nil {
 				r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 			}
@@ -336,7 +374,8 @@ func LocalOnly(next http.Handler) http.Handler {
 //     Unraid PHP proxy and the CLI working whether the daemon is bound to
 //     loopback, a wildcard, or a specific NIC IP. A browser page on another
 //     origin gets no such trust, and neither does a Host name that isn't this
-//     machine's, since that is how DNS rebinding reaches loopback.
+//     machine's, since that is how DNS rebinding reaches loopback. A request
+//     that a proxy on this host passed on is its sender's, not the host's.
 //   - Everyone else, which in practice means replication peers and Home
 //     Assistant, must present the configured API key. With no key configured they
 //     get 401 and a message saying where to generate one.
@@ -372,7 +411,7 @@ func apiKeyAuth(database *db.DB, local *localIPCache, verifier *apiKeyVerifier, 
 			// The Unraid PHP proxy connects to whichever address the daemon is
 			// bound to, so on a specific NIC bind its source address is that
 			// NIC IP rather than loopback (#139).
-			localAccess := isLocalRequest(r.RemoteAddr, local) && !isCrossOrigin(r) && isLocalHostHeader(r.Host, hostNames)
+			localAccess := isLocalRequest(r.RemoteAddr, local) && !isRelayed(r) && !isCrossOrigin(r) && isLocalHostHeader(r.Host, hostNames)
 			if localAccess && !legacyAdmin {
 				next.ServeHTTP(w, withAccess(r, accessLocal))
 				return
@@ -602,6 +641,22 @@ func isLocalRequest(remoteAddr string, local *localIPCache) bool {
 	}
 	host = strings.Trim(host, "[]")
 	return local.has(net.ParseIP(host))
+}
+
+// relayHeaders are the headers with which a proxy says that it passed a request
+// on. Browsers don't send them, and neither do the PHP proxy, the CLI or an SSH
+// tunnel.
+var relayHeaders = []string{"Forwarded", "Via", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Real-Ip"}
+
+// isRelayed reports whether a proxy passed this request on, so that its peer
+// address says nothing about who sent it. HTTP/1.0 counts, because that is what
+// nginx before 1.29.7 speaks to an upstream unless told otherwise, and nothing
+// on this host needs it. A proxy that uses HTTP/1.1 and adds no header can't be
+// recognised: docs/mcp.md gives the settings it needs (ADR 0005).
+func isRelayed(r *http.Request) bool {
+	return !r.ProtoAtLeast(1, 1) || slices.ContainsFunc(relayHeaders, func(name string) bool {
+		return len(r.Header.Values(name)) > 0
+	})
 }
 
 // localIPCacheTTL bounds how often the host's interface addresses are

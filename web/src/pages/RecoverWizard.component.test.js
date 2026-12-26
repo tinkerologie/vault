@@ -106,4 +106,50 @@ describe('RecoverWizard', () => {
     expect(screen.getByText(/set a Backup Passphrase in Settings → Security/)).toBeTruthy()
     expect(document.body.textContent).not.toMatch(/Settings → Encryption|backup password/i)
   })
+
+  it('calls only the newest backup the most recent one (#1042)', async () => {
+    api.listDBBackups.mockResolvedValue([
+      { ...backup(false), path: 'a', name: 'vault.db.latest.gz' },
+      { ...backup(false), path: 'b', name: 'vault.db.latest', timestamp: '2026-11-01T00:00:00Z' },
+    ])
+    render(RecoverWizard)
+    await connect()
+    await screen.findByRole('heading', { name: 'Choose which backup to restore' })
+    expect(screen.getAllByRole('radio')).toHaveLength(2)
+    expect(screen.getAllByText('Most recent backup')).toHaveLength(1)
+  })
+
+  it('removes its connection when the person leaves before a restore', async () => {
+    api.listDBBackups.mockResolvedValue([backup(false)])
+    const { unmount } = render(RecoverWizard)
+    await connect()
+    await screen.findByRole('heading', { name: 'Choose which backup to restore' })
+    expect(api.deleteStorage).not.toHaveBeenCalled()
+    unmount()
+    expect(api.deleteStorage).toHaveBeenCalledExactlyOnceWith(7)
+  })
+
+  it('removes a connection whose backup list arrives after the person left', async () => {
+    let answer
+    api.listDBBackups.mockReturnValue(new Promise((resolve) => { answer = resolve }))
+    const { unmount } = render(RecoverWizard)
+    await connect()
+    await vi.waitFor(() => expect(api.listDBBackups).toHaveBeenCalled())
+    unmount()
+    expect(api.deleteStorage).not.toHaveBeenCalled()
+    answer([backup(false)])
+    await vi.waitFor(() => expect(api.deleteStorage).toHaveBeenCalledExactlyOnceWith(7))
+  })
+
+  it('never removes a Destination once a restore has started', async () => {
+    api.listDBBackups.mockResolvedValue([backup(false)])
+    api.restoreDB.mockResolvedValueOnce({})
+    const { unmount } = render(RecoverWizard)
+    await connect()
+    await fireEvent.click(await screen.findByRole('button', { name: 'Restore this backup' }))
+    await fireEvent.click(await screen.findByRole('button', { name: 'Yes, restore my settings' }))
+    await vi.waitFor(() => expect(api.restoreDB).toHaveBeenCalled())
+    unmount()
+    expect(api.deleteStorage).not.toHaveBeenCalled()
+  })
 })

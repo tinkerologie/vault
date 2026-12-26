@@ -9,6 +9,7 @@
   import { SvelteSet } from 'svelte/reactivity'
   import { nameFieldError } from '../lib/jobForm.js'
   import { snapshot } from '../lib/unsaved.js'
+  import InlineNotice from './InlineNotice.svelte'
   import InlineSpinner from './InlineSpinner.svelte'
   import { ICONS, STORAGE_TYPE_COLORS, STORAGE_TYPE_ICONS } from '../lib/icons.js'
   import { cardClass } from '../lib/selectable.js'
@@ -23,7 +24,8 @@
     initial = null, // existing destination object when editing, null when adding
     submitLabel = 'Add Storage',
     // called with the created/updated destination; in recovery mode also with
-    // { dedupNotice }, the line saying what the dedup check found (#900)
+    // { dedupNotice }, the line saying what the dedup check found (#900), and
+    // else { missingFolder }, a local path that is not there now (#1051)
     onsaved = () => {},
     oncancel = () => {},
     ontoast = () => {}, // (message, type) — routed to the host page's Toast
@@ -127,6 +129,37 @@
 
   const keepsSecret = (key) => savedSecrets.has(key) && !(form.config[key] ?? '')
 
+  // What the server refuses to be without, by type: [config key, input id, name].
+  const REQUIRED = {
+    sftp: [['host', 'cfg_host', 'host'], ['user', 'cfg_user', 'username']],
+    smb: [['host', 'cfg_smbhost', 'host'], ['share', 'cfg_share', 'share']],
+    nfs: [['host', 'nfs_host', 'host'], ['export', 'nfs_export', 'export path']],
+    webdav: [['url', 'dav_url', 'server URL']],
+    s3: [['bucket', 's3_bucket', 'bucket'], ['region', 's3_region', 'region']],
+  }
+  let requiredTried = $state(false)
+  let missing = $derived((REQUIRED[form.type] || []).filter(([key]) => !String(form.config[key] ?? '').trim()))
+
+  const requiredProps = (id) => (requiredTried && missing.some((m) => m[1] === id)
+    ? { 'aria-invalid': 'true', 'aria-describedby': `${uid}-missing` }
+    : {})
+
+  // Vault looks for the Restore Points of a destination where it points now, so
+  // moving it leaves them behind (#1051).
+  const LOCATION_KEYS = ['path', 'host', 'share', 'export', 'url', 'bucket', 'endpoint', 'base_path']
+  const locationOf = (config) => JSON.stringify(LOCATION_KEYS.map((key) => config[key] ?? ''))
+  // svelte-ignore state_referenced_locally
+  const openedLocation = locationOf(form.config)
+  let moved = $derived(!recovery && !!init?.id && locationOf(form.config) !== openedLocation)
+  let restorePoints = $state(null)
+  $effect(() => {
+    if (!moved || restorePoints !== null) return
+    api.getDependentJobs(init.id).then(
+      (r) => { restorePoints = r?.restore_point_count ?? 0 },
+      () => { restorePoints = -1 }, // unknown, so warn
+    )
+  })
+
   // Field errors shown under their inputs (#688).
   let nameError = $state('')
   let pathError = $state('')
@@ -186,6 +219,12 @@
       document.getElementById(`${uid}-path`)?.focus()
       return
     }
+    if (missing.length > 0) {
+      requiredTried = true
+      await tick()
+      document.getElementById(missing[0][1])?.focus()
+      return
+    }
     saving = true
     try {
       // A new recovery connection saves neutral write-time values; when it
@@ -235,9 +274,15 @@
       }
       dirty = false
       const dedupNotice = recovery && dedupCheck && 'found' in dedupCheck ? (dedupCheck.found ? DEDUP_FOUND : DEDUP_NOT_FOUND) : ''
+      // A warning, not a refusal: the disk can be one that is not mounted now.
+      let missingFolder = ''
+      if (type === 'local' && !recovery) {
+        const found = await api.pathExists(config.path.trim()).catch(() => null)
+        if (found && (found.exists === false || found.is_dir === false)) missingFolder = config.path.trim()
+      }
       // Stay busy until the caller is done with the saved connection (the
       // recovery wizard lists it), so Connect cannot run twice.
-      await onsaved(result, { dedupNotice })
+      await onsaved(result, missingFolder ? { dedupNotice, missingFolder } : { dedupNotice })
     } catch (e) {
       const fieldMsg = nameFieldError(e.message, 'destination')
       if (fieldMsg) {
@@ -253,8 +298,10 @@
   }
 
   function applyType(nextType) {
-    // Re-clicking the selected type must not wipe entered credentials.
-    if (saving || nextType === form.type) return
+    // Re-clicking the selected type must not wipe entered credentials, and a
+    // saved destination keeps its type (#1051).
+    if (saving || init?.id || nextType === form.type) return
+    requiredTried = false
     const defaults = {
       local: { path: '', bandwidth_limit_mbps: 0 },
       sftp: { host: '', port: 22, user: '', password: '', base_path: '', bandwidth_limit_mbps: 0 },
@@ -375,7 +422,7 @@
     <div role="group" aria-label="Storage type" class="grid grid-cols-2 sm:grid-cols-3 gap-2">
       {#each storageTypes as t (t.value)}
         <button type="button" aria-pressed={form.type === t.value}
-          onclick={() => applyType(t.value)} disabled={saving}
+          onclick={() => applyType(t.value)} disabled={saving || (!!init?.id && form.type !== t.value)}
           class="flex items-center gap-2 px-3 py-2.5 rounded-lg border text-sm text-left transition-colors disabled:opacity-50 disabled:cursor-not-allowed
             {cardClass(form.type === t.value)} {form.type === t.value ? 'text-text' : 'text-text-muted hover:text-text'}">
           <svg aria-hidden="true" class="w-5 h-5 shrink-0 {storageColors[t.value] || 'text-text-muted'}" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d={storageIcons[t.value]}/></svg>
@@ -383,6 +430,9 @@
         </button>
       {/each}
     </div>
+    {#if init?.id}
+      <p class="text-xs text-text-dim mt-1.5">The type of a saved destination cannot be changed. Add another destination instead.</p>
+    {/if}
   </div>
 
   <!-- Dynamic config fields per type -->
@@ -413,7 +463,7 @@
     <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
       <div class="sm:col-span-2">
         <label for="cfg_host" class="block text-sm font-medium text-text-muted mb-1.5">Host</label>
-        <input id="cfg_host" type="text" bind:value={form.config.host}
+        <input id="cfg_host" {...requiredProps('cfg_host')} type="text" bind:value={form.config.host}
           class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text placeholder-text-muted" placeholder="e.g. 192.168.1.100" />
       </div>
       <div>
@@ -425,7 +475,7 @@
     <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
       <div>
         <label for="cfg_user" class="block text-sm font-medium text-text-muted mb-1.5">Username</label>
-        <input id="cfg_user" type="text" bind:value={form.config.user}
+        <input id="cfg_user" {...requiredProps('cfg_user')} type="text" bind:value={form.config.user}
           class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text placeholder-text-muted" />
       </div>
       <div>
@@ -460,7 +510,7 @@
     <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
       <div>
         <label for="cfg_smbhost" class="block text-sm font-medium text-text-muted mb-1.5">Host</label>
-        <input id="cfg_smbhost" type="text" bind:value={form.config.host}
+        <input id="cfg_smbhost" {...requiredProps('cfg_smbhost')} type="text" bind:value={form.config.host}
           class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text placeholder-text-muted" placeholder="e.g. 192.168.1.100" />
       </div>
       <div>
@@ -468,7 +518,7 @@
           <label for="cfg_share">Share</label>
           <Tooltip label="Share" text="The top-level SMB share name as configured on the server (e.g. Backups). Use the Path field below for a sub-folder within the share." />
         </div>
-        <input id="cfg_share" type="text" bind:value={form.config.share}
+        <input id="cfg_share" {...requiredProps('cfg_share')} type="text" bind:value={form.config.share}
           class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text placeholder-text-muted" placeholder="e.g. Backups" />
       </div>
     </div>
@@ -499,7 +549,7 @@
     <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
       <div class="sm:col-span-2">
         <label for="nfs_host" class="block text-sm font-medium text-text-muted mb-1.5">NFS Host</label>
-        <input id="nfs_host" type="text" bind:value={form.config.host} placeholder="e.g. 192.168.1.100"
+        <input id="nfs_host" {...requiredProps('nfs_host')} type="text" bind:value={form.config.host} placeholder="e.g. 192.168.1.100"
           class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text placeholder-text-muted" />
       </div>
       <div class="sm:col-span-2">
@@ -507,7 +557,7 @@
           <label for="nfs_export">Export Path</label>
           <Tooltip label="Export Path" text="The path the NFS server exports – matches the entry in /etc/exports on the server (e.g. /mnt/user/backups). This is what gets mounted, not a sub-path within it." />
         </div>
-        <input id="nfs_export" type="text" bind:value={form.config.export} placeholder="e.g. /mnt/user/backups"
+        <input id="nfs_export" {...requiredProps('nfs_export')} type="text" bind:value={form.config.export} placeholder="e.g. /mnt/user/backups"
           class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text placeholder-text-muted" />
       </div>
       <div>
@@ -544,7 +594,7 @@
         <label for="dav_url">Server URL</label>
         <Tooltip label="Server URL" text="Full URL to the WebDAV endpoint, e.g. https://nextcloud.example.com/remote.php/dav/files/username/" />
       </div>
-      <input id="dav_url" type="url" bind:value={form.config.url} placeholder="e.g. https://webdav.example.com/"
+      <input id="dav_url" {...requiredProps('dav_url')} type="url" bind:value={form.config.url} placeholder="e.g. https://webdav.example.com/"
         class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text font-mono placeholder-text-muted" />
       {#if form.config.url?.trim().toLowerCase().startsWith('http://')}
         <p class="text-xs text-warning mt-1" role="note">Plain HTTP: the login and backup data can be read on the network. Use it only on a network you trust, or use https://.</p>
@@ -629,7 +679,7 @@
     <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
       <div>
         <label for="s3_bucket" class="block text-sm font-medium text-text-muted mb-1.5">Bucket</label>
-        <input id="s3_bucket" type="text" bind:value={form.config.bucket} placeholder="e.g. my-vault-backups"
+        <input id="s3_bucket" {...requiredProps('s3_bucket')} type="text" bind:value={form.config.bucket} placeholder="e.g. my-vault-backups"
           class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text placeholder-text-muted" />
       </div>
       <div>
@@ -637,7 +687,7 @@
           <label for="s3_region">Region</label>
           <Tooltip label="Region" text="AWS region code, e.g. us-east-1. For S3-compatible providers, use the region required by the provider." />
         </div>
-        <input id="s3_region" type="text" bind:value={form.config.region} placeholder="e.g. us-east-1"
+        <input id="s3_region" {...requiredProps('s3_region')} type="text" bind:value={form.config.region} placeholder="e.g. us-east-1"
           class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text placeholder-text-muted" />
       </div>
     </div>
@@ -710,6 +760,15 @@
     </details>
   {/if}
   {/key}
+  {#if requiredTried && missing.length > 0}
+    <p id="{uid}-missing" class="text-xs text-danger" role="alert">Enter the {missing.map(([, , label]) => label).join(' and the ')}.</p>
+  {/if}
+  {#if moved && restorePoints}
+    <InlineNotice role="status">
+      {#if restorePoints > 0}{restorePoints} Restore Point{restorePoints === 1 ? ' is' : 's are'} stored at the old location.{:else}Restore Points can be stored at the old location.{/if}
+      Vault does not move them, and cannot restore them until you copy the files to the new one.
+    </InlineNotice>
+  {/if}
 
   {#if !recovery}
   <!-- Universal: bandwidth/write-rate throttling. For network destinations

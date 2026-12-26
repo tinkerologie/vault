@@ -100,7 +100,16 @@ func (work FolderRestoreWork) restore(ctx context.Context, r *Runner, approved *
 
 	writes := make(map[string]os.FileInfo)
 	ctx = engine.WithRestoreWrites(engine.WithReviewedFolderTarget(ctx, work.Target), writes)
+	var newest *engine.TarIndex
+	if listing, ok := stagedFolderIndex(steps[len(steps)-1].dir, engine.ListingSuffix); ok {
+		newest = &listing
+	}
+	replay := engine.NewChainReplay(newest)
 	for i, step := range steps {
+		ctx := ctx
+		if len(steps) > 1 {
+			ctx = engine.WithChainStep(ctx, replay, i == len(steps)-1)
+		}
 		start, end := 40+i*60/len(steps), 40+(i+1)*60/len(steps)
 		target := work.Target
 		target.Clean = i == 0 && work.Target.Clean
@@ -269,7 +278,7 @@ func (r *Runner) stageApprovedFolderChunks(ctx context.Context, plan ApprovedRes
 	chunks := make(map[dedup.ID]stagedChunk)
 	var offset int64
 	for name, entry := range manifest.Files {
-		if _, err := safepath.JoinUnderBase(target, name, entry.IsDir); err != nil {
+		if _, err := safepath.JoinEntry(target, name, entry.IsDir); err != nil {
 			return nil, changedApprovedRestore(err)
 		}
 		var size int64

@@ -42,7 +42,7 @@ function answer(code) {
 const locked = (_jobId, _rpId, { passphrase }) =>
   Promise.resolve(answer(passphrase === 'secret' ? '' : passphrase ? 'passphrase_wrong' : 'passphrase_required'))
 
-function pointFor(item, id, deduplicated) {
+function pointFor(item, id, deduplicated, recorded) {
   return {
     id,
     job_id: 1,
@@ -50,6 +50,7 @@ function pointFor(item, id, deduplicated) {
     created_at: `2026-12-${id}T02:00:00Z`,
     size_bytes: 1024,
     metadata: JSON.stringify({
+      ...(recorded ? { encryption: recorded } : {}),
       item_types: { [item.item_name]: item.item_type },
       item_sizes: { [item.item_name]: 1024 },
       ...(deduplicated ? { item_manifests: { [item.item_name]: 'ab'.repeat(32) } } : {}),
@@ -57,8 +58,8 @@ function pointFor(item, id, deduplicated) {
   }
 }
 
-async function openStep3({ item = DOCS, encryption = 'none', deduplicated = true, props = {} } = {}) {
-  api.getRestorePoints.mockResolvedValue([pointFor(item, 13, deduplicated), pointFor(item, 12, deduplicated)])
+async function openStep3({ item = DOCS, encryption = 'none', deduplicated = true, recorded = encryption, props = {} } = {}) {
+  api.getRestorePoints.mockResolvedValue([pointFor(item, 13, deduplicated, recorded), pointFor(item, 12, deduplicated, recorded)])
   render(RestoreWizard, { jobs: [{ id: 1, name: 'Test Job', encryption, items: [item], historical_items: [] }], initialJobId: 1, ...props })
   await fireEvent.click(await screen.findByRole('button', { name: /^Next/ }))
   await choosePoint(13)
@@ -141,6 +142,36 @@ describe('RestoreWizard with a locked Deduplicated Destination (#1013)', () => {
     await openStep3({ encryption: 'age', deduplicated: false })
     expect(field()).not.toBeNull()
     expect(checkButton().disabled).toBe(true)
+  })
+
+  // The Job's encryption can have changed since the backup (#1038).
+  it('requires the passphrase of an encrypted backup after encryption was turned off', async () => {
+    await openStep3({ encryption: 'none', deduplicated: false, recorded: 'age' })
+    expect(field()).not.toBeNull()
+    expect(checkButton().disabled).toBe(true)
+  })
+
+  it('asks for no passphrase for a plain backup after encryption was turned on', async () => {
+    api.preflightRestore.mockResolvedValue(answer(''))
+    await openStep3({ encryption: 'age', deduplicated: false, recorded: 'none' })
+    expect(field()).toBeNull()
+    await runChecks()
+    await waitFor(() => expect(startButton().disabled).toBe(false))
+  })
+
+  it('lets the checks decide for an older backup that did not record it', async () => {
+    await openStep3({ encryption: 'age', deduplicated: false, recorded: '' })
+    expect(screen.getByText(/Needed only if this backup is encrypted/)).toBeTruthy()
+    await runChecks()
+    await screen.findByText(/This backup is encrypted. Its Backup Passphrase is required/)
+    expect(startButton().disabled).toBe(true)
+  })
+
+  it('offers the field when the checks find an encrypted backup nothing pointed to', async () => {
+    await openStep3({ encryption: 'none', deduplicated: false, recorded: '' })
+    expect(field()).toBeNull()
+    await runChecks()
+    await waitFor(() => expect(field()).not.toBeNull())
   })
 
   it('forgets the answer when another Restore Point is chosen', async () => {

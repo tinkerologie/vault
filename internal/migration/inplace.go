@@ -1373,12 +1373,12 @@ func bestEffortLchown(root *os.Root, name string, uid, gid int) {
 	if err := root.Lchown(name, uid, gid); err != nil {
 		if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.ENOSYS) {
 			inPlaceChownWarnOnce.Do(func() {
-				log.Printf("migration: in-place restore: could not set ownership of %s to %d:%d: %v (continuing with daemon owner)", name, uid, gid, err)
+				log.Printf("migration: could not set ownership of %s to %d:%d: %v (continuing with daemon owner)", name, uid, gid, err)
 			})
 			return
 		}
 		inPlaceChownWarnOnce.Do(func() {
-			log.Printf("migration: in-place restore: could not set ownership of %s to %d:%d: %v", name, uid, gid, err)
+			log.Printf("migration: could not set ownership of %s to %d:%d: %v", name, uid, gid, err)
 		})
 	}
 }

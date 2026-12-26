@@ -477,6 +477,9 @@ func (p *fanoutRun) captureItem(ctx context.Context, item db.JobItem) (int, bool
 		fmt.Sprintf("Backing up %s (%s)%s — item %d of %d",
 			item.ItemName, item.ItemType, once, p.position, len(p.items)),
 		map[string]any{"item_name": item.ItemName, "item_type": item.ItemType, "destinations": len(p.healthy)})
+	if item.ItemType == "plugin" {
+		r.warnPluginInstallerOnly(runID, item)
+	}
 	p.liveItems.start(fanoutItemKey{itemType: item.ItemType, itemName: item.ItemName})
 
 	stageCtx, vmCapture := withVMShutdownCapture(itemCtx, item.ItemType)
@@ -608,6 +611,15 @@ func (p *fanoutRun) recordCaptureFailure(item db.JobItem, err error, extra map[s
 	maps.Copy(entry, extra)
 	p.captureFailedResults = append(p.captureFailedResults, entry)
 	p.liveItems.captureFailed()
+}
+
+// failSharedStorageFolder fails an item that would be stored in the folder of
+// owner, whose backup it would replace (#1045).
+func (p *fanoutRun) failSharedStorageFolder(item, owner db.JobItem) {
+	err := fmt.Errorf("not backed up: it would be stored in the same backup folder as %s %q and replace it; edit the Job and remove one of the two, or add it again under another name", owner.ItemType, owner.ItemName)
+	p.r.runLog(p.runID, runLogLevelError, fmt.Sprintf("%s %q was %s", item.ItemType, item.ItemName, err),
+		map[string]any{"item_name": item.ItemName, "item_type": item.ItemType, "error": err.Error()})
+	p.recordCaptureFailure(item, err, nil)
 }
 
 // deliver sends captured items to every healthy Destination concurrently,

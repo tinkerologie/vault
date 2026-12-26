@@ -336,7 +336,11 @@ func (e *charEvents) countStatus(typ, status string) int {
 
 func charCaptureEvents(t *testing.T, hub *ws.Hub) *charEvents {
 	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(hub.HandleWS))
+	registered := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hub.HandleWS(w, r)
+		close(registered)
+	}))
 	t.Cleanup(srv.Close)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	t.Cleanup(cancel)
@@ -345,6 +349,9 @@ func charCaptureEvents(t *testing.T, hub *ws.Hub) *charEvents {
 		t.Fatalf("dial hub: %v", err)
 	}
 	t.Cleanup(func() { _ = conn.CloseNow() })
+	// Dial returns before the hub knows the client, so a fast run could
+	// broadcast to nobody.
+	<-registered
 	conn.SetReadLimit(-1)
 	ev := &charEvents{done: make(chan struct{})}
 	go func() {

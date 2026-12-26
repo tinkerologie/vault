@@ -50,6 +50,10 @@ type fanoutTarget struct {
 	// missingParents names the items whose parent manifest this
 	// Deduplicated Destination no longer holds; they are captured in full.
 	missingParents map[string]bool
+	// mixedParents names the items whose folder in this Destination's parent
+	// Restore Point holds more than one item's files (#1045). They are
+	// captured in full.
+	mixedParents map[string]bool
 
 	// Populated during fan-out.
 	status         string
@@ -215,6 +219,12 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 	}
 
 	itemsToBackUp := len(items) - countCoordinateOnly(items)
+	configuredItems := len(items)
+	storedAs := make([]func(string) string, 0, len(targets))
+	for _, t := range targets {
+		storedAs = append(storedAs, func(folder string) string { return storage.StoredPath(t.dest.Type, folder) })
+	}
+	items, sharedItems, sharedOwners := db.SplitSharedStorageFolders(items, storedAs...)
 	run := db.JobRun{
 		JobID:        job.ID,
 		Status:       "running",
@@ -243,7 +253,7 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 	}()
 	run.ID = runID
 	recorded = true
-	commitStaleItems()
+	commitStaleItems(runID)
 	jobStart := time.Now().UTC()
 	defer r.forgetHealthGroup(runID)
 	for _, note := range promotionNotes {
@@ -478,6 +488,7 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 		r.reapSnapshots(ctx, runID)
 	}
 	r.markMissingDedupParents(ctx, runID, healthy, items)
+	r.markMixedParents(healthy, items)
 
 	globalExcludes := r.globalExcludePaths()
 	labelExclusions, _ := r.db.GetSettingBool("label_exclusions_enabled", docsmeta.DefaultBool("label_exclusions_enabled"))
@@ -552,6 +563,9 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 				p.liveItems.finish(key, size, name, errMsg)
 			}
 		}
+		for n, item := range sharedItems {
+			p.failSharedStorageFolder(item, sharedOwners[n])
+		}
 		if anyRunningTarget(healthy) {
 			p.runUnits(ctx, planStopUnits(job, items))
 		}
@@ -581,7 +595,7 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 	var itemsWithSkips, itemsWithDumpFailures int
 
 	// Record item-level capture notes (skips, database dumps, snapshot-resume).
-	baseItemResults := make([]map[string]any, 0, len(capturedItems)+len(p.captureFailedResults))
+	baseItemResults := make([]map[string]any, 0, len(capturedItems))
 	baseItemResults = append(baseItemResults, p.captureFailedResults...)
 	for _, c := range capturedItems {
 		var itemSize int64
@@ -681,7 +695,7 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 		r.statusMu.RUnlock()
 	}
 	outcome := summarizeFanoutOutcome(
-		targets, len(items), itemsToBackUp, len(capturedItems),
+		targets, configuredItems, itemsToBackUp, len(capturedItems),
 		captureFailedCount, itemsWithSkips, itemsWithDumpFailures,
 		cancelled, userCancelled, baseItemResults,
 	)
@@ -835,6 +849,8 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 			log.Printf("runner: post-script output: %s", strings.TrimSpace(output))
 		}
 		if err != nil {
+			r.runLog(runID, runLogLevelWarn, fmt.Sprintf("Post-script failed: %v", err),
+				map[string]any{"output": strings.TrimSpace(output)})
 			r.logActivity("warn", "backup",
 				fmt.Sprintf("Post-script failed: %s", job.Name),
 				terminalDetails(map[string]any{
@@ -1447,7 +1463,7 @@ func (r *Runner) recoverFanoutWorkerPanic(jobID, runID int64, t *fanoutTarget, r
 func selectFanoutEarliestParent(healthy []*fanoutTarget, item db.JobItem) (*fanoutTarget, bool) {
 	var earliest *fanoutTarget
 	for _, t := range healthy {
-		if t.bt.BackupType == "full" || t.bt.ParentRP == nil || !itemCapturedInParentRP(t.bt.ParentRP, item.ItemName) {
+		if t.bt.BackupType == "full" || t.bt.ParentRP == nil || !itemCapturedInParentRP(t.bt.ParentRP, item.ItemName) || t.mixedParents[item.ItemName] {
 			return nil, true
 		}
 		if t.dest.DedupEnabled && engine.SupportsStagedChunking(item.ItemType) {
@@ -1484,6 +1500,43 @@ func (r *Runner) markMissingDedupParents(ctx context.Context, runID int64, healt
 		}
 		if len(ids) > 0 {
 			r.markMissingDedupParentsOn(ctx, runID, t, ids)
+		}
+	}
+}
+
+// markMixedParents records, for each target with a parent Restore Point, the
+// items whose folder there was written by more than one item of that run: its
+// contents are not the item's own, so nothing may be compared with them (#1045).
+func (r *Runner) markMixedParents(healthy []*fanoutTarget, items []db.JobItem) {
+	for _, t := range healthy {
+		if t.bt.BackupType == "full" || t.bt.ParentRP == nil {
+			continue
+		}
+		run, err := r.db.GetJobRun(t.bt.ParentRP.JobRunID)
+		if err != nil {
+			continue // An imported Restore Point has no run.
+		}
+		var results []struct {
+			Name   string `json:"name"`
+			Type   string `json:"type"`
+			Status string `json:"status"`
+		}
+		if json.Unmarshal([]byte(run.Log), &results) != nil {
+			continue
+		}
+		written := make(map[string]int, len(results))
+		for _, res := range results {
+			if res.Status == "ok" {
+				written[storage.StoredPath(t.dest.Type, db.JobItem{ItemType: res.Type, ItemName: res.Name}.StorageFolder())]++
+			}
+		}
+		for _, item := range items {
+			if folder := item.StorageFolder(); folder != "" && written[storage.StoredPath(t.dest.Type, folder)] > 1 {
+				if t.mixedParents == nil {
+					t.mixedParents = make(map[string]bool)
+				}
+				t.mixedParents[item.ItemName] = true
+			}
 		}
 	}
 }
@@ -2035,6 +2088,10 @@ func (p *fanoutRun) finishDelivery(ctx context.Context, t *fanoutTarget, timesta
 			"items_failed": t.itemsFailed + captureFailedCount,
 			"job_name":     job.Name,
 			"backup_type":  effectiveBackupType,
+			"encryption":   "none",
+		}
+		if encryptPassphrase != "" {
+			rpMeta["encryption"] = "age"
 		}
 		if len(d.itemSizes) > 0 {
 			rpMeta["item_sizes"] = d.itemSizes

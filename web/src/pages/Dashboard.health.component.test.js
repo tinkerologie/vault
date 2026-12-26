@@ -29,7 +29,7 @@ const api = vi.hoisted(() => ({
   })),
   listReplicationSources: vi.fn(async () => []),
   getSettings: vi.fn(async () => ({})),
-  getJobHistory: vi.fn(async () => [{ id: 10, job_id: 1, status: 'completed', run_type: 'backup', started_at: '2026-12-01T02:00:00Z', size_bytes: 100 }]),
+  getRecentRuns: vi.fn(async () => [{ id: 10, job_id: 1, status: 'completed', run_type: 'backup', started_at: '2026-12-01T02:00:00Z', size_bytes: 100 }]),
   getRunnerStatus: vi.fn(async () => ({ active: false, queue: [] })),
   listRetentionPreview: vi.fn(async () => ({ jobs: [] })),
   listActivity: vi.fn(async () => []),

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { MAX_STOP_TIMEOUT_SECONDS, classifyJobDestinations, configuredSections, sectionSummaries, readFormMode, writeFormMode, nameFieldError, editLinkFor, parseEditLink, restorePointsLinkFor, parseRestorePointsLink, retentionLimit, retentionSummary } from './jobForm.js'
+import { MAX_STOP_TIMEOUT_SECONDS, numberErrors, classifyJobDestinations, configuredSections, sectionSummaries, readFormMode, writeFormMode, nameFieldError, editLinkFor, parseEditLink, restorePointsLinkFor, parseRestorePointsLink, retentionLimit, retentionSummary } from './jobForm.js'
 
 const defaults = {
   retention_count: 5, retention_days: 30, keep_latest: 0, keep_daily: 0, keep_weekly: 0, keep_monthly: 0, keep_yearly: 0,
@@ -300,5 +300,30 @@ describe('retentionLimit (#899)', () => {
   it('backs the review line wording', () => {
     expect(retentionSummary({ retention_count: 0, retention_days: 0 })).toBe('Keeps every backup')
     expect(retentionSummary({ retention_count: 3, retention_days: null })).toBe('Last 3 · No age limit')
+  })
+})
+
+describe('numberErrors (#1048)', () => {
+  it('accepts the defaults and emptied limits', () => {
+    expect(numberErrors(defaults)).toEqual({})
+    expect(numberErrors({ ...defaults, retention_count: null, keep_daily: '' })).toEqual({})
+  })
+
+  it('names each number that cannot be saved as typed', () => {
+    const errors = numberErrors({
+      ...defaults,
+      retention_count: -1,
+      retention_days: 1.5,
+      keep_latest: 99999999999,
+      max_parallel_uploads: 17,
+      retry_max_override: '11',
+      secondary_destinations: [
+        { storage_dest_id: 4, storage_dest_name: 'NAS', inherit_retention: false, keep_daily: -3 },
+        { storage_dest_id: 5, inherit_retention: true, keep_daily: -3 },
+      ],
+    })
+    expect(Object.keys(errors).sort()).toEqual(['keep_latest', 'max_parallel_uploads', 'retention_count', 'retention_days', 'retry_max_override', 'secondary-4-keep_daily'])
+    expect(errors.max_parallel_uploads).toBe('Max parallel uploads must be a whole number from 1 to 16')
+    expect(errors['secondary-4-keep_daily']).toContain('Daily for NAS')
   })
 })

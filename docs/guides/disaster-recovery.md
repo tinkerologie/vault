@@ -213,6 +213,10 @@ your storage are not rewritten. Without a Backup Passphrase, older ones still ho
 plaintext credentials until pruning removes them, after 14 more backups. Delete
 `_vault/vault.db.*` on the destination if you want them gone sooner.
 
+When you set a Backup Passphrase, the next database backup replaces
+`_vault/vault.db.latest.db` with the encrypted `_vault/vault.db.latest.age`.
+Readable copies with a date in their name stay until 14 newer copies exist.
+
 When you uninstall Vault, it keeps `vault.key`. A new installation can use the key to open the same destinations.
 
 If you have a copy of the key or do not need the backups, you can delete `/boot/config/plugins/vault/` after uninstallation.

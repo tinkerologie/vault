@@ -21,10 +21,10 @@ Vault writes compressed (and optionally encrypted) backup archives to a storage 
 
 ## Local
 
-| Field                             | Description                                                                                                                                                                                                                |
-| --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Path**                          | Absolute path to a dedicated folder for Vault's backups (e.g. `/mnt/user/backups/vault`). The directory must exist and be writable by the `vault` process. See [Allowed local paths](#allowed-local-paths).                |
-| **Stage beside this destination** | Stage temporary backup archives in a `.vault-stage` directory on this destination's disk rather than in cache pools or system temp. For a Job with Secondary Destinations, only the Primary Destination's setting applies. |
+| Field                             | Description                                                                                                                                                                                                                                                           |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Path**                          | Absolute path to a dedicated folder for Vault's backups (e.g. `/mnt/user/backups/vault`). The directory must exist and be writable by the `vault` process; Vault warns you when you save a path that does not exist. See [Allowed local paths](#allowed-local-paths). |
+| **Stage beside this destination** | Stage temporary backup archives in a `.vault-stage` directory on this destination's disk rather than in cache pools or system temp. For a Job with Secondary Destinations, only the Primary Destination's setting applies.                                            |
 
 **Notes:**
 
@@ -54,6 +54,8 @@ Vault checks the path as typed and again after following symlinks, so a link tha
 - Restore points that Vault recorded for jobs on the destination
 - Run directories that contain a Vault `manifest.json`
 - The deduplication repository in `_vault/`
+
+If another Destination uses the same folder, nothing is deleted and you can select **Keep backup files**. Two Deduplicated Destinations cannot use the same folder.
 
 Vault's database backups in `_vault/` are kept, and so is everything else in the folder. If some files could not be removed, the destination is still deleted and the page shows a warning. If Vault cannot open or list the destination, nothing is deleted, the destination is kept, and you can select **Keep backup files**. Deleting a job or a restore point, and retention cleanup, follow the same rules.
 

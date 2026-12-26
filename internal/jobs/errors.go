@@ -63,6 +63,10 @@ var ErrRestoreInProgress = errors.New("a restore for this job is in progress —
 // (ADR 0011 / #761).
 var ErrScheduleLocked = errors.New("this migrated production job's schedule is locked until migration settings review and recovery validation complete")
 
+// ErrJobChanged refuses an UpdateUnchanged whose Job was saved again since the
+// caller read it (#1046).
+var ErrJobChanged = errors.New("this job was changed after you opened it, so nothing was saved")
+
 // ErrLegacyHistoryProtected refuses deleting a read-only Legacy History Job so
 // its imported legacy Restore Points cannot be cascade-deleted (ADR 0011).
 var ErrLegacyHistoryProtected = errors.New("legacy history jobs are read-only and cannot be deleted")

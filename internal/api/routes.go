@@ -98,6 +98,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 	r.Use(middleware.Recoverer)
 	r.Use(middleware.Heartbeat("/ping"))
 	r.Use(BodySizeLimit(maxRequestBodySize))
+	r.Use(CompressResponses)
 	validOrigins, invalidOrigins := parseAllowedOrigins(s.config.AllowedOrigins)
 	if len(invalidOrigins) > 0 {
 		// A count, not the values: a rejected entry can be a URL with a login in it.
@@ -105,6 +106,8 @@ func (s *Server) setupRoutes() *chi.Mux {
 	}
 	allowedOrigins := newOriginSet(validOrigins)
 	s.hub.SetAllowedOrigins(validOrigins)
+	r.Use(FrameAncestors(validOrigins))
+	r.Use(middleware.SetHeader("X-Content-Type-Options", "nosniff"))
 
 	// Answer Private Network Access preflights before cors.Handler writes the
 	// preflight response, so Chrome/Brave don't block listed origins (issue #250).
@@ -113,7 +116,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 		// AllowOriginFunc rather than AllowedOrigins: go-chi/cors reads an empty
 		// AllowedOrigins as "allow all", and empty is the default here.
 		AllowOriginFunc: func(_ *http.Request, origin string) bool { return allowedOrigins.has(origin) },
-		AllowedMethods:  []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
+		AllowedMethods:  []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
 		AllowedHeaders:  []string{"Content-Type", "X-API-Key"},
 		MaxAge:          300,
 	}))
@@ -270,6 +273,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 			r.Get("/schedule-preview", jobH.SchedulePreview)
 			r.Get("/{id}", jobH.Get)
 			r.Put("/{id}", jobH.Update)
+			r.Patch("/{id}", jobH.Patch)
 			r.Delete("/{id}", jobH.Delete)
 			r.Get("/{id}/history", jobH.GetHistory)
 			r.Get("/{id}/restore-points", jobH.GetRestorePoints)

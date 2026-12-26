@@ -221,15 +221,21 @@ export const api = {
   getJob: (id) => request('GET', `/jobs/${id}`),
   createJob: (data) => request('POST', '/jobs', data),
   updateJob: (id, data) => request('PUT', `/jobs/${id}`, data),
+  // Sets only name and/or enabled, so an older copy of the Job in this tab
+  // cannot undo other settings (#1046).
+  patchJob: (id, patch) => request('PATCH', `/jobs/${id}`, patch),
   deleteJob: (id, deleteFiles = false) => request('DELETE', `/jobs/${id}${deleteFiles ? '?deleteFiles=true' : ''}`),
   getStaleItems: (id) => request('GET', `/jobs/${id}/stale-items`),
   deleteJobItem: (id, itemId) => request('DELETE', `/jobs/${id}/items/${itemId}`),
   removeStaleItems: (id) => request('POST', `/jobs/${id}/stale-items/remove`),
   getJobHistory: (id, limit = 50) => request('GET', `/jobs/${id}/history?limit=${limit}`),
   getHistory: (limitPerJob = 200) => request('GET', `/history?limit_per_job=${limitPerJob}`),
+  // The newest runs on the server, whichever Jobs they belong to.
+  getRecentRuns: (limit = 50) => request('GET', `/history?limit=${limit}`),
   // getHistoryTrend returns server-bucketed backup-size or job-duration totals
   // (run/day/week buckets depending on period) for the History page's trend
-  // charts. `metric` is "size" (default) or "duration".
+  // charts. `metric` is "size" (default), "duration", or "runs" for one point
+  // per Backup Run that made a backup.
   getHistoryTrend: (period = '30d', metric = 'size') =>
     request('GET', `/history/trend?period=${encodeURIComponent(period)}&metric=${encodeURIComponent(metric)}`),
   // Manually trigger a storage destination health check; returns

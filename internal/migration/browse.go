@@ -215,7 +215,7 @@ func normalizeBrowsePrefix(raw string) (string, error) {
 			return "", fmt.Errorf("%w: prefix must not contain path traversal", ErrInvalidInput)
 		}
 	}
-	rel, err := safepath.NormalizeRelative(stripped, false)
+	rel, err := safepath.NormalizeEntry(stripped, false)
 	if err != nil {
 		return "", fmt.Errorf("%w: invalid prefix: %w", ErrInvalidInput, err)
 	}
@@ -465,7 +465,7 @@ func validateArchiveMemberPath(raw string, isDir bool, allowLeadingSlash bool) (
 		}
 	}
 
-	rel, err := safepath.NormalizeRelative(trimmed, false)
+	rel, err := safepath.NormalizeEntry(trimmed, false)
 	if err != nil {
 		return "", hadLeadingSlash, false, fmt.Errorf("%w: unsafe entry path %q: %w", ErrHostileArchive, raw, err)
 	}

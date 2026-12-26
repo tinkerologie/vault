@@ -31,7 +31,7 @@ const api = vi.hoisted(() => ({
   getSettings: vi.fn(async () => ({})),
   updateSettings: vi.fn(async () => ({})),
   listStorage: vi.fn(async () => [{ id: 1, name: 'Local', type: 'local', offsite: false }]),
-  getJobHistory: vi.fn(async () => [{ id: 10, job_id: 1, status: 'completed', run_type: 'backup', started_at: '2026-12-01T02:00:00Z', size_bytes: 100 }]),
+  getRecentRuns: vi.fn(async () => [{ id: 10, job_id: 1, status: 'completed', run_type: 'backup', started_at: '2026-12-01T02:00:00Z', size_bytes: 100 }]),
   getRunnerStatus: vi.fn(async () => ({ active: false, queue: [] })),
   listRetentionPreview: vi.fn(async () => ({ jobs: [] })),
   listActivity: vi.fn(async () => []),
@@ -96,5 +96,62 @@ describe('Dashboard No Offsite Copy warning (#785)', () => {
     render(Dashboard)
     await vi.waitFor(() => expect(api.getHealthSummary).toHaveBeenCalled())
     expect(screen.queryByRole('heading', { name: 'No offsite copy' })).toBeNull()
+  })
+})
+
+describe('Dashboard 3-2-1 settings during a refresh (#1063)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    api.getHealthSummary.mockResolvedValue({ ...localOnly, no_offsite_copy: false })
+    api.getSettings.mockResolvedValue({})
+    globalThis.ResizeObserver = class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+  })
+  afterEach(() => {
+    delete globalThis.ResizeObserver
+    api.getSettings.mockResolvedValue({})
+  })
+
+  const hideButton = () => screen.queryByRole('button', { name: 'Hide 3-2-1 Backup Rule' })
+  async function refresh() {
+    const reads = api.getSettings.mock.calls.length
+    state.wsHandler({ type: 'config_changed' })
+    await vi.waitFor(() => expect(api.getSettings.mock.calls.length).toBeGreaterThan(reads), { timeout: 4000 })
+  }
+
+  it('keeps the tile hidden when an older refresh ends after the change', async () => {
+    render(Dashboard)
+    await vi.waitFor(() => expect(hideButton()).toBeTruthy())
+    let answer
+    api.getSettings.mockReturnValueOnce(new Promise((resolve) => { answer = resolve }))
+    await refresh()
+    await fireEvent.click(hideButton())
+    await vi.waitFor(() => expect(hideButton()).toBeNull())
+    const runReads = api.getRecentRuns.mock.calls.length
+    answer({ backup_rule_enabled: 'true' })
+    await vi.waitFor(() => expect(api.getRecentRuns.mock.calls.length).toBeGreaterThan(runReads))
+    expect(hideButton()).toBeNull()
+  })
+
+  it('keeps the tile hidden when a refresh cannot read the settings', async () => {
+    api.getSettings.mockResolvedValueOnce({ backup_rule_enabled: 'false' }).mockRejectedValue(new Error('offline'))
+    render(Dashboard)
+    await vi.waitFor(() => expect(api.getRecentRuns).toHaveBeenCalled())
+    const runReads = api.getRecentRuns.mock.calls.length
+    await refresh()
+    await vi.waitFor(() => expect(api.getRecentRuns.mock.calls.length).toBeGreaterThan(runReads))
+    expect(hideButton()).toBeNull()
+  })
+
+  it('shows the tile again when hiding it fails', async () => {
+    render(Dashboard)
+    await vi.waitFor(() => expect(hideButton()).toBeTruthy())
+    api.updateSettings.mockRejectedValueOnce(new Error('disk full'))
+    await fireEvent.click(hideButton())
+    expect(await screen.findByText('disk full')).toBeTruthy()
+    expect(hideButton()).toBeTruthy()
   })
 })

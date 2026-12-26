@@ -6,6 +6,7 @@
   import { api, isReplicaMode } from '../lib/api.js'
   import { onWsMessage } from '../lib/ws.svelte.js'
   import { capacityUsage } from '../lib/capacity.js'
+  import { calendarDays, calendarTotals, sizeTrendChange } from '../lib/dashboardCharts.js'
   import { relTime, relTimeUntil, formatSpeed, formatBytes, largestBackupsByJob, formatInt, formatDate, itemDisplayLabel } from '../lib/utils.js'
   import { getProgress, handleProgressMessage, restoreFromStatus, syncFromStatus } from '../lib/progress.svelte.js'
   import { isJobRunningOrQueued } from '../lib/job-active.js'
@@ -56,7 +57,15 @@
   let health = $state(null)
   let jobs = $state([])
   let storage = $state([])
-  let recentRuns = $state([])
+  // The newest runs on the server, whichever Jobs they belong to (#1027). More
+  // than the ten a tile shows, so "Run all" can't fill the list with runs that
+  // have not finished yet.
+  const NEWEST_RUNS = 50
+  let newestRuns = $state([])
+  const recentRuns = $derived(newestRuns.slice(0, 10))
+  // A failed load is unknown, never "no runs" or "no schedule" (#681).
+  let runsError = $state(false)
+  let nextRunsError = $state(false)
   let containers = $state([])
   let vms = $state([])
   let folders = $state([])
@@ -249,7 +258,26 @@
     refreshHealthSummary()
   }
 
+  // Counts the setting changes made here, at their start and end: a refresh
+  // that was already reading must not put the old value back (#1063).
+  let settingsChanges = 0
+  async function changeSetting(key, value, failure, done = '') {
+    const original = settings[key]
+    settings = { ...settings, [key]: value }
+    settingsChanges++
+    try {
+      await api.updateSettings({ [key]: value })
+      if (done) showToast(done)
+    } catch (e) {
+      settings = { ...settings, [key]: original }
+      showToast(e.message || failure, 'error')
+    } finally {
+      settingsChanges++
+    }
+  }
+
   async function loadDashboard() {
+    const changesBefore = settingsChanges
     try {
       const [h, j, s, cRes, vRes, fRes, nextRunsData, hSummary, replSources, sett] = await Promise.all([
         api.health(),
@@ -258,10 +286,10 @@
         api.listContainers().catch(() => ({ items: [], available: false, failed: true })),
         api.listVMs().catch(() => ({ items: [], available: false, failed: true })),
         api.listFolders().catch(() => ({ items: [], available: false, failed: true })),
-        api.getNextRuns().catch(() => ({})),
+        api.getNextRuns().catch(() => null),
         api.getHealthSummary().catch(() => null),
         api.listReplicationSources().catch(() => []),
-        api.getSettings().catch(() => ({})),
+        api.getSettings().catch(() => null),
       ])
       health = h
       jobs = j || []
@@ -271,9 +299,10 @@
       folders = fRes.items || []
       discoveryAvailable = { containers: cRes.available !== false, vms: vRes.available !== false, folders: fRes.available !== false }
       nextRuns = nextRunsData || {}
+      nextRunsError = nextRunsData === null
       healthSummary = hSummary
       replicationSources = replSources || []
-      settings = sett || {}
+      if (sett && changesBefore === settingsChanges) settings = sett
 
       // Feed the anomaly tile's count from the shared store (also kept live by
       // WS). Only when anomaly detection is enabled — otherwise the tile hides.
@@ -281,25 +310,13 @@
       // unloaded anomaly list as "no critical anomalies" (#889).
       const anomalyLoad = getAnomalyEnabled() ? loadAnomalyCount() : null
 
-      let historyFailed = false
-      const runPromises = jobs.slice(0, 10).map(async (job) => {
-        try {
-          const runs = await api.getJobHistory(job.id, 5)
-          return (runs || []).map(r => ({ ...r, jobName: job.name }))
-        } catch {
-          historyFailed = true
-          return []
-        }
-      })
-      const allRuns = await Promise.all(runPromises)
+      const runs = await api.getRecentRuns(NEWEST_RUNS).catch(() => null)
       await anomalyLoad
-      recentRuns = allRuns.flat().sort((a, b) => new Date(b.started_at).getTime() - new Date(a.started_at).getTime()).slice(0, 10)
+      const jobNames = new Map(jobs.map((job) => [job.id, job.name]))
+      runsError = runs === null
+      newestRuns = (runs || []).map((run) => ({ ...run, jobName: jobNames.get(run.job_id) }))
       // A replica never discovers items (api.js), so that isn't a gap there.
-      statusIncomplete = historyFailed || (!isReplicaMode() && isDiscoveryIncomplete({ container: cRes, vm: vRes, folder: fRes }, hSummary))
-      // Refresh the Largest-backups tile from a broad history window so it
-      // reflects the true largest backup, not just the latest incremental.
-      // Fire-and-forget so it never delays the rest of the dashboard.
-      loadLargest()
+      statusIncomplete = runsError || (!isReplicaMode() && isDiscoveryIncomplete({ container: cRes, vm: vRes, folder: fRes }, hSummary))
       // Retention prune counts change whenever a backup runs or a policy edits,
       // both of which reload the dashboard — drop the cache so the $effect below
       // re-fetches instead of showing stale prunable counts until remount.
@@ -387,30 +404,12 @@
 
   // Dismiss (×) on the 3-2-1 panel: hide immediately, persist, and revert on
   // failure. Re-enabled from Settings → Dashboard.
-  async function dismissBackupRule() {
-    const original = settings.backup_rule_enabled
-    settings = { ...settings, backup_rule_enabled: 'false' }
-    try {
-      await api.updateSettings({ backup_rule_enabled: 'false' })
-      showToast('3-2-1 Backup Rule hidden – re-enable in Settings → Dashboard')
-    } catch (e) {
-      settings = { ...settings, backup_rule_enabled: original }
-      showToast(e.message || 'Could not hide the panel', 'error')
-    }
-  }
+  const dismissBackupRule = () => changeSetting('backup_rule_enabled', 'false', 'Could not hide the panel',
+    '3-2-1 Backup Rule hidden – re-enable in Settings → Dashboard')
 
   // Persist the chosen 3-2-1 goal (optimistic, revert on failure). When unset,
   // the panel auto-detects the goal from the current setup.
-  async function setBackupRuleGoal(goal) {
-    const original = settings.backup_rule_goal
-    settings = { ...settings, backup_rule_goal: goal }
-    try {
-      await api.updateSettings({ backup_rule_goal: goal })
-    } catch (e) {
-      settings = { ...settings, backup_rule_goal: original }
-      showToast(e.message || 'Could not save backup goal', 'error')
-    }
-  }
+  const setBackupRuleGoal = (goal) => changeSetting('backup_rule_goal', goal, 'Could not save backup goal')
 
   // One classification shared with Disaster Recovery, so both pages count the
   // same items the same way (#708): protected, out of date, pending first
@@ -532,19 +531,18 @@
   })
 
   // Most recent completed/failed backup (not restore) for the Last-backup tile.
-  const lastBackup = $derived(recentRuns.find(r => (r.run_type || 'backup') === 'backup' && r.status !== 'running') || null)
+  const lastBackup = $derived(newestRuns.find(r => (r.run_type || 'backup') === 'backup' && r.status !== 'running') || null)
 
-  // Recent backup success rate from the runs we already loaded (not a full 30d
-  // window — that would need a history endpoint this page doesn't fetch).
+  // Success rate of the ten newest finished backups on the server.
   const successStats = $derived.by(() => {
-    const runs = recentRuns.filter(r => (r.run_type || 'backup') === 'backup' && r.status !== 'running')
+    const runs = newestRuns.filter(r => (r.run_type || 'backup') === 'backup' && r.status !== 'running').slice(0, 10)
     if (!runs.length) return null
     const ok = runs.filter(r => r.status === 'completed' || r.status === 'success').length
     return { pct: Math.round((ok / runs.length) * 100), ok, total: runs.length }
   })
 
-  // recentRuns only samples ten jobs, so what the server counted across every job
-  // must still count: no panel may contradict the health tile.
+  // recentRuns is only the newest ten runs, so what the server counted across every
+  // job must still count: no panel may contradict the health tile.
   const runOutcomes = $derived(mergeRunCounts(countRunOutcomes(recentRuns), healthSummary))
   const recentFailures = $derived(runOutcomes.failures)
   // The 3-2-1 card names failing backups, so failed restores stay out of it.
@@ -617,25 +615,6 @@
     return { used, total, pct: Math.min(100, Math.max(0, Math.round((used / total) * 100))), count: known.length }
   })
 
-  // Largest backup per job. Sourced from a broad history window (not the
-  // short recentRuns slice) so an older full backup is not hidden once
-  // smaller incrementals become the most recent runs. Populated by
-  // loadLargest() during the dashboard load.
-  let largestBackups = $state([])
-  // Guards against a slow reload's response overwriting a newer one: each
-  // call claims a generation and only the latest applies its result.
-  let largestLoadGeneration = 0
-  async function loadLargest() {
-    const generation = ++largestLoadGeneration
-    try {
-      const history = await api.getHistory(200)
-      const nameByJob = new Map(jobs.map(j => [j.id, j.name]))
-      if (generation === largestLoadGeneration) {
-        largestBackups = largestBackupsByJob(history, nameByJob)
-      }
-    } catch { /* keep previous value on failure */ }
-  }
-
   // ── Lazily-loaded data for optional tiles (default-off, so fetched only when
   // the user adds the tile). Each guards against duplicate in-flight loads and
   // records the Dashboard reload it last answered for, because an empty result is
@@ -660,6 +639,47 @@
     }
   }
   function retryTrend() { trendReload = -1; loadTrend() }
+
+  // Backup calendar: every Backup Run of the last five weeks, grouped by local day.
+  /** @type {Array<{ start: string, status: string, total_bytes: number }> | null} */
+  let calendarRuns = $state(null)
+  let calendarLoading = $state(false)
+  let calendarError = $state(false)
+  let calendarReload = -1
+  async function loadCalendar() {
+    if (calendarLoading || calendarReload === dashboardReloads) return
+    calendarLoading = true
+    calendarError = false
+    const reload = dashboardReloads
+    try { calendarRuns = (await api.getHistoryTrend('5w', 'runs'))?.points ?? [] } catch { calendarRuns = null; calendarError = true } finally {
+      calendarLoading = false
+      calendarReload = reload
+      if (reload !== dashboardReloads) loadCalendar()
+    }
+  }
+  function retryCalendar() { calendarReload = -1; loadCalendar() }
+
+  // Largest backup per Job over a year, so an old full backup is not hidden
+  // once smaller incrementals are the newest runs.
+  let largestBackups = $state([])
+  let largestLoading = $state(false)
+  let largestError = $state(false)
+  let largestReload = -1
+  async function loadLargest() {
+    if (largestLoading || largestReload === dashboardReloads) return
+    largestLoading = true
+    largestError = false
+    const reload = dashboardReloads
+    try {
+      const points = (await api.getHistoryTrend('1y', 'runs'))?.points ?? []
+      largestBackups = largestBackupsByJob(points.map((p) => ({ job_id: p.job_id, size_bytes: p.total_bytes })), new Map(jobs.map((j) => [j.id, j.name])))
+    } catch { largestBackups = []; largestError = true } finally {
+      largestLoading = false
+      largestReload = reload
+      if (reload !== dashboardReloads) loadLargest()
+    }
+  }
+  function retryLargest() { largestReload = -1; loadLargest() }
 
   const dedupDestinations = $derived(storage.filter(s => s.dedup_enabled))
   /** @type {{ ratio: number, logical: number, physical: number } | null} */
@@ -693,6 +713,8 @@
   let forecastSummary = $state(null)
   let forecastLoading = $state(false)
   let forecastError = $state(false)
+  // Why there is no forecast (#1027).
+  let forecastNote = $state('')
   let forecastReload = -1
   async function loadForecast() {
     if (forecastLoading || forecastReload === dashboardReloads) return
@@ -705,6 +727,7 @@
       // A destination we couldn't read might be the one filling up first.
       if (trajectories.some(entry => entry === null)) { forecastSummary = null; forecastError = true; return }
       let soonest = null
+      let measured = false
       for (const entry of trajectories) {
         if (!entry) continue
         const samples = (entry.t?.samples || []).filter(sm => sm.free_bytes != null)
@@ -712,12 +735,16 @@
         const first = samples[0], last = samples[samples.length - 1]
         const days = (new Date(last.sampled_at).getTime() - new Date(first.sampled_at).getTime()) / 86400000
         if (days <= 0) continue
+        measured = true
         const perDay = (first.free_bytes - last.free_bytes) / days // bytes consumed/day
         if (perDay <= 0) continue // not filling
         const daysToFull = last.free_bytes / perDay
         if (!soonest || daysToFull < soonest.days) soonest = { name: entry.d.name, days: Math.round(daysToFull), perDay }
       }
       forecastSummary = soonest
+      forecastNote = !dests.length ? 'No Destination has reported its free space yet'
+        : !measured ? 'Not enough capacity checks yet'
+        : 'No Destination is filling up'
     } catch { forecastError = true } finally {
       forecastLoading = false
       forecastReload = reload
@@ -804,24 +831,23 @@
   $effect(() => {
     if (dashboardReloads === 0) return
     const has = (id) => layout.order.includes(id)
-    const wantsTrend = has('sizeTrend') || has('calendar')
+    const wantsTrend = has('sizeTrend')
+    const wantsCalendar = has('calendar')
+    const wantsLargest = has('largest')
     const wantsDedup = has('savings')
     const wantsForecast = has('forecast')
     const wantsRetention = has('retention') && jobsWithRetention.length > 0
     untrack(() => {
       if (wantsTrend) loadTrend()
+      if (wantsCalendar) loadCalendar()
+      if (wantsLargest) loadLargest()
       if (wantsDedup) loadDedup()
       if (wantsForecast) loadForecast()
       if (wantsRetention) loadRetention()
     })
   })
 
-  const trendChange = $derived.by(() => {
-    const pts = trendData?.points?.filter(p => p.total_bytes > 0) || []
-    if (pts.length < 2) return null
-    const first = pts[0].total_bytes, last = pts[pts.length - 1].total_bytes
-    return { first, last, pctChange: first > 0 ? Math.round(((last - first) / first) * 100) : 0 }
-  })
+  const trendChange = $derived(sizeTrendChange(trendData?.points))
 
   // SVG polyline points for the size-trend sparkline (normalized to 300×64).
   const trendPolyline = $derived.by(() => {
@@ -833,54 +859,26 @@
 
   // Contribution-graph heatmap: the last 5 weeks aligned Sun→Sat so each grid
   // column is a whole week. Cells are coloured by that day's backup size.
-  const calendarGrid = $derived.by(() => {
-    if (!trendData?.points?.length) return null
-    const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-    const byDay = {}
-    let max = 1
-    for (const p of trendData.points) {
-      const key = (p.start || '').slice(0, 10)
-      if (!key) continue
-      byDay[key] = (byDay[key] || 0) + (p.total_bytes || 0)
-      if (byDay[key] > max) max = byDay[key]
-    }
-    const DAY = 86400000
-    const nowD = new Date(Date.now())
-    const todayMs = new Date(nowD.getFullYear(), nowD.getMonth(), nowD.getDate()).getTime()
-    const endMs = todayMs + (6 - new Date(todayMs).getDay()) * DAY // Saturday of this week
-    const days = []
-    for (let i = 34; i >= 0; i--) {
-      const dMs = endMs - i * DAY
-      const d = new Date(dMs)
-      const key = ymd(d)
-      const bytes = byDay[key] || 0
-      days.push({ key, bytes, intensity: bytes / max, future: dMs > todayMs, label: d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) })
-    }
-    return { days, max }
-  })
+  const calendarGrid = $derived(calendarRuns?.length ? calendarDays(calendarRuns) : null)
+
+  function calDayLabel(d) {
+    return d.date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+  }
+  function calDayText(d) {
+    if (d.future) return 'Upcoming'
+    if (!d.runs) return 'No backup'
+    return `${d.bytes ? `${formatBytes(d.bytes)} backed up` : 'Backed up, nothing new to store'}${d.partial ? ' (partial)' : ''}`
+  }
 
   function calCellStyle(d) {
     if (d.future) return 'background: var(--color-surface-3); opacity: 0.35;'
-    if (!d.bytes) return 'background: var(--color-surface-4);'
+    if (!d.runs) return 'background: var(--color-surface-4);'
     const pct = Math.round(35 + d.intensity * 65)
-    return `background: color-mix(in srgb, var(--color-success) ${pct}%, transparent);`
+    return `background: color-mix(in srgb, var(--color-${d.partial ? 'warning' : 'success'}) ${pct}%, transparent);`
   }
 
   // Summary stats shown beside the heatmap so the wide tile isn't mostly empty.
-  const calendarStats = $derived.by(() => {
-    if (!calendarGrid) return null
-    const past = calendarGrid.days.filter(d => !d.future)
-    const ran = past.filter(d => d.bytes > 0).length
-    // Current streak: consecutive days with a backup, counting back from the
-    // most recent past day.
-    let streak = 0
-    for (let i = past.length - 1; i >= 0; i--) {
-      if (past[i].bytes > 0) streak++
-      else break
-    }
-    const total = past.reduce((a, d) => a + d.bytes, 0)
-    return { ran, days: past.length, streak, total }
-  })
+  const calendarStats = $derived(calendarGrid ? calendarTotals(calendarGrid) : null)
 
   const healthScore = $derived(healthSummary?.health_score ?? 0)
   const healthCounts = $derived({ failures: recentFailures, unprotected: knownUnprotected, outOfDate: outOfDateCount, pending: statusCounts.pending, warnings: runOutcomes.warnings, skipped: runOutcomes.skipped, cancelled: runOutcomes.cancelled, unhealthy: unhealthyDests.length, criticalAnomalies, incomplete: statusIncomplete || anomaliesUnknown })
@@ -954,7 +952,7 @@
     if (id === 'anomalies') return getAnomalyEnabled()
     if (id === 'protection') return totalItems > 0 || ignoredCount > 0
     if (id === 'savings') return storage.some(s => s.dedup_enabled)
-    if (id === 'largest') return largestBackups.length > 0
+    if (id === 'largest') return largestBackups.length > 0 || largestError
     if (id === 'retention') return jobsWithRetention.length > 0
     if (id === 'replicationStatus') return replicationSources.length > 0
     // sizeTrend / calendar / forecast render their own loading/empty state, so
@@ -1223,7 +1221,15 @@
   </div>
 {/snippet}
 
+{#snippet tileError(icon, label, title, onretry)}
+  <div class="bg-surface-2 border border-border rounded-xl p-3.5 min-h-[104px] flex flex-col">
+    {@render mHead(icon, label)}
+    <div class="mt-auto"><LoadError compact {title} {onretry} /></div>
+  </div>
+{/snippet}
+
 {#snippet tNextRun()}
+  {#if nextRunsError}{@render tileError(CATALOG.nextrun.icon, 'Next run', "Couldn't load the schedule", runDashboardReload)}{:else}
   <a href="#/jobs" class="bg-surface-2 border border-border rounded-xl p-3.5 min-h-[104px] flex flex-col cursor-pointer hover:border-vault/40 card-lift retro-stat-tile">
     {@render mHead(CATALOG.nextrun.icon, 'Next run', 'blue')}
     {#if soonestNextRun}
@@ -1234,9 +1240,11 @@
     {/if}
     <p class="text-2xs text-text-muted font-medium mt-auto pt-1.5 tabular-nums">{jobs.length} job{jobs.length === 1 ? '' : 's'} · {enabledJobs.length} enabled</p>
   </a>
+  {/if}
 {/snippet}
 
 {#snippet tLastBackup()}
+  {#if runsError}{@render tileError(CATALOG.lastbackup.icon, 'Last backup', "Couldn't load recent runs", runDashboardReload)}{:else}
   {@const lastTone = !lastBackup ? 'neutral' : (lastBackup.status === 'completed' || lastBackup.status === 'success') ? 'emerald' : lastBackup.status === 'running' ? 'blue' : lastBackup.status === 'partial' ? 'amber' : (lastBackup.status === 'skipped' || lastBackup.status === 'cancelled') ? 'neutral' : 'rose'}
   <a href="#/history" class="bg-surface-2 border border-border rounded-xl p-3.5 min-h-[104px] flex flex-col cursor-pointer hover:border-vault/40 card-lift retro-stat-tile">
     {@render mHead(CATALOG.lastbackup.icon, 'Last backup', lastTone)}
@@ -1259,9 +1267,10 @@
         <p class="text-2xs text-text-muted mt-auto pt-1.5 tabular-nums">{formatBytes(lastBackup.size_bytes || 0)}{lastBackup.duration_seconds ? ` · ${fmtDur(lastBackup.duration_seconds)}` : ''}</p>
       {/if}
     {:else}
-      <p class="text-base font-bold text-text-dim">No runs yet</p>
+      <p class="text-base font-bold text-text-dim">{newestRuns.length ? 'No recent backup' : 'No runs yet'}</p>
     {/if}
   </a>
+  {/if}
 {/snippet}
 
 {#snippet tThreeTwoOne()}
@@ -1340,7 +1349,9 @@
 {/snippet}
 
 {#snippet tActivity()}
+  {#if runsError}{@render tileError(CATALOG.activity.icon, 'Recent activity', "Couldn't load recent runs", runDashboardReload)}{:else}
   <ActivityTimeline runs={recentRuns} maxItems={6} />
+  {/if}
 {/snippet}
 
 {#snippet tJobs()}
@@ -1633,17 +1644,19 @@
 {/snippet}
 
 {#snippet tSuccessRate()}
+  {#if runsError}{@render tileError(CATALOG.successrate.icon, 'Success rate', "Couldn't load recent runs", runDashboardReload)}{:else}
   <a href="#/history" class="bg-surface-2 border border-border rounded-xl p-3.5 min-h-[104px] flex flex-col cursor-pointer hover:border-vault/40 transition-colors">
     {@render mHead(CATALOG.successrate.icon, 'Success rate')}
     {#if successStats}
       <p class="text-metric leading-none font-bold text-text tabular-nums">{successStats.pct}%</p>
       <div class="h-1.5 bg-surface-4 rounded-full overflow-hidden mt-2.5"><div class="h-full {successStats.pct >= 90 ? 'bg-success' : successStats.pct >= 50 ? 'bg-warning' : 'bg-danger'}" style="width: {successStats.pct}%"></div></div>
-      <p class="text-2xs text-text-muted mt-1.5 tabular-nums">{successStats.ok} of {successStats.total} recent runs</p>
+      <p class="text-2xs text-text-muted mt-1.5 tabular-nums">{successStats.ok} of {successStats.total} newest run{successStats.total === 1 ? '' : 's'}</p>
     {:else}
       <p class="text-metric leading-none font-bold text-text-dim">—</p>
-      <p class="text-2xs text-text-dim mt-auto pt-1.5">No completed runs yet</p>
+      <p class="text-2xs text-text-dim mt-auto pt-1.5">{newestRuns.length ? 'No recent backup' : 'No completed runs yet'}</p>
     {/if}
   </a>
+  {/if}
 {/snippet}
 
 {#snippet tAnomalies()}
@@ -1702,7 +1715,7 @@
         <polyline points="{trendPolyline} 300,64 0,64" fill="var(--color-vault)" opacity="0.10" vector-effect="non-scaling-stroke" />
         <polyline points={trendPolyline} fill="none" stroke="var(--color-vault)" stroke-width="2" vector-effect="non-scaling-stroke" />
       </svg>
-      {#if trendChange}<p class="text-2xs text-text-dim mt-2 tabular-nums">{formatBytes(trendChange.last)}/day now · was {formatBytes(trendChange.first)}</p>{/if}
+      {#if trendChange}<p class="text-2xs text-text-dim mt-2 tabular-nums">Typical backup day: {formatBytes(trendChange.recent)} in the last 15 days, {formatBytes(trendChange.before)} in the 15 before</p>{/if}
     {:else}
       <p class="text-xs text-text-dim py-5 text-center">{trendLoading ? 'Loading trend…' : 'Not enough history yet'}</p>
     {/if}
@@ -1716,8 +1729,8 @@
       <div class="flex-1 min-w-0">{@render mHead(CATALOG.calendar.icon, 'Backup calendar')}</div>
       <a href="#/history" class="text-xs text-vault-text hover:underline font-medium mb-2.5 shrink-0">View history →</a>
     </div>
-    {#if trendError}
-      <LoadError compact title="Couldn't load the backup calendar" onretry={retryTrend} />
+    {#if calendarError}
+      <LoadError compact title="Couldn't load the backup calendar" onretry={retryCalendar} />
     {:else if calendarGrid}
       <div class="flex items-start justify-between gap-4 flex-wrap">
         <!-- The coloured grid is a picture of the table below, which carries the
@@ -1727,8 +1740,8 @@
             <span></span><span>Mon</span><span></span><span>Wed</span><span></span><span>Fri</span><span></span>
           </div>
           <div class="grid gap-1" style="grid-auto-flow: column; grid-template-rows: repeat(7, 15px); grid-auto-columns: 15px;">
-            {#each calendarGrid.days as d (d.key)}
-              <div class="rounded-[3px]" style={calCellStyle(d)} title="{d.label} — {d.future ? 'upcoming' : d.bytes ? formatBytes(d.bytes) + ' backed up' : 'no backup'}"></div>
+            {#each calendarGrid as d (d.key)}
+              <div class="rounded-[3px]" style={calCellStyle(d)} title="{calDayLabel(d)} — {calDayText(d)}"></div>
             {/each}
           </div>
         </div>
@@ -1737,8 +1750,8 @@
             <caption>Backups per day, last 5 weeks</caption>
             <thead><tr><th scope="col">Day</th><th scope="col">Backed up</th></tr></thead>
             <tbody>
-              {#each calendarGrid.days.filter(d => !d.future) as d (d.key)}
-                <tr><th scope="row">{d.label}</th><td>{d.bytes ? formatBytes(d.bytes) : 'No backup'}</td></tr>
+              {#each calendarGrid.filter(d => !d.future) as d (d.key)}
+                <tr><th scope="row">{calDayLabel(d)}</th><td>{calDayText(d)}</td></tr>
               {/each}
             </tbody>
           </table>
@@ -1763,10 +1776,14 @@
         <span aria-hidden="true" class="w-2.5 h-2.5 rounded-[3px]" style="background: color-mix(in srgb, var(--color-success) 70%, transparent);"></span>
         <span aria-hidden="true" class="w-2.5 h-2.5 rounded-[3px] bg-success"></span>
         <span aria-hidden="true">More</span>
-        <span class="ml-auto tabular-nums">{formatBytes(calendarStats?.total || 0)} in 30d</span>
+        {#if calendarGrid.some((d) => d.partial)}
+          <span aria-hidden="true" class="w-2.5 h-2.5 rounded-[3px] bg-warning ml-2"></span>
+          <span aria-hidden="true">Partial</span>
+        {/if}
+        <span class="ml-auto tabular-nums">{formatBytes(calendarStats?.total || 0)} in {calendarStats?.days} days</span>
       </div>
     {:else}
-      <p class="text-xs text-text-dim py-6 text-center">{trendLoading ? 'Loading…' : 'No history yet'}</p>
+      <p class="text-xs text-text-dim py-6 text-center">{calendarLoading ? 'Loading…' : 'No backups in the last 5 weeks'}</p>
     {/if}
   </div>
 {/snippet}
@@ -1804,7 +1821,7 @@
       {#if forecastError}
         <div class="mt-auto"><LoadError compact title="Couldn't load the storage forecast" onretry={retryForecast} /></div>
       {:else}
-        <p class="text-2xs text-text-dim mt-auto">{forecastLoading ? 'Loading…' : 'Not filling / not enough samples'}</p>
+        <p class="text-2xs text-text-dim mt-auto">{forecastLoading ? 'Loading…' : forecastNote}</p>
       {/if}
     </div>
   {/if}
@@ -1823,8 +1840,10 @@
           </div>
         {/each}
       </div>
+    {:else if largestError}
+      <LoadError compact title="Couldn't load the largest backups" onretry={retryLargest} />
     {:else}
-      <p class="text-xs text-text-dim py-4 text-center">No sized backups yet</p>
+      <p class="text-xs text-text-dim py-4 text-center">{largestLoading ? 'Loading…' : 'No sized backups yet'}</p>
     {/if}
   </div>
 {/snippet}
@@ -2058,6 +2077,10 @@
         <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 8h16M4 8a2 2 0 01-2-2V5a2 2 0 012-2h16a2 2 0 012 2v1a2 2 0 01-2 2M4 8v10a2 2 0 002 2h12a2 2 0 002-2V8M9 12h6"/></svg>
         <span><strong>Customize mode.</strong> Drag a tile by its handle to reorder (or use ↑ ↓) · remove with × · add more from the panel.</span>
       </div>
+    {/if}
+
+    {#if layout.order.length === 0 && !layout.editMode}
+      <p class="text-sm text-text-muted text-center py-8">The Dashboard has no tiles. Use Customize to add some.</p>
     {/if}
 
     <!-- Tile grid + add-tiles panel -->

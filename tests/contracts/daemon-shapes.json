@@ -19,6 +19,7 @@
       "points[].categories": true
     },
     "history_trend_duration": {},
+    "history_trend_runs": {},
     "recovery_drills": {},
     "restore_item_latest": {},
     "run_logs": {},
@@ -206,6 +207,19 @@
           "avg_duration_seconds": "number",
           "run_count": "number",
           "start": "string"
+        }
+      ]
+    },
+    "history_trend_runs": {
+      "bucket": "string",
+      "metric": "string",
+      "period": "string",
+      "points": [
+        {
+          "job_id": "number",
+          "start": "string",
+          "status": "string",
+          "total_bytes": "number"
         }
       ]
     },

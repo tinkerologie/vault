@@ -199,7 +199,7 @@ func getOrCreateDir(ctx context.Context, parent *fs.Inode, dirName string, modTi
 }
 
 func addDirToTree(ctx context.Context, parent *fs.Inode, relPath string, modTime time.Time, onActivity func()) *fs.Inode {
-	cleaned, err := safepath.NormalizeRelative(relPath, false)
+	cleaned, err := safepath.NormalizeEntry(relPath, false)
 	if err != nil || cleaned == "" || cleaned == "." {
 		return parent
 	}
@@ -212,7 +212,7 @@ func addDirToTree(ctx context.Context, parent *fs.Inode, relPath string, modTime
 }
 
 func addFileToTree(ctx context.Context, parent *fs.Inode, relPath string, reader *FileReader, modTime time.Time, mode uint32, onActivity func()) {
-	cleaned, err := safepath.NormalizeRelative(relPath, false)
+	cleaned, err := safepath.NormalizeEntry(relPath, false)
 	if err != nil || cleaned == "" || cleaned == "." {
 		return
 	}
@@ -499,7 +499,7 @@ func MountManifests(ctx context.Context, repo *dedup.Repo, manifests map[string]
 		fsOpts.MountOptions = mountOpts
 		server, err = fuseMount(mountPath, rootNode, fsOpts)
 		if err != nil {
-			return nil, fmt.Errorf("mount: fs.Mount on %s failed: %w", mountPath, err)
+			return nil, &RefusedError{Reason: reasonNoFUSE, Err: fmt.Errorf("fs.Mount on %s failed: %w", mountPath, err)}
 		}
 	}
 

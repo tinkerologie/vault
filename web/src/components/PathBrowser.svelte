@@ -1,5 +1,6 @@
 <script>
   import { api } from '../lib/api.js'
+  import LoadError from './LoadError.svelte'
   import Modal from './Modal.svelte'
   import { ICONS } from '../lib/icons.js'
 
@@ -28,6 +29,8 @@
   let entries = $state([])
   let currentPath = $state('')
   let loading = $state(false)
+  // Why the folder could not be listed: not the same as an empty one (#1053).
+  let listError = $state('')
   let breadcrumbs = $derived(
     currentPath
       ? currentPath.split('/').filter(Boolean)
@@ -43,14 +46,18 @@
   // yields an empty currentPath, so success cannot be inferred from it.
   async function browse(path = '') {
     loading = true
+    listError = ''
     let ok = false
     try {
       const res = await api.browse(path, { includeZfs })
       entries = res.entries || []
-      currentPath = res.path || ''
+      // The root listing answers /mnt, but it is a list of shortcuts.
+      currentPath = path ? res.path || '' : ''
       ok = true
-    } catch {
+    } catch (e) {
       entries = []
+      currentPath = path
+      listError = e?.message || 'Request failed'
     }
     loading = false
     return ok
@@ -75,7 +82,7 @@
   }
 
   let selectBlockedReason = $derived(
-    loading ? 'Loading…' : !currentPath ? 'Open a directory to select it.' : validate(currentPath) || ''
+    loading ? 'Loading…' : listError ? 'Open a directory that can be listed to select it.' : !currentPath ? 'Open a directory to select it.' : validate(currentPath) || ''
   )
 
   // Only reachable while selectBlockedReason is empty: the button is disabled
@@ -137,13 +144,15 @@
         <!-- Current path -->
         <div class="px-5 py-2 bg-surface-3/50">
           <div class="text-xs text-text-dim">Selected path</div>
-          <div class="text-sm font-mono text-vault-text">{currentPath || '/'}</div>
+          <div class="text-sm font-mono text-vault-text">{currentPath || 'None'}</div>
         </div>
 
         <!-- Directory listing -->
         <div class="flex-1 overflow-y-auto min-h-[200px] max-h-[400px]">
           {#if loading}
             <div class="flex items-center justify-center py-8 text-text-dim text-sm">Loading...</div>
+          {:else if listError}
+            <div class="p-4"><LoadError title="This folder could not be listed" message={listError} onretry={() => browse(currentPath)} compact /></div>
           {:else if entries.length === 0}
             <div class="flex items-center justify-center py-8 text-text-dim text-sm">No subdirectories</div>
           {:else}

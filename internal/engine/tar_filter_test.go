@@ -77,3 +77,16 @@ func TestIncludeSetIsAncestorOf(t *testing.T) {
 		t.Error("empty set reported an ancestor")
 	}
 }
+
+// A selection of single files is looked up, not scanned.
+func TestIncludeSetFindsEntriesBelowASelection(t *testing.T) {
+	set := newIncludeSet([]string{"a/b", "a/b/c", "d"})
+	for name, want := range map[string]bool{"a/b": true, "a/b/": true, "a/b/c/deep": true, "a": false, "a/bc": false, "d/x": true, "x/d": false} {
+		if got := set.matches(name); got != want {
+			t.Errorf("matches(%q) = %v", name, got)
+		}
+	}
+	if len(set.found) != 3 {
+		t.Errorf("found = %v, want every selected path", set.found)
+	}
+}

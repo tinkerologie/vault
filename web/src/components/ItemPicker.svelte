@@ -7,6 +7,7 @@
   import PathBrowser from './PathBrowser.svelte'
   import { ICONS } from '../lib/icons.js'
   import ItemIcon from './ItemIcon.svelte'
+  import InlineNotice from './InlineNotice.svelte'
 
   /** @type {{ items: Array<{item_type: string, item_name: string, item_id: string, settings: string, sort_order?: number}>, allowedTypes?: string[], onchange?: (items: any[]) => void, blockedContainers?: Record<string, string> }} */
   let { items = $bindable([]), allowedTypes = null, onchange = () => {}, blockedContainers = {} } = $props()
@@ -89,6 +90,26 @@
     try { return JSON.parse(s) } catch { return {} }
   }
 
+  function itemPath(item) {
+    return item.item_type === 'folder' ? safeParseSettings(item.settings).path || '' : ''
+  }
+
+  // The last folder name, or with as many parent names as it takes to differ
+  // from every selected item: items of one name share a folder on the
+  // Destination, whatever their type (#1037).
+  function customFolderName(path) {
+    const parts = path.split('/').filter(Boolean)
+    const taken = new Set(Array.from(selected.values(), (it) => it.item_name))
+    for (let n = 1; n <= parts.length; n++) {
+      const name = parts.slice(-n).join('-')
+      if (!taken.has(name)) return name
+    }
+    const base = parts.join('-') || path
+    let n = 2
+    while (taken.has(`${base}-${n}`)) n++
+    return `${base}-${n}`
+  }
+
   // Selected items tracked as map: "type:name" -> item
   let selected = $state(new SvelteMap())
 
@@ -102,6 +123,9 @@
   // checked (don't flag).
   let customFolderExists = $state(new SvelteMap())
 
+  // Items left out on opening because an earlier item has the same name.
+  let droppedDuplicates = $state([])
+
   // Drag state for reorder
   let dragIndex = $state(-1)
 
@@ -109,11 +133,20 @@
   $effect(() => {
     if (items.length > 0 && selected.size === 0) {
       const m = new SvelteMap()
+      const dropped = []
       for (const it of items) {
         if (allowedTypes && !itemTypeAllowed(it)) continue
-        m.set(`${it.item_type}:${it.item_name}`, it)
+        const key = `${it.item_type}:${it.item_name}`
+        // A Job saved before names had to differ can hold two folders of one
+        // name. Its runs back up the first (#1045), so the first is kept.
+        if (m.has(key)) {
+          dropped.push(itemPath(it) || it.item_name)
+          continue
+        }
+        m.set(key, it)
       }
       selected = m
+      droppedDuplicates = dropped
       // If some items were filtered, sync the bound items prop
       if (m.size < items.length) emitChange()
       // Kick off async existence checks for custom folder items.
@@ -336,7 +369,12 @@
 	  customFolderChecking = false
 	}
 	if (customFolderPath.trim() !== path) return
-	const name = path.split('/').filter(Boolean).pop() || path
+	const samePath = (it) => it.item_type === 'folder' && itemPath(it).replace(/\/+$/, '') === path.replace(/\/+$/, '')
+	if (Array.from(selected.values()).some(samePath)) {
+	  customFolderError = 'This folder is already selected.'
+	  return
+	}
+	const name = customFolderName(path)
     const fKey = `folder:${name}`
     selected.set(fKey, {
       item_type: 'folder',
@@ -416,6 +454,11 @@
 </script>
 
 <div class="space-y-3">
+  {#if droppedDuplicates.length > 0}
+    <InlineNotice tone="warning">
+      Left out because another selected item has the same name: {droppedDuplicates.join(', ')}. Its backups were stored in the same folder and replaced each other. Add it again to give it a name of its own, then save the job.
+    </InlineNotice>
+  {/if}
   {#if loading}
     <div class="flex items-center justify-center py-8">
       <Spinner size="md" />
@@ -877,6 +920,8 @@
               </div>
               {#if plugin.settings?.has_config}
                 <span class="text-xs px-2 py-0.5 rounded-full shrink-0 bg-hue-blue-bg/15 text-hue-blue">config</span>
+              {:else}
+                <span class="text-xs px-2 py-0.5 rounded-full shrink-0 bg-surface-4 text-text-muted" title="This plugin has no configuration folder, so only its installer is backed up">installer only</span>
               {/if}
             </button>
           {/each}

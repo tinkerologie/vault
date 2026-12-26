@@ -142,10 +142,7 @@
   async function handleEnableSchedule(jobId) {
     updateJobState(jobId, { enabling: true, error: '' })
     try {
-      const res = await api.getJob(jobId)
-      const job = res?.job ?? res
-      const items = res?.items ?? []
-      await api.updateJob(jobId, { ...job, items, enabled: true })
+      await api.patchJob(jobId, { enabled: true })
       updateJobState(jobId, { enabling: false, enabled: true })
     } catch (err) {
       updateJobState(jobId, {

@@ -24,6 +24,10 @@ const MaxJobNameLen = 255
 // client cannot persist a value the UI would reject.
 const retryMaxLimit = 10
 
+// maxRetention is the most a retention number can be. It is far above any real
+// policy; a greater number is a typing error.
+const maxRetention = 100000
+
 // maxParallelUploadsLimit is the ceiling MaxParallelUploads is clamped to.
 // Job.EffectiveUploadConcurrency bounds it to [1,16] again at use time.
 const maxParallelUploadsLimit = 16
@@ -75,12 +79,8 @@ func validateEnum(field, value string) error {
 // invites a caller to run one without the other — which is how a
 // whitespace-only schedule used to reach the scheduler.
 func normalize(job *db.Job) error {
-	job.Name = strings.TrimSpace(job.Name)
-	if job.Name == "" {
-		return invalid("name", "name is required")
-	}
-	if len(job.Name) > MaxJobNameLen {
-		return invalid("name", "name must be %d characters or fewer", MaxJobNameLen)
+	if err := normalizeName(&job.Name); err != nil {
+		return err
 	}
 	// Normalize the schedule in place so a whitespace-only value is stored as
 	// "" (manual-only). Otherwise it would pass validation (ValidateSchedule
@@ -127,11 +127,20 @@ func normalize(job *db.Job) error {
 		}
 	}
 
-	if job.RetentionCount < 0 {
-		return invalid("retention_count", "retention_count must not be negative")
-	}
-	if job.RetentionDays < 0 {
-		return invalid("retention_days", "retention_days must not be negative")
+	for _, f := range []struct {
+		name  string
+		value int
+	}{
+		{"retention_count", job.RetentionCount}, {"retention_days", job.RetentionDays},
+		{"keep_latest", job.KeepLatest}, {"keep_daily", job.KeepDaily}, {"keep_weekly", job.KeepWeekly},
+		{"keep_monthly", job.KeepMonthly}, {"keep_yearly", job.KeepYearly},
+	} {
+		if f.value < 0 {
+			return invalid(f.name, "%s must not be negative", f.name)
+		}
+		if f.value > maxRetention {
+			return invalid(f.name, "%s must be %d or less", f.name, maxRetention)
+		}
 	}
 	if job.RetryMaxOverride != nil && (*job.RetryMaxOverride < 0 || *job.RetryMaxOverride > retryMaxLimit) {
 		return invalid("retry_max_override",
@@ -165,6 +174,18 @@ func normalize(job *db.Job) error {
 	job.CompressionLevel = normalizeCompressionLevel(job.Compression, job.CompressionLevel)
 	if err := normalizeSecondaryDestinations(job); err != nil {
 		return err
+	}
+	return nil
+}
+
+// normalizeName trims and checks a Job name in place.
+func normalizeName(name *string) error {
+	*name = strings.TrimSpace(*name)
+	if *name == "" {
+		return invalid("name", "name is required")
+	}
+	if len(*name) > MaxJobNameLen {
+		return invalid("name", "name must be %d characters or fewer", MaxJobNameLen)
 	}
 	return nil
 }
@@ -214,6 +235,9 @@ func normalizeSecondaryDestinations(job *db.Job) error {
 		}
 		if sd.KeepLatest < 0 || sd.KeepDaily < 0 || sd.KeepWeekly < 0 || sd.KeepMonthly < 0 || sd.KeepYearly < 0 {
 			return invalid("secondary_destinations", "secondary destination %d LTR retention buckets must not be negative", sd.StorageDestID)
+		}
+		if max(sd.RetentionCount, sd.RetentionDays, sd.KeepLatest, sd.KeepDaily, sd.KeepWeekly, sd.KeepMonthly, sd.KeepYearly) > maxRetention {
+			return invalid("secondary_destinations", "secondary destination %d retention numbers must be %d or less", sd.StorageDestID, maxRetention)
 		}
 	}
 	return nil

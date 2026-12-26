@@ -233,6 +233,11 @@ func (h *FolderHandler) Backup(ctx context.Context, item BackupItem, destDir str
 		meta[flash.SettingScope] = flashOpts.Scope
 		meta[flash.SettingIncludeLogs] = flashOpts.IncludeLogs
 	}
+	if !isFlash {
+		if root := rootEntry(srcPath); root != nil {
+			meta["root"] = root
+		}
+	}
 	metaJSON, err := json.Marshal(meta)
 	if err != nil {
 		return nil, fmt.Errorf("encoding folder metadata: %w", err)
@@ -278,6 +283,23 @@ func flashAwareItem(item BackupItem) (BackupItem, flash.Options, bool) {
 	return item, opts, true
 }
 
+// folderMeta is the part of folder_meta.json that a restore reads.
+type folderMeta struct {
+	Path string `json:"path"`
+	// Root is the mode and owner of the folder itself, nil in backups from
+	// before it was recorded.
+	Root *dedup.ManifestEntry `json:"root"`
+}
+
+// decodeFolderMeta returns the zero value for metadata that does not parse.
+func decodeFolderMeta(data []byte) folderMeta {
+	var meta folderMeta
+	if json.Unmarshal(data, &meta) != nil {
+		return folderMeta{}
+	}
+	return meta
+}
+
 // Restore extracts the backup archive to its original path or an override destination.
 func (h *FolderHandler) Restore(ctx context.Context, item BackupItem, sourceDir string, progress ProgressFunc) error {
 	progress(item.Name, 10, "reading metadata")
@@ -296,16 +318,12 @@ func (h *FolderHandler) Restore(ctx context.Context, item BackupItem, sourceDir 
 	// Try reading stored metadata if settings don't have the path. It comes
 	// from backup storage, so it gets the operator-destination policy below
 	// and never the wider allowance a local job's own path has.
+	var meta folderMeta
+	if data, err := os.ReadFile(filepath.Join(sourceDir, "folder_meta.json")); err == nil { // #nosec G304 — sourceDir + fixed filename
+		meta = decodeFolderMeta(data)
+	}
 	if destPath == "" {
-		metaPath := filepath.Join(sourceDir, "folder_meta.json")
-		if data, err := os.ReadFile(metaPath); err == nil { // #nosec G304 — metaPath is sourceDir + fixed filename
-			var meta struct {
-				Path string `json:"path"`
-			}
-			if jsonErr := json.Unmarshal(data, &meta); jsonErr == nil && meta.Path != "" {
-				destPath = meta.Path
-			}
-		}
+		destPath = meta.Path
 	}
 
 	if destPath == "" {
@@ -346,6 +364,7 @@ func (h *FolderHandler) Restore(ctx context.Context, item BackupItem, sourceDir 
 		return fmt.Errorf("backup archive not found: %w", err)
 	}
 
+	root := planRestoredRoot(ctx, item, destPath, reviewed && target.Original || !reviewed && !isCustom)
 	if reviewed {
 		err = createReviewedFolder(destPath)
 	} else {
@@ -376,6 +395,7 @@ func (h *FolderHandler) Restore(ctx context.Context, item BackupItem, sourceDir 
 	if err := untarDirectoryFiltered(ctx, archivePath, destPath, include); err != nil {
 		return fmt.Errorf("extracting to %s: %w", destPath, err)
 	}
+	root.apply(meta.Root)
 
 	progress(item.Name, 100, "restore complete")
 	return nil
@@ -533,6 +553,9 @@ func (h *FolderHandler) buildChunkedManifest(ctx context.Context, item BackupIte
 	})
 
 	m := dedup.Manifest{Version: dedup.ManifestVersion, Item: item.Name, Files: map[string]dedup.ManifestEntry{}}
+	if !flash.IsPresetSettings(item.Settings) {
+		m.Root = rootEntry(srcPath)
+	}
 	sqlite := sqliteVolumeSetFrom(ctx)
 	var totalBytes int64
 	var skipped int
@@ -623,7 +646,7 @@ func (h *FolderHandler) buildChunkedManifest(ctx context.Context, item BackupIte
 		}
 		sub, snapshotted := sqlite.substitute(p)
 		if parent != nil && hasChangedSince && !snapshotted && !info.ModTime().After(changedSince) {
-			if pe, ok := parent.Files[rel]; ok && (!pe.SQLiteSnapshot || sqlite.carriedSnapshot(p)) {
+			if pe, ok := parent.Files[rel]; ok && !pe.IsDir && (!pe.SQLiteSnapshot || sqlite.carriedSnapshot(p)) {
 				m.Files[rel] = carriedEntry(pe, entry)
 				counter.addBytes(info.Size())
 				counter.addFile()
@@ -706,7 +729,15 @@ func (h *FolderHandler) RestoreChunked(ctx context.Context, item BackupItem, rep
 			return err
 		}
 	}
-	return h.restoreChunkedTree(ctx, item, repo, manifestID, destPath, progress)
+	tree, err := h.restoreChunkedTreeContent(ctx, item, repo, manifestID, destPath, progress)
+	if err != nil {
+		return err
+	}
+	if err := tree.finish(ctx); err != nil {
+		return err
+	}
+	tree.root.apply(tree.manifest.Root)
+	return nil
 }
 
 // restoreChunkedTree extracts a manifest into destPath. Callers authorize the
@@ -756,10 +787,17 @@ func (h *FolderHandler) restoreChunkedTreeContent(ctx context.Context, item Back
 		return nil, err
 	}
 
+	custom, _ := item.Settings["restore_destination"].(string)
+	root := planRestoredRoot(ctx, item, destPath, custom == "")
 	if err := cleanRestoreDestination(item, destPath, extractRestoreFilePaths(item.Settings)); err != nil {
 		return nil, err
 	}
-	return h.restoreChunkedEntries(ctx, item, m, repo.Get, destPath, progress)
+	tree, err := h.restoreChunkedEntries(ctx, item, m, repo.Get, destPath, progress)
+	if err != nil {
+		return nil, err
+	}
+	tree.root = root
+	return tree, nil
 }
 
 func (h *FolderHandler) restoreChunkedEntries(ctx context.Context, item BackupItem, m dedup.Manifest, get func(dedup.ID) ([]byte, error), destPath string, progress ProgressFunc) (*chunkedTree, error) {
@@ -767,7 +805,7 @@ func (h *FolderHandler) restoreChunkedEntries(ctx context.Context, item BackupIt
 	// any file content. Manifest paths originated from filepath.Walk at
 	// backup time so they should be clean relative paths, but the manifest
 	// is stored off-host and could in principle be tampered with — every
-	// entry path is therefore re-validated through safepath.JoinUnderBase
+	// entry path is therefore re-validated through safepath.JoinEntry
 	// to guarantee the resulting path stays inside destPath (CWE-22).
 	// Honour the partial-restore file picker: when restore_file_paths is
 	// set, only reconstruct the selected entries (and descendants of any
@@ -792,6 +830,12 @@ func (h *FolderHandler) restoreChunkedEntries(ctx context.Context, item BackupIt
 			links = append(links, p)
 		}
 	}
+	if _, inChain := chainStepFrom(ctx); !inChain {
+		// Before anything is written.
+		if err := include.missingError(); err != nil {
+			return nil, err
+		}
+	}
 	if len(includePaths) > 0 {
 		// The picker sends leaf files, so the directories that contain them
 		// never match the filter. Restore their recorded mode and owner too,
@@ -810,7 +854,7 @@ func (h *FolderHandler) restoreChunkedEntries(ctx context.Context, item BackupIt
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		full, err := safepath.JoinUnderBase(destPath, d, true)
+		full, err := safepath.JoinEntry(destPath, d, true)
 		if err != nil {
 			return nil, fmt.Errorf("restore mkdir %s: %w", d, err)
 		}
@@ -850,7 +894,7 @@ func (h *FolderHandler) restoreChunkedEntries(ctx context.Context, item BackupIt
 			return nil, ctx.Err()
 		}
 		e := m.Files[fp]
-		full, err := safepath.JoinUnderBase(destPath, fp, false)
+		full, err := safepath.JoinEntry(destPath, fp, false)
 		if err != nil {
 			return nil, fmt.Errorf("restore %s: %w", fp, err)
 		}

@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -143,7 +144,7 @@ func TestRestorePointWriteTargets(t *testing.T) {
 	}{
 		{"original location", `{"items":["app","share"]}`,
 			restorerequest.WriteTarget{Kind: "volume", Path: f.appdata, Mount: "/config", Clearable: true}},
-		{"custom destination", `{"items":["app","share"],"destination":"` + custom + `"}`,
+		{"custom destination", `{"items":["app"],"destination":"` + custom + `"}`,
 			restorerequest.WriteTarget{Kind: "volume", Path: filepath.Join(custom, "app"), Mount: "/config", Clearable: true}},
 	}
 	for _, tc := range cases {
@@ -161,6 +162,24 @@ func TestRestorePointWriteTargets(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("several items to one custom destination get a folder each", func(t *testing.T) {
+		items := decodeWriteTargets(t, f.call(f.h.RestorePointWriteTargets, "/write-targets", `{"items":["app","app2","share"],"destination":"`+custom+`"}`))
+		paths := map[string]string{}
+		for _, item := range items {
+			if item.Status != "resolved" || len(item.WriteTargets) != 1 {
+				t.Fatalf("item = %+v", item)
+			}
+			paths[item.Name] = item.WriteTargets[0].Kind + " " + item.WriteTargets[0].Path
+		}
+		want := map[string]string{
+			"app": "volume " + filepath.Join(custom, "app", "app"), "app2": "volume " + filepath.Join(custom, "app2", "app2"),
+			"share": "folder " + filepath.Join(custom, "share"),
+		}
+		if !maps.Equal(paths, want) {
+			t.Fatalf("paths = %v, want %v", paths, want)
+		}
+	})
 
 	t.Run("no container or VM selected", func(t *testing.T) {
 		w := f.call(f.h.RestorePointWriteTargets, "/write-targets", `{"items":["share"]}`)
@@ -199,6 +218,21 @@ func TestRestorePointWriteTargets(t *testing.T) {
 			t.Fatalf("unreachable storage items = %+v", items)
 		}
 	})
+}
+
+// Two folders with one name have two original locations, and the backup does not
+// say which one it holds (#1037).
+func TestRestoreRefusesTwoFoldersWithOneName(t *testing.T) {
+	f := newWriteTargetsFixture(t)
+	other := filepath.Join(f.host, "other", "share")
+	if _, err := f.d.AddJobItem(db.JobItem{JobID: f.jobID, ItemName: "share", ItemType: "folder", Settings: `{"path":"` + other + `"}`}); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"restore_point_id":` + strconv.FormatInt(f.rpID, 10) + `,"items":["share"]}`
+	w := f.call(f.h.Restore, "/restore", body)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "choose a custom location") {
+		t.Fatalf("restore = %d %s", w.Code, w.Body.String())
+	}
 }
 
 // TestRestorePointWriteTargetsBudget checks that the endpoint answers within

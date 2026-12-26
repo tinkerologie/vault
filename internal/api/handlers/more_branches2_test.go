@@ -173,7 +173,7 @@ func TestSettingsUpdate_DBClosed(t *testing.T) {
 	h := newTestSettingsHandler(t)
 	_ = h.db.Close()
 
-	body := []byte(`{"some_key":"some_value"}`)
+	body := []byte(`{"log_level":"info"}`)
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/settings", bytes.NewReader(body))
 	w := httptest.NewRecorder()
 	h.Update(w, req)
@@ -266,7 +266,7 @@ func TestSettingsUpdate_NotifiesHook(t *testing.T) {
 	called := false
 	h.SetConfigChangeHook(func() { called = true })
 
-	body := []byte(`{"k":"v"}`)
+	body := []byte(`{"log_level":"info"}`)
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/settings", bytes.NewReader(body))
 	w := httptest.NewRecorder()
 	h.Update(w, req)

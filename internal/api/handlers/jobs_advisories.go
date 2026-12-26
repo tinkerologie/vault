@@ -83,12 +83,37 @@ func formerDestinationAdvisories(database *db.DB, job db.Job) []JobAdvisory {
 	return out
 }
 
+// advisoryScriptUnusable flags a pre- or post-script that a run could not start.
+const advisoryScriptUnusable = "script_unusable"
+
+// scriptAdvisories warns about a script that is not there now (#1048). The Job
+// is saved all the same: the script can be on a disk that is not mounted yet.
+func scriptAdvisories(job db.Job) []JobAdvisory {
+	var out []JobAdvisory
+	for _, s := range []struct{ what, path, effect string }{
+		{"Pre-Backup Script", job.PreScript, "Until it is, every Backup Run of this Job fails."},
+		{"Post-Backup Script", job.PostScript, "Until it is, it does not run after a backup."},
+	} {
+		if s.path == "" {
+			continue
+		}
+		if err := runner.CheckScript(s.path); err != nil {
+			out = append(out, JobAdvisory{
+				Code:     advisoryScriptUnusable,
+				Severity: "warning",
+				Message:  fmt.Sprintf("The %s cannot run: %s. %s", s.what, err, s.effect),
+			})
+		}
+	}
+	return out
+}
+
 // JobAdvisories returns the advisories for job and its items. A Destination
 // that cannot be read yields none: the advisory is a hint, not a check.
 // Checks both Primary and Secondary Destinations (#803), and the Destinations
 // still holding the Job's Restore Points (#857).
 func JobAdvisories(database *db.DB, job db.Job, items []db.JobItem) []JobAdvisory {
-	advisories := formerDestinationAdvisories(database, job)
+	advisories := append(formerDestinationAdvisories(database, job), scriptAdvisories(job)...)
 	unencrypted := false
 	for _, destID := range job.AllStorageDestIDs() {
 		dest, err := database.GetStorageDestination(destID)

@@ -21,19 +21,25 @@ func RestoreAllowedRoots() []string {
 // NormalizeRelative cleans an untrusted relative path and rejects paths that
 // escape their eventual base directory.
 func NormalizeRelative(path string, allowRoot bool) (string, error) {
-	trimmed := strings.TrimSpace(path)
-	if trimmed == "" {
+	return NormalizeEntry(strings.TrimSpace(path), allowRoot)
+}
+
+// NormalizeEntry is NormalizeRelative for the name of an existing file, such
+// as an entry of a backup. Spaces at its start or end are part of the name, so
+// they are kept (#1033). Configured paths use NormalizeRelative.
+func NormalizeEntry(path string, allowRoot bool) (string, error) {
+	if path == "" {
 		if allowRoot {
 			return ".", nil
 		}
 		return "", fmt.Errorf("path is required")
 	}
 
-	if !filepath.IsLocal(trimmed) {
+	if !filepath.IsLocal(path) {
 		return "", fmt.Errorf("path must stay within the configured base directory")
 	}
 
-	rel := filepath.Clean(trimmed)
+	rel := filepath.Clean(path)
 	if rel == "." {
 		if allowRoot {
 			return rel, nil
@@ -51,6 +57,16 @@ func JoinUnderBase(basePath, path string, allowRoot bool) (string, error) {
 	}
 	if rel == "." {
 		return filepath.Clean(basePath), nil
+	}
+	return filepath.Join(filepath.Clean(basePath), rel), nil
+}
+
+// JoinEntry is JoinUnderBase for the name of an existing file (see
+// NormalizeEntry).
+func JoinEntry(basePath, name string, allowRoot bool) (string, error) {
+	rel, err := NormalizeEntry(name, allowRoot)
+	if err != nil {
+		return "", err
 	}
 	return filepath.Join(filepath.Clean(basePath), rel), nil
 }

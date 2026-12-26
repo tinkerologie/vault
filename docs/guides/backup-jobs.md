@@ -20,7 +20,7 @@ Select the items to include in this job. Vault lists items from your server.
 | **Virtual Machines** | libvirt VMs (live snapshot or cold backup depending on running state); NVRAM preserved               |
 | **ZFS datasets**     | Native `zfs send`/`receive` with snapshot management                                                 |
 | **Folders**          | Any arbitrary path on your server (e.g. `/mnt/user/appdata`, `/boot/config`)                         |
-| **Plugins**          | Installed Unraid plugins                                                                             |
+| **Plugins**          | Installed Unraid plugins: the installer and the configuration folder                                 |
 
 #### Notes on containers
 
@@ -267,7 +267,6 @@ Any standard Backup Job can attach zero or more **Additional Destinations** alon
 
 | Option            | Description                                                                |
 | ----------------- | -------------------------------------------------------------------------- |
-| **Hourly**        | Runs at a fixed minute past every hour                                     |
 | **Daily**         | Runs at a specific time each day                                           |
 | **Weekly**        | Runs on selected days of the week at a specific time                       |
 | **Monthly**       | Runs on a specific day of the month (or First/Last day) at a specific time |
@@ -278,14 +277,14 @@ Any standard Backup Job can attach zero or more **Additional Destinations** alon
 You can select _First day of month_ or _Last day of month_ in place of a day number. Vault uses the last day for the specified month (28, 29, 30, or 31).
 
 **Custom (cron):**
-Select **Custom** to enter a cron expression. For example, `0 */3 */2 * *` runs every three hours on every second day. The five fields are `minute hour day-of-month month day-of-week`. Vault accepts `*`, `*/step`, `from-to`, and `a,b,c`. Use `L` for the last day of the month. Vault also accepts descriptors such as `@daily` and `@hourly`.
+Select **Custom** to enter a cron expression. For example, `0 */3 */2 * *` runs every three hours on every second day. The five fields are `minute hour day-of-month month day-of-week`. Vault accepts `*`, `*/step`, `from-to`, and `a,b,c`. Use `L` for the last day of the month. Vault also accepts descriptors such as `@daily` and `@hourly`. For an hourly job, enter `0 * * * *`.
 
-The form validates the expression as you type. The server validates it again when you save. The server rejects expressions it cannot schedule. You can use a custom expression for backups, verification, or replication sync.
+The form validates the expression as you type. The server validates it again when you save. The server rejects expressions it cannot schedule, and ones that match no date, such as 31 February. You can use a custom expression for backups, verification, or replication sync.
 
 **Time format:**
 The schedule UI uses your Unraid time format setting (12-hour or 24-hour) automatically.
 
-To create a manual job, leave the schedule empty. To start the job, click **Run Now**.
+To create a manual job, select **Manual only**. To start the job, click **Run Now**.
 
 ---
 

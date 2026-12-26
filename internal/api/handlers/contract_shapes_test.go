@@ -35,6 +35,7 @@ const contractFile = "../../../tests/contracts/daemon-shapes.json"
 var contractMapPaths = map[string]map[string]bool{
 	"history_trend":           {"points[].categories": true},
 	"history_trend_duration":  {},
+	"history_trend_runs":      {},
 	"storage_capacity":        {},
 	"capacity_check":          {},
 	"health_summary":          {"item_last_backup_at": true},
@@ -173,6 +174,11 @@ func buildDaemonShapes(t *testing.T) map[string]any {
 		t.Fatalf("history_trend_duration: seeded run produced no points: %v", duration)
 	}
 
+	backupRuns := get("history_trend_runs", NewHistoryHandler(d).Trend, "/api/v1/history/trend?period=5w&metric=runs")
+	if pts, _ := backupRuns.(map[string]any)["points"].([]any); len(pts) == 0 {
+		t.Fatalf("history_trend_runs: seeded run produced no points: %v", backupRuns)
+	}
+
 	list, _ := get("storage", sh.List, "/api/v1/storage").([]any)
 	if len(list) == 0 {
 		t.Fatalf("storage: no destinations listed")
@@ -267,6 +273,7 @@ func buildDaemonShapes(t *testing.T) map[string]any {
 		"run_logs_batch":          shapeSkeleton(batch, "", contractMapPaths["run_logs_batch"]),
 		"history_trend":           shapeSkeleton(trend, "", contractMapPaths["history_trend"]),
 		"history_trend_duration":  shapeSkeleton(duration, "", contractMapPaths["history_trend_duration"]),
+		"history_trend_runs":      shapeSkeleton(backupRuns, "", contractMapPaths["history_trend_runs"]),
 		"storage_capacity":        shapeSkeleton(capacity, "", contractMapPaths["storage_capacity"]),
 		"capacity_check":          shapeSkeleton(probe, "", contractMapPaths["capacity_check"]),
 		"health_summary":          shapeSkeleton(health, "", contractMapPaths["health_summary"]),

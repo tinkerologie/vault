@@ -2,20 +2,26 @@
   // Create or edit one Notification Channel (ADR 0015). Secrets arrive masked;
   // leaving the marker keeps the stored value. "Send Test" sends the form as it
   // stands, before saving.
+  import { onDestroy } from 'svelte'
   import Modal from '../Modal.svelte'
   import Switch from '../Switch.svelte'
   import PasswordInput from '../PasswordInput.svelte'
   import InlineSpinner from '../InlineSpinner.svelte'
+  import ConfirmDialog from '../ConfirmDialog.svelte'
   import { api } from '../../lib/api.js'
+  import { guardUnload, isDirty, snapshot } from '../../lib/unsaved.js'
   import { SEVERITY_OPTIONS, channelPayload, formProblem, missingField, plaintextFields, visibleFields } from '../../lib/notificationChannels.js'
 
-  /** @type {{ form: any, events: { key: string, label: string, group: string }[], providerLabel?: string, onsaved?: (ch: any) => void, onclose?: () => void }} */
-  let { form, events, providerLabel = '', onsaved = () => {}, onclose = () => {} } = $props()
+  /** @type {{ form: any, events: { key: string, label: string, group: string }[], providerLabel?: string, onsaved?: (ch: any) => void, onclose?: () => void, ondirtychange?: (dirty: boolean) => void }} */
+  let { form, events, providerLabel = '', onsaved = () => {}, onclose = () => {}, ondirtychange = () => {} } = $props()
 
   const uid = $props.id()
   // The editor owns its copy; the caller passes a fresh one for each open.
   // svelte-ignore state_referenced_locally
   let draft = $state($state.snapshot(form))
+  // svelte-ignore state_referenced_locally
+  const opened = snapshot(form)
+  let confirmDiscard = $state(false)
   let saving = $state(false)
   let testing = $state(false)
   let error = $state('')
@@ -28,6 +34,17 @@
   let blocked = $derived(!!missing || !!problem)
   let groups = $derived([...new Set(events.map((e) => e.group))])
   let title = $derived(draft.id == null ? `Add ${providerLabel || draft.type} Channel` : `Edit ${draft.name || 'Channel'}`)
+
+  // Every way out of the dialog but Save asks before it drops an edit (#1057).
+  const edited = () => isDirty(opened, draft)
+  function requestClose() {
+    if (edited()) confirmDiscard = true
+    else onclose()
+  }
+  $effect(() => guardUnload(edited))
+  // The page's leave guard covers this draft as well.
+  $effect(() => ondirtychange(edited()))
+  onDestroy(() => ondirtychange(false))
 
   function toggleEvent(key, on) {
     draft.events = on ? [...draft.events, key] : draft.events.filter((k) => k !== key)
@@ -65,7 +82,7 @@
   }
 </script>
 
-<Modal show={true} {title} size="lg" {onclose}>
+<Modal show={true} {title} size="lg" onclose={requestClose}>
   <form class="space-y-5" onsubmit={(e) => { e.preventDefault(); save() }}>
     <div class="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-4 items-end">
       <div>
@@ -195,7 +212,7 @@
       </button>
       <button
         type="button"
-        onclick={onclose}
+        onclick={requestClose}
         class="px-3 py-2 text-sm font-medium text-text-muted rounded-lg hover:bg-surface-3 transition-colors"
       >Cancel</button>
       <button
@@ -209,3 +226,13 @@
     </div>
   </form>
 </Modal>
+
+<ConfirmDialog
+  show={confirmDiscard}
+  title="Discard changes?"
+  message="Your changes to this Notification Channel haven't been saved."
+  confirmLabel="Discard"
+  cancelLabel="Keep editing"
+  onconfirm={onclose}
+  oncancel={() => { confirmDiscard = false }}
+/>

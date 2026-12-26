@@ -173,7 +173,7 @@ test.describe('banner states', () => {
 
   test('failed job history can\'t read as healthy', async ({ page }) => {
     await setupVaultMockApi(page, HEALTHY);
-    await page.route('**/api/v1/jobs/*/history*', (route) => route.fulfill(json({ error: 'nope' }, 500)));
+    await page.route('**/api/v1/history?limit=*', (route) => route.fulfill(json({ error: 'nope' }, 500)));
     await page.goto('/#/');
     await expect(title(page)).toHaveText('Backup health unavailable');
   });

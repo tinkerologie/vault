@@ -1751,6 +1751,107 @@
       "status": 200,
       "url": "/api/v1/zfs"
     },
+    "PATCH /api/v1/jobs/{id}": {
+      "body": {
+        "enabled": true
+      },
+      "optional_paths": [
+        "items[].missing_since",
+        "advisories",
+        "notification_channel_ids",
+        "secondary_destinations"
+      ],
+      "shape": {
+        "adaptive_enabled": "boolean",
+        "advisories": [
+          {
+            "code": "string",
+            "message": "string",
+            "severity": "string"
+          }
+        ],
+        "anomaly_sensitivity": "string",
+        "auto_include_containers": "boolean",
+        "auto_update_containers": "boolean",
+        "auto_update_observe_seconds": "number",
+        "backup_type_chain": "string",
+        "compression": "string",
+        "compression_level": "string",
+        "container_image_digest_only": "boolean",
+        "container_mode": "string",
+        "container_order": "string",
+        "created_at": "string",
+        "default_stop_timeout_seconds": "number",
+        "description": "string",
+        "drill_schedule": "string",
+        "enabled": "boolean",
+        "encryption": "string",
+        "full_backup_schedule": "string",
+        "id": "number",
+        "items": [
+          {
+            "id": "number",
+            "item_id": "string",
+            "item_name": "string",
+            "item_type": "string",
+            "job_id": "number",
+            "missing_since": "string",
+            "settings": "string",
+            "sort_order": "number"
+          }
+        ],
+        "job_kind": "string",
+        "keep_daily": "number",
+        "keep_latest": "number",
+        "keep_monthly": "number",
+        "keep_weekly": "number",
+        "keep_yearly": "number",
+        "max_parallel_uploads": "number",
+        "migration_session_id": "number",
+        "name": "string",
+        "notification_channel_ids": ["number"],
+        "notify_on": "string",
+        "post_script": "string",
+        "pre_script": "string",
+        "respect_autostart_delays": "boolean",
+        "retention_count": "number",
+        "retention_days": "number",
+        "retry_delays_override": "null",
+        "retry_max_override": "null",
+        "schedule": "string",
+        "schedule_locked": "boolean",
+        "secondary_destinations": [
+          {
+            "created_at": "string",
+            "id": "number",
+            "inherit_retention": "boolean",
+            "job_id": "number",
+            "keep_daily": "number",
+            "keep_latest": "number",
+            "keep_monthly": "number",
+            "keep_weekly": "number",
+            "keep_yearly": "number",
+            "retention_count": "number",
+            "retention_days": "number",
+            "sort_order": "number",
+            "storage_dest_id": "number",
+            "storage_dest_name": "string"
+          }
+        ],
+        "snapshot_resume": "boolean",
+        "source_id": "number",
+        "storage_dest_id": "number",
+        "updated_at": "string",
+        "verify_backup": "boolean",
+        "verify_mode": "string",
+        "verify_schedule": "string",
+        "vm_mode": "string",
+        "vm_shutdown_failure_policy": "string",
+        "vm_shutdown_timeout_seconds": "number"
+      },
+      "status": 200,
+      "url": "/api/v1/jobs/1"
+    },
     "POST /api/v1/anomalies/{id}/ack": {
       "body": {
         "action": "dismiss",
@@ -2047,7 +2148,11 @@
             "storage_path": "string"
           }
         ],
-        "vault_db": "null"
+        "vault_db": {
+          "encrypted": "boolean",
+          "modified_at": "string",
+          "path": "string"
+        }
       },
       "status": 200,
       "url": "/api/v1/storage/1/scan"

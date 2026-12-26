@@ -52,7 +52,7 @@ function keysFor(entry) {
 // What to show when no row matches. "No problems" is a claim about the whole
 // history, so it waits for the whole history: while older pages load, or once
 // loading has stopped early, the buffer can't support it.
-export function logEmptyState({ problemsOnly = false, hasMore = false, stopped = false }) {
+export function logEmptyState({ problemsOnly = false, filtered = false, hasMore = false, stopped = false }) {
   if (hasMore && !stopped) return { kind: 'loading', text: problemsOnly ? 'Checking older logs for problems…' : 'Loading older logs…' }
   if (hasMore) {
     return {
@@ -61,9 +61,10 @@ export function logEmptyState({ problemsOnly = false, hasMore = false, stopped =
       subtitle: "Older logs couldn't be loaded, so this may be incomplete.",
     }
   }
-  return problemsOnly
-    ? { kind: 'empty', title: 'No problems', subtitle: 'No warnings or errors match the current filters' }
-    : { kind: 'empty', title: 'No logs', subtitle: 'Events appear here as they happen', description: 'Backup and restore operations will stream their output into this console.' }
+  if (problemsOnly) return { kind: 'empty', title: 'No problems', subtitle: 'No warnings or errors match the current filters' }
+  return filtered
+    ? { kind: 'empty', title: 'No matching logs', subtitle: 'No log line matches the current filters' }
+    : { kind: 'empty', title: 'No logs', subtitle: 'Events appear here as they happen', description: 'Backup and restore operations will stream their output into this console. Earlier runs and their results are in History.' }
 }
 
 // Build the display rows.

@@ -8,6 +8,7 @@ vi.mock('../../lib/api.js', () => ({
     listJobs: vi.fn().mockResolvedValue([]),
     listStorage: vi.fn().mockResolvedValue([]),
     createStorage: vi.fn(),
+    pathExists: vi.fn(async () => ({ exists: true, is_dir: true })),
     testStorageConfig: vi.fn(),
     browse: vi.fn().mockResolvedValue({ path: '/mnt/user/vault-backups', entries: [] }),
     importMigrationSets: vi.fn(),
@@ -279,6 +280,8 @@ describe('ImportStep', () => {
 
     // Switch to S3 and create a new S3 Destination -> auto-selected in dropdown.
     await fireEvent.click(within(dialog).getByRole('button', { name: /S3/i }))
+    await fireEvent.input(within(dialog).getByLabelText('Bucket'), { target: { value: 'vault' } })
+    await fireEvent.input(within(dialog).getByLabelText('Region'), { target: { value: 'us-east-1' } })
     await fireEvent.input(nameInput, { target: { value: 'Fresh Vault S3' } })
     await fireEvent.click(within(dialog).getByRole('button', { name: /Create Destination/i }))
 

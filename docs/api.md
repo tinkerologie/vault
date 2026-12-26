@@ -26,7 +26,7 @@ The access rules apply to every API route, including `/health`.
 
 Send an [Assistant Key](mcp.md#assistant-keys) in the same header to read the recovery catalog and Backup Item evidence. The key limits access on remote connections, loopback connections and SSH tunnels. Vault checks an Assistant Key before granting access based on the connection address. Vault returns `401` for an invalid or revoked key and `403` for operations outside its permissions. Connect directly to the daemon. The Unraid plugin proxy refuses Assistant Key headers.
 
-A local request must come from an address on the Vault host. Its `Host` header must contain an IP address, `localhost`, or the Vault host name. A domain that points to `127.0.0.1` does not get local access. This prevents DNS rebinding.
+A local request must come from an address on the Vault host. Its `Host` header must contain an IP address, `localhost`, or the Vault host name. A domain that points to `127.0.0.1` does not get local access. This prevents DNS rebinding. A request that a [reverse proxy](mcp.md#custom-connector-public-https-endpoint) passed on is not local.
 
 To make a key, open **Settings** → **Security** → **API Access** in Vault through the Unraid web UI. Generate the key. Copy the key to the client. On a headless server or Docker replica, use the CLI.
 
@@ -37,7 +37,7 @@ docker exec vault-replica vault api-key generate # a Docker replica
 
 `vault api-key` also has `show`, `rotate`, `revoke`, and `status` commands. These commands connect to the daemon on this host. They use the address in `vault.cfg` unless you set `--addr ip:port`. If the daemon uses TLS, specify its certificate with `--tls-cert <file>`.
 
-**Local-only routes:** these answer `403` to anything but the Vault host, even with a valid key: `/settings/api-key/key`, `/settings/api-key/generate`, `/settings/api-key/rotate`, `DELETE /settings/api-key`, `/settings/encryption/passphrase`, `/settings/server-key`, `POST /settings/server-key/acknowledge`, `POST /recovery/kit` when it asks for `vault.key`, and `POST /restore-runs/{runID}/stop`.
+**Local-only routes:** these answer `403` to anything but the Vault host, even with a valid key: `/settings/api-key/key`, `/settings/api-key/generate`, `/settings/api-key/rotate`, `DELETE /settings/api-key`, `/settings/encryption/passphrase`, `/settings/server-key`, `POST /settings/server-key/acknowledge`, `POST /recovery/kit` when it asks for `vault.key`, creating, changing or revoking an Assistant Key, reviewing or approving a Restore Request, `POST /restore-runs/{runID}/stop`, and approving an in-place AppData Backup restore.
 
 **Failed attempts:** key checks are rate limited per address and in total, and answer `429` past the limit. A client using the correct key is not affected once it has authenticated.
 
@@ -60,6 +60,7 @@ Then open `http://127.0.0.1:24085`. Use the Unraid web UI, an SSH tunnel, or the
 | GET    | `/health/summary`    | Dashboard health metrics across every job, including `recent_partial`, `recent_skipped`, `recent_cancelled`, `stale_jobs` and per-item protection                                       |
 | GET    | `/ws`                | WebSocket event stream                                                                                                                                                                  |
 | GET    | `/runner/status`     | Current backup or restore state, queued jobs, and [progress](#progress)                                                                                                                 |
+| POST   | `/queue/{id}/cancel` | Remove a queued run by its queue `id`                                                                                                                                                   |
 | GET    | `/release/changelog` | Embedded `CHANGELOG.md` parsed into version blocks (drives About modal)                                                                                                                 |
 | GET    | `/release/latest`    | Latest GitHub release metadata (used by the About card update badge)                                                                                                                    |
 
@@ -144,6 +145,12 @@ Digest-Only Container Backups on classic Destinations (#665, ADR 0018):
 - Restore Point metadata records per-container effective formats (`item_image_formats`: `digest` or `archive`) and canonical digests (`item_image_digests`). Any container transitioning between `archive` and `digest` relative to its parent chain automatically promotes that Backup Run to a Full Backup (`parent_restore_point_id = 0`); mixed always-digest + always-local Jobs stay incremental after the initial Full Backup.
 - Storage manifests stay at `version: 2` for archive-only Backup Runs and bump conditionally to `version: 3` only when a Backup Run contains at least one classic digest-only container item. Older Vault binaries skip `version: 3` on scan/import and refuse digest-only points before mutating Docker or workload volumes. Compatibility-aware readers skip unsupported future image formats with an upgrade warning during scan, import, and Replication sync, and fail fast with an upgrade error on catalogue restore.
 
+`PUT /jobs/{id}` replaces every setting. Send `if_updated_at` with the `updated_at` you read to get `409`, with nothing saved, when the Job was saved again since (#1046). To enable, disable or rename a Job, use `PATCH /jobs/{id}`, which leaves the other settings alone and answers `400` for any other field.
+
+`POST /jobs` and `PUT /jobs/{id}` answer `400` for a schedule that matches no date, such as `0 0 31 2 *`, and for a `retention_*` or `keep_*` number below 0 or above 100000 (#1048).
+
+Two items of a Job that would be stored in one backup folder are refused with `400` on `POST /jobs` and `PUT /jobs/{id}`: items with one `item_name`, whatever their types (#1045). A Job saved before this check can still be edited; its runs back up the first of the two items and end as `partial`, with the other item failed.
+
 Standard Jobs may also attach optional `secondary_destinations` alongside the Primary Destination (`storage_dest_id`) (#803, ADR 0014): each entry specifies `storage_dest_id`, `inherit_retention` (defaults to `true`), and optional per-Destination retention overrides (`retention_count`, `retention_days`, `keep_latest`, `keep_daily`, `keep_weekly`, `keep_monthly`, `keep_yearly`) when `inherit_retention` is `false`. On `PUT /jobs/{id}`, omitting `secondary_destinations` keeps the saved list while an empty array `[]` clears it. Secondary Destinations are rejected on Replicated Jobs and Imported History Jobs, and duplicate or read-only Destinations are rejected with `400`. Each Destination produces its own Restore Point (`storage_dest_id` and `storage_dest_name` on restore point responses, sorted Primary first when copies share a timestamp) and records a per-Destination outcome entry in `destinations` on Job Run responses. WebSocket broadcasts emit `destination_backup_start` and `destination_backup_done` per Destination during multi-Destination fan-out.
 
 | Method | Endpoint                                           | Description                                                                                                                                                                                                                                                                        |
@@ -154,6 +161,7 @@ Standard Jobs may also attach optional `secondary_destinations` alongside the Pr
 | GET    | `/jobs/schedule-preview?schedule=…&count=…`        | Next runs of a cron expression on the server's clock, with its timezone (default 3, max 10)                                                                                                                                                                                        |
 | GET    | `/jobs/{id}`                                       | Get a job and its items                                                                                                                                                                                                                                                            |
 | PUT    | `/jobs/{id}`                                       | Update a Job and return the committed Job and items                                                                                                                                                                                                                                |
+| PATCH  | `/jobs/{id}`                                       | Change only `name`, `enabled` or both, and return the committed Job and items (#1046)                                                                                                                                                                                              |
 | DELETE | `/jobs/{id}`                                       | Delete a job                                                                                                                                                                                                                                                                       |
 | GET    | `/jobs/{id}/history`                               | Job run history (returns `[]` when empty)                                                                                                                                                                                                                                          |
 | GET    | `/jobs/{id}/restore-points`                        | Restore points with chain-health annotations (returns `[]` when empty)                                                                                                                                                                                                             |
@@ -173,6 +181,11 @@ Standard Jobs may also attach optional `secondary_destinations` alongside the Pr
 | PUT    | `/jobs/{id}/drill-schedule`                        | Set only the Job's Restore Drill schedule (`drill_schedule`) (#855)                                                                                                                                                                                                                |
 | POST   | `/jobs/{id}/run`                                   | Start a backup immediately                                                                                                                                                                                                                                                         |
 | POST   | `/jobs/{id}/cancel`                                | Cancel a running backup or manual restore, or remove a queued operation                                                                                                                                                                                                            |
+| GET    | `/jobs/{id}/stale-items`                           | Scan for Job Items whose source no longer exists                                                                                                                                                                                                                                   |
+| POST   | `/jobs/{id}/stale-items/remove`                    | Check again, then remove every Job Item whose source is still missing                                                                                                                                                                                                              |
+| DELETE | `/jobs/{id}/items/{itemId}`                        | Remove one Job Item                                                                                                                                                                                                                                                                |
+| GET    | `/jobs/{id}/baseline`                              | Baseline that Anomaly detection compares the Job with; `sample_count` is `0` while Vault is still learning                                                                                                                                                                         |
+| POST   | `/jobs/{id}/restore-points/{rpid}/mount`           | Mount a Restore Point as a read-only folder                                                                                                                                                                                                                                        |
 | POST   | `/jobs/{id}/restore`                               | Start a restore. Set `destination` to an absolute path or, for a ZFS item, a dataset name                                                                                                                                                                                          |
 | POST   | `/restore-points/{id}/flash-zip`                   | Download a Flash Drive Backup as a USB Flash Creator compatible ZIP                                                                                                                                                                                                                |
 | POST   | `/restore-points/{id}/flash-file`                  | Download one file from a Flash Drive Backup                                                                                                                                                                                                                                        |
@@ -216,6 +229,17 @@ reason `boot_drive_target`. Deeper folders such as
 `/boot/config/plugins/<name>` stay allowed for other items.
 `vault recover extract` also checks each item's folder under `--to`, and
 refuses `/proc`, `/sys` and `/dev`.
+
+`POST /jobs/{id}/restore` with a custom `destination` restores one item to that
+folder. Several items each get their own folder inside it, named after the
+item, so that they cannot replace each other's files. A name that is already
+taken gets a number: `data`, `data (2)`.
+
+`POST /jobs/{id}/restore-points/{rpid}/mount` answers `201` with the mount
+session, `404` for an unknown Job or Restore Point, and `422` with the reason in
+`error` when the backup or the server cannot be mounted: a backup that is not
+deduplicated, a Restore Point without files, a repository that this server's key
+and the Backup Passphrase cannot open, or a server without FUSE.
 
 `POST /jobs/{id}/restore` accepts `clean_destination` (default `false`).
 Set it to `true` to clear each item's restore location before Vault writes
@@ -265,6 +289,8 @@ array when there is something to point out. Advisories never block a save
 or a run. `flash_unencrypted_destination` (severity `warning`) means the
 Job backs up the Flash Drive without age encryption to a Destination that is
 not deduplicated, so `/boot/config` secrets are stored unencrypted.
+`script_unusable` (severity `warning`, one per script) means `pre_script` or
+`post_script` is not an existing executable file, so a run cannot start it (#1048).
 `restore_points_on_former_destination` (severity `warning`, one per
 Destination) means Restore Points of the Job are still stored on a
 Destination that is no longer its Primary or a Secondary Destination. Vault
@@ -307,6 +333,12 @@ and the copy of each item that uses staging. For selected classic archive items,
 expansion, so sufficient recorded space alone leaves the capacity check skipped.
 A space warning is advisory and leaves `ok` true when the other checks pass.
 
+For classic Backup Items, the `decryptable` check looks at the Restore Point's
+own files. It opens a small encrypted file of the Backup Chain with the supplied
+`passphrase`, so a later change of the Job's encryption or of the Backup
+Passphrase does not matter. It fails with the `code` `passphrase_required` or
+`passphrase_wrong` below.
+
 For deduplicated Backup Items, the `decryptable` check says whether the Server
 Key, the supplied `passphrase` or the saved Backup Passphrase opens the
 Destination, whatever the Job's encryption setting. It does not rebuild the
@@ -321,6 +353,12 @@ check has the status `fail` and a `code`. Use `code`, not the `detail` text:
 
 `code` is absent in every other case, for example when storage cannot be read.
 
+The `locations` check is present when several items go to one custom
+`destination`. Its `detail` names the folder of each item. It has the status
+`fail` when no `destination` is given and the Job has several folder or ZFS
+items with the same name: the backup does not tell which original location it
+belongs to. The restore refuses that with HTTP 400.
+
 The checks only read from the Destination. The `networks` check is present when
 the restore includes a container. Its status is `warn` when a container needs a
 Docker network, or the container whose network it shares, and this server does
@@ -333,11 +371,11 @@ network is missing. It does not start a stopped one. For that item, the run's
 
 Write targets accept the same body as preflight and validate it the same way.
 The response has an `items` array with one entry per selected container or
-VM. Each entry lists the exact host paths that restore writes. Vault resolves
+VM, and per folder or plugin when several items go to one custom
+`destination`. Each entry lists the exact host paths that restore writes. Vault resolves
 them from the Restore Point with the same review a Restore Request uses. A
-custom `destination` remaps them the way the restore does. Folder, plugin and
-ZFS items are left out, so `items` is empty when no container or VM is
-selected. The Restore wizard sends this request beside the preflight, so a
+custom `destination` remaps them the way the restore does. Other folder and
+plugin items, and ZFS items, are left out. The Restore wizard sends this request beside the preflight, so a
 slow review never delays the checks. For deduplicated items Vault also tries
 the saved Backup Passphrase, as the restore does.
 
@@ -387,8 +425,8 @@ the saved Backup Passphrase, as the restore does.
 }
 ```
 
-- `kind` is `volume`, `file` or `template` for a container, and `disk`,
-  `nvram` or `domain` for a VM. A `domain` entry has a `name` and no `path`.
+- `kind` is `volume`, `file` or `template` for a container, `disk`,
+  `nvram` or `domain` for a VM, and `folder` for a folder or plugin. A `domain` entry has a `name` and no `path`.
 - `clearable` is true for a volume that `clean_destination` empties first.
   A volume too shallow to clear is merged instead. Files, disks and NVRAM are
   replaced with the backed-up copy.
@@ -411,30 +449,32 @@ A Restore Request run uses the [exact-run stop action](#restore-requests).
 
 ## Storage
 
-| Method | Endpoint                       | Description                                                                                                                                                                                                                                                                                                                                                                            |
-| ------ | ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| GET    | `/storage`                     | List storage destinations (credentials redacted in the response)                                                                                                                                                                                                                                                                                                                       |
-| POST   | `/storage`                     | Add a storage destination. Vault validates the configuration and removes secrets from the response                                                                                                                                                                                                                                                                                     |
-| GET    | `/storage/{id}`                | Get storage destination (redacted)                                                                                                                                                                                                                                                                                                                                                     |
-| PUT    | `/storage/{id}`                | Update specified fields. Vault rejects changes to `type` and `dedup_enabled`. `counts_as_offsite` takes `true`, `false` or `null` (null restores the backend default)                                                                                                                                                                                                                  |
-| DELETE | `/storage/{id}`                | Delete a destination. Returns `409` with `job_count` and `restore_point_count` while Primary jobs use it or it still holds Restore Points; set `?force=true` to delete anyway (the response reports `orphaned_restore_points`). Returns `409` while a backup, import or maintenance task holds the destination, even with `force`. Set `?deleteFiles=true` to also delete backup files |
-| POST   | `/storage/detect-dedup`        | Check an unsaved config for a deduplicated repository without writing to the storage (`{"dedup_repository": bool}`) — see below                                                                                                                                                                                                                                                        |
-| POST   | `/storage/{id}/test`           | Test storage connection (stateless connectivity probe; returns `{"success": bool, "error"?: string}`)                                                                                                                                                                                                                                                                                  |
-| POST   | `/storage/{id}/health-check`   | Run and persist the storage health probe (`{"status": "ok"\|"failed", "error": string}`, 120s write deadline; broadcasts `storage_health` over WS). Also cleared automatically when a `completed` or `partial` Backup Run writes `items_done > 0`                                                                                                                                      |
-| POST   | `/storage/{id}/capacity-check` | Refresh used / total / free capacity (broadcasts `storage_capacity_updated` over WS)                                                                                                                                                                                                                                                                                                   |
-| POST   | `/storage/{id}/breaker/close`  | Manually close the destination circuit breaker — clears sticky failure state and broadcasts `config_changed` (`entity: "storage"`)                                                                                                                                                                                                                                                     |
-| POST   | `/storage/{id}/scan-orphans`   | Scan storage for orphaned files (no matching restore point)                                                                                                                                                                                                                                                                                                                            |
-| POST   | `/storage/{id}/delete-orphans` | Delete files that `scan-orphans` found. Vault reports an error for each path during a backup, import, or sync                                                                                                                                                                                                                                                                          |
-| GET    | `/storage/{id}/dedup-stats`    | Dedup repo statistics (chunks, packs, logical/physical bytes, dedup ratio)                                                                                                                                                                                                                                                                                                             |
-| POST   | `/storage/{id}/gc`             | Run mark-and-sweep GC on the destination's dedup repo                                                                                                                                                                                                                                                                                                                                  |
-| POST   | `/storage/{id}/scan`           | Scan storage for importable backups. Send `passphrase` in the JSON body. Vault returns `400` if the query string contains it                                                                                                                                                                                                                                                           |
-| POST   | `/storage/{id}/import`         | Import backups discovered during scan (preserves dedup manifest IDs) — see [Import results](#import-results-storageidimport)                                                                                                                                                                                                                                                           |
-| GET    | `/storage/{id}/db-backups`     | List Vault database backups found under `_vault/` on the destination (newest first)                                                                                                                                                                                                                                                                                                    |
-| POST   | `/storage/{id}/restore-db`     | Restore the Vault database from a `_vault/` backup — see body fields below                                                                                                                                                                                                                                                                                                             |
-| POST   | `/storage/dedup-keys/rewrap`   | After a recovery, re-seal dedup destinations with this server's key using the backup passphrase — see below                                                                                                                                                                                                                                                                            |
-| GET    | `/storage/{id}/jobs`           | Returns `{ jobs, job_count, primary_jobs, primary_job_count, secondary_jobs, secondary_job_count, restore_point_count }` — Primary and Secondary dependent-job lists (`jobs` mirrors `primary_jobs` for compatibility). Deleting a Secondary-only Destination detaches it without disabling Jobs and reports `detached_jobs`                                                           |
-| GET    | `/storage/{id}/list`           | List files under a storage path                                                                                                                                                                                                                                                                                                                                                        |
-| GET    | `/storage/{id}/files`          | Download a file from storage                                                                                                                                                                                                                                                                                                                                                           |
+| Method | Endpoint                                 | Description                                                                                                                                                                                                                                                                                                                                                                            |
+| ------ | ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| GET    | `/storage`                               | List storage destinations (credentials redacted in the response)                                                                                                                                                                                                                                                                                                                       |
+| POST   | `/storage`                               | Add a storage destination. Vault validates the configuration and removes secrets from the response                                                                                                                                                                                                                                                                                     |
+| POST   | `/storage/test`                          | Test an unsaved storage configuration                                                                                                                                                                                                                                                                                                                                                  |
+| GET    | `/storage/{id}`                          | Get storage destination (redacted)                                                                                                                                                                                                                                                                                                                                                     |
+| PUT    | `/storage/{id}`                          | Update specified fields. Vault rejects changes to `type` and `dedup_enabled`. `counts_as_offsite` takes `true`, `false` or `null` (null restores the backend default)                                                                                                                                                                                                                  |
+| DELETE | `/storage/{id}`                          | Delete a destination. Returns `409` with `job_count` and `restore_point_count` while Primary jobs use it or it still holds Restore Points; set `?force=true` to delete anyway (the response reports `orphaned_restore_points`). Returns `409` while a backup, import or maintenance task holds the destination, even with `force`. Set `?deleteFiles=true` to also delete backup files |
+| POST   | `/storage/detect-dedup`                  | Check an unsaved config for a deduplicated repository without writing to the storage (`{"dedup_repository": bool}`) — see below                                                                                                                                                                                                                                                        |
+| POST   | `/storage/{id}/test`                     | Test storage connection (stateless connectivity probe; returns `{"success": bool, "error"?: string}`)                                                                                                                                                                                                                                                                                  |
+| POST   | `/storage/{id}/health-check`             | Run and persist the storage health probe (`{"status": "ok"\|"failed", "error": string}`, 120s write deadline; broadcasts `storage_health` over WS). Also cleared automatically when a `completed` or `partial` Backup Run writes `items_done > 0`                                                                                                                                      |
+| POST   | `/storage/{id}/capacity-check`           | Refresh used / total / free capacity (broadcasts `storage_capacity_updated` over WS)                                                                                                                                                                                                                                                                                                   |
+| GET    | `/destinations/{id}/capacity-trajectory` | Capacity samples of the last 90 days                                                                                                                                                                                                                                                                                                                                                   |
+| POST   | `/storage/{id}/breaker/close`            | Manually close the destination circuit breaker — clears sticky failure state and broadcasts `config_changed` (`entity: "storage"`)                                                                                                                                                                                                                                                     |
+| POST   | `/storage/{id}/scan-orphans`             | Scan storage for orphaned files (no matching restore point)                                                                                                                                                                                                                                                                                                                            |
+| POST   | `/storage/{id}/delete-orphans`           | Delete files that `scan-orphans` found. Vault reports an error for each path during a backup, import, or sync                                                                                                                                                                                                                                                                          |
+| GET    | `/storage/{id}/dedup-stats`              | Dedup repo statistics (chunks, packs, logical/physical bytes, dedup ratio)                                                                                                                                                                                                                                                                                                             |
+| POST   | `/storage/{id}/gc`                       | Run mark-and-sweep GC on the destination's dedup repo                                                                                                                                                                                                                                                                                                                                  |
+| POST   | `/storage/{id}/scan`                     | Scan storage for importable backups. Send `passphrase` in the JSON body. Vault returns `400` if the query string contains it                                                                                                                                                                                                                                                           |
+| POST   | `/storage/{id}/import`                   | Import backups discovered during scan (preserves dedup manifest IDs) — see [Import results](#import-results-storageidimport)                                                                                                                                                                                                                                                           |
+| GET    | `/storage/{id}/db-backups`               | List Vault database backups found under `_vault/` on the destination (newest first)                                                                                                                                                                                                                                                                                                    |
+| POST   | `/storage/{id}/restore-db`               | Restore the Vault database from a `_vault/` backup — see body fields below                                                                                                                                                                                                                                                                                                             |
+| POST   | `/storage/dedup-keys/rewrap`             | After a recovery, re-seal dedup destinations with this server's key using the backup passphrase — see below                                                                                                                                                                                                                                                                            |
+| GET    | `/storage/{id}/jobs`                     | Returns `{ jobs, job_count, primary_jobs, primary_job_count, secondary_jobs, secondary_job_count, restore_point_count }` — Primary and Secondary dependent-job lists (`jobs` mirrors `primary_jobs` for compatibility). Deleting a Secondary-only Destination detaches it without disabling Jobs and reports `detached_jobs`                                                           |
+| GET    | `/storage/{id}/list`                     | List files under a storage path                                                                                                                                                                                                                                                                                                                                                        |
+| GET    | `/storage/{id}/files`                    | Download a file from storage                                                                                                                                                                                                                                                                                                                                                           |
 
 Storage responses include `counts_as_offsite` (`true`, `false`, or `null` for the backend default) and `offsite`, the effective classification: local paths are not offsite by default, and `s3`, `sftp`, `webdav`, `smb` and `nfs` are. `POST /storage` accepts `counts_as_offsite` too. The [health summary](#core) counts only Restore Points on offsite Destinations towards an offsite copy (#785).
 
@@ -449,7 +489,7 @@ While the run checks its Destinations, `GET /runner/status` already reports it a
 | Method | Endpoint                           | Description                                                                                                                                 |
 | ------ | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
 | GET    | `/settings`                        | List settings                                                                                                                               |
-| PUT    | `/settings`                        | Update settings                                                                                                                             |
+| PUT    | `/settings`                        | Update settings; `400` for an unknown setting or a value that it does not accept, and then nothing is saved                                 |
 | GET    | `/settings/encryption`             | Encryption status                                                                                                                           |
 | POST   | `/settings/encryption`             | Set encryption passphrase                                                                                                                   |
 | POST   | `/settings/encryption/verify`      | Verify encryption passphrase                                                                                                                |
@@ -458,17 +498,20 @@ While the run checks its Destinations, `GET /runner/status` already reports it a
 | POST   | `/settings/server-key/acknowledge` | Record that a copy of the current `vault.key` is kept off this server (local only, rate limited)                                            |
 | GET    | `/settings/staging`                | Staging directory info; `drill_staging_warning` says why Restore Drills will not stage in the override (`/boot`, `/mnt/user`, `/mnt/user0`) |
 | GET    | `/settings/appdata`                | Appdata path (`path`, `default`) and `snapshot_filesystem`: `zfs`, `btrfs` or `""` for the appdata share                                    |
+| PUT    | `/settings/appdata`                | Set the appdata path (`path`); an empty value restores the default                                                                          |
+| GET    | `/settings/runtime`                | Memory use of the daemon, the memory limit in effect and S3 upload memory warnings                                                          |
 | PUT    | `/settings/staging`                | Override the staging directory                                                                                                              |
 | GET    | `/settings/database`               | Database snapshot settings (`mode`, `working_path`, `snapshot_path`, `usb_backup_enabled`)                                                  |
 | PUT    | `/settings/database`               | Update `snapshot_path` and/or `usb_backup_enabled` (Hybrid mode)                                                                            |
 | GET    | `/settings/api-key`                | API key status (configured / not configured)                                                                                                |
 | GET    | `/settings/api-key/key`            | Read the current API key (local only)                                                                                                       |
-| POST   | `/settings/api-key/generate`       | Generate a new API key (local only, rate-limited)                                                                                           |
+| POST   | `/settings/api-key/generate`       | Generate the first API key; `409` if a key exists (local only, rate-limited)                                                                |
 | POST   | `/settings/api-key/rotate`         | Rotate the existing API key (local only, rate-limited)                                                                                      |
 | DELETE | `/settings/api-key`                | Revoke the API key, refusing remote clients until a new one exists (local only)                                                             |
 | GET    | `/settings/assistant-keys`         | List key IDs, names and creation times (daemon mode)                                                                                        |
 | POST   | `/settings/assistant-keys`         | Create a key with `{"name":"<assistant-name>"}` (daemon mode, local only, rate limited)                                                     |
 | DELETE | `/settings/assistant-keys/{id}`    | Revoke the specified key (daemon mode, local only)                                                                                          |
+| PATCH  | `/settings/assistant-keys/{id}`    | Permit or refuse Restore Requests from the key (daemon mode, local only)                                                                    |
 | GET    | `/settings/diagnostics`            | Download a diagnostics ZIP (system info, schema, runs, scheduler, daemon log — credentials redacted)                                        |
 
 Create returns `201` with `id`, `name`, `created_at` and the one-time `assistant_key` value. The response sets `Cache-Control: no-store`. A duplicate name returns `409`. A database restore in progress also returns `409` to a create or revoke request. Revoke returns `204` and closes that key's MCP sessions.
@@ -583,18 +626,19 @@ A Test Ping always sends the healthy signal and returns `200` with `ok`, `sent`,
 
 ## Discovery
 
-| Method | Endpoint               | Description                                                                                                                                                    |
-| ------ | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| GET    | `/browse?path=…`       | Browse filesystem paths. Vault permits only paths that pass the safepath check, such as paths under `/mnt`                                                     |
-| GET    | `/path-exists?path=…`  | Safepath-gated `os.Stat` (used by the Folder picker for staleness)                                                                                             |
-| GET    | `/containers`          | Discover Docker containers                                                                                                                                     |
-| GET    | `/vms`                 | Find libvirt VMs. Each item has `disk_format` (`qcow2`, `raw`, `mixed`, or `unknown`) and `supports_incremental` (qcow2 only) in `settings`                    |
-| GET    | `/folders`             | Discover folder presets (engine-known paths)                                                                                                                   |
-| GET    | `/plugins`             | Discover installed Unraid plugins                                                                                                                              |
-| GET    | `/zfs`                 | Discover ZFS datasets                                                                                                                                          |
-| GET    | `/presets/exclusions`  | Per-container exclusion presets (`paths`), plus advisory `notes`/`warnings` for some apps (e.g. Immich DB)                                                     |
-| GET    | `/presets/flash`       | Flash Drive Backup scopes (`scopes`, `default_scope`), the safety exclusions every Flash Drive Backup applies (`safety_exclusions`) and `logs_pattern`         |
-| GET    | `/icons/{type}/{name}` | Icon for a `container` or `vm` (PNG, JPEG, GIF or WebP up to 2 MiB; 404 when none). Read-only and confined to Unraid's icon directories and Vault's icon cache |
+| Method | Endpoint                    | Description                                                                                                                                                    |
+| ------ | --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| GET    | `/browse?path=…`            | Browse filesystem paths. Vault permits only paths that pass the safepath check, such as paths under `/mnt`                                                     |
+| GET    | `/path-exists?path=…`       | Safepath-gated `os.Stat` (used by the Folder picker for staleness)                                                                                             |
+| GET    | `/containers`               | Discover Docker containers                                                                                                                                     |
+| GET    | `/containers/{name}/mounts` | Bind mounts of a container, each with Vault's decision to include or skip it                                                                                   |
+| GET    | `/vms`                      | Find libvirt VMs. Each item has `disk_format` (`qcow2`, `raw`, `mixed`, or `unknown`) and `supports_incremental` (qcow2 only) in `settings`                    |
+| GET    | `/folders`                  | Discover folder presets (engine-known paths)                                                                                                                   |
+| GET    | `/plugins`                  | Discover installed Unraid plugins                                                                                                                              |
+| GET    | `/zfs`                      | Discover ZFS datasets                                                                                                                                          |
+| GET    | `/presets/exclusions`       | Per-container exclusion presets (`paths`), plus advisory `notes`/`warnings` for some apps (e.g. Immich DB)                                                     |
+| GET    | `/presets/flash`            | Flash Drive Backup scopes (`scopes`, `default_scope`), the safety exclusions every Flash Drive Backup applies (`safety_exclusions`) and `logs_pattern`         |
+| GET    | `/icons/{type}/{name}`      | Icon for a `container` or `vm` (PNG, JPEG, GIF or WebP up to 2 MiB; 404 when none). Read-only and confined to Unraid's icon directories and Vault's icon cache |
 
 Container, VM and Job item listings carry `has_icon`, which is `true` only when this endpoint would serve an icon, so the UI requests no icon that is missing (#939). A container whose icon Unraid has not cached yet (its Docker page downloads icons lazily) starts with `has_icon: false`. The daemon then downloads the icon named by the container's `net.unraid.docker.icon` label, or its dockerMan template's `<Icon>`, in the background, and `has_icon` becomes `true` on a later listing (#949). Downloads use `https` only, refuse loopback, private, link-local, multicast and unspecified addresses (redirects included, at most 3), take at most 10 seconds and 2 MiB, keep only PNG, JPEG, GIF or WebP content, and are cached in RAM under `/var/local/vault/icons`. A failed download is retried after an hour. Replicas never download icons and report `has_icon: false`.
 
@@ -633,12 +677,30 @@ A restore of selected files reports the size it actually wrote (`size_source: "r
 
 ## History
 
-| Method | Endpoint    | Description                                              |
-| ------ | ----------- | -------------------------------------------------------- |
-| DELETE | `/history`  | Purge all job run history records (irreversible)         |
-| POST   | `/runs/ack` | Acknowledge reviewed backup or restore runs on a primary |
+| Method | Endpoint                   | Description                                                |
+| ------ | -------------------------- | ---------------------------------------------------------- |
+| GET    | `/history?limit_per_job=N` | Newest runs of every Job                                   |
+| GET    | `/history/trend`           | Backup size, average duration or runs over time. See below |
+| DELETE | `/history`                 | Purge all job run history records (irreversible)           |
+| POST   | `/runs/ack`                | Acknowledge reviewed backup or restore runs on a primary   |
 
-Use `GET /history?limit_per_job=N` for all jobs, or `GET /jobs/{id}/history` for one job. Run records include `acknowledged_at`, `acknowledged_by`, and `acknowledge_reason`. These fields are null until an acknowledgement is recorded. The run's original outcome remains in the same record.
+Three requests list runs, newest first:
+
+- `GET /history?limit_per_job=N` returns the newest N runs of every job (1 to 1,000, default 200).
+- `GET /history?limit=N` returns the newest N runs on the server, whichever jobs they belong to (1 to 1,000).
+- `GET /jobs/{id}/history` returns the runs of one job.
+
+`limit` and `limit_per_job` together return `400`, as does a value that is not a positive integer. Vault lowers a larger value to 1,000.
+
+`GET /history/trend?period=P&metric=M` returns `{"period", "bucket", "metric", "points"}`. `period` is `7d`, `5w` (today and the 35 days before it), `30d` (default), `90d`, `6m`, or `1y`. The metrics are:
+
+- `size` (default): the stored bytes per bucket, in total and per category.
+- `duration`: the average run duration and the number of runs per bucket.
+- `runs`: one point for each Backup Run that made a backup, with `start`, `job_id`, `status`, and `total_bytes`. Partial Backups and runs that stored nothing new are included. Restore Runs and failed, skipped, or cancelled runs are not.
+
+Buckets of `size` and `duration` are UTC days or weeks. Use `runs` to group by a local day.
+
+Run records include `acknowledged_at`, `acknowledged_by`, and `acknowledge_reason`. These fields are null until an acknowledgement is recorded. The run's original outcome remains in the same record.
 
 To acknowledge runs, send `{"ids":[12,34],"reason":"Reviewed"}`. Supply 1 to 1,000 positive run IDs and an optional reason of up to 500 characters. Vault acknowledges failed, error, cancelled, skipped, and partial runs. The response is `{"acknowledged":2,"skipped":0}`. Counts are based on unique IDs. Missing, ineligible, and previously acknowledged runs count as skipped. Invalid JSON returns `400`, invalid field values return `422`, and replicas return `403`.
 
@@ -782,6 +844,25 @@ Vault masks secrets in storage responses. Send the masked value to keep the stor
 
 `POST /storage/detect-dedup` takes the same `{id?, type, config}` body and reports whether the storage holds a deduplicated repository: `{"dedup_repository": true|false}`. Disaster Recovery Step 1 calls it before it saves its connection. The check is read-only: it looks for `_vault/repo.json`, which a deduplicated repository always has, and writes nothing. Vault returns `400` for an invalid request or config, `404` for an unknown `id`, `502` with the storage error when the storage cannot be read, and `504` when the check times out. A failed check never reports `false`.
 
+## Anomalies
+
+| Method | Endpoint              | Description                                                                          |
+| ------ | --------------------- | ------------------------------------------------------------------------------------ |
+| GET    | `/anomalies`          | List anomalies as `{"anomalies": [...], "next_cursor": ""}`                          |
+| GET    | `/anomalies/{id}`     | Read one anomaly                                                                     |
+| POST   | `/anomalies/{id}/ack` | Close one open anomaly with `{"action": "dismiss"}` or `{"action": "mark_expected"}` |
+| POST   | `/anomalies/ack-bulk` | The same for `ids`. The response is `{"acknowledged": N, "skipped": N}`              |
+
+`GET /anomalies` accepts `state` (`open`, `acknowledged`, `resolved`, `expected`; more than one with commas, or `all` for every state), `severity`, `scope_kind`, `scope_id`, `since` (RFC 3339, or relative such as `-30d`), `limit` (1 to 500, default 100), `order=id`, and `cursor`. With `order=id`, send `next_cursor` as `cursor` to get the next page. Without `state` it lists open anomalies only. A reason can have up to 500 characters.
+
+## Mounts
+
+| Method | Endpoint               | Description                 |
+| ------ | ---------------------- | --------------------------- |
+| GET    | `/mounts`              | List mounted Restore Points |
+| GET    | `/mounts/{id}`         | Get one mount               |
+| POST   | `/mounts/{id}/unmount` | Unmount a Restore Point     |
+
 ## Replication
 
 A replication source's `schedule` field takes the same cron expressions as a job's (see [Jobs](#jobs)); an empty string means the source is only synced on demand.
@@ -803,7 +884,7 @@ Vault records `partial` if the remote backup was unsuccessful or incomplete. Oth
 
 Vault links an incremental or differential point to the local copy of the backup that it depends on. If Vault did not copy that backup, Vault does not record the dependent point.
 
-If Vault cannot download or record a point, the sync ends as `partial`. If Vault records nothing, the sync ends as `failed`. Vault updates `last_sync_success_at` only on `success`. A later sync retries the failed copy.
+If Vault cannot download or record a point, the sync ends as `partial`. If Vault records nothing, the sync ends as `failed`. `last_sync_error` names the first job that failed and why. Vault updates `last_sync_success_at` only on `success`. A later sync retries the failed copy.
 
 If the source has no `storage_dest_id`, Vault selects the first storage destination. The first sync saves that choice. Each sync assigns that destination to replicated jobs from this source that have no destination.
 
@@ -922,9 +1003,13 @@ Restoring a database preserves the configured API Key and the current Assistant 
 
 The response's `locked_credentials` counts restored storage destinations, replication sources and Notification Channels sealed with a different `vault.key`. See [Stored credentials and vault.key](guides/disaster-recovery.md#stored-credentials-and-vaultkey).
 
+`POST /storage` answers `400` when a remote destination has no host (SFTP, SMB, NFS), user (SFTP), share (SMB), export (NFS), URL (WebDAV), bucket or region (S3).
+
 ### Scan results (`/storage/{id}/scan`)
 
 `backups` lists the backups you can import. `skipped` lists each backup that Vault found but cannot offer, and each Job folder that it could not list. It is an empty array when there are none. An entry has the same fields as an entry in `not_imported`, and its `reason` is `unsupported_format`, `not_vault_backup` or `storage_unreadable`. See [Import results](#import-results-storageidimport). A folder without a `manifest.json` is not a backup, so `skipped` does not list it.
+
+`vault_db` is the newest copy of the Vault database under `_vault/`, or `null`. Send its `path` to `/storage/{id}/restore-db` as `storage_path`, with the `passphrase` when `encrypted` is true.
 
 ### Import results (`/storage/{id}/import`)
 
@@ -1049,6 +1134,8 @@ Connect to `/api/v1/ws` for real-time event streaming. Events include:
 - `runner_queue` — current and queued jobs
 - `config_changed` — emitted after any CRUD mutation (jobs, storage, settings, replication) so dashboards refresh derived state
 - `storage_health` — emitted when a destination health check or backup-run recovery updates persisted health (`storage_dest_id`, `status`, `error`, `last_health_check`)
+- `anomaly.raised` / `anomaly.updated` — a new or changed anomaly. `data` is the same object as `GET /anomalies/{id}` returns
+- `anomaly.bulk_resolved` / `anomaly.bulk_acked` — several anomalies closed at once. Reload the list
 - `import_completed` — emitted after a successful Storage → Import run
 
 ### Progress

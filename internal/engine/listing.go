@@ -122,13 +122,15 @@ func writeEffectiveListing(srcPath, archivePath string, exclusions, skipped []st
 const sqliteSnapshotListingMark = "/sqlite-snapshot/"
 
 // More marks of the same form. symlinkListingMark prefixes an extra entry for
-// each link. A listing that does not say which entries are links instead holds
-// unmarkedLinksListing, and an extra entry for each path with its metadata.
+// each link, dirListingMark one for each directory. A listing that does not say
+// which entries are links instead holds unmarkedLinksListing, and an extra entry
+// for each path with its metadata.
 // accessListingMark prefixes an extra entry with the mode and owner of a path,
 // and accessRecordedListing says that the listing has them. For the root of a
 // volume, which no listing contains, rootAccessListing says so.
 const (
 	symlinkListingMark    = "/symlink/"
+	dirListingMark        = "/dir/"
 	metadataListingMark   = "/metadata/"
 	unmarkedLinksListing  = "/unmarked-links"
 	accessListingMark     = "/access/"
@@ -199,6 +201,9 @@ func ListingPaths(idx TarIndex) []string {
 	accessRecorded := false
 	for _, f := range idx.Files {
 		paths = append(paths, f.Path)
+		if f.IsDir {
+			paths = append(paths, dirListingMark+f.Path)
+		}
 		if f.UID != nil && f.GID != nil {
 			accessRecorded = true
 			paths = append(paths, accessListingEntry(f.Path, f.Mode, *f.UID, *f.GID))
@@ -221,7 +226,7 @@ func ListingPaths(idx TarIndex) []string {
 }
 
 // parentHolds reports whether the parent listing set prev holds rel as the
-// kind of entry info describes, a link or a file, with the same mode and owner.
+// kind of entry info describes, a directory, a link or a file, with the same mode and owner.
 // A path that changed from one kind to the other is new to the chain, whatever
 // its modification time says. For a database held as a SQLite snapshot the mode
 // and owner are left to parentInListing, which asks for a new snapshot: the file
@@ -233,6 +238,9 @@ func ListingPaths(idx TarIndex) []string {
 // mode was changed.
 func parentHolds(prev map[string]struct{}, rel string, info os.FileInfo) bool {
 	if _, held := prev[rel]; !held {
+		return false
+	}
+	if _, wasDir := prev[dirListingMark+rel]; wasDir != info.IsDir() {
 		return false
 	}
 	isLink := info.Mode()&os.ModeSymlink != 0

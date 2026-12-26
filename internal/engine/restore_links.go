@@ -270,6 +270,7 @@ type chunkedTree struct {
 	manifest dedup.Manifest
 	links    []string // selected paths in manifest.Links
 	dirs     []chunkedDirMeta
+	root     restoredRoot // set for a folder item only
 }
 
 func (t *chunkedTree) finish(ctx context.Context) error {

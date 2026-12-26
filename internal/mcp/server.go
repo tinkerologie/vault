@@ -743,7 +743,7 @@ func (s *MCPServer) addUpdateJobTool() {
 		// goes through Job Intake, so the merged job is validated and the
 		// scheduler picks up a changed schedule. Passing nil items leaves the
 		// job's items untouched; this tool does not edit them.
-		updated, updatedItems, err := s.intake.Update(input.ID, job, nil)
+		updated, updatedItems, err := s.intake.UpdateUnchanged(input.ID, job, nil, job.UpdatedAt)
 		if err != nil {
 			return nil, nil, intakeError(fmt.Sprintf("updating job %d", input.ID), err)
 		}
@@ -886,12 +886,18 @@ func (s *MCPServer) addUpdateStorageTool() {
 		if mErr != nil {
 			return nil, nil, mErr
 		}
+		before := dest
 		if input.Config != "" {
 			dest.Config = merged
 		}
 		if input.Type != "" || input.Config != "" {
 			if err := storage.ValidateConfig(dest.Type, dest.Config); err != nil {
 				return nil, nil, fmt.Errorf("invalid storage config: %w", err)
+			}
+			if !runner.SameStorageLocation(before, dest) {
+				if err := runner.CheckDedupLocation(s.db, dest); err != nil {
+					return nil, nil, err
+				}
 			}
 		}
 		if input.HealthCheckOnDemand != nil {

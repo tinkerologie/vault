@@ -176,10 +176,15 @@ type extractor struct {
 
 	written  map[string]string // display path -> local file path
 	sizes    map[string]int64  // display path -> bytes written
-	fromTree map[string]bool   // display paths unpacked from a tree archive
 	links    map[string]string // display path -> path below root of each link it created
 	dirTimes map[string]dirMeta
 	checked  map[string]bool // local dirs verified to have no symlink in their path
+
+	// A chain only: the newest step's listing (display path -> is a
+	// directory), the trees it covers, and whether an earlier step is written.
+	listed  map[string]listedKind
+	covered map[string]treeArchive
+	older   bool
 }
 
 type dirMeta struct {
@@ -205,7 +210,6 @@ func (s *Session) extractItem(ctx context.Context, p Point, item Item, root stri
 		progress: opts.Progress,
 		written:  map[string]string{},
 		sizes:    map[string]int64{},
-		fromTree: map[string]bool{},
 		dirTimes: map[string]dirMeta{},
 		checked:  map[string]bool{},
 	}
@@ -242,7 +246,13 @@ func (s *Session) extractItem(ctx context.Context, p Point, item Item, root stri
 		if opts.Raw {
 			trees = nil
 		}
+		if len(chain) > 1 && len(trees) > 0 {
+			if err := s.readNewestListing(x, chain[len(chain)-1], item, trees); err != nil {
+				return err
+			}
+		}
 		for i, step := range chain {
+			x.older = i < len(chain)-1
 			if _, ok := step.Item(item.Name); !ok {
 				continue
 			}
@@ -265,11 +275,6 @@ func (s *Session) extractItem(ctx context.Context, p Point, item Item, root stri
 		}
 		if len(chain) > 1 && len(trees) == 0 {
 			x.say("note: %s is %s; each run's files are in their own folder, oldest first, and must be combined with the original tools (for example qemu-img for VM disks)", item.Name, p.BackupType)
-		}
-		if len(chain) > 1 && len(trees) > 0 {
-			if err := s.pruneDeleted(x, chain[len(chain)-1], item, trees); err != nil {
-				return err
-			}
 		}
 	}
 	return x.finish()
@@ -658,6 +663,12 @@ func (x *extractor) untar(r io.Reader, tree treeArchive) error {
 		if display == "" || !x.wanted(display) {
 			continue
 		}
+		if isDir := hdr.Typeflag == tar.TypeDir; x.stale(display, isDir, hdr.Typeflag == tar.TypeSymlink) {
+			if !isDir {
+				x.report.Pruned++
+			}
+			continue
+		}
 		mode := os.FileMode(hdr.Mode).Perm() //nolint:gosec // tar modes are 12-bit
 		switch hdr.Typeflag {
 		case tar.TypeDir:
@@ -671,7 +682,6 @@ func (x *extractor) untar(r io.Reader, tree treeArchive) error {
 			if _, err := x.writeFile(display, tr, mode, hdr.ModTime); err != nil {
 				return err
 			}
-			x.fromTree[display] = true
 		case tar.TypeLink:
 			linkRel, err := cleanBackupPath(hdr.Linkname)
 			if err == nil && !filepath.IsLocal(filepath.FromSlash(linkRel)) {
@@ -683,8 +693,6 @@ func (x *extractor) untar(r io.Reader, tree treeArchive) error {
 			}
 			if err := x.copyHardlink(display, path.Join(tree.prefix, linkRel), mode, hdr.ModTime); err != nil {
 				x.skip(display, "hard link: "+err.Error())
-			} else {
-				x.fromTree[display] = true
 			}
 		case tar.TypeSymlink:
 			x.recreateLink(display, hdr.Linkname)
@@ -732,16 +740,8 @@ func (x *extractor) symlink(display, linkname string) string {
 	// ".." is only allowed as a leading run ("../../x"). After a normal
 	// segment ("a/../.."), the lexical check below and the real resolution
 	// can disagree once "a" is itself a link extracted earlier.
-	seenName := false
-	for _, seg := range strings.Split(linkname, "/") {
-		switch {
-		case seg == "..":
-			if seenName {
-				return `".." after a folder name is not recreated`
-			}
-		case seg != "" && seg != ".":
-			seenName = true
-		}
+	if climbsAfterName(linkname) {
+		return `".." after a folder name is not recreated`
 	}
 	// Where the link points, relative to the item root.
 	resolved := filepath.FromSlash(path.Join(path.Dir(display), linkname))
@@ -812,16 +812,16 @@ func (x *extractor) copyHardlink(display, linkTarget string, mode os.FileMode, m
 	return err
 }
 
-// pruneDeleted removes files an earlier chain step restored that were deleted
-// before the newest step, using the newest step's effective listing — the
-// same rule a daemon restore applies. Without a listing nothing is removed.
-func (s *Session) pruneDeleted(x *extractor, newest Point, item Item, trees map[string]treeArchive) error {
+// readNewestListing reads the newest step's effective listing, so that earlier
+// steps do not write what was deleted, or became another type, before that step:
+// the same rule a daemon restore applies. Without a listing every step is
+// written in full.
+func (s *Session) readNewestListing(x *extractor, newest Point, item Item, trees map[string]treeArchive) error {
 	files, err := s.itemFiles(newest, item.Name)
 	if err != nil {
 		return err
 	}
-	keep := map[string]bool{}
-	covered := map[string]treeArchive{}
+	x.listed, x.covered = map[string]listedKind{}, map[string]treeArchive{}
 	for _, f := range files {
 		if !isSidecar(f.Path) || !strings.HasSuffix(strings.TrimSuffix(f.Path, ".age"), engine.ListingSuffix) {
 			continue
@@ -834,35 +834,34 @@ func (s *Session) pruneDeleted(x *extractor, newest Point, item Item, trees map[
 		if err := s.readJSON(f.Path, bounded.IndexBytes, &listing); err != nil {
 			return fmt.Errorf("read listing %s: %w", f.Path, err)
 		}
-		covered[archiveKey(f.Path)] = tree
+		x.covered[archiveKey(f.Path)] = tree
 		for _, e := range listing.Files {
 			if rel, err := cleanBackupPath(e.Path); err == nil {
 				if tree.isFile {
-					keep[tree.prefix] = true
+					x.listed[tree.prefix] = listedKind{linkKnown: true}
 				} else {
-					keep[path.Join(tree.prefix, rel)] = true
+					x.listed[path.Join(tree.prefix, rel)] = listedKind{dir: e.IsDir, link: e.IsSymlink, linkKnown: e.IsSymlink || listing.LinksMarked}
 				}
 			}
 		}
 	}
-	if len(covered) == 0 {
+	if len(x.covered) == 0 {
 		x.say("note: %s has no file listing, so files deleted between backups may reappear", newest.StoragePath)
-		return nil
-	}
-	for display, full := range x.written {
-		// Only files unpacked from a tree archive can be stale; metadata
-		// files are rewritten from the newest step on every replay.
-		if keep[display] || !x.fromTree[display] || !underAnyTree(display, covered) {
-			continue
-		}
-		if err := os.Remove(full); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		delete(x.written, display)
-		delete(x.sizes, display)
-		x.report.Pruned++
 	}
 	return nil
+}
+
+// listedKind is what the newest listing says an entry is. linkKnown is false
+// for a listing of an earlier release, which does not say which are links.
+type listedKind struct{ dir, link, linkKnown bool }
+
+// stale reports whether an entry of an earlier chain step must not be written.
+func (x *extractor) stale(display string, isDir, isLink bool) bool {
+	if !x.older || !underAnyTree(display, x.covered) {
+		return false
+	}
+	kind, listed := x.listed[display]
+	return !listed || kind.dir != isDir || kind.linkKnown && kind.link != isLink
 }
 
 func underAnyTree(display string, trees map[string]treeArchive) bool {

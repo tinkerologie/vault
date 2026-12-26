@@ -78,7 +78,18 @@ For recovery inspection, configure the bridge with an Assistant Key.
 
 For a custom connector, use an HTTPS endpoint that Anthropic's servers can connect to. The endpoint must use a publicly trusted certificate. Vault can serve HTTPS with `--tls-cert` and `--tls-key`.
 
-You can use a tunnel or a reverse proxy with a publicly trusted certificate. In Claude Desktop, add the public `https://…/api/v1/mcp` URL under **Settings** → **Connectors**.
+You can use a tunnel or a reverse proxy with a publicly trusted certificate.
+
+> **Caution:** A proxy or tunnel that runs on the Unraid host connects to Vault from the host itself, and Vault trusts the host without a key. Vault asks for a key only when the request shows that a proxy passed it on. Make sure that the proxy sends the `X-Forwarded-For` header and the original host name. Many proxies add this header by default. nginx does not, so add these lines to the `location` block that contains `proxy_pass`:
+>
+> ```nginx
+> proxy_set_header Host $host;
+> proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+> ```
+>
+> Then request `https://…/api/v1/jobs` through the proxy without a key. The answer must be `401`. If it is `200`, stop the proxy: everyone who can connect to it controls Vault.
+
+In Claude Desktop, add the public `https://…/api/v1/mcp` URL under **Settings** → **Connectors**.
 
 ### Claude Code
 

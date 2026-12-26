@@ -190,3 +190,24 @@ func TestRestorePointImageFormatAndDigestHelpers(t *testing.T) {
 		}
 	})
 }
+
+func TestArchivesEncrypted(t *testing.T) {
+	for _, tc := range []struct {
+		metadata         string
+		encrypted, known bool
+	}{
+		{"", false, false},
+		{"{", false, false},
+		{`{"items":1}`, false, false},
+		{`{"encryption":"age"}`, true, true},
+		{`{"encryption":"none","checksums":{"a":{"x.age":"1"}}}`, false, true},
+		{`{"checksums":{"a":{"data.tar.zst.age":"1"}}}`, true, true},
+		{`{"checksums":{"a":{"data.tar.zst":"1"}}}`, false, true},
+		{`{"checksums":{"a":{}}}`, false, false},
+	} {
+		encrypted, known := RestorePoint{Metadata: tc.metadata}.ArchivesEncrypted()
+		if encrypted != tc.encrypted || known != tc.known {
+			t.Errorf("%s = %v, %v; want %v, %v", tc.metadata, encrypted, known, tc.encrypted, tc.known)
+		}
+	}
+}

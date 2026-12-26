@@ -349,6 +349,8 @@ func endpointCases() []endpointCase {
 		{name: "PUT /api/v1/jobs/{id}", url: "/api/v1/jobs/1", body: map[string]any{"name": "contract-job", "storage_dest_id": 1, "schedule": "0 2 * * *", "enabled": true},
 			// The earlier stale-item scan marked the folder missing; present items have no missing_since.
 			optional: append([]string{"items[].missing_since", "advisories"}, jobOptional...)},
+		{name: "PATCH /api/v1/jobs/{id}", url: "/api/v1/jobs/1", body: map[string]any{"enabled": true},
+			optional: append([]string{"items[].missing_since", "advisories"}, jobOptional...)},
 		{name: "DELETE /api/v1/storage/{id} [in use]", url: "/api/v1/storage/1", status: http.StatusConflict},
 	}
 }

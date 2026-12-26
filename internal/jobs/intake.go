@@ -10,12 +10,14 @@ import (
 	"errors"
 	"log"
 	"strings"
+	"time"
 
 	"github.com/tinkerologie/vault/internal/anomaly"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/flash"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/safepath"
+	"github.com/tinkerologie/vault/internal/storage"
 )
 
 // ScheduleReloader reloads the cron scheduler so a changed Job takes effect
@@ -105,6 +107,13 @@ func (i *Intake) Create(job db.Job, items []db.JobItem) (db.Job, []db.JobItem, e
 // Update replaces the Job at id. Nil items preserve the saved selection and
 // a non-nil slice replaces it. An empty slice clears the selection.
 func (i *Intake) Update(id int64, job db.Job, items []db.JobItem) (db.Job, []db.JobItem, error) {
+	return i.UpdateUnchanged(id, job, items, time.Time{})
+}
+
+// UpdateUnchanged is Update for a caller that read the Job earlier: it returns
+// ErrJobChanged when the Job's updated_at is no longer readAt (#1046). A zero
+// readAt skips the check.
+func (i *Intake) UpdateUnchanged(id int64, job db.Job, items []db.JobItem, readAt time.Time) (db.Job, []db.JobItem, error) {
 	if err := i.checkRequest(&job, items); err != nil {
 		return db.Job{}, nil, err
 	}
@@ -156,7 +165,12 @@ func (i *Intake) Update(id int64, job db.Job, items []db.JobItem) (db.Job, []db.
 			job.VMShutdownFailurePolicy = current.VMShutdownFailurePolicy
 		}
 	}
-	saved, savedItems, err := i.db.UpdateJobWithItems(context.Background(), id, job, items, checkMutation(job, items))
+	saved, savedItems, err := i.db.UpdateJobWithItems(context.Background(), id, job, items, func(state db.JobMutationState) error {
+		if !readAt.IsZero() && state.Current != nil && !state.Current.UpdatedAt.Equal(readAt) {
+			return ErrJobChanged
+		}
+		return checkMutation(job, items)(state)
+	})
 	if errors.Is(err, db.ErrNotFound) {
 		return db.Job{}, nil, ErrJobNotFound
 	}
@@ -165,6 +179,39 @@ func (i *Intake) Update(id int64, job db.Job, items []db.JobItem) (db.Job, []db.
 	}
 	i.applyEffects()
 	return saved, savedItems, nil
+}
+
+// Patch sets a Job's name, its enabled switch, or both, and leaves every other
+// setting as saved (#1046). A nil field is not changed.
+func (i *Intake) Patch(id int64, name *string, enabled *bool) (db.Job, []db.JobItem, error) {
+	if name == nil && enabled == nil {
+		return db.Job{}, nil, invalid("", "name or enabled is required")
+	}
+	if name != nil {
+		if err := normalizeName(name); err != nil {
+			return db.Job{}, nil, err
+		}
+	}
+	saved, items, err := i.db.PatchJob(context.Background(), id, name, enabled, func(current db.Job) error {
+		if enabled == nil || !*enabled {
+			return nil
+		}
+		if current.IsLegacyHistory() {
+			return invalid("enabled", "legacy history jobs cannot be enabled")
+		}
+		if current.IsProductionLocked() {
+			return ErrScheduleLocked
+		}
+		return nil
+	})
+	if errors.Is(err, db.ErrNotFound) {
+		return db.Job{}, nil, ErrJobNotFound
+	}
+	if err != nil {
+		return db.Job{}, nil, err
+	}
+	i.applyEffects()
+	return saved, items, nil
 }
 
 // saveError reports a Notification Channel selection naming a
@@ -392,8 +439,52 @@ func checkMutation(job db.Job, items []db.JobItem) func(db.JobMutationState) err
 				return invalid("", "%s", reason)
 			}
 		}
+		return checkSharedStorageFolders(state, overlapItems, destID, effectiveSecondaries)
+	}
+}
+
+// checkSharedStorageFolders refuses items that would be stored in one folder,
+// where the later one replaces the earlier (#1045). A clash the Job already
+// has is let through, so that the Job can still be edited and repaired; its
+// runs back up the first item and fail the others.
+func checkSharedStorageFolders(state db.JobMutationState, items []db.JobItem, destID int64, secondaries []db.JobDestination) error {
+	attached := map[int64]bool{}
+	if state.Current != nil {
+		attached[state.Current.StorageDestID] = true
+		for _, sd := range state.Current.SecondaryDestinations {
+			attached[sd.StorageDestID] = true
+		}
+	}
+	var storedAs, storedAsBefore []func(string) string
+	add := func(id int64, dest db.StorageDestination) {
+		form := func(folder string) string { return storage.StoredPath(dest.Type, folder) }
+		storedAs = append(storedAs, form)
+		if attached[id] {
+			storedAsBefore = append(storedAsBefore, form)
+		}
+	}
+	add(destID, state.Destination)
+	for _, sd := range secondaries {
+		add(sd.StorageDestID, state.SecondaryDestinations[sd.StorageDestID])
+	}
+	_, shared, owners := db.SplitSharedStorageFolders(items, storedAs...)
+	if len(shared) == 0 {
 		return nil
 	}
+	_, had, _ := db.SplitSharedStorageFolders(state.Items, storedAsBefore...)
+	known := make(map[string]int, len(had))
+	for _, item := range had {
+		known[item.StorageFolder()]++
+	}
+	for n, item := range shared {
+		if folder := item.StorageFolder(); known[folder] > 0 {
+			known[folder]--
+			continue
+		}
+		return invalid("items", "%s %q and %s %q would be stored in the same backup folder, and one would replace the other; give one of them another name or remove it",
+			owners[n].ItemType, owners[n].ItemName, item.ItemType, item.ItemName)
+	}
+	return nil
 }
 
 // checkFolderPaths applies the allowed-root policy to every folder item.

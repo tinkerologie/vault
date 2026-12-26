@@ -50,6 +50,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- Compress API and web UI responses for browsers that accept it. With a large history the Dashboard and History pages downloaded about 14 MB each time; they now download about 1 MB ([#1026](https://github.com/tinkerologie/vault/issues/1026)).
 - Update the Go, web, CI and pre-commit dependencies, including the SMB, S3, ZFS and VM libraries ([#1000](https://github.com/tinkerologie/vault/pull/1000)).
 - Pin golangci-lint, gosec, govulncheck and goimports in the `Makefile`, so that `make`, the pre-commit hooks, CI and the Ansible build run the same versions. CI now runs `make security-check`, and the scan includes Linux-only files on every host ([#992](https://github.com/tinkerologie/vault/issues/992)).
 - Add `make coverage-patch`, which checks the test coverage of changed lines before a push ([#993](https://github.com/tinkerologie/vault/issues/993)).
@@ -103,6 +104,44 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- Dashboard run tiles, calendar, size trend and forecast now cover every Job and say when data could not be loaded. ([#1027](https://github.com/tinkerologie/vault/issues/1027))
+- Anomalies update live, and State "All" lists every state. ([#1028](https://github.com/tinkerologie/vault/issues/1028))
+- Logs says when run logs could not be loaded and that it covers 90 days. ([#1029](https://github.com/tinkerologie/vault/issues/1029))
+- History says when older runs are left out and can load up to 1,000 per Job. ([#1030](https://github.com/tinkerologie/vault/issues/1030))
+- Recent activity stays short, the command palette lists new Jobs, and an empty Dashboard layout is kept. ([#1031](https://github.com/tinkerologie/vault/issues/1031))
+- Two folders with the same name can be in one Job. ([#1037](https://github.com/tinkerologie/vault/issues/1037))
+- Jobs refuse items that would overwrite each other's backup, such as a folder and a container with one name. An existing Job with such items backs up the first and fails the others. ([#1045](https://github.com/tinkerologie/vault/issues/1045))
+- Enabling or renaming a Job no longer undoes changes made elsewhere. ([#1046](https://github.com/tinkerologie/vault/issues/1046))
+- The readable latest copy of the Vault database is removed once an encrypted one is verified. ([#1047](https://github.com/tinkerologie/vault/issues/1047))
+- Jobs refuse impossible schedules and invalid retention numbers, and warn about scripts that cannot run. ([#1048](https://github.com/tinkerologie/vault/issues/1048))
+- Run logs name skipped items and failed post-scripts. ([#1049](https://github.com/tinkerologie/vault/issues/1049))
+- Import offers the database backup and shows only the chosen Destination's backups. ([#1050](https://github.com/tinkerologie/vault/issues/1050))
+- SFTP and SMB Destinations need their connection details, and Vault warns about missing or moved paths. ([#1051](https://github.com/tinkerologie/vault/issues/1051))
+- Jobs shows load errors, and bulk actions name what failed. ([#1052](https://github.com/tinkerologie/vault/issues/1052))
+- Folder browsers show listing errors. ([#1053](https://github.com/tinkerologie/vault/issues/1053))
+- Restoring several items to one custom location gives each its own folder. ([#1037](https://github.com/tinkerologie/vault/issues/1037))
+- Restore checks use the backup's own encryption and test the passphrase. ([#1038](https://github.com/tinkerologie/vault/issues/1038))
+- Imported archives restored to another folder keep their owner, mode and time. ([#1039](https://github.com/tinkerologie/vault/issues/1039))
+- Replication lets you choose the Storage Destination and says why a job failed. ([#1040](https://github.com/tinkerologie/vault/issues/1040))
+- The Restore page explains failed mounts, loads and copies, and shows a running restore. ([#1041](https://github.com/tinkerologie/vault/issues/1041))
+- The Recover wizard marks one newest backup and removes an unused connection. ([#1042](https://github.com/tinkerologie/vault/issues/1042))
+- A cancelled restore is recorded as cancelled. ([#1043](https://github.com/tinkerologie/vault/issues/1043))
+- A migration with nothing imported starts at **Scan & Verify**. ([#1059](https://github.com/tinkerologie/vault/issues/1059))
+- Generate never replaces an existing API key, and Rotate asks first. ([#1054](https://github.com/tinkerologie/vault/issues/1054))
+- Long Backup Passphrases work, and disabling encryption names the Jobs that need it. ([#1055](https://github.com/tinkerologie/vault/issues/1055))
+- Invalid or unknown settings are refused. ([#1056](https://github.com/tinkerologie/vault/issues/1056))
+- The channel editor asks before it discards edits, and replicas hide Diagnostics. ([#1057](https://github.com/tinkerologie/vault/issues/1057))
+- The API reference lists every route. ([#1058](https://github.com/tinkerologie/vault/issues/1058))
+- Storage fits a phone when a circuit breaker is open, and a link to an old run no longer blocks History. ([#1061](https://github.com/tinkerologie/vault/issues/1061))
+- Closing the replication target form asks before it drops unsaved changes. ([#1062](https://github.com/tinkerologie/vault/issues/1062))
+- A Dashboard refresh no longer brings back a 3-2-1 tile you just hid or the goal you just changed. ([#1063](https://github.com/tinkerologie/vault/issues/1063))
+- Cleaning up a Deduplicated Destination no longer deletes backups that you kept when you deleted their Job, or backups that are not imported yet. A second Deduplicated Destination for the same folder is refused, and files are not deleted while another Destination uses the same folder. ([#1044](https://github.com/tinkerologie/vault/issues/1044))
+- Restoring a classic incremental or differential backup no longer fails when a file became a folder or a link between backups, or the reverse. `vault recover` follows the same rule, and a file that takes the place of a folder is now always captured. ([#1032](https://github.com/tinkerologie/vault/issues/1032))
+- A restore keeps spaces at the start or end of file names. Before, such files could overwrite each other. ([#1033](https://github.com/tinkerologie/vault/issues/1033))
+- Deduplicated backups keep file names that are not valid UTF-8 apart and restore them exactly. Before, several files could become one. Back up again to capture them. ([#1034](https://github.com/tinkerologie/vault/issues/1034))
+- A folder restore also brings back the owner and mode of the folder itself, for backups made from this version on. A folder that you chose and that was there before keeps its own. ([#1035](https://github.com/tinkerologie/vault/issues/1035))
+- Restoring selected files now fails and names each file that the Restore Point does not contain, instead of reporting success. ([#1036](https://github.com/tinkerologie/vault/issues/1036))
+- Back up and restore the configuration of the **Unraid Connect** plugin, which it keeps in `dynamix.my.servers`: a Job with a Classic Destination reported success without it, and one with a Deduplicated Destination failed. A plugin that has no configuration folder now backs up its installer to either kind of Destination, is marked **installer only** in the Job editor, and gets a warning in the run log ([#1025](https://github.com/tinkerologie/vault/issues/1025)).
 - Restore incremental and differential backups from Vault 2026.12.00 or earlier after you import them on another server. They failed with "missing base full backup in chain", because those versions did not record which backup each one depends on; Vault now finds it from the other backups in the Job folder. **If you imported such backups before, import them again to repair them.** If a backup in between is missing or unreadable, Vault does not guess, and the dependent backups cannot be restored until you import it ([#1018](https://github.com/tinkerologie/vault/issues/1018)).
 - Say in History and the Activity log when a restore leaves out symbolic links because their targets lead outside the item. Before, only the daemon log said so ([#1019](https://github.com/tinkerologie/vault/issues/1019)).
 - Restored folders keep their setgid and sticky bits. Files never get setuid or setgid back, because a backup can come from storage that others can write to ([#1019](https://github.com/tinkerologie/vault/issues/1019)).
@@ -189,6 +228,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Security
 
+- Requests relayed by a proxy on the server need the API key, other sites cannot frame Vault, and the folder browser stays inside the allowed folders.
+- The request log no longer keeps an API key that was put in a URL. ([#1065](https://github.com/tinkerologie/vault/issues/1065))
 - Build releases and CI with Go 1.27.5, which fixes six standard-library vulnerabilities in HTTP, multipart and JSON handling that Vault's code can reach ([#999](https://github.com/tinkerologie/vault/issues/999)).
 - Resolve dangling, chained and `..`-following symlinks in `safepath.ResolveExistingPrefix` (sharing the component-by-component resolver with the Flash Drive `/boot` guard) so path-containment checks fail closed when a symlink points outside an approved root to a not-yet-created path, and open database snapshot targets with no-follow semantics (`O_NOFOLLOW` on Unix) ([#848](https://github.com/tinkerologie/vault/issues/848)).
 - Update `golang.org/x/net` to v0.65.0 and `golang.org/x/crypto` to v0.62.0, fixing GO-2026-7051 and GO-2026-7052 ([#787](https://github.com/tinkerologie/vault/issues/787)).

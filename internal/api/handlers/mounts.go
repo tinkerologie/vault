@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"errors"
+	"log"
 	"net/http"
 	"strconv"
 
@@ -80,6 +81,13 @@ func (h *MountHandler) MountRestorePoint(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			respondError(w, http.StatusNotFound, "job or restore point not found")
+			return
+		}
+		// The reason is for the person; the cause stays in the daemon log.
+		var refused *mount.RefusedError
+		if errors.As(err, &refused) {
+			log.Printf("mount: restore point %d of job %d refused: %v", rpID, jobID, err)
+			respondError(w, http.StatusUnprocessableEntity, refused.Reason)
 			return
 		}
 		respondInternalError(w, err)

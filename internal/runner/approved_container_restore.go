@@ -380,7 +380,7 @@ func (r *Runner) stageApprovedContainerChunks(ctx context.Context, plan Approved
 		}
 		prepared.manifests[entry.Chunks[0]] = sub
 		for path, file := range sub.Files {
-			if _, err := safepath.NormalizeRelative(path, file.IsDir); err != nil {
+			if _, err := safepath.NormalizeEntry(path, file.IsDir); err != nil {
 				return nil, ErrReviewedRestoreChanged
 			}
 			if err := stageEntry(file); err != nil {

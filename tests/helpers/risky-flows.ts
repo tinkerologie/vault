@@ -165,7 +165,7 @@ export const RISKY_FLOWS: RiskyFlow[] = [
     calls: 1,
     // The mock holds eight activity entries, counted when the dialog opens (#888).
     source: ['All categories: the entire activity log, not only the filtered rows', 'Log entries'],
-    loss: ['All 8 activity log entries are permanently deleted', 'run logs and restore points are not affected', 'cannot be undone'],
+    loss: ['All 8 activity log entries are permanently deleted', 'Restore points and the results of past runs are kept', 'cannot be undone'],
     actionUrl: /\/activity$/,
     afterConfirm: async (page) => {
       await expect(page.getByRole('dialog')).toHaveCount(0);

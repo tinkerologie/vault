@@ -67,6 +67,22 @@ describe('Settings unsaved changes', () => {
     expect(getRoute()).toBe('/logs')
   })
 
+  it('asks before leaving with an edited Notification Channel', async () => {
+    const channel = { id: 2, name: 'Ops', type: 'discord', enabled: true, builtin: false, events: [], min_anomaly_severity: '', config: {}, credentials_locked: false, warnings: [], job_count: 0, last_sent_at: null, last_error: '', last_error_at: null }
+    api.listNotificationChannels.mockResolvedValueOnce([channel])
+    await navigate('/settings/notifications')
+    render(Settings)
+    await fireEvent.click(await screen.findByRole('button', { name: 'Edit Ops' }))
+    const editor = await screen.findByRole('dialog', { name: 'Edit Ops' })
+    await fireEvent.input(within(editor).getByLabelText('Name'), { target: { value: 'Renamed' } })
+    const leaving = navigate('/logs')
+    const dialog = await screen.findByRole('dialog', { name: 'Discard changes?' })
+    expect(dialog.textContent).toContain('Unsaved changes in Notification Channel will be lost.')
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Discard' }))
+    await leaving
+    expect(getRoute()).toBe('/logs')
+  })
+
   it('clears a section once it saves', async () => {
     const max = await openSettings()
     await fireEvent.input(max, { target: { value: '4' } })

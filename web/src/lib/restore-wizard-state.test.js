@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { failedRestoreItemNames, gatherRestorableItems, jobItemSignatures, reconcileJobState, unitNeedsDestination, pointKey, pickerMatchesPoint, itemsAreDeduplicated, repositoryLockAfter } from './restore-wizard-state.js'
+import { failedRestoreItemNames, gatherRestorableItems, jobItemSignatures, reconcileJobState, unitNeedsDestination, pointKey, pickerMatchesPoint, itemsAreDeduplicated, pointEncryption, repositoryLockAfter } from './restore-wizard-state.js'
 
 describe('gatherRestorableItems (#669)', () => {
   const jobs = [
@@ -165,6 +165,24 @@ describe('deduplicated items and locked repositories (#1013)', () => {
     expect(itemsAreDeduplicated({ metadata: '{' }, ['a'])).toBe(false)
     expect(itemsAreDeduplicated({ metadata }, [])).toBe(false)
     expect(itemsAreDeduplicated(null, ['a'])).toBe(false)
+  })
+
+  it('reads the encryption from the point and its chain, not from the Job (#1038)', () => {
+    const age = { encryption: 'age' }
+    const none = { encryption: 'none' }
+    const full = (metadata) => ({ id: 1, backup_type: 'full', metadata })
+    const next = (metadata) => ({ id: 2, backup_type: 'incremental', parent_restore_point_id: 1, metadata })
+    expect(pointEncryption(full('{"encryption":"age"}'), [], none)).toBe('age')
+    expect(pointEncryption(full('{"encryption":"none"}'), [], age)).toBe('none')
+    expect(pointEncryption(full({ checksums: { a: { 'data.tar.zst.age': '1' } } }), [], none)).toBe('age')
+    expect(pointEncryption(full({ checksums: { a: { 'data.tar.zst': '1' }, b: null } }), [], age)).toBe('none')
+    expect(pointEncryption(full('{}'), [], age)).toBe('unknown')
+    expect(pointEncryption(full(''), [], none)).toBe('none')
+    expect(pointEncryption(next('{"encryption":"none"}'), [full('{"encryption":"age"}')], none)).toBe('age')
+    expect(pointEncryption(next('{"encryption":"none"}'), [full('{}')], age)).toBe('unknown')
+    expect(pointEncryption(next('{"encryption":"none"}'), [], age)).toBe('none')
+    const loop = { id: 2, backup_type: 'incremental', parent_restore_point_id: 2, metadata: '{}' }
+    expect(pointEncryption(loop, [loop], none)).toBe('none')
   })
 
   it('reads the lock from the code, not from the text', () => {
