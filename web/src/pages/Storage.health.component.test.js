@@ -76,7 +76,7 @@ describe('Storage health recovery (#729)', () => {
     expect(api.testStorage).not.toHaveBeenCalled()
     expect(await screen.findByText('Healthy')).toBeTruthy()
     expect(screen.queryByText('Unhealthy')).toBeNull()
-    expect(screen.getByRole('button', { name: 'Connected: NFS Backup' })).toBeTruthy()
+    expect(await screen.findByRole('button', { name: 'Connected: NFS Backup' })).toBeTruthy()
     expect(api.listStorage).toHaveBeenCalledTimes(2)
   })
 
