@@ -2765,7 +2765,7 @@
                 {@render sectionSummary('folders', 'Folder Settings & Exclusions')}
                 <div class="space-y-4 mt-3 pl-6">
                   <p class="text-xs text-text-dim">Exclude subpaths or glob patterns from folder/flash backups. One per line, e.g. .Recycle.Bin or *.log.</p>
-                  {#each selectedFolderItems as fItem (fItem.item_name)}
+                  {#each selectedFolderItems as fItem (`${fItem.item_name}:${fItem.item_id}`)}
                     {@const fExclId = `${uid}-fexcl-${fItem.item_name}`}
                     <div class="bg-surface-3/50 border border-border rounded-lg p-4 space-y-3">
                       <label for={fExclId} class="block text-sm font-medium text-text" title={itemDisplayLabel(fItem)}><span class="sr-only">Exclusions for </span>{itemDisplayLabel(fItem)}</label>
