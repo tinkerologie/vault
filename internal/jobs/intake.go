@@ -363,6 +363,9 @@ func checkMutation(job db.Job, items []db.JobItem) func(db.JobMutationState) err
 		if state.DestinationFound && state.Destination.IsReadOnlyLegacy() && (state.Current == nil || !state.Current.IsLegacyHistory()) {
 			return invalid("storage_dest_id", "cannot assign a backup job to a read-only legacy storage destination")
 		}
+		if err := checkSharedStorageFolders(items, state.Items); err != nil {
+			return err
+		}
 		overlapItems := items
 		if overlapItems == nil {
 			overlapItems = state.Items
@@ -394,6 +397,31 @@ func checkMutation(job db.Job, items []db.JobItem) func(db.JobMutationState) err
 		}
 		return nil
 	}
+}
+
+// checkSharedStorageFolders refuses items that would be stored in one folder,
+// where the later one replaces the earlier (#1045). A clash the Job already
+// has is let through, so that the Job can still be edited and repaired; its
+// runs back up the first item and fail the others.
+func checkSharedStorageFolders(items, saved []db.JobItem) error {
+	_, shared, owners := db.SplitSharedStorageFolders(items)
+	if len(shared) == 0 {
+		return nil
+	}
+	_, had, _ := db.SplitSharedStorageFolders(saved)
+	known := make(map[string]int, len(had))
+	for _, item := range had {
+		known[item.StorageFolder()]++
+	}
+	for n, item := range shared {
+		if folder := item.StorageFolder(); known[folder] > 0 {
+			known[folder]--
+			continue
+		}
+		return invalid("items", "%s %q and %s %q would be stored in the same backup folder, and one would replace the other; give one of them another name or remove it",
+			owners[n].ItemType, owners[n].ItemName, item.ItemType, item.ItemName)
+	}
+	return nil
 }
 
 // checkFolderPaths applies the allowed-root policy to every folder item.

@@ -613,6 +613,15 @@ func (p *fanoutRun) recordCaptureFailure(item db.JobItem, err error, extra map[s
 	p.liveItems.captureFailed()
 }
 
+// failSharedStorageFolder fails an item that would be stored in the folder of
+// owner, whose backup it would replace (#1045).
+func (p *fanoutRun) failSharedStorageFolder(item, owner db.JobItem) {
+	err := fmt.Errorf("not backed up: it would be stored in the same backup folder as %s %q and replace it; edit the Job and remove one of the two, or add it again under another name", owner.ItemType, owner.ItemName)
+	p.r.runLog(p.runID, runLogLevelError, fmt.Sprintf("%s %q was %s", item.ItemType, item.ItemName, err),
+		map[string]any{"item_name": item.ItemName, "item_type": item.ItemType, "error": err.Error()})
+	p.recordCaptureFailure(item, err, nil)
+}
+
 // deliver sends captured items to every healthy Destination concurrently,
 // bounded by the Job's upload concurrency. Nothing is sent after a cancel.
 func (p *fanoutRun) deliver(ctx context.Context, idxs []int) {

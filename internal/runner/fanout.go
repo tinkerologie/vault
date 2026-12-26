@@ -50,6 +50,10 @@ type fanoutTarget struct {
 	// missingParents names the items whose parent manifest this
 	// Deduplicated Destination no longer holds; they are captured in full.
 	missingParents map[string]bool
+	// mixedParents names the items whose folder in this Destination's parent
+	// Restore Point holds more than one item's files (#1045). They are
+	// captured in full.
+	mixedParents map[string]bool
 
 	// Populated during fan-out.
 	status         string
@@ -215,6 +219,8 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 	}
 
 	itemsToBackUp := len(items) - countCoordinateOnly(items)
+	configuredItems := len(items)
+	items, sharedItems, sharedOwners := db.SplitSharedStorageFolders(items)
 	run := db.JobRun{
 		JobID:        job.ID,
 		Status:       "running",
@@ -478,6 +484,7 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 		r.reapSnapshots(ctx, runID)
 	}
 	r.markMissingDedupParents(ctx, runID, healthy, items)
+	r.markMixedParents(healthy, items)
 
 	globalExcludes := r.globalExcludePaths()
 	labelExclusions, _ := r.db.GetSettingBool("label_exclusions_enabled", docsmeta.DefaultBool("label_exclusions_enabled"))
@@ -551,6 +558,9 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 			t.itemFinished = func(key fanoutItemKey, size int64, errMsg string) {
 				p.liveItems.finish(key, size, name, errMsg)
 			}
+		}
+		for n, item := range sharedItems {
+			p.failSharedStorageFolder(item, sharedOwners[n])
 		}
 		if anyRunningTarget(healthy) {
 			p.runUnits(ctx, planStopUnits(job, items))
@@ -681,7 +691,7 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 		r.statusMu.RUnlock()
 	}
 	outcome := summarizeFanoutOutcome(
-		targets, len(items), itemsToBackUp, len(capturedItems),
+		targets, configuredItems, itemsToBackUp, len(capturedItems),
 		captureFailedCount, itemsWithSkips, itemsWithDumpFailures,
 		cancelled, userCancelled, baseItemResults,
 	)
@@ -1447,7 +1457,7 @@ func (r *Runner) recoverFanoutWorkerPanic(jobID, runID int64, t *fanoutTarget, r
 func selectFanoutEarliestParent(healthy []*fanoutTarget, item db.JobItem) (*fanoutTarget, bool) {
 	var earliest *fanoutTarget
 	for _, t := range healthy {
-		if t.bt.BackupType == "full" || t.bt.ParentRP == nil || !itemCapturedInParentRP(t.bt.ParentRP, item.ItemName) {
+		if t.bt.BackupType == "full" || t.bt.ParentRP == nil || !itemCapturedInParentRP(t.bt.ParentRP, item.ItemName) || t.mixedParents[item.ItemName] {
 			return nil, true
 		}
 		if t.dest.DedupEnabled && engine.SupportsStagedChunking(item.ItemType) {
@@ -1484,6 +1494,43 @@ func (r *Runner) markMissingDedupParents(ctx context.Context, runID int64, healt
 		}
 		if len(ids) > 0 {
 			r.markMissingDedupParentsOn(ctx, runID, t, ids)
+		}
+	}
+}
+
+// markMixedParents records, for each target with a parent Restore Point, the
+// items whose folder there was written by more than one item of that run: its
+// contents are not the item's own, so nothing may be compared with them (#1045).
+func (r *Runner) markMixedParents(healthy []*fanoutTarget, items []db.JobItem) {
+	for _, t := range healthy {
+		if t.bt.BackupType == "full" || t.bt.ParentRP == nil {
+			continue
+		}
+		run, err := r.db.GetJobRun(t.bt.ParentRP.JobRunID)
+		if err != nil {
+			continue // An imported Restore Point has no run.
+		}
+		var results []struct {
+			Name   string `json:"name"`
+			Type   string `json:"type"`
+			Status string `json:"status"`
+		}
+		if json.Unmarshal([]byte(run.Log), &results) != nil {
+			continue
+		}
+		written := make(map[string]int, len(results))
+		for _, res := range results {
+			if res.Status == "ok" {
+				written[db.JobItem{ItemType: res.Type, ItemName: res.Name}.StorageFolder()]++
+			}
+		}
+		for _, item := range items {
+			if folder := item.StorageFolder(); folder != "" && written[folder] > 1 {
+				if t.mixedParents == nil {
+					t.mixedParents = make(map[string]bool)
+				}
+				t.mixedParents[item.ItemName] = true
+			}
 		}
 	}
 }
