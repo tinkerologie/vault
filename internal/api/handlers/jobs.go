@@ -871,6 +871,10 @@ func (h *JobHandler) respondMergedChainContents(ctx context.Context, w http.Resp
 			if respondDedupLocked(w, err) {
 				return
 			}
+			if i < len(chain)-1 && itemType == "plugin" && errors.Is(err, errNoIndexSidecar) &&
+				pluginStepHasNoConfig(getAdapter, path.Join(step.StoragePath, itemName)) {
+				continue
+			}
 			log.Printf("api: restore point %d: chain step %d index unavailable: %v", chain[len(chain)-1].ID, step.ID, err) // #nosec G706 //nolint:gosec // IDs are validated int64s, err is from an admin-configured adapter
 			respondError(w, http.StatusNotFound, fmt.Sprintf(
 				"index for chain step %d is missing or unreadable; file browsing is unavailable for this restore point", step.ID))
@@ -904,6 +908,31 @@ func (h *JobHandler) respondMergedChainContents(ctx context.Context, w http.Resp
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
 	respondJSON(w, http.StatusOK, engine.TarIndex{Version: 1, Archive: itemName, Files: files})
+}
+
+// pluginStepHasNoConfig reports whether a classic plugin backup holds only the
+// installer. It then has no index because there is nothing to list, not because
+// the index was lost (#1025).
+func pluginStepHasNoConfig(getAdapter func() (storage.Adapter, error), itemPrefix string) bool {
+	adapter, err := getAdapter()
+	if err != nil {
+		return false
+	}
+	entries, err := adapter.List(itemPrefix)
+	if err != nil {
+		return false
+	}
+	installer := false
+	for _, e := range entries {
+		name := path.Base(e.Path)
+		if strings.HasPrefix(name, "config.tar") {
+			return false
+		}
+		if strings.HasSuffix(strings.TrimSuffix(name, ".age"), ".plg") {
+			installer = true
+		}
+	}
+	return installer
 }
 
 // itemType resolves an item's type ("container", "folder", "plugin", …).
