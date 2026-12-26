@@ -3,6 +3,7 @@ package migration
 import (
 	"archive/tar"
 	"archive/zip"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -629,6 +631,7 @@ func extractTarToRoot(
 	tr := tar.NewReader(reader)
 	filesRestored := 0
 	var bytesRestored int64
+	var dirs []*tar.Header // Name is the validated path
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -663,6 +666,9 @@ func extractTarToRoot(
 			if err := destRoot.MkdirAll(normPath, 0o755); err != nil {
 				return filesRestored, bytesRestored, fmt.Errorf("create dir %q: %w", normPath, err)
 			}
+			dir := *hdr
+			dir.Name = normPath
+			dirs = append(dirs, &dir)
 
 		case tar.TypeReg:
 			if hdr.Size > maxRestoreSingleFileBytes {
@@ -672,6 +678,7 @@ func extractTarToRoot(
 			if err != nil {
 				return filesRestored, bytesRestored, err
 			}
+			applyPinnedEntryMeta(destRoot, normPath, fs.FileMode(hdr.Mode), hdr.Uid, hdr.Gid, hdr.ModTime, false)
 			filesRestored++
 			bytesRestored += n
 
@@ -688,6 +695,7 @@ func extractTarToRoot(
 			if err := destRoot.Symlink(hdr.Linkname, normPath); err != nil {
 				return filesRestored, bytesRestored, fmt.Errorf("create symlink %q: %w", normPath, err)
 			}
+			applyPinnedEntryMeta(destRoot, normPath, 0, hdr.Uid, hdr.Gid, time.Time{}, true)
 			filesRestored++
 
 		case tar.TypeLink:
@@ -708,6 +716,18 @@ func extractTarToRoot(
 
 		default:
 			return filesRestored, bytesRestored, fmt.Errorf("%w: unsupported tar entry type %q for %q", ErrHostileArchive, string(hdr.Typeflag), hdr.Name)
+		}
+	}
+
+	// Deepest first and after every file, so that neither a read-only folder
+	// nor its modification time is disturbed by what goes into it (#1039).
+	slices.SortStableFunc(dirs, func(a, b *tar.Header) int {
+		return cmp.Compare(strings.Count(b.Name, "/"), strings.Count(a.Name, "/"))
+	})
+	for _, dir := range dirs {
+		// A later entry can have put a link where the folder was.
+		if fi, err := destRoot.Lstat(dir.Name); err == nil && fi.IsDir() {
+			applyPinnedEntryMeta(destRoot, dir.Name, fs.FileMode(dir.Mode), dir.Uid, dir.Gid, dir.ModTime, false)
 		}
 	}
 
