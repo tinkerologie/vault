@@ -20,7 +20,7 @@ Select the items to include in this job. Vault lists items from your server.
 | **Virtual Machines** | libvirt VMs (live snapshot or cold backup depending on running state); NVRAM preserved               |
 | **ZFS datasets**     | Native `zfs send`/`receive` with snapshot management                                                 |
 | **Folders**          | Any arbitrary path on your server (e.g. `/mnt/user/appdata`, `/boot/config`)                         |
-| **Plugins**          | Installed Unraid plugins: the installer and the configuration folder                                  |
+| **Plugins**          | Installed Unraid plugins: the installer and the configuration folder                                 |
 
 #### Notes on containers
 

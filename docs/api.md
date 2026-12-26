@@ -677,12 +677,12 @@ A restore of selected files reports the size it actually wrote (`size_source: "r
 
 ## History
 
-| Method | Endpoint                   | Description                                                                                                            |
-| ------ | -------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| GET    | `/history?limit_per_job=N` | Newest runs of every Job                                                                                               |
-| GET    | `/history/trend`           | Backup size, average duration or runs over time. See below                                                             |
-| DELETE | `/history`                 | Purge all job run history records (irreversible)                                                                       |
-| POST   | `/runs/ack`                | Acknowledge reviewed backup or restore runs on a primary                                                               |
+| Method | Endpoint                   | Description                                                |
+| ------ | -------------------------- | ---------------------------------------------------------- |
+| GET    | `/history?limit_per_job=N` | Newest runs of every Job                                   |
+| GET    | `/history/trend`           | Backup size, average duration or runs over time. See below |
+| DELETE | `/history`                 | Purge all job run history records (irreversible)           |
+| POST   | `/runs/ack`                | Acknowledge reviewed backup or restore runs on a primary   |
 
 Three requests list runs, newest first:
 
@@ -846,12 +846,12 @@ Vault masks secrets in storage responses. Send the masked value to keep the stor
 
 ## Anomalies
 
-| Method | Endpoint              | Description                                                                                      |
-| ------ | --------------------- | ------------------------------------------------------------------------------------------------ |
-| GET    | `/anomalies`          | List anomalies as `{"anomalies": [...], "next_cursor": ""}`                                      |
-| GET    | `/anomalies/{id}`     | Read one anomaly                                                                                 |
-| POST   | `/anomalies/{id}/ack` | Close one open anomaly with `{"action": "dismiss"}` or `{"action": "mark_expected"}`             |
-| POST   | `/anomalies/ack-bulk` | The same for `ids`. The response is `{"acknowledged": N, "skipped": N}`                          |
+| Method | Endpoint              | Description                                                                          |
+| ------ | --------------------- | ------------------------------------------------------------------------------------ |
+| GET    | `/anomalies`          | List anomalies as `{"anomalies": [...], "next_cursor": ""}`                          |
+| GET    | `/anomalies/{id}`     | Read one anomaly                                                                     |
+| POST   | `/anomalies/{id}/ack` | Close one open anomaly with `{"action": "dismiss"}` or `{"action": "mark_expected"}` |
+| POST   | `/anomalies/ack-bulk` | The same for `ids`. The response is `{"acknowledged": N, "skipped": N}`              |
 
 `GET /anomalies` accepts `state` (`open`, `acknowledged`, `resolved`, `expected`; more than one with commas, or `all` for every state), `severity`, `scope_kind`, `scope_id`, `since` (RFC 3339, or relative such as `-30d`), `limit` (1 to 500, default 100), `order=id`, and `cursor`. With `order=id`, send `next_cursor` as `cursor` to get the next page. Without `state` it lists open anomalies only. A reason can have up to 500 characters.
 
