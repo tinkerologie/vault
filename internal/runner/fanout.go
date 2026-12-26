@@ -249,7 +249,7 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 	}()
 	run.ID = runID
 	recorded = true
-	commitStaleItems()
+	commitStaleItems(runID)
 	jobStart := time.Now().UTC()
 	defer r.forgetHealthGroup(runID)
 	for _, note := range promotionNotes {
@@ -845,6 +845,8 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 			log.Printf("runner: post-script output: %s", strings.TrimSpace(output))
 		}
 		if err != nil {
+			r.runLog(runID, runLogLevelWarn, fmt.Sprintf("Post-script failed: %v", err),
+				map[string]any{"output": strings.TrimSpace(output)})
 			r.logActivity("warn", "backup",
 				fmt.Sprintf("Post-script failed: %s", job.Name),
 				terminalDetails(map[string]any{
