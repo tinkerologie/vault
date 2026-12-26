@@ -781,6 +781,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
     modes: deadMansSwitch.modes,
   };
 
+  let apiKeySet = true;
   let settingsState: Record<string, string> = {
     retention_days: '30',
     theme: 'dark',
@@ -1854,36 +1855,34 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       });
     }
 
-    if (path.endsWith('/settings/api-key/generate') && method === 'POST') {
+    if (path.endsWith('/settings/api-key/generate') && method === 'POST' && apiKeySet) {
+      return route.fulfill({ status: 409, json: { error: 'an API key already exists — rotate it to replace it' } });
+    }
+
+    if (/\/settings\/api-key\/(generate|rotate)$/.test(path) && method === 'POST') {
+      if (!apiKeySet && path.endsWith('/rotate')) {
+        return route.fulfill({ status: 400, json: { error: 'no existing API key to rotate — generate one first' } });
+      }
+      apiKeySet = true;
       return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ key: 'vlt_sec_key_mock_99999' }),
+        status: 201,
+        json: { api_key: 'vlt_sec_key_mock_99999', message: 'API key generated — you can reveal it later from Settings › Security' },
       });
     }
 
     if (path.endsWith('/settings/api-key/key') && method === 'GET') {
-      return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ key: 'vlt_sec_key_mock_99999' }),
-      });
+      return apiKeySet
+        ? route.fulfill({ json: { api_key: 'vlt_sec_key_mock_99999' } })
+        : route.fulfill({ status: 404, json: { error: 'no API key configured' } });
     }
 
     if (path.endsWith('/settings/api-key') && method === 'GET') {
-      return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ enabled: true }),
-      });
+      return route.fulfill({ json: { enabled: apiKeySet } });
     }
 
     if (path.endsWith('/settings/api-key') && method === 'DELETE') {
-      return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ message: 'API key revoked' }),
-      });
+      apiKeySet = false;
+      return route.fulfill({ json: { message: 'API key revoked — remote access is disabled until a new key is generated' } });
     }
 
     if (path.endsWith('/settings/staging')) {
@@ -2028,7 +2027,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         return route.fulfill({
           status: 200,
           contentType: 'application/json',
-          body: JSON.stringify({ message: 'Settings saved' }),
+          body: JSON.stringify(settingsState),
         });
       }
 

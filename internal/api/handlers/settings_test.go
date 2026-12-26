@@ -626,7 +626,7 @@ func TestSettingsUpdate_ResponseExcludesEscrowConfirmations(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := httptest.NewRecorder()
-	h.Update(w, httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(`{"my_custom_key":"true"}`)))
+	h.Update(w, httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(`{"backup_rule_enabled":"true"}`)))
 	if w.Code != http.StatusOK || strings.Contains(w.Body.String(), db.DedupEscrowConfirmedPrefix) {
 		t.Fatalf("status %d, body %s", w.Code, w.Body.String())
 	}
@@ -636,7 +636,7 @@ func TestSettingsUpdate_HappyPath(t *testing.T) {
 	t.Parallel()
 	h := newTestSettingsHandler(t)
 
-	body := `{"log_level":"warn","my_custom_key":"hello"}`
+	body := `{"log_level":"warn","retry_max_default":"4"}`
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/settings", strings.NewReader(body))
 	w := httptest.NewRecorder()
 	h.Update(w, req)
@@ -650,9 +650,9 @@ func TestSettingsUpdate_HappyPath(t *testing.T) {
 	if val != "warn" {
 		t.Errorf("log_level = %q, want warn", val)
 	}
-	val2, _ := h.db.GetSetting("my_custom_key", "")
-	if val2 != "hello" {
-		t.Errorf("my_custom_key = %q, want hello", val2)
+	val2, _ := h.db.GetSetting("retry_max_default", "")
+	if val2 != "4" {
+		t.Errorf("retry_max_default = %q, want 4", val2)
 	}
 }
 
@@ -686,6 +686,28 @@ func TestSettingsUpdate_ProtectedKeyRejected(t *testing.T) {
 // ---------------------------------------------------------------------------
 // Encryption lifecycle
 // ---------------------------------------------------------------------------
+
+// Issue #1055: a long passphrase, such as a sentence in a script that needs
+// several bytes per character, is stored whole and verified.
+func TestSetEncryption_LongPassphrase(t *testing.T) {
+	t.Parallel()
+	h := newTestSettingsHandler(t)
+	passphrase := strings.Repeat("правильная лошадь батарея скоба ", 4)
+	body, err := json.Marshal(map[string]string{"passphrase": passphrase})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	h.SetEncryption(w, httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("set = %d: %s", w.Code, w.Body)
+	}
+	w = httptest.NewRecorder()
+	h.VerifyEncryption(w, httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body)))
+	if !strings.Contains(w.Body.String(), `"valid":true`) {
+		t.Errorf("verify = %d: %s", w.Code, w.Body)
+	}
+}
 
 func TestSetEncryption_HappyPath(t *testing.T) {
 	t.Parallel()
@@ -1051,6 +1073,54 @@ func TestGenerateAPIKey_HappyPath(t *testing.T) {
 	}
 	if statusResp["enabled"] != true {
 		t.Errorf("enabled = %v, want true after generate", statusResp["enabled"])
+	}
+}
+
+// Issue #1054: Generate never replaces a key that clients already use, not even
+// when two requests arrive together.
+func TestGenerateAPIKey_KeepsAnExistingKey(t *testing.T) {
+	t.Parallel()
+	h := newTestSettingsHandler(t)
+	codes := make(chan int, 4)
+	for range cap(codes) {
+		go func() {
+			w := httptest.NewRecorder()
+			h.GenerateAPIKey(w, httptest.NewRequest(http.MethodPost, "/api/v1/settings/api-key/generate", nil))
+			codes <- w.Code
+		}()
+	}
+	got := map[int]int{}
+	for range cap(codes) {
+		got[<-codes]++
+	}
+	if got[http.StatusCreated] != 1 || got[http.StatusConflict] != 3 {
+		t.Fatalf("statuses = %v, want one 201 and three 409", got)
+	}
+	before, _ := h.db.GetSetting("api_key_hash", "")
+	w := httptest.NewRecorder()
+	h.GenerateAPIKey(w, httptest.NewRequest(http.MethodPost, "/api/v1/settings/api-key/generate", nil))
+	if after, _ := h.db.GetSetting("api_key_hash", ""); w.Code != http.StatusConflict || after != before {
+		t.Errorf("status %d, key changed %v; want 409 and the same key", w.Code, after != before)
+	}
+}
+
+// Issue #1054: no cache may keep a response that holds the key.
+func TestAPIKeyResponsesAreNotCached(t *testing.T) {
+	t.Parallel()
+	h := newTestSettingsHandler(t)
+	for name, call := range map[string]http.HandlerFunc{"generate": h.GenerateAPIKey, "rotate": h.RotateAPIKey} {
+		if name == "rotate" {
+			if err := h.db.SetSetting("api_key_hash", "existing"); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := h.db.SetSetting("api_key_hash", ""); err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		call(w, httptest.NewRequest(http.MethodPost, "/", nil))
+		if w.Code != http.StatusCreated || w.Header().Get("Cache-Control") != "no-store" {
+			t.Errorf("%s = %d, Cache-Control %q; want 201 and no-store", name, w.Code, w.Header().Get("Cache-Control"))
+		}
 	}
 }
 

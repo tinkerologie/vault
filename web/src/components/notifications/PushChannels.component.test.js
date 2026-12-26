@@ -113,6 +113,23 @@ describe('push provider forms', () => {
     expect(api.testNotificationDraft).toHaveBeenCalledWith(expect.objectContaining({ type: 'gotify', config: { server_url: 'https://push.example.de', token: 'AppToken', priority: '0' } }))
   })
 
+  it('asks before it closes an edited channel, and not before an unchanged one', async () => {
+    const { unmount } = render(NotificationChannels, { ontoast: () => {} })
+    await fireEvent.click(await screen.findByRole('button', { name: 'Edit n8n' }))
+    await fireEvent.click(within(await screen.findByRole('dialog', { name: 'Edit n8n' })).getByRole('button', { name: 'Close' }))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    unmount()
+
+    const dialog = await openNew('Gotify')
+    await fireEvent.input(input(dialog, 'Server URL'), { target: { value: 'https://push.example.de' } })
+    await fireEvent(dialog, new Event('cancel', { cancelable: true })) // Escape
+    await fireEvent.click(await screen.findByRole('button', { name: 'Keep editing' }))
+    expect(input(dialog, 'Server URL').value).toBe('https://push.example.de')
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+    await fireEvent.click(await screen.findByRole('button', { name: 'Discard' }))
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
   it('Slack and Telegram: secret fields are masked inputs', async () => {
     const slack = await openNew('Slack')
     expect(input(slack, 'Webhook URL').getAttribute('type')).toBe('password')

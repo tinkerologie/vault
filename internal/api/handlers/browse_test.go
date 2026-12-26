@@ -427,3 +427,41 @@ func TestNormalizePath_ExtraRoots(t *testing.T) {
 		t.Errorf("got %q, want /data/tank/backups", got)
 	}
 }
+
+// A symbolic link may lead to another allowed folder, but not out of them.
+func TestBrowseFollowsLinksOnlyInsideRoots(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "cache", "share"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{"inside": filepath.Join(root, "cache", "share"), "outside": "/usr"} {
+		if err := os.Symlink(target, filepath.Join(root, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := NewBrowseHandler()
+	h.extraAllowedRoots = []string{root}
+	for path, want := range map[string]int{
+		"inside": http.StatusOK, "outside": http.StatusForbidden, "outside/bin": http.StatusForbidden,
+	} {
+		w := httptest.NewRecorder()
+		h.List(w, httptest.NewRequest(http.MethodGet, "/api/v1/browse?path="+filepath.Join(root, path), nil))
+		if w.Code != want {
+			t.Errorf("List(%s) = %d, want %d: %s", path, w.Code, want, w.Body)
+		}
+	}
+	for path, want := range map[string]bool{"inside": true, "outside": false, "outside/bin": false} {
+		w := httptest.NewRecorder()
+		h.Exists(w, httptest.NewRequest(http.MethodGet, "/api/v1/path-exists?path="+filepath.Join(root, path), nil))
+		var body struct {
+			Exists bool `json:"exists"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if body.Exists != want {
+			t.Errorf("Exists(%s) = %v, want %v", path, body.Exists, want)
+		}
+	}
+}

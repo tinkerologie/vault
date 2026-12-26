@@ -77,6 +77,7 @@
   let showEncPassphrase = $state(false)
   let showChangePassphrase = $state(false)
   let confirmEncRemoval = $state(false)
+  let encRemovalConsequences = $state(/** @type {string[]} */ ([]))
   let revealedPassphrase = $state('')
   let showingPassphrase = $state(false)
   let loadingPassphrase = $state(false)
@@ -155,6 +156,7 @@
   let apiKeyGenerating = $state(false)
   let apiKeyRevoking = $state(false)
   let confirmApiKeyRevoke = $state(false)
+  let confirmApiKeyRotate = $state(false)
 
   // Ignored Items state (#834)
   /** @type {Array<{ item_type: string, item_name: string, created_at?: string }>} */
@@ -573,6 +575,14 @@
   }
 
   async function removeEncryption() {
+    try {
+      const names = ((await api.listJobs()) || []).filter((j) => j.encryption === 'age').map((j) => j.name)
+      encRemovalConsequences = names.length === 0 ? [] : [
+        `${names.length === 1 ? '1 Job encrypts its' : `${names.length} Jobs encrypt their`} backups and will fail until you set a passphrase again or turn off encryption in the Job: ${names.join(', ')}.`,
+      ]
+    } catch {
+      encRemovalConsequences = ['Vault could not check which Jobs encrypt their backups. Those Jobs will fail until you set a passphrase again or turn off encryption in the Job.']
+    }
     confirmEncRemoval = true
   }
 
@@ -918,6 +928,8 @@
       apiKeyShowing = true
       showToast('API key generated – copy it now', 'success')
     } catch (e) {
+      // 409: another tab or the CLI made a key since this page loaded.
+      if (e.status === 409) apiKeyEnabled = true
       showToast(e.message, 'error')
     } finally {
       apiKeyGenerating = false
@@ -943,6 +955,7 @@
   }
 
   async function rotateApiKey() {
+    confirmApiKeyRotate = false
     apiKeyGenerating = true
     try {
       const res = await api.rotateAPIKey()
@@ -2051,7 +2064,7 @@
                 <p class="text-sm font-medium text-text">Rotate API key</p>
                 <p class="text-xs text-text-muted mt-0.5">Replace with a new key. Existing integrations will need the new key.</p>
               </div>
-              <button onclick={rotateApiKey} disabled={apiKeyGenerating} class="text-sm font-medium text-warning hover:underline transition-colors shrink-0 disabled:opacity-50">
+              <button onclick={() => confirmApiKeyRotate = true} disabled={apiKeyGenerating} class="text-sm font-medium text-warning hover:underline transition-colors shrink-0 disabled:opacity-50">
                 {apiKeyGenerating ? 'Rotating…' : 'Rotate'}
               </button>
             </div>
@@ -2595,7 +2608,8 @@
         </div>
       </div>
 
-      <!-- Diagnostics -->
+      <!-- Diagnostics. A replica has none to give: it runs no Jobs (#1057). -->
+      {#if !readOnly}
       <div id="set-diagnostics" data-save-model="none" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
         <div class="px-5 py-4 border-b border-border">
           <h2 class="text-base font-semibold text-text">Diagnostics</h2>
@@ -2621,6 +2635,7 @@
           </button>
         </div>
       </div>
+      {/if}
 
       <!-- About Vault – single merged card -->
       <div id="set-about" data-save-model="none" class="bg-surface-2 border border-border rounded-xl overflow-hidden">
@@ -2683,9 +2698,19 @@
 </div>
 
 <ConfirmDialog
+  show={confirmApiKeyRotate}
+  title="Rotate API key?"
+  message="Vault makes a new key and stops accepting the old one at once. Replication servers, Home Assistant and other clients lose access until you give them the new key."
+  confirmLabel="Rotate"
+  onconfirm={rotateApiKey}
+  oncancel={() => { confirmApiKeyRotate = false }}
+/>
+
+<ConfirmDialog
   show={confirmEncRemoval}
   title="Remove Encryption"
   message="Remove encryption passphrase? Existing encrypted backups will still require the original passphrase to restore."
+  consequences={encRemovalConsequences}
   confirmLabel="Remove"
   variant="danger"
   onconfirm={doRemoveEncryption}

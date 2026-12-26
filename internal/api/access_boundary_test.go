@@ -110,6 +110,52 @@ func TestLocalSameOriginBrowserStaysExempt(t *testing.T) {
 	}
 }
 
+// A request that a proxy on this host passed on belongs to whoever sent it, so
+// it needs the API key like any remote request.
+func TestRelayedRequestsAreNotLocal(t *testing.T) {
+	database := testDB(t)
+	srv := NewServer(database, ServerConfig{Addr: ":0", ServerKey: make([]byte, crypto.ServerKeySize)})
+	key := setTestAPIKey(t, database)
+	paths := []string{"/api/v1/jobs", "/api/v1/mcp", "/api/v1/ws"}
+	for _, name := range relayHeaders {
+		for _, path := range paths {
+			req := boundaryRequest(http.MethodGet, path, loopbackPeer, daemonHost, map[string]string{name: "192.0.2.50"})
+			if w := serve(srv, req); w.Code != http.StatusUnauthorized {
+				t.Errorf("GET %s with %s = %d, want 401", path, name, w.Code)
+			}
+		}
+		headers := map[string]string{name: "192.0.2.50", "X-API-Key": key}
+		if w := serve(srv, boundaryRequest(http.MethodGet, "/api/v1/jobs", loopbackPeer, daemonHost, headers)); w.Code != http.StatusOK {
+			t.Errorf("GET /jobs with %s and the key = %d, want 200", name, w.Code)
+		}
+		if w := serve(srv, boundaryRequest(http.MethodGet, "/api/v1/settings/api-key/key", loopbackPeer, daemonHost, headers)); w.Code != http.StatusForbidden {
+			t.Errorf("reveal with %s and the key = %d, want 403", name, w.Code)
+		}
+	}
+	for _, path := range paths {
+		req := boundaryRequest(http.MethodGet, path, loopbackPeer, daemonHost, nil)
+		req.Proto, req.ProtoMajor, req.ProtoMinor = "HTTP/1.0", 1, 0
+		if w := serve(srv, req); w.Code != http.StatusUnauthorized {
+			t.Errorf("HTTP/1.0 GET %s = %d, want 401", path, w.Code)
+		}
+	}
+}
+
+// Only Vault's own pages and the allowed origins may show Vault in a frame, and
+// no browser may guess a response's type.
+func TestResponseSecurityHeaders(t *testing.T) {
+	srv := NewServer(testDB(t), ServerConfig{Addr: ":0", AllowedOrigins: []string{"https://ha.example"}})
+	for _, path := range []string{"/", "/api/v1/jobs"} {
+		w := serve(srv, boundaryRequest(http.MethodGet, path, loopbackPeer, daemonHost, nil))
+		if got, want := w.Header().Get("Content-Security-Policy"), "frame-ancestors 'self' https://ha.example"; got != want {
+			t.Errorf("GET %s policy = %q, want %q", path, got, want)
+		}
+		if got := w.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Errorf("GET %s X-Content-Type-Options = %q, want nosniff", path, got)
+		}
+	}
+}
+
 // Issues #544 and #552: a page on another origin gets nothing from the
 // loopback exemption, on any method, with or without an Origin header.
 func TestCrossOriginLoopbackRequestsRefused(t *testing.T) {

@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -59,6 +61,7 @@ type SettingsHandler struct {
 	onMemoryLimitChange  func(int64)
 	cfgPath              string
 	logLevelMu           sync.Mutex
+	apiKeyMu             sync.Mutex // Held while the API key is created, replaced or revoked.
 	databaseMu           *sync.Mutex
 	// probeSnapshotFS reports whether a path is on a single ZFS or btrfs
 	// pool (Snapshot-and-Resume hint, #799); nil uses snapresume.Default.
@@ -604,62 +607,18 @@ func (h *SettingsHandler) Update(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if lvl, ok := incoming["log_level"]; ok {
-		normalized := strings.ToLower(strings.TrimSpace(lvl))
-		switch normalized {
-		case "warning":
-			incoming["log_level"] = "warn"
-		case "debug", "info", "warn", "error":
-			incoming["log_level"] = normalized
-		default:
-			respondError(w, http.StatusBadRequest, fmt.Sprintf("invalid log_level %q: allowed values are debug, info, warn, error", lvl))
+	for _, k := range slices.Sorted(maps.Keys(incoming)) {
+		rule, known := settingRules[k]
+		if !known {
+			respondError(w, http.StatusBadRequest, fmt.Sprintf("unknown setting %q", k))
 			return
 		}
-	}
-
-	// The external offsite copy acknowledgement (#785) and the Setup
-	// Readiness Checklist's "Hide checklist" choice (#789) and the Restore
-	// Drills switch (#855) are plain booleans, stored canonically so every
-	// reader agrees.
-	for _, key := range []string{health.OffsiteAcknowledgedSetting, health.SetupChecklistDismissedSetting, drill.SettingEnabled} {
-		v, ok := incoming[key]
-		if !ok {
-			continue
-		}
-		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		v, err := rule(incoming[k])
 		if err != nil {
-			respondError(w, http.StatusBadRequest, key+" must be true or false")
+			respondError(w, http.StatusBadRequest, k+" "+err.Error())
 			return
 		}
-		incoming[key] = strconv.FormatBool(b)
-	}
-
-	// Restore Drill throwaway container limits are bounded (#794).
-	for key, parse := range map[string]func(string) (int, error){
-		drill.SettingContainerMemoryMiB:     drill.ParseContainerMemoryMiB,
-		drill.SettingContainerTimeoutMinute: drill.ParseContainerTimeoutMinutes,
-	} {
-		v, ok := incoming[key]
-		if !ok {
-			continue
-		}
-		n, err := parse(v)
-		if err != nil {
-			respondError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		incoming[key] = strconv.Itoa(n)
-	}
-
-	var memLimitMB int64
-	if v, ok := incoming["memory_limit_mb"]; ok {
-		n, err := memlimit.ParseMB(v)
-		if err != nil {
-			respondError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		memLimitMB = n
-		incoming["memory_limit_mb"] = strconv.FormatInt(n, 10)
+		incoming[k] = v
 	}
 
 	h.logLevelMu.Lock()
@@ -680,8 +639,9 @@ func (h *SettingsHandler) Update(w http.ResponseWriter, r *http.Request) {
 	if v, ok := incoming["log_level"]; ok && h.onLogLevelChange != nil {
 		h.onLogLevelChange(v)
 	}
-	if _, ok := incoming["memory_limit_mb"]; ok && h.onMemoryLimitChange != nil {
-		h.onMemoryLimitChange(memLimitMB)
+	if v, ok := incoming["memory_limit_mb"]; ok && h.onMemoryLimitChange != nil {
+		mb, _ := memlimit.ParseMB(v) // Its rule has already accepted it.
+		h.onMemoryLimitChange(mb)
 	}
 	h.logLevelMu.Unlock()
 
@@ -1026,11 +986,29 @@ func (h *SettingsHandler) GetAPIKeyStatus(w http.ResponseWriter, _ *http.Request
 	})
 }
 
-// GenerateAPIKey creates a new API key, stores it sealed + hashed, and
-// returns the plaintext key once. Subsequent reads use GetAPIKey.
+// GenerateAPIKey creates the first API key. It refuses to replace a key that
+// exists, since every client that uses it would lose access: RotateAPIKey does
+// that on purpose. Subsequent reads use GetAPIKey.
 //
 //	POST /api/v1/settings/api-key/generate
 func (h *SettingsHandler) GenerateAPIKey(w http.ResponseWriter, _ *http.Request) {
+	h.apiKeyMu.Lock()
+	defer h.apiKeyMu.Unlock()
+	hash, err := h.db.GetSetting("api_key_hash", docsmeta.DefaultFor("api_key_hash"))
+	if err != nil {
+		respondInternalError(w, fmt.Errorf("reading API key hash: %w", err))
+		return
+	}
+	if hash != "" {
+		respondError(w, http.StatusConflict, "an API key already exists — rotate it to replace it")
+		return
+	}
+	h.issueAPIKey(w)
+}
+
+// issueAPIKey stores a new API key sealed + hashed and responds with it. The
+// caller holds apiKeyMu.
+func (h *SettingsHandler) issueAPIKey(w http.ResponseWriter) {
 	key, err := crypto.GenerateAPIKey()
 	if err != nil {
 		respondInternalError(w, fmt.Errorf("generating API key: %w", err))
@@ -1068,6 +1046,7 @@ func (h *SettingsHandler) GenerateAPIKey(w http.ResponseWriter, _ *http.Request)
 	}
 
 	h.notifyConfigChange()
+	w.Header().Set("Cache-Control", "no-store")
 	respondJSON(w, http.StatusCreated, map[string]string{
 		"api_key": key,
 		"message": "API key generated — you can reveal it later from Settings › Security",
@@ -1077,7 +1056,7 @@ func (h *SettingsHandler) GenerateAPIKey(w http.ResponseWriter, _ *http.Request)
 // GetAPIKey returns the stored API key by unsealing it. This allows the
 // user to view/copy the key from the Settings UI.
 //
-//	GET /api/v1/settings/api-key/reveal
+//	GET /api/v1/settings/api-key/key
 func (h *SettingsHandler) GetAPIKey(w http.ResponseWriter, _ *http.Request) {
 	sealed, _ := h.db.GetSetting("api_key_sealed", docsmeta.DefaultFor("api_key_sealed"))
 	if sealed == "" {
@@ -1103,7 +1082,9 @@ func (h *SettingsHandler) GetAPIKey(w http.ResponseWriter, _ *http.Request) {
 // RotateAPIKey replaces the existing API key with a new random one.
 //
 //	POST /api/v1/settings/api-key/rotate
-func (h *SettingsHandler) RotateAPIKey(w http.ResponseWriter, r *http.Request) {
+func (h *SettingsHandler) RotateAPIKey(w http.ResponseWriter, _ *http.Request) {
+	h.apiKeyMu.Lock()
+	defer h.apiKeyMu.Unlock()
 	// Verify an existing key is set.
 	hash, _ := h.db.GetSetting("api_key_hash", docsmeta.DefaultFor("api_key_hash"))
 	if hash == "" {
@@ -1111,8 +1092,7 @@ func (h *SettingsHandler) RotateAPIKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Generate handles all storage — reuse the handler.
-	h.GenerateAPIKey(w, r)
+	h.issueAPIKey(w)
 }
 
 // RevokeAPIKey removes the stored API key. Remote callers are then refused until
@@ -1120,6 +1100,8 @@ func (h *SettingsHandler) RotateAPIKey(w http.ResponseWriter, r *http.Request) {
 //
 //	DELETE /api/v1/settings/api-key
 func (h *SettingsHandler) RevokeAPIKey(w http.ResponseWriter, _ *http.Request) {
+	h.apiKeyMu.Lock()
+	defer h.apiKeyMu.Unlock()
 	if err := h.db.SetSetting("api_key_hash", ""); err != nil {
 		respondInternalError(w, fmt.Errorf("clearing API key hash: %w", err))
 		return

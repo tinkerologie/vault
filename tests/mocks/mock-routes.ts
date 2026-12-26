@@ -122,6 +122,7 @@ export const MOCK_ROUTES: readonly string[] = [
   'POST /api/v1/restore-points/{id}/flash-zip',
   'POST /api/v1/runs/ack',
   'POST /api/v1/settings/api-key/generate',
+  'POST /api/v1/settings/api-key/rotate',
   'POST /api/v1/settings/encryption/verify',
   'POST /api/v1/settings/server-key/acknowledge',
   'POST /api/v1/storage/',

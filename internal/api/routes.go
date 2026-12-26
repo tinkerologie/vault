@@ -106,6 +106,8 @@ func (s *Server) setupRoutes() *chi.Mux {
 	}
 	allowedOrigins := newOriginSet(validOrigins)
 	s.hub.SetAllowedOrigins(validOrigins)
+	r.Use(FrameAncestors(validOrigins))
+	r.Use(middleware.SetHeader("X-Content-Type-Options", "nosniff"))
 
 	// Answer Private Network Access preflights before cors.Handler writes the
 	// preflight response, so Chrome/Brave don't block listed origins (issue #250).
