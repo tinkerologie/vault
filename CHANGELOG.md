@@ -134,6 +134,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - The API reference lists every route. ([#1058](https://github.com/tinkerologie/vault/issues/1058))
 - Storage fits a phone when a circuit breaker is open, and a link to an old run no longer blocks History. ([#1061](https://github.com/tinkerologie/vault/issues/1061))
 - Closing the replication target form asks before it drops unsaved changes. ([#1062](https://github.com/tinkerologie/vault/issues/1062))
+- A Dashboard refresh no longer brings back a 3-2-1 tile you just hid or the goal you just changed. ([#1063](https://github.com/tinkerologie/vault/issues/1063))
 - Cleaning up a Deduplicated Destination no longer deletes backups that you kept when you deleted their Job, or backups that are not imported yet. A second Deduplicated Destination for the same folder is refused, and files are not deleted while another Destination uses the same folder. ([#1044](https://github.com/tinkerologie/vault/issues/1044))
 - Restoring a classic incremental or differential backup no longer fails when a file became a folder or a link between backups, or the reverse. `vault recover` follows the same rule, and a file that takes the place of a folder is now always captured. ([#1032](https://github.com/tinkerologie/vault/issues/1032))
 - A restore keeps spaces at the start or end of file names. Before, such files could overwrite each other. ([#1033](https://github.com/tinkerologie/vault/issues/1033))

@@ -258,7 +258,26 @@
     refreshHealthSummary()
   }
 
+  // Counts the setting changes made here, at their start and end: a refresh
+  // that was already reading must not put the old value back (#1063).
+  let settingsChanges = 0
+  async function changeSetting(key, value, failure, done = '') {
+    const original = settings[key]
+    settings = { ...settings, [key]: value }
+    settingsChanges++
+    try {
+      await api.updateSettings({ [key]: value })
+      if (done) showToast(done)
+    } catch (e) {
+      settings = { ...settings, [key]: original }
+      showToast(e.message || failure, 'error')
+    } finally {
+      settingsChanges++
+    }
+  }
+
   async function loadDashboard() {
+    const changesBefore = settingsChanges
     try {
       const [h, j, s, cRes, vRes, fRes, nextRunsData, hSummary, replSources, sett] = await Promise.all([
         api.health(),
@@ -270,7 +289,7 @@
         api.getNextRuns().catch(() => null),
         api.getHealthSummary().catch(() => null),
         api.listReplicationSources().catch(() => []),
-        api.getSettings().catch(() => ({})),
+        api.getSettings().catch(() => null),
       ])
       health = h
       jobs = j || []
@@ -283,7 +302,7 @@
       nextRunsError = nextRunsData === null
       healthSummary = hSummary
       replicationSources = replSources || []
-      settings = sett || {}
+      if (sett && changesBefore === settingsChanges) settings = sett
 
       // Feed the anomaly tile's count from the shared store (also kept live by
       // WS). Only when anomaly detection is enabled — otherwise the tile hides.
@@ -385,30 +404,12 @@
 
   // Dismiss (×) on the 3-2-1 panel: hide immediately, persist, and revert on
   // failure. Re-enabled from Settings → Dashboard.
-  async function dismissBackupRule() {
-    const original = settings.backup_rule_enabled
-    settings = { ...settings, backup_rule_enabled: 'false' }
-    try {
-      await api.updateSettings({ backup_rule_enabled: 'false' })
-      showToast('3-2-1 Backup Rule hidden – re-enable in Settings → Dashboard')
-    } catch (e) {
-      settings = { ...settings, backup_rule_enabled: original }
-      showToast(e.message || 'Could not hide the panel', 'error')
-    }
-  }
+  const dismissBackupRule = () => changeSetting('backup_rule_enabled', 'false', 'Could not hide the panel',
+    '3-2-1 Backup Rule hidden – re-enable in Settings → Dashboard')
 
   // Persist the chosen 3-2-1 goal (optimistic, revert on failure). When unset,
   // the panel auto-detects the goal from the current setup.
-  async function setBackupRuleGoal(goal) {
-    const original = settings.backup_rule_goal
-    settings = { ...settings, backup_rule_goal: goal }
-    try {
-      await api.updateSettings({ backup_rule_goal: goal })
-    } catch (e) {
-      settings = { ...settings, backup_rule_goal: original }
-      showToast(e.message || 'Could not save backup goal', 'error')
-    }
-  }
+  const setBackupRuleGoal = (goal) => changeSetting('backup_rule_goal', goal, 'Could not save backup goal')
 
   // One classification shared with Disaster Recovery, so both pages count the
   // same items the same way (#708): protected, out of date, pending first
