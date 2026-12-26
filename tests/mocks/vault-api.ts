@@ -1525,7 +1525,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
             storage_path: 'Photos/2026-10-02_020000', job_name: 'Photos', reason: 'unsupported_format',
             message: 'This backup uses a format this version of Vault does not support. Upgrade Vault, then import it again.',
           }],
-          vault_db: null,
+          vault_db: { path: '_vault/vault.db.latest.db', modified_at: '2026-10-05T00:00:00Z', encrypted: false },
           appdata_migration_required: false,
           appdata_sets_found: 0,
         },

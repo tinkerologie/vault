@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tinkerologie/vault/internal/credentials"
 	"github.com/tinkerologie/vault/internal/db"
@@ -206,6 +207,44 @@ func TestStorageScan458_VaultDBAndAppdataError(t *testing.T) {
 	}
 	if resp.VaultDB == nil || resp.VaultDB["path"] != "_vault" {
 		t.Errorf("vault_db = %v", resp.VaultDB)
+	}
+}
+
+// The scan offers the database backup under the names the runner writes, and
+// the newest of a readable and an encrypted latest copy (#1050).
+func TestStorageScanOffersLatestDBBackup(t *testing.T) {
+	t.Parallel()
+	h, destID, storageDir := newFileBackedStorageHandler(t)
+	dir := filepath.Join(storageDir, "_vault")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	for name, age := range map[string]time.Duration{
+		"vault.db": 0, "vault.db.latest.db": time.Hour, "vault.db.latest.age": time.Minute, "vault.db.2026-07-11T04-00-00.age": 0,
+	} {
+		file := filepath.Join(dir, name)
+		if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(file, now.Add(-age), now.Add(-age)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w := httptest.NewRecorder()
+	h.Scan(w, reqWithID(http.MethodPost, "/x", idStr(destID), nil))
+	wantStatus458(t, w, http.StatusOK)
+	var resp struct {
+		VaultDB struct {
+			Path      string `json:"path"`
+			Encrypted bool   `json:"encrypted"`
+		} `json:"vault_db"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.VaultDB.Path != "_vault/vault.db.latest.age" || !resp.VaultDB.Encrypted {
+		t.Errorf("vault_db = %+v, want the encrypted latest copy", resp.VaultDB)
 	}
 }
 

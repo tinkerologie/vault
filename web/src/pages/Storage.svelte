@@ -114,6 +114,7 @@
   let appdataNotice = $state({ required: false, setsFound: 0, migrationUrl: '/migration' })
   let selectedBackups = $state(new SvelteSet())
   let vaultDBInfo = $state(null)
+  let restoreDBPassphrase = $state('')
   // What the open "replace database" dialog is about: fixed when it opens.
   let confirmReplaceDB = $state(null)
   let restoringDB = $state(false)
@@ -468,16 +469,23 @@
     appdataNotice = { required: false, setsFound: 0, migrationUrl: '/migration' }
     selectedBackups = new SvelteSet()
     vaultDBInfo = null
+    restoreDBPassphrase = ''
     showImport = true
     await scanStorage()
   }
 
+  // Only the last scan started may fill the dialog: it can have been closed and
+  // opened for another destination meanwhile (#1050).
+  let scanSeq = 0
+
   async function scanStorage() {
+    const seq = ++scanSeq
     scanning = true
     importResult = null
     importFoundLocked = false
     try {
       const results = await api.scanStorage(importStorageId, importBasePath, importPassphrase)
+      if (seq !== scanSeq) return
       scannedBackups = results?.backups || []
       skippedBackups = results?.skipped || []
       vaultDBInfo = results?.vault_db || null
@@ -488,9 +496,9 @@
       }
       selectedBackups = new SvelteSet(scannedBackups.map((_b, i) => i))
     } catch (e) {
-      showToast(`Scan failed: ${e.message}`, 'error')
+      if (seq === scanSeq) showToast(`Scan failed: ${e.message}`, 'error')
     } finally {
-      scanning = false
+      if (seq === scanSeq) scanning = false
     }
   }
 
@@ -520,10 +528,15 @@
     importing = true
     // Removing the old result first makes a repeated one announce again.
     importResult = null
+    const seq = scanSeq
     try {
       const backups = scannedBackups.filter((_b, i) => selectedBackups.has(i))
       const result = await api.importBackups(importStorageId, backups, importPassphrase)
       const notImported = result.not_imported ?? []
+      if (seq !== scanSeq) {
+        showToast(importSummary(result), notImported.length === 0 ? 'success' : 'warning')
+        return
+      }
       if (notImported.length === 0) {
         showToast(importSummary(result), 'success')
         showImport = false
@@ -546,6 +559,7 @@
       storageId: importStorageId,
       storageName: importStorageName,
       path: info.path,
+      passphrase: info.encrypted ? restoreDBPassphrase : '',
       modified: info.modified_at ? formatDate(info.modified_at) : '',
     }
   }
@@ -554,7 +568,7 @@
     if (restoringDB) return
     restoringDB = true
     try {
-      const result = await api.restoreDB(confirmReplaceDB.storageId, confirmReplaceDB.path)
+      const result = await api.restoreDB(confirmReplaceDB.storageId, confirmReplaceDB.path, confirmReplaceDB.passphrase)
       showToast(result.message || 'Database restored. Please restart Vault.', 'success')
       if (result.locked_credentials > 0) {
         showToast(`${result.locked_credentials} restored destination(s) or source(s) need the original vault.key or their credentials entered again.`, 'warning')
@@ -1120,6 +1134,38 @@
   </ul>
 {/snippet}
 
+{#snippet restoreDatabase()}
+  {#if vaultDBInfo}
+    <details class="group">
+      <summary class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
+        <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
+        Restore Full Database
+      </summary>
+      <div class="mt-3 pl-6 space-y-2">
+        <p class="text-xs text-text-dim">Restoring the database will replace <strong>all</strong> current data (jobs, history, settings).</p>
+        {#if vaultDBInfo.encrypted}
+          <label for="restore-db-passphrase" class="block text-xs font-medium text-text-muted">Backup Passphrase of this database copy</label>
+          <PasswordInput
+            id="restore-db-passphrase"
+            bind:value={restoreDBPassphrase}
+            toggleLabel="Show passphrase"
+            class="w-full px-3 py-1.5 max-lg:min-h-11 text-sm bg-surface-3 border border-border rounded-lg text-text placeholder-text-muted focus:outline-none focus:border-vault"
+          />
+        {/if}
+        <button
+          type="button"
+          disabled={restoringDB || (vaultDBInfo.encrypted && !restoreDBPassphrase)}
+          onclick={() => doRestoreDB(vaultDBInfo)}
+          class="w-full text-left px-3 py-2 max-lg:min-h-11 text-xs rounded-lg border border-border hover:border-warning/50 hover:bg-warning/5 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+        >
+          <span class="font-medium text-text">Vault Database</span>
+          <span class="text-text-dim ml-2">{vaultDBInfo.modified_at ? formatDate(vaultDBInfo.modified_at) : ''}</span>
+        </button>
+      </div>
+    </details>
+  {/if}
+{/snippet}
+
 <Modal show={showImport} title={`Import Backups – ${importStorageName}`} onclose={() => showImport = false}>
   <!-- Subfolder field – always visible so users can rescan with a different path -->
   <div class="mb-4">
@@ -1189,15 +1235,18 @@
     <Spinner text="Scanning storage for backups..." />
   {:else if scannedBackups.length === 0}
     <EmptyState
-      title={skippedBackups.length > 0 ? 'No backups to import' : 'No native Vault backups found'}
+      title={skippedBackups.length > 0 || vaultDBInfo ? 'No backups to import' : 'No native Vault backups found'}
       description={skippedBackups.length > 0
         ? 'Vault cannot use what it found at this path. The list above gives the reasons.'
+        : vaultDBInfo
+        ? 'This storage holds a backup of the Vault database, but no Restore Points to import.'
         : 'No Vault backup manifests were found at this path. If you are migrating AppData Backup (ab_*) archives, use the Guided Migration workflow instead.'}
     >
       {#snippet iconSlot()}
         <svg aria-hidden="true" class="w-12 h-12 text-text-dim" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d={ICONS.folder}/></svg>
       {/snippet}
     </EmptyState>
+    {@render restoreDatabase()}
     <div class="flex justify-end mt-4">
       <button type="button" onclick={() => showImport = false}
         class="px-4 py-2 text-sm font-medium text-text-muted hover:text-text bg-surface-3 hover:bg-surface-4 rounded-lg transition-colors">
@@ -1281,27 +1330,7 @@
         {/each}
       </div>
 
-      <!-- Restore DB option -->
-      {#if vaultDBInfo}
-        <details class="group">
-          <summary class="flex items-center gap-2 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
-            <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
-            Restore Full Database
-          </summary>
-          <div class="mt-3 pl-6 space-y-2">
-            <p class="text-xs text-text-dim">Restoring the database will replace <strong>all</strong> current data (jobs, history, settings).</p>
-            <button
-              type="button"
-              disabled={restoringDB}
-              onclick={() => doRestoreDB(vaultDBInfo)}
-              class="w-full text-left px-3 py-2 text-xs rounded-lg border border-border hover:border-warning/50 hover:bg-warning/5 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-            >
-              <span class="font-medium text-text">Vault Database</span>
-              <span class="text-text-dim ml-2">{vaultDBInfo.modified_at ? formatDate(vaultDBInfo.modified_at) : ''}</span>
-            </button>
-          </div>
-        </details>
-      {/if}
+      {@render restoreDatabase()}
 
       {#if importResult}
         {@const left = importResult.not_imported}
