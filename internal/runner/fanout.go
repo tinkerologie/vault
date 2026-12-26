@@ -595,7 +595,7 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 	var itemsWithSkips, itemsWithDumpFailures int
 
 	// Record item-level capture notes (skips, database dumps, snapshot-resume).
-	baseItemResults := make([]map[string]any, 0, len(capturedItems)+len(p.captureFailedResults))
+	baseItemResults := make([]map[string]any, 0, len(capturedItems))
 	baseItemResults = append(baseItemResults, p.captureFailedResults...)
 	for _, c := range capturedItems {
 		var itemSize int64

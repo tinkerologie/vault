@@ -2173,9 +2173,7 @@ func (r *Runner) verifyChunkedItem(ctx context.Context, runID int64, item engine
 	}
 
 	sessionChunks := repo.SessionWrittenChunks()
-	targetChunks := make([]dedup.ID, 0, len(manifestChunks)+len(sessionChunks))
-	targetChunks = append(targetChunks, manifestChunks...)
-	targetChunks = append(targetChunks, sessionChunks...)
+	targetChunks := slices.Concat(manifestChunks, sessionChunks)
 
 	var (
 		bytesDone     int64
