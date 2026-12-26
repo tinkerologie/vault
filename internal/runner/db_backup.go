@@ -1,7 +1,9 @@
 package runner
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -117,8 +119,62 @@ func (r *Runner) backupDatabaseToDest(ctx context.Context, dest db.StorageDestin
 	if err := writeDBOnce(adapter, snapshot, latestPath, passphrase); err != nil {
 		return fmt.Errorf("destination %d (%q) latest write: %w", dest.ID, dest.Name, err)
 	}
+	if passphrase != "" {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := removeReadableLatest(adapter, snapshot, latestPath, passphrase); err != nil {
+			return fmt.Errorf("destination %d (%q) still holds the readable copy %s: %w", dest.ID, dest.Name, readableLatestPath, err)
+		}
+	}
 	if ctx.Err() == nil {
 		pruneDBBackups(adapter, dest.Name)
+	}
+	return nil
+}
+
+// readableLatestPath is the "latest" copy written while no Backup Passphrase
+// was set.
+var readableLatestPath = filepath.Join(dbBackupBaseDir, "vault.db.latest.db")
+
+// removeReadableLatest deletes the readable "latest" copy that an encrypted one
+// replaces, once a Backup Passphrase is set (#1047). The encrypted copy is read
+// back and compared with the snapshot first, so a bad write never costs the
+// only good copy. Timestamped readable copies leave with pruneDBBackups.
+func removeReadableLatest(adapter storage.Adapter, snapshot, encryptedPath, passphrase string) error {
+	if _, err := adapter.Stat(readableLatestPath); err != nil {
+		if storage.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("look for it: %w", err)
+	}
+	stored, err := adapter.Read(encryptedPath)
+	if err != nil {
+		return fmt.Errorf("read back the encrypted copy: %w", err)
+	}
+	defer stored.Close()
+	plain, err := crypto.DecryptReader(passphrase, stored)
+	if err != nil {
+		return fmt.Errorf("decrypt the encrypted copy: %w", err)
+	}
+	got := sha256.New()
+	if _, err := io.Copy(got, plain); err != nil {
+		return fmt.Errorf("read back the encrypted copy: %w", err)
+	}
+	f, err := os.Open(snapshot) // #nosec G304 — snapshot in private staging directory
+	if err != nil {
+		return fmt.Errorf("open snapshot: %w", err)
+	}
+	defer f.Close()
+	want := sha256.New()
+	if _, err := io.Copy(want, f); err != nil {
+		return fmt.Errorf("read snapshot: %w", err)
+	}
+	if !bytes.Equal(got.Sum(nil), want.Sum(nil)) {
+		return errors.New("the encrypted copy differs from the database")
+	}
+	if err := adapter.Delete(readableLatestPath); err != nil && !storage.IsNotExist(err) {
+		return fmt.Errorf("delete it: %w", err)
 	}
 	return nil
 }
