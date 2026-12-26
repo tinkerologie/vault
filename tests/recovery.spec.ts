@@ -224,9 +224,12 @@ test.describe('Cold Disaster Recovery Wizard (#/recover)', () => {
     await expect(page.getByText('Recovered 1 job(s) and 1 storage destination(s).')).toBeVisible();
   });
 
-  // Leaving after Step 1 keeps a connection that is right for its storage (#900).
-  test('a connection left after Step 1 on deduplicated storage is saved as deduplicated (#900)', async ({ page }) => {
+  // The connection is saved for the kind of storage it is (#900), and removed
+  // when the wizard is left before a restore (#1042).
+  test('a connection to deduplicated storage is saved as deduplicated and removed on leaving', async ({ page }) => {
     const probes: Record<string, unknown>[] = [];
+    const saved = () => page.evaluate(async () => (await (await fetch('/api/v1/storage')).json())
+      .find((d: { name: string }) => d.name === 'Disaster Recovery Storage'));
     await page.route('**/api/v1/storage/detect-dedup', (route) => {
       probes.push(route.request().postDataJSON());
       return route.fulfill({ json: { dedup_repository: true } });
@@ -239,11 +242,11 @@ test.describe('Cold Disaster Recovery Wizard (#/recover)', () => {
     await expect(page.getByTestId('recover-dedup-notice')).toHaveText('Deduplicated backups found on this storage.');
     expect(probes).toHaveLength(1);
     expect(JSON.parse(probes[0].config as string)).toMatchObject({ path: '/mnt/user/backups' });
+    expect(await saved()).toMatchObject({ dedup_enabled: true });
 
     // Abandon the wizard.
     await page.goto('/#/storage');
-    const saved = await page.evaluate(async () => (await fetch('/api/v1/storage')).json()) as { name: string; dedup_enabled: boolean }[];
-    expect(saved.find((d) => d.name === 'Disaster Recovery Storage')).toMatchObject({ dedup_enabled: true });
+    await expect.poll(saved).toBeUndefined();
   });
 
   test('a failed dedup check blocks Step 1 until it is retried (#900)', async ({ page }) => {
