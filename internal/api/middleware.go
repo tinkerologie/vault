@@ -86,7 +86,7 @@ func requestPath(r *http.Request) string {
 		return "/"
 	}
 
-	if strings.Contains(r.URL.Path, crypto.AssistantKeyPrefix) {
+	if crypto.ContainsKey(r.URL.Path) {
 		return "[redacted path]"
 	}
 	return r.URL.Path

@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -39,6 +40,15 @@ func generateKey(prefix string) (string, error) {
 		return "", fmt.Errorf("generating random bytes: %w", err)
 	}
 	return prefix + base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+// completeKey matches a generated key of either kind inside other text.
+var completeKey = regexp.MustCompile(apiKeyPrefix + `[A-Za-z0-9_-]{43}`)
+
+// ContainsKey reports whether s holds a Vault key, or the start of an
+// Assistant Key, and so must not be logged.
+func ContainsKey(s string) bool {
+	return strings.Contains(s, AssistantKeyPrefix) || completeKey.MatchString(s)
 }
 
 // AssistantKeyDigest returns a verifier for a canonical Assistant Key.

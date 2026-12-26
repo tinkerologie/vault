@@ -740,16 +740,8 @@ func (x *extractor) symlink(display, linkname string) string {
 	// ".." is only allowed as a leading run ("../../x"). After a normal
 	// segment ("a/../.."), the lexical check below and the real resolution
 	// can disagree once "a" is itself a link extracted earlier.
-	seenName := false
-	for _, seg := range strings.Split(linkname, "/") {
-		switch {
-		case seg == "..":
-			if seenName {
-				return `".." after a folder name is not recreated`
-			}
-		case seg != "" && seg != ".":
-			seenName = true
-		}
+	if climbsAfterName(linkname) {
+		return `".." after a folder name is not recreated`
 	}
 	// Where the link points, relative to the item root.
 	resolved := filepath.FromSlash(path.Join(path.Dir(display), linkname))

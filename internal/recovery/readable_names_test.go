@@ -85,6 +85,9 @@ func TestReadableNamesLinkBetweenRenamedFolders(t *testing.T) {
 	if got := n.target("a\xff/link", "../b\xfe/file"); got != "../b\uFFFDFE/file" {
 		t.Errorf("target = %q", got)
 	}
+	if got := n.target("a\xff/link", "sub/../file"); got != "sub/../file" {
+		t.Errorf("target through a folder that may be a link = %q", got)
+	}
 	if got := n.target("a\xff/link", "."); got != "." {
 		t.Errorf("own folder = %q", got)
 	}

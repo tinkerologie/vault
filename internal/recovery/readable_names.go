@@ -54,8 +54,10 @@ func (n *readableNames) show(stored string) string {
 
 // target returns the link target that leads from the recovered link to the
 // recovered path. One that needs no change, or leaves the item, stays as it is.
+// So does one with ".." after a folder name: when that folder is a link, only the
+// file system can say where it leads, and recovery does not create it.
 func (n *readableNames) target(link, target string) string {
-	if path.IsAbs(target) {
+	if path.IsAbs(target) || climbsAfterName(target) {
 		return target
 	}
 	dir := path.Dir(link)
@@ -78,4 +80,21 @@ func (n *readableNames) target(link, target string) string {
 		return target
 	}
 	return filepath.ToSlash(rel)
+}
+
+// climbsAfterName reports whether target has ".." after a normal segment.
+func climbsAfterName(target string) bool {
+	named := false
+	for seg := range strings.SplitSeq(target, "/") {
+		switch seg {
+		case "..":
+			if named {
+				return true
+			}
+		case "", ".":
+		default:
+			named = true
+		}
+	}
+	return false
 }
