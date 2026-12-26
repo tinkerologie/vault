@@ -687,6 +687,28 @@ func TestSettingsUpdate_ProtectedKeyRejected(t *testing.T) {
 // Encryption lifecycle
 // ---------------------------------------------------------------------------
 
+// Issue #1055: a long passphrase, such as a sentence in a script that needs
+// several bytes per character, is stored whole and verified.
+func TestSetEncryption_LongPassphrase(t *testing.T) {
+	t.Parallel()
+	h := newTestSettingsHandler(t)
+	passphrase := strings.Repeat("правильная лошадь батарея скоба ", 4)
+	body, err := json.Marshal(map[string]string{"passphrase": passphrase})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	h.SetEncryption(w, httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("set = %d: %s", w.Code, w.Body)
+	}
+	w = httptest.NewRecorder()
+	h.VerifyEncryption(w, httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body)))
+	if !strings.Contains(w.Body.String(), `"valid":true`) {
+		t.Errorf("verify = %d: %s", w.Code, w.Body)
+	}
+}
+
 func TestSetEncryption_HappyPath(t *testing.T) {
 	t.Parallel()
 	h := newTestSettingsHandler(t)

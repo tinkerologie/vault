@@ -77,6 +77,7 @@
   let showEncPassphrase = $state(false)
   let showChangePassphrase = $state(false)
   let confirmEncRemoval = $state(false)
+  let encRemovalConsequences = $state(/** @type {string[]} */ ([]))
   let revealedPassphrase = $state('')
   let showingPassphrase = $state(false)
   let loadingPassphrase = $state(false)
@@ -574,6 +575,14 @@
   }
 
   async function removeEncryption() {
+    try {
+      const names = ((await api.listJobs()) || []).filter((j) => j.encryption === 'age').map((j) => j.name)
+      encRemovalConsequences = names.length === 0 ? [] : [
+        `${names.length === 1 ? '1 Job encrypts its' : `${names.length} Jobs encrypt their`} backups and will fail until you set a passphrase again or turn off encryption in the Job: ${names.join(', ')}.`,
+      ]
+    } catch {
+      encRemovalConsequences = ['Vault could not check which Jobs encrypt their backups. Those Jobs will fail until you set a passphrase again or turn off encryption in the Job.']
+    }
     confirmEncRemoval = true
   }
 
@@ -2699,6 +2708,7 @@
   show={confirmEncRemoval}
   title="Remove Encryption"
   message="Remove encryption passphrase? Existing encrypted backups will still require the original passphrase to restore."
+  consequences={encRemovalConsequences}
   confirmLabel="Remove"
   variant="danger"
   onconfirm={doRemoveEncryption}
