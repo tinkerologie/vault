@@ -16,6 +16,7 @@
   import ConfirmDialog from '../components/ConfirmDialog.svelte'
   import Toast from '../components/Toast.svelte'
   import Skeleton from '../components/Skeleton.svelte'
+  import LoadError from '../components/LoadError.svelte'
   import EmptyState from '../components/EmptyState.svelte'
   import AnomalyBadge from '../components/AnomalyBadge.svelte'
   import { onBaselineUpdated, getAnomalyCounts, formatAnomalyTooltip } from '../lib/anomalies.svelte.js'
@@ -173,54 +174,45 @@
     }
   }
 
-  async function bulkEnable(enable) {
+  // Runs one action on each Job and reports how many it changed. Jobs that
+  // failed stay selected, and the list always shows what is left (#1052).
+  async function bulkApply(ids, action, done) {
     bulkRunning = true
     try {
-      const targets = jobs.filter(j => selectedJobs.has(j.id) && j.enabled !== enable)
-      await Promise.all(targets.map(j => api.patchJob(j.id, { enabled: enable })))
-      showToast(`${targets.length} job${targets.length !== 1 ? 's' : ''} ${enable ? 'enabled' : 'disabled'}`, 'success')
-      selectedJobs = new SvelteSet()
+      const results = await Promise.allSettled(ids.map(action))
+      const failed = ids.filter((_id, i) => results[i].status === 'rejected')
+      const count = ids.length - failed.length
+      confirmBulkDelete = false
+      if (failed.length > 0) {
+        const names = failed.map(id => jobs.find(j => j.id === id)?.name || `Job ${id}`).join(', ')
+        const reason = results.find(r => r.status === 'rejected').reason?.message || 'unknown error'
+        showToast(`${count} of ${ids.length} jobs ${done}. Failed: ${names} (${reason})`, 'error')
+      } else {
+        showToast(`${count} job${count !== 1 ? 's' : ''} ${done}`, 'success')
+      }
+      selectedJobs = new SvelteSet(failed)
       await loadData()
-    } catch (e) {
-      showToast(e.message, 'error')
     } finally {
       bulkRunning = false
     }
   }
 
-  async function bulkRun() {
-    bulkRunning = true
-    try {
-      const ids = [...selectedJobs]
-      await Promise.all(ids.map(id => api.runJob(id)))
-      showToast(`${ids.length} job${ids.length !== 1 ? 's' : ''} queued`, 'success')
-      selectedJobs = new SvelteSet()
-    } catch (e) {
-      showToast(e.message, 'error')
-    } finally {
-      bulkRunning = false
-    }
+  function bulkEnable(enable) {
+    const ids = jobs.filter(j => selectedJobs.has(j.id) && j.enabled !== enable).map(j => j.id)
+    return bulkApply(ids, id => api.patchJob(id, { enabled: enable }), enable ? 'enabled' : 'disabled')
+  }
+
+  function bulkRun() {
+    return bulkApply([...selectedJobs], id => api.runJob(id), 'queued')
   }
 
   let confirmBulkDelete = $state(false)
 
-  async function bulkDelete() {
-    bulkRunning = true
-    try {
-      const ids = [...selectedJobs]
-      await Promise.all(ids.map(id => api.deleteJob(id, false)))
-      // Before the selection clears, because the dialog's text counts it.
-      confirmBulkDelete = false
-      showToast(`${ids.length} job${ids.length !== 1 ? 's' : ''} deleted`, 'success')
-      selectedJobs = new SvelteSet()
-      await loadData()
-    } catch (e) {
-      showToast(e.message, 'error')
-    } finally {
-      bulkRunning = false
-      confirmBulkDelete = false
-    }
+  function bulkDelete() {
+    return bulkApply([...selectedJobs], id => api.deleteJob(id, false), 'deleted')
   }
+
+  let bulkNames = $derived(jobs.filter(j => selectedJobs.has(j.id)).map(j => ({ name: j.name, hidden: !filteredJobs.includes(j) })))
 
   // Wizard step
   const WIZARD_STEPS = [{ n: 1, label: 'What' }, { n: 2, label: 'Where & when' }, { n: 3, label: 'How' }, { n: 4, label: 'Name & review' }]
@@ -799,12 +791,15 @@
   // the background. Only the very first load (empty table) shows skeletons —
   // every later refresh updates the keyed rows in place, so a Run Now click
   // never blanks the page into a skeleton flash.
+  let loadError = $state('')
+
   async function loadData() {
 	const loadId = ++dataLoadId
     loading = jobs.length === 0
     try {
       const [details, s, nr] = await Promise.all([api.listJobs(true), api.listStorage(), api.getNextRuns()])
 	  if (loadId !== dataLoadId) return
+      loadError = ''
       const baselineMap = {}
       const staleMap = {}
       const flashMap = {}
@@ -822,7 +817,10 @@
       staleItems = staleMap
       flashItemsByJob = flashMap
     } catch (e) {
-	  if (loadId === dataLoadId) showToast(e.message, 'error')
+	  if (loadId === dataLoadId) {
+        loadError = e.message || 'Request failed'
+        showToast(e.message, 'error')
+      }
     } finally {
 	  if (loadId === dataLoadId) loading = false
 	}
@@ -1749,6 +1747,8 @@
 
   {#if loading}
     <Skeleton variant="card" count={3} />
+  {:else if jobs.length === 0 && loadError}
+    <LoadError title="The jobs could not be loaded" message={loadError} onretry={loadData} />
   {:else if jobs.length === 0}
     <EmptyState title="No backup jobs" subtitle="Step 1: Set up a job" description="Create your first backup job to get started." actionLabel="Create Job" onaction={() => openCreate()}>
       {#snippet iconSlot()}
@@ -3241,7 +3241,14 @@
   busyLabel="Deleting…"
   onconfirm={bulkDelete}
   oncancel={() => { confirmBulkDelete = false }}
-/>
+>
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+  <ul class="mt-3 max-h-48 overflow-y-auto space-y-1 rounded-lg border border-border bg-surface-3 px-3 py-2 text-sm text-text" aria-label="Jobs to delete" tabindex="0">
+    {#each bulkNames as job, i (i)}
+      <li class="break-words">{job.name}{#if job.hidden}<span class="text-xs text-text-muted"> (hidden by the filter)</span>{/if}</li>
+    {/each}
+  </ul>
+</ConfirmDialog>
 
 <ConfirmDialog
   show={confirmDelete.show}
