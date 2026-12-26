@@ -518,17 +518,21 @@ export function checkMockDrillTargets(items: { item_type?: string; type?: string
   return null;
 }
 
-const TREND_PERIOD_BUCKET: Record<string, string> = { '7d': 'run', '30d': 'day', '90d': 'day', '6m': 'week', '1y': 'week' };
+const TREND_PERIOD_BUCKET: Record<string, string> = { '7d': 'run', '5w': 'day', '30d': 'day', '90d': 'day', '6m': 'week', '1y': 'week' };
 
 /**
  * GET /history/trend as the daemon serves it (internal/api/handlers/history.go):
  * size buckets carry total_bytes and per-category bytes; duration buckets carry
- * the average run duration and run count. Pinned by
+ * the average run duration and run count; metric=runs has one point per Backup
+ * Run that made a backup. Pinned by
  * tests/contracts/daemon-shapes.json (#890).
  */
 export function mockHistoryTrend(period = '30d', metric = 'size'): Record<string, unknown> {
   const GB = 1024 ** 3;
   const days = ['2026-10-01', '2026-10-02', '2026-10-03', '2026-10-04'];
+  if (metric === 'runs') {
+    return { period, bucket: 'run', metric, points: days.map((day, i) => ({ start: `${day}T02:00:00Z`, job_id: 1, status: 'success', total_bytes: (i + 3) * GB })) };
+  }
   const points = days.map((day, i) => (metric === 'duration'
     ? { start: `${day}T00:00:00Z`, avg_duration_seconds: 180 + i * 15, run_count: 2 }
     : { start: `${day}T00:00:00Z`, total_bytes: (i + 3) * GB, categories: { containers: GB, vms: (i + 2) * GB } }));
@@ -1709,7 +1713,23 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       // Per-job history returns only that job's runs, like the daemon; the
       // dashboard merges several jobs' histories and keys rows by run id.
       const jobHistory = path.match(/\/jobs\/(\d+)\/history/);
-      const runs = jobHistory ? historyRuns.filter((run) => run.job_id === Number(jobHistory[1])) : historyRuns;
+      let runs = jobHistory ? historyRuns.filter((run) => run.job_id === Number(jobHistory[1])) : historyRuns;
+      if (!jobHistory) {
+        // Newest first: `limit` across Jobs, or `limit_per_job` for each Job,
+        // never both (internal/api/handlers/history.go).
+        const limit = url.searchParams.get('limit');
+        const perJob = url.searchParams.get('limit_per_job');
+        if (limit && perJob) return route.fulfill({ status: 400, json: { error: 'use either limit or limit_per_job, not both' } });
+        const max = Math.min(Number(limit ?? perJob ?? 200), 1000);
+        const seen = new Map<unknown, number>();
+        runs = [...runs]
+          .sort((a, b) => String(b.started_at ?? '').localeCompare(String(a.started_at ?? '')))
+          .filter((run) => {
+            const key = limit ? '' : run.job_id;
+            seen.set(key, (seen.get(key) ?? 0) + 1);
+            return seen.get(key)! <= max;
+          });
+      }
       return route.fulfill({
         status: 200,
         contentType: 'application/json',

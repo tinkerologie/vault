@@ -73,6 +73,61 @@ func TestHistoryList(t *testing.T) {
 	}
 }
 
+// The Dashboard needs the newest runs on the server, not of its first Jobs
+// (#1027).
+func TestHistoryListNewestAcrossJobs(t *testing.T) {
+	d := newTestDB(t)
+	destID, err := d.CreateStorageDestination(db.StorageDestination{Name: "history-newest", Type: "local", Config: `{}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Twelve Jobs with two runs each. The last Job ran last, and failed.
+	for i := range 12 {
+		jobID, createErr := d.CreateJob(db.Job{Name: fmt.Sprintf("job-%d", i), StorageDestID: destID})
+		if createErr != nil {
+			t.Fatal(createErr)
+		}
+		for j := range 2 {
+			status := "success"
+			if i == 11 && j == 1 {
+				status = "failed"
+			}
+			runID, runErr := d.CreateJobRun(db.JobRun{JobID: jobID, Status: status, BackupType: "full"})
+			if runErr != nil {
+				t.Fatal(runErr)
+			}
+			if _, err = d.Exec(`UPDATE job_runs SET started_at = datetime('2026-01-01', ? || ' hours') WHERE id = ?`, i*10+j, runID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	h := NewHistoryHandler(d)
+
+	w := httptest.NewRecorder()
+	h.List(w, newReq(http.MethodGet, "/api/v1/history?limit=3", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body: %s", w.Code, w.Body.String())
+	}
+	var runs []db.JobRun
+	if err = json.Unmarshal(w.Body.Bytes(), &runs); err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 3 {
+		t.Fatalf("returned %d runs, want 3", len(runs))
+	}
+	if runs[0].Status != "failed" || runs[0].JobID != runs[1].JobID || runs[2].JobID == runs[1].JobID {
+		t.Errorf("want the last Job's two runs, the failed one first, then the Job before it; got %+v", runs)
+	}
+
+	for _, query := range []string{"?limit=0", "?limit=ten", "?limit=5&limit_per_job=5"} {
+		w := httptest.NewRecorder()
+		h.List(w, newReq(http.MethodGet, "/api/v1/history"+query, nil))
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400", query, w.Code)
+		}
+	}
+}
+
 func TestHistoryListCapsLimitPerJob(t *testing.T) {
 	d := newTestDB(t)
 	destID, err := d.CreateStorageDestination(db.StorageDestination{Name: "history-cap", Type: "local", Config: `{}`})

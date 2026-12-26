@@ -105,6 +105,13 @@ describe('history trend', () => {
     expect(fetch.mock.calls[0][0]).toBe('/api/v1/history/trend?period=30d&metric=size')
   })
 
+  it('requests the newest runs across all Jobs (#1027)', async () => {
+    const fetch = vi.fn(async () => new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } }))
+    vi.stubGlobal('fetch', fetch)
+    await api.getRecentRuns(50)
+    expect(fetch.mock.calls[0][0]).toBe('/api/v1/history?limit=50')
+  })
+
   it('requests the duration trend when metric is duration', async () => {
     const fetch = vi.fn(async () => new Response('{}', {
       status: 200,

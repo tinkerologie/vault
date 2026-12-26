@@ -35,7 +35,7 @@ const api = vi.hoisted(() => ({
   getSettings: vi.fn(async () => ({})),
   updateSettings: vi.fn(async () => ({})),
   listStorage: vi.fn(async () => [{ id: 1, name: 'Local', type: 'local', offsite: false }]),
-  getJobHistory: vi.fn(async (jobId) => jobId !== 1 ? [] : [{ id: 10, job_id: 1, status: 'completed', run_type: 'backup', started_at: '2026-12-01T02:00:00Z', size_bytes: 100 }]),
+  getRecentRuns: vi.fn(async () => [{ id: 10, job_id: 1, status: 'completed', run_type: 'backup', started_at: '2026-12-01T02:00:00Z', size_bytes: 100 }]),
   getRunnerStatus: vi.fn(async () => ({ active: false, queue: [] })),
   listRetentionPreview: vi.fn(async () => ({ jobs: [] })),
   listActivity: vi.fn(async () => []),

@@ -22,22 +22,39 @@ func NewHistoryHandler(database *db.DB) *HistoryHandler {
 	return &HistoryHandler{db: database}
 }
 
-// List returns a single bounded collection containing the newest runs for
-// every job.
+// List returns a single bounded collection, newest first: the newest runs of
+// every job (limit_per_job, the default), or the newest runs on the server
+// whichever jobs they belong to (limit).
 //
 //	GET /api/v1/history?limit_per_job=200
+//	GET /api/v1/history?limit=50
 func (h *HistoryHandler) List(w http.ResponseWriter, r *http.Request) {
 	const maxLimit = 1000
-	limit := 200
-	if raw := r.URL.Query().Get("limit_per_job"); raw != "" {
+	q := r.URL.Query()
+	name, limit := "limit_per_job", 200
+	acrossJobs := q.Get("limit") != ""
+	if acrossJobs {
+		if q.Get("limit_per_job") != "" {
+			respondError(w, http.StatusBadRequest, "use either limit or limit_per_job, not both")
+			return
+		}
+		name = "limit"
+	}
+	if raw := q.Get(name); raw != "" {
 		parsed, err := strconv.Atoi(raw)
 		if err != nil || parsed < 1 {
-			respondError(w, http.StatusBadRequest, "limit_per_job must be a positive integer")
+			respondError(w, http.StatusBadRequest, name+" must be a positive integer")
 			return
 		}
 		limit = min(parsed, maxLimit)
 	}
-	runs, err := h.db.ListJobRuns(r.Context(), limit)
+	var runs []db.JobRun
+	var err error
+	if acrossJobs {
+		runs, err = h.db.ListRecentRuns(limit)
+	} else {
+		runs, err = h.db.ListJobRuns(r.Context(), limit)
+	}
 	if err != nil {
 		respondInternalError(w, err)
 		return
@@ -79,11 +96,23 @@ type trendBucket struct {
 	RunCount           int              `json:"run_count,omitempty"`
 }
 
+// trendRunPoint is one Backup Run of metric=runs.
+type trendRunPoint struct {
+	Start      time.Time `json:"start"`
+	JobID      int64     `json:"job_id"`
+	Status     string    `json:"status"`
+	TotalBytes int64     `json:"total_bytes"`
+}
+
 // periodToWindow maps a period to (lookback duration, bucket granularity).
 func periodToWindow(period string) (time.Duration, string, bool) {
 	switch period {
 	case "7d":
 		return 7 * 24 * time.Hour, "run", true
+	case "5w":
+		// Today and the 35 days before it: five calendar weeks in any time zone,
+		// also when the clocks changed in between.
+		return 36 * 24 * time.Hour, "day", true
 	case "30d":
 		return 30 * 24 * time.Hour, "day", true
 	case "90d":
@@ -174,10 +203,11 @@ func bucketDurationTrend(runs []trendRun, bucket string) []trendBucket {
 	return out
 }
 
-// Trend serves GET /api/v1/history/trend?period=7d|30d|90d|6m|1y&metric=size|duration
+// Trend serves GET /api/v1/history/trend?period=7d|5w|30d|90d|6m|1y&metric=size|duration|runs
 //
 // metric=size (default) buckets total backup bytes per category; metric=duration
-// buckets the average run duration in seconds.
+// buckets the average run duration in seconds; metric=runs returns one point for
+// each Backup Run that made a backup, so a client can group them by local day.
 func (h *HistoryHandler) Trend(w http.ResponseWriter, r *http.Request) {
 	period := r.URL.Query().Get("period")
 	if period == "" {
@@ -187,13 +217,13 @@ func (h *HistoryHandler) Trend(w http.ResponseWriter, r *http.Request) {
 	if metric == "" {
 		metric = "size"
 	}
-	if metric != "size" && metric != "duration" {
-		respondError(w, http.StatusBadRequest, "invalid metric (use size|duration)")
+	if metric != "size" && metric != "duration" && metric != "runs" {
+		respondError(w, http.StatusBadRequest, "invalid metric (use size|duration|runs)")
 		return
 	}
 	window, bucket, ok := periodToWindow(period)
 	if !ok {
-		respondError(w, http.StatusBadRequest, "invalid period (use 7d|30d|90d|6m|1y)")
+		respondError(w, http.StatusBadRequest, "invalid period (use 7d|5w|30d|90d|6m|1y)")
 		return
 	}
 	since := time.Now().Add(-window)
@@ -201,6 +231,15 @@ func (h *HistoryHandler) Trend(w http.ResponseWriter, r *http.Request) {
 	jobs, err := h.db.ListJobs()
 	if err != nil {
 		respondInternalError(w, err)
+		return
+	}
+	if metric == "runs" {
+		points, err := h.backupRunPoints(jobs, since)
+		if err != nil {
+			respondInternalError(w, err)
+			return
+		}
+		respondJSON(w, http.StatusOK, map[string]any{"period": period, "bucket": "run", "metric": metric, "points": points})
 		return
 	}
 	cat := map[int64]string{}
@@ -253,6 +292,28 @@ func (h *HistoryHandler) Trend(w http.ResponseWriter, r *http.Request) {
 		"metric": metric,
 		"points": points,
 	})
+}
+
+// backupRunPoints lists the Backup Runs since a time that made a backup, oldest
+// first. A Partial Backup counts, with its status, because part of the data was
+// stored. So does a run that found nothing new to store.
+func (h *HistoryHandler) backupRunPoints(jobs []db.Job, since time.Time) ([]trendRunPoint, error) {
+	points := []trendRunPoint{}
+	for _, j := range jobs {
+		runs, err := h.db.GetJobRunsSince(j.ID, since)
+		if err != nil {
+			return nil, err
+		}
+		for _, run := range runs {
+			made := run.Status == "success" || run.Status == "completed" || run.Status == "partial"
+			if run.RunType != "backup" || !made {
+				continue
+			}
+			points = append(points, trendRunPoint{Start: run.StartedAt.UTC(), JobID: j.ID, Status: run.Status, TotalBytes: run.SizeBytes})
+		}
+	}
+	sort.Slice(points, func(a, b int) bool { return points[a].Start.Before(points[b].Start) })
+	return points, nil
 }
 
 // dominantCategory mirrors the frontend SizeChart classification: the job's

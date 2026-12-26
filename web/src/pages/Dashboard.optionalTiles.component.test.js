@@ -23,7 +23,7 @@ const api = vi.hoisted(() => ({
   getNextRuns: vi.fn(),
   getHealthSummary: vi.fn(),
   getSettings: vi.fn(),
-  getJobHistory: vi.fn(),
+  getRecentRuns: vi.fn(),
   getRunnerStatus: vi.fn(),
   getHistoryTrend: vi.fn(),
   dedupStats: vi.fn(),
@@ -74,7 +74,7 @@ describe('Dashboard optional tiles (#990)', () => {
     api.getNextRuns.mockResolvedValue({})
     api.getHealthSummary.mockResolvedValue(null)
     api.getSettings.mockResolvedValue({})
-    api.getJobHistory.mockResolvedValue([])
+    api.getRecentRuns.mockResolvedValue([])
     api.getRunnerStatus.mockResolvedValue({ active: false, queue: [] })
     api.getHistoryTrend.mockResolvedValue({ points: [] })
     globalThis.ResizeObserver = class {
@@ -92,12 +92,13 @@ describe('Dashboard optional tiles (#990)', () => {
   it('renders every catalog tile from a saved layout when no Destination matches', async () => {
     persist(...ALL_TILES)
     await renderDashboard()
-    expect(await screen.findByText('Not filling / not enough samples')).toBeTruthy()
+    expect(await screen.findByText('No Destination has reported its free space yet')).toBeTruthy()
     // Dedup & compression is hidden without a Deduplicated Destination, except here.
     await fireEvent.click(screen.getAllByRole('button', { name: /Customize/ })[0])
     expect(await screen.findByText('No deduplicated data yet')).toBeTruthy()
     await settle()
-    expect(api.getHistoryTrend).toHaveBeenCalledTimes(1)
+    // One request each for the size trend, the calendar and the largest backups.
+    expect(api.getHistoryTrend.mock.calls).toEqual([['30d'], ['5w', 'runs'], ['1y', 'runs']])
     expect(api.dedupStats).not.toHaveBeenCalled()
     expect(api.getCapacityTrajectory).not.toHaveBeenCalled()
   })
@@ -108,7 +109,7 @@ describe('Dashboard optional tiles (#990)', () => {
     await fireEvent.click(screen.getByRole('button', { name: /Dedup & compression/ }))
     expect(await screen.findByText('No deduplicated data yet')).toBeTruthy()
     await fireEvent.click(screen.getByRole('button', { name: /Storage forecast/ }))
-    expect(await screen.findByText('Not filling / not enough samples')).toBeTruthy()
+    expect(await screen.findByText('No Destination has reported its free space yet')).toBeTruthy()
   })
 
   it('asks each Deduplicated Destination once when nothing is stored yet', async () => {
@@ -122,14 +123,14 @@ describe('Dashboard optional tiles (#990)', () => {
   })
 
   it.each([
-    ['too few samples', samples(50 * GiB)],
-    ['usage that is not growing', samples(50 * GiB, 60 * GiB)],
-  ])('asks each probed Destination once with %s', async (_name, trajectory) => {
+    ['too few samples', samples(50 * GiB), 'Not enough capacity checks yet'],
+    ['usage that is not growing', samples(50 * GiB, 60 * GiB), 'No Destination is filling up'],
+  ])('asks each probed Destination once with %s, and says why there is no forecast (#1027)', async (_name, trajectory, note) => {
     persist('forecast')
     api.listStorage.mockResolvedValue([probed(1), probed(2)])
     api.getCapacityTrajectory.mockResolvedValue(trajectory)
     await renderDashboard()
-    expect(await screen.findByText('Not filling / not enough samples')).toBeTruthy()
+    expect(await screen.findByText(note)).toBeTruthy()
     await settle()
     expect(api.getCapacityTrajectory.mock.calls).toEqual([[1], [2]])
   })
@@ -192,7 +193,7 @@ describe('Dashboard optional tiles (#990)', () => {
 
     api.listStorage.mockResolvedValue([plain])
     state.wsHandler({ type: 'config_changed' })
-    expect(await screen.findByText('Not filling / not enough samples', {}, { timeout: 2000 })).toBeTruthy()
+    expect(await screen.findByText('No Destination has reported its free space yet', {}, { timeout: 2000 })).toBeTruthy()
   })
 
   it.each([['null', null], ['an empty list', { points: [] }]])('asks for the trend once when it is %s', async (_name, payload) => {
@@ -200,13 +201,15 @@ describe('Dashboard optional tiles (#990)', () => {
     api.getHistoryTrend.mockResolvedValue(payload)
     await renderDashboard()
     expect(await screen.findByText('Not enough history yet')).toBeTruthy()
-    expect(await screen.findByText('No history yet')).toBeTruthy()
+    expect(await screen.findByText('No backups in the last 5 weeks')).toBeTruthy()
     await settle()
-    expect(api.getHistoryTrend).toHaveBeenCalledTimes(1)
+    expect(api.getHistoryTrend).toHaveBeenCalledTimes(2)
   })
 
   it.each([
     ['sizeTrend', "Couldn't load the size trend", api.getHistoryTrend, { points: [] }, 'Not enough history yet'],
+    ['calendar', "Couldn't load the backup calendar", api.getHistoryTrend, { points: [] }, 'No backups in the last 5 weeks'],
+    ['largest', "Couldn't load the largest backups", api.getHistoryTrend, { points: [{ start: '2026-12-01T02:00:00Z', job_id: 1, status: 'success', total_bytes: 2 * GiB }] }, 'Nightly'],
     ['savings', "Couldn't load dedup savings", api.dedupStats, { logical_bytes: 30, physical_bytes: 10 }, '3.0×'],
     ['forecast', "Couldn't load the storage forecast", api.getCapacityTrajectory, samples(60 * GiB, 50 * GiB), 'until Disk 2 is full'],
     ['retention', "Couldn't load retention", api.getRetentionPreview, { would_delete: [1, 2], total_restore_points: 5 }, /of 5 restore points/],
@@ -226,6 +229,39 @@ describe('Dashboard optional tiles (#990)', () => {
     await settle()
     expect(screen.queryByText(title)).toBeNull()
     expect(load).toHaveBeenCalledTimes(before + 1)
+  })
+
+  // #1027: ten per-Job requests hid the runs of every later Job.
+  it('fills the run tiles from the newest runs on the server', async () => {
+    persist('lastbackup', 'successrate', 'activity')
+    api.listJobs.mockResolvedValue(Array.from({ length: 12 }, (_, i) => ({ id: i + 1, name: `Job ${i + 1}`, enabled: true, storage_dest_id: 1 })))
+    const run = (id, job_id, status) => ({ id, job_id, status, run_type: 'backup', started_at: `2026-12-01T${id}:00:00Z`, size_bytes: 100 })
+    api.getRecentRuns.mockResolvedValue([run(20, 12, 'running'), run(19, 12, 'failed'), run(18, 3, 'success')])
+    await renderDashboard()
+    expect(await screen.findByText(/^Job 12 · /)).toBeTruthy()
+    expect(screen.getByText('50%')).toBeTruthy()
+    expect(screen.getByText('1 of 2 newest runs')).toBeTruthy()
+    expect(api.getRecentRuns).toHaveBeenCalledTimes(1)
+  })
+
+  it('says so when the runs or the schedule cannot be loaded, and drops the old figures', async () => {
+    persist('nextrun', 'lastbackup', 'successrate', 'activity')
+    api.getRecentRuns.mockResolvedValue([{ id: 1, job_id: 1, status: 'success', run_type: 'backup', started_at: '2026-12-01T02:00:00Z' }])
+    await renderDashboard()
+    expect(await screen.findByText('1 of 1 newest run')).toBeTruthy()
+
+    api.getRecentRuns.mockRejectedValue(new Error('boom'))
+    api.getNextRuns.mockRejectedValue(new Error('boom'))
+    state.wsHandler({ type: 'config_changed' })
+    expect(await screen.findAllByText("Couldn't load recent runs", {}, { timeout: 2000 })).toHaveLength(3)
+    expect(screen.getByText("Couldn't load the schedule")).toBeTruthy()
+    for (const claim of ['No schedule', 'No runs yet', 'No completed runs yet', 'No recent activity', '100%']) expect(screen.queryByText(claim)).toBeNull()
+
+    api.getRecentRuns.mockResolvedValue([])
+    api.getNextRuns.mockResolvedValue({})
+    await fireEvent.click(screen.getAllByRole('button', { name: /Retry/ })[0])
+    expect(await screen.findByText('No runs yet')).toBeTruthy()
+    expect(screen.getByText('No schedule')).toBeTruthy()
   })
 
   it('drops retention counts that a Dashboard reload overtook', async () => {

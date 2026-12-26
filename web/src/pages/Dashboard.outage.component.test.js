@@ -21,7 +21,7 @@ const api = vi.hoisted(() => ({
   getHealthSummary: vi.fn(),
   listReplicationSources: vi.fn(async () => []),
   getSettings: vi.fn(async () => ({})),
-  getJobHistory: vi.fn(async () => []),
+  getRecentRuns: vi.fn(async () => []),
   getRunnerStatus: vi.fn(async () => ({ active: false, queue: [] })),
 }))
 
@@ -52,7 +52,7 @@ beforeEach(() => {
   api.getNextRuns.mockResolvedValue({})
   api.listReplicationSources.mockResolvedValue([])
   api.getSettings.mockResolvedValue({})
-  api.getJobHistory.mockResolvedValue([])
+  api.getRecentRuns.mockResolvedValue([])
   api.getRunnerStatus.mockResolvedValue({ active: false, queue: [] })
   globalThis.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} }
 })
