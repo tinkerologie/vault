@@ -785,6 +785,20 @@ describe('typed Purge All Logs confirmation (#888)', () => {
     expect(api.countActivity).toHaveBeenCalledTimes(1)
   })
 
+  it('keeps the log on screen and says so when the purge fails (#1029)', async () => {
+    api.countActivity = vi.fn(async () => ({ count: 2 }))
+    vi.spyOn(api, 'purgeActivity').mockRejectedValueOnce(new Error('database is locked'))
+    await mountLogs({ entries: makeEntries(2) })
+    await openPurge()
+    await flush()
+    await fireEvent.input(screen.getByRole('textbox', { name: /Type PURGE to confirm/ }), { target: { value: 'PURGE' } })
+    await fireEvent.click(screen.getByRole('button', { name: 'Purge All' }))
+    await flush()
+    expect(screen.getByText("Couldn't purge the logs: database is locked")).toBeTruthy()
+    expect(screen.queryByText("Couldn't load logs")).toBeNull()
+    expect(document.querySelector('[data-end-marker]')?.textContent).toContain('Older runs are in History')
+  })
+
   it('keeps Purge disabled while counting', async () => {
     api.countActivity = vi.fn(() => new Promise(() => {}))
     await mountLogs({ entries: makeEntries(2) })

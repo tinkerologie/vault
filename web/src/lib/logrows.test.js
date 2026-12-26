@@ -408,6 +408,7 @@ describe('logEmptyState', () => {
   it.each([
     [{ problemsOnly: true }, 'empty', 'No problems'],
     [{}, 'empty', 'No logs'],
+    [{ filtered: true }, 'empty', 'No matching logs'],
     [{ problemsOnly: true, hasMore: true, stopped: true }, 'partial', 'No problems in the logs loaded so far'],
     [{ hasMore: true, stopped: true }, 'partial', 'No matching logs loaded so far'],
   ])('%j', (input, kind, title) => {

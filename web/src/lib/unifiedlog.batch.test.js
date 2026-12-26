@@ -98,6 +98,22 @@ describe('run logs in batches (#915)', () => {
     expect(sizes).toHaveLength(3)
   })
 
+  it('counts the runs whose log request failed until a load gets them (#1029)', async () => {
+    serve(history({ runs: 3 }))
+    const answer = api.getRunLogsBatch.getMockImplementation()
+    api.getRunLogsBatch.mockRejectedValue(new Error('boom'))
+    const store = createUnifiedLogStore()
+    await store.load()
+    expect(store.error).toBe('')
+    expect(store.failedRunLogs).toBe(3)
+
+    // The next poll retries the newest page.
+    api.getRunLogsBatch.mockImplementation(answer)
+    await store.loadNewer()
+    expect(store.failedRunLogs).toBe(0)
+    expect(store.entries.filter((e) => e.type === 'runlog')).toHaveLength(3)
+  })
+
   it('does not ask for the logs of runs that are gone', async () => {
     serve(history({ runs: 3, gone: [2] }))
     const store = createUnifiedLogStore()

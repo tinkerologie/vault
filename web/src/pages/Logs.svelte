@@ -723,7 +723,8 @@
       await store.load()
     } catch (e) {
       confirmPurge = false
-      store.setError(e.message || 'Failed to purge logs')
+      // Nothing was deleted: the log stays on screen (#1029).
+      toast = { message: `Couldn't purge the logs: ${e.message || 'unknown error'}`, type: 'error', key: toast.key + 1 }
     } finally {
       purging = false
     }
@@ -976,6 +977,13 @@
     {/if}
   </div>
 
+  {#if store.failedRunLogs > 0 && !store.error}
+    <div class="mb-3">
+      <LoadError compact title="Some run logs couldn't be loaded" onretry={retryLoad} retrying={store.loading}
+        message={`${store.failedRunLogs === 1 ? '1 run shows' : `${store.failedRunLogs} runs show`} only a summary line.`} />
+    </div>
+  {/if}
+
   <!-- Console -->
   {#if store.loading && !store.loaded}
     <Spinner text="Loading logs..." />
@@ -987,7 +995,7 @@
       <span>searching older logs…</span>
     </div>
   {:else if store.filtered.length === 0}
-    {@const empty = logEmptyState({ problemsOnly: store.levelFilter === 'problems', hasMore: store.hasMore && store.entries.length > 0, stopped: store.historyStopped })}
+    {@const empty = logEmptyState({ problemsOnly: store.levelFilter === 'problems', filtered: activeFilterCount > 0, hasMore: store.hasMore && store.entries.length > 0, stopped: store.historyStopped })}
     {#if empty.kind === 'loading'}
       <div class="py-4 text-center text-sm text-text-dim flex items-center justify-center gap-2" aria-live="polite">
         <InlineSpinner class="text-vault" />
@@ -1115,8 +1123,10 @@
         <!-- End-of-history marker now sits at the BOTTOM: with newest first,
              the oldest log is the last row on the page. -->
         {#if !win.hiddenBelow && !store.hasMore && !store.pruned}
-          <div data-end-marker class="h-8 flex items-center justify-center text-center text-2xs text-text-dim select-none">
-            — End of logs —
+          <div data-end-marker class="min-h-8 py-1 flex flex-wrap items-center justify-center gap-x-2 text-center text-2xs text-text-dim select-none">
+            <span>— End of logs —</span>
+            <!-- Activity, and with it a run's log, is trimmed at startup (internal/cli/daemon.go, #1029). -->
+            <span>Vault shows logs for 90 days. Older runs are in <a href="#/history" class="text-vault-text underline">History</a>.</span>
           </div>
         {/if}
       </div>
