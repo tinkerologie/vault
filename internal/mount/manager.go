@@ -427,6 +427,9 @@ func (m *Manager) MountRestorePointTo(ctx context.Context, jobID, rpID int64, ta
 	}
 
 	rp, rpErr := m.db.GetRestorePoint(rpID)
+	if rpErr == nil && rp.JobID != jobID {
+		return nil, fmt.Errorf("mount: restore point %d of job %d: %w", rpID, jobID, db.ErrNotFound)
+	}
 	destID := job.StorageDestID
 	if rpErr == nil {
 		destID = db.EffectiveStorageDestID(rp, job)

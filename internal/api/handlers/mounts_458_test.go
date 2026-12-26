@@ -69,6 +69,23 @@ func TestMountHandler458_MountRestorePoint(t *testing.T) {
 	if !strings.Contains(w.Body.String(), "Only deduplicated backups can be mounted") {
 		t.Errorf("body does not say why: %s", w.Body.String())
 	}
+
+	// A Restore Point of another Job is not found.
+	otherID, err := d.CreateJob(db.Job{Name: "other458", StorageDestID: destID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID, err := d.CreateJobRun(db.JobRun{JobID: otherID, Status: "completed"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rpID, err := d.CreateRestorePoint(db.RestorePoint{JobRunID: runID, JobID: otherID, BackupType: "full", Metadata: "{}"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w = httptest.NewRecorder()
+	h.MountRestorePoint(w, withURLParams(httptest.NewRequest(http.MethodPost, "/x", nil), "id", idStr(jobID), "rpid", idStr(rpID)))
+	wantStatus458(t, w, http.StatusNotFound)
 }
 
 func TestMountHandler458_Unmount(t *testing.T) {
