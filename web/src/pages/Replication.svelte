@@ -1,5 +1,5 @@
 <script>
-  import { onMount } from 'svelte'
+  import { onMount, tick } from 'svelte'
   import PasswordInput from '../components/PasswordInput.svelte'
   import { api, isReplicaMode } from '../lib/api.js'
   import { onWsMessage } from '../lib/ws.svelte.js'
@@ -15,6 +15,7 @@
   import Tooltip from '../components/Tooltip.svelte'
   import InlineSpinner from '../components/InlineSpinner.svelte'
   import { ICONS, ITEM_TYPE_ICONS, PAGE_ICONS } from '../lib/icons.js'
+  import { guardUnload, isDirty, snapshot } from '../lib/unsaved.js'
 
   let loading = $state(true)
   let sources = $state([])
@@ -48,6 +49,19 @@
   const liveMode = getLiveMode()
 
   let form = $state(defaultForm())
+  // Every way out of the dialog but Save asks before it drops an edit (#1062).
+  let opened = snapshot(null)
+  let confirmDiscard = $state(false)
+  const edited = () => showModal && isDirty(opened, form)
+  function requestClose() {
+    if (edited()) confirmDiscard = true
+    else showModal = false
+  }
+  async function discardForm() {
+    confirmDiscard = false
+    await tick()
+    showModal = false
+  }
 
   function defaultForm() {
     return {
@@ -96,6 +110,7 @@
   onMount(() => {
     loadData()
     loadDestinations()
+    const stopUnloadGuard = guardUnload(edited)
     // Subscribe to WS events – refresh when syncs complete
     const unsub = onWsMessage((msg) => {
       if (msg.type === 'replication_sync_completed' || msg.type === 'replication_sync_failed') {
@@ -105,6 +120,7 @@
     const pollTimer = liveMode === 'poll' ? setInterval(() => { loadData(true) }, 10000) : null
     return () => {
       unsub()
+      stopUnloadGuard()
       if (pollTimer) clearInterval(pollTimer)
     }
   })
@@ -165,8 +181,12 @@
     editing = null
     form = { ...defaultForm(), storage_dest_id: writableDestinations[0]?.id ?? 0 }
     if (destinations === null) loadDestinations().then(() => {
-      if (!editing && !form.storage_dest_id) form.storage_dest_id = writableDestinations[0]?.id ?? 0
+      if (editing || form.storage_dest_id) return
+      const untouched = !edited()
+      form.storage_dest_id = writableDestinations[0]?.id ?? 0
+      if (untouched) opened = snapshot(form)
     })
+    opened = snapshot(form)
     modalTestResult = null
     showModal = true
   }
@@ -182,6 +202,7 @@
       schedule: src.schedule || '0 3 * * *',
       enabled: src.enabled,
     }
+    opened = snapshot(form)
     modalTestResult = null
     showModal = true
   }
@@ -499,7 +520,7 @@
 </div>
 
 <!-- Create/Edit Modal -->
-<Modal show={showModal} title={editing ? 'Edit Replication Target' : 'Add Replication Target'} onclose={() => showModal = false}>
+<Modal show={showModal} title={editing ? 'Edit Replication Target' : 'Add Replication Target'} onclose={requestClose}>
     <form onsubmit={(e) => { e.preventDefault(); saveSource() }} class="space-y-4">
       <div>
         <label for="repl-name" class="block text-sm font-medium text-text mb-1">Name</label>
@@ -591,7 +612,7 @@
       </div>
 
       <div class="flex justify-end gap-3 pt-2">
-        <button type="button" onclick={() => showModal = false}
+        <button type="button" onclick={requestClose}
           class="px-4 py-2 bg-surface-3 hover:bg-surface-4 text-text text-sm font-medium rounded-lg transition-colors">
           Cancel
         </button>
@@ -602,6 +623,16 @@
       </div>
     </form>
   </Modal>
+
+<ConfirmDialog
+  show={confirmDiscard}
+  title="Discard changes?"
+  message="Your changes to this replication target haven't been saved."
+  confirmLabel="Discard"
+  cancelLabel="Keep editing"
+  onconfirm={discardForm}
+  oncancel={() => { confirmDiscard = false }}
+/>
 
 <!-- Confirm Delete -->
 <ConfirmDialog

@@ -133,6 +133,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - The channel editor asks before it discards edits, and replicas hide Diagnostics. ([#1057](https://github.com/tinkerologie/vault/issues/1057))
 - The API reference lists every route. ([#1058](https://github.com/tinkerologie/vault/issues/1058))
 - Storage fits a phone when a circuit breaker is open, and a link to an old run no longer blocks History. ([#1061](https://github.com/tinkerologie/vault/issues/1061))
+- Closing the replication target form asks before it drops unsaved changes. ([#1062](https://github.com/tinkerologie/vault/issues/1062))
 - Cleaning up a Deduplicated Destination no longer deletes backups that you kept when you deleted their Job, or backups that are not imported yet. A second Deduplicated Destination for the same folder is refused, and files are not deleted while another Destination uses the same folder. ([#1044](https://github.com/tinkerologie/vault/issues/1044))
 - Restoring a classic incremental or differential backup no longer fails when a file became a folder or a link between backups, or the reverse. `vault recover` follows the same rule, and a file that takes the place of a folder is now always captured. ([#1032](https://github.com/tinkerologie/vault/issues/1032))
 - A restore keeps spaces at the start or end of file names. Before, such files could overwrite each other. ([#1033](https://github.com/tinkerologie/vault/issues/1033))
@@ -226,6 +227,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Security
 
+- Requests relayed by a proxy on the server need the API key, other sites cannot frame Vault, and the folder browser stays inside the allowed folders.
 - Build releases and CI with Go 1.27.5, which fixes six standard-library vulnerabilities in HTTP, multipart and JSON handling that Vault's code can reach ([#999](https://github.com/tinkerologie/vault/issues/999)).
 - Resolve dangling, chained and `..`-following symlinks in `safepath.ResolveExistingPrefix` (sharing the component-by-component resolver with the Flash Drive `/boot` guard) so path-containment checks fail closed when a symlink points outside an approved root to a not-yet-created path, and open database snapshot targets with no-follow semantics (`O_NOFOLLOW` on Unix) ([#848](https://github.com/tinkerologie/vault/issues/848)).
 - Update `golang.org/x/net` to v0.65.0 and `golang.org/x/crypto` to v0.62.0, fixing GO-2026-7051 and GO-2026-7052 ([#787](https://github.com/tinkerologie/vault/issues/787)).

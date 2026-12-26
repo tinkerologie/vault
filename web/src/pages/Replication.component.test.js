@@ -118,3 +118,44 @@ describe('Replication storage destination and jobs (#1040)', () => {
     expect(await screen.findByText('[peer] nightly')).toBeTruthy()
   })
 })
+
+describe('Leaving the Replication form (#1062)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    api.listStorage.mockResolvedValue([{ id: 2, name: 'Array' }])
+  })
+  const cancel = () => fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+
+  it('asks before it drops an edit, and keeps it on request', async () => {
+    await openEdit(source())
+    await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'renamed' } })
+    await cancel()
+    expect(await screen.findByText('Discard changes?')).toBeTruthy()
+    await fireEvent.click(screen.getByRole('button', { name: 'Keep editing' }))
+    expect(screen.getByLabelText('Name').value).toBe('renamed')
+    await cancel()
+    await fireEvent.click(await screen.findByRole('button', { name: 'Discard' }))
+    await vi.waitFor(() => expect(screen.queryByLabelText('Name')).toBeNull())
+    expect(api.updateReplicationSource).not.toHaveBeenCalled()
+  })
+
+  it('closes an untouched form without asking', async () => {
+    await openEdit(source())
+    await cancel()
+    await vi.waitFor(() => expect(screen.queryByLabelText('Name')).toBeNull())
+    expect(screen.queryByText('Discard changes?')).toBeNull()
+  })
+
+  it('does not count the Destination it chose itself as an edit', async () => {
+    let answer
+    api.listStorage.mockReturnValue(new Promise((resolve) => { answer = resolve }))
+    api.listReplicationSources.mockResolvedValue([])
+    render(Replication)
+    await fireEvent.click(await screen.findByRole('button', { name: 'Add Target' }))
+    answer([{ id: 2, name: 'Array' }])
+    await vi.waitFor(() => expect(screen.getByLabelText('Storage Destination').value).toBe('2'))
+    await cancel()
+    await vi.waitFor(() => expect(screen.queryByLabelText('Name')).toBeNull())
+    expect(screen.queryByText('Discard changes?')).toBeNull()
+  })
+})
