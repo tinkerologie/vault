@@ -1279,7 +1279,7 @@
   // 4 Name & review (name/description + summary).
   let canNext = $derived.by(() => {
     if (step === 1) return form.selectedTypes.length > 0 && form.items.length > 0
-    if (step === 2) return form.storage_dest_id > 0 && !settingProblem
+    if (step === 2) return form.storage_dest_id > 0 && !scheduleErrors.backup
     if (step === 3) return vmRestoreVerifyErrors.length === 0 && !settingProblem
     return true
   })
@@ -1289,7 +1289,8 @@
     if (step === 1 && form.items.length === 0) return 'Select at least one item to back up'
     if (step === 2 && form.storage_dest_id === 0) return 'Select a storage destination'
     if (step === 3 && vmRestoreVerifyErrors.length > 0) return vmRestoreVerifyErrors[0]
-    if (step > 1 && settingProblem) return settingProblem
+    if (step === 2 && scheduleErrors.backup) return scheduleProblem
+    if (step === 3 && settingProblem) return settingProblem
     // Review step: the final save needs every requirement, so name the first
     // unmet one (a jumped stepper can reach here with an earlier step blank).
     if (step === 4) {
