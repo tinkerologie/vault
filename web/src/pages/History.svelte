@@ -426,7 +426,9 @@
     loadAnomalies()
     const unsub = onWsMessage((msg) => {
       handleProgressMessage(msg)
-      if (msg.type === 'job_run_started' || msg.type === 'job_run_completed' || msg.type === 'import_completed' || msg.type === 'job_runs_acknowledged') {
+      // A start without a run_id is the check before the run is recorded, so
+      // there is nothing new to load yet.
+      if ((msg.type === 'job_run_started' && msg.run_id) || msg.type === 'job_run_completed' || msg.type === 'import_completed' || msg.type === 'job_runs_acknowledged') {
         loadData(true)
       }
     })
@@ -436,18 +438,54 @@
     }
   })
 
+  // The page loads the newest runs of each Job, up to the server's maximum. A
+  // Job that reaches the limit may have older runs, so the page says so and its
+  // counts do not claim to be totals (#1030).
+  const MAX_RUNS_PER_JOB = 1000
+  /** The limit the next load asks for. */
+  let runLimit = 200
+  /** The limit of the list on screen. */
+  let runsPerJob = $state(200)
+  let loadingOlderRuns = $state(false)
+  /** Ids of the Jobs that reached the limit. */
+  let limitedJobs = $state([])
+  const limitReached = $derived(selectedJob === 0 ? limitedJobs.length > 0 : limitedJobs.includes(selectedJob))
+
+  function jobsAtLimit(runs, limit) {
+    const counts = {}
+    for (const run of runs) counts[run.job_id] = (counts[run.job_id] || 0) + 1
+    return Object.keys(counts).filter(id => counts[id] >= limit).map(Number)
+  }
+
+  async function loadOlderRuns() {
+    loadingOlderRuns = true
+    runLimit = MAX_RUNS_PER_JOB
+    try {
+      await loadData(true, () => {
+        runLimit = runsPerJob
+        showToast("Couldn't load older runs", 'error')
+      })
+    } finally {
+      loadingOlderRuns = false
+    }
+  }
+
   let dataRequestGeneration = 0
-  async function loadData(silent = false) {
+  /** @param {boolean} [silent] @param {() => void} [onfail] Keeps the list and reports the failure itself. */
+  async function loadData(silent = false, onfail) {
     const generation = ++dataRequestGeneration
+    const limit = runLimit
     if (!silent) loading = true
     try {
-      const [loadedJobs, runs] = await Promise.all([api.listJobs(), api.getHistory(200)])
+      const [loadedJobs, runs] = await Promise.all([api.listJobs(), api.getHistory(limit)])
       const updates = await refreshLinkedRuns(runs || [])
       if (generation !== dataRequestGeneration) return
       applyLinkedRunUpdates(updates)
       jobs = loadedJobs || []
       const names = new Map(jobs.map(job => [job.id, job.name]))
       allRuns = withLinkedRuns(runs || []).map(run => ({ ...run, jobName: names.get(run.job_id) || `Job ${run.job_id}` }))
+      limitedJobs = jobsAtLimit(runs || [], limit)
+      runsPerJob = limit
       historyLoaded = true
       if (selectedRunIds.size > 0) {
         const available = new Set(reviewableRuns.map(run => run.id))
@@ -459,7 +497,9 @@
       autoExpandRecentFailures()
       revealFocusedRun()
     } catch (e) {
-      if (generation === dataRequestGeneration) error = e.message || 'Failed to load history'
+      if (generation !== dataRequestGeneration) return
+      if (onfail) onfail()
+      else error = e.message || 'Failed to load history'
     } finally {
       if (generation === dataRequestGeneration) loading = false
     }
@@ -489,12 +529,26 @@
   let paginatedRuns = $derived(filteredRuns.slice(0, visibleCount))
   let hasMore = $derived(filteredRuns.length > visibleCount)
 
+  function dayLabel(run) {
+    return new Date(run.started_at).toLocaleDateString(undefined, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })
+  }
+
+  // Runs per day over the whole filtered list, not only the rows shown so far.
+  const runsPerDay = $derived.by(() => {
+    /** @type {Record<string, number>} */
+    const counts = {}
+    for (const run of filteredRuns) {
+      const key = dayLabel(run)
+      counts[key] = (counts[key] || 0) + 1
+    }
+    return counts
+  })
+
   // Group by date
   let dateGroups = $derived.by(() => {
     const groups = new SvelteMap()
     for (const run of paginatedRuns) {
-      const d = new Date(run.started_at)
-      const key = d.toLocaleDateString(undefined, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })
+      const key = dayLabel(run)
       if (!groups.has(key)) groups.set(key, [])
       groups.get(key).push(run)
     }
@@ -805,7 +859,7 @@
     <!-- Compact full-width summary strip (#749): never stretches vertically
          beside Restore Request history. -->
     <dl data-run-summary class="flex flex-wrap items-center gap-x-5 gap-y-1 rounded-xl border border-border bg-surface-2 px-4 py-2.5 text-sm mb-4">
-      <div class="flex items-baseline gap-1.5"><dt class="text-text-muted">Total runs</dt><dd class="font-semibold text-text tabular-nums">{formatInt(stats.total)}</dd></div>
+      <div class="flex items-baseline gap-1.5"><dt class="text-text-muted">{limitReached ? 'Runs loaded' : 'Total runs'}</dt><dd class="font-semibold text-text tabular-nums">{formatInt(stats.total)}</dd></div>
       <div class="flex items-baseline gap-1.5"><dt class="text-text-muted">Completed</dt><dd class="font-semibold text-success tabular-nums">{formatInt(stats.success)}</dd></div>
       <div class="flex items-baseline gap-1.5"><dt class="text-text-muted">Failed</dt><dd class="font-semibold {stats.failed > 0 ? 'text-danger' : 'text-text'} tabular-nums">{formatInt(stats.failed)}</dd></div>
       <div class="flex items-baseline gap-1.5"><dt class="text-text-muted">Running</dt><dd class="font-semibold {stats.running > 0 ? 'text-info' : 'text-text'} tabular-nums">{formatInt(stats.running)}</dd></div>
@@ -891,7 +945,7 @@
 
           {#if !isReplicaMode() && reviewableRuns.length > 0 && selectedRunIds.size === 0}
             <button type="button" class="text-sm font-medium text-vault-text hover:underline min-h-8 disabled:opacity-50" onclick={selectAllNeedingReview} disabled={acknowledging}>
-              Select all needing review ({formatInt(reviewableRuns.length)})
+              Select all needing review{limitReached ? ' in the loaded runs' : ''} ({formatInt(reviewableRuns.length)})
             </button>
           {/if}
         </div>
@@ -934,13 +988,31 @@
       </div>
     {/if}
 
+    {#if limitReached}
+      <div data-run-limit role="status" class="flex flex-wrap items-center gap-x-3 gap-y-2 mb-4 rounded-xl border border-border bg-surface-2 px-4 py-2.5 text-sm text-text-muted">
+        <p class="flex-1 min-w-[14rem]">
+          Showing the newest {formatInt(runsPerJob)} runs of each Job.
+          {limitedJobs.length === 1 || selectedJob !== 0 ? '1 Job' : `${formatInt(limitedJobs.length)} Jobs`} may have older runs{runsPerJob >= MAX_RUNS_PER_JOB ? ', which this page cannot show' : ''}.
+        </p>
+        {#if runsPerJob < MAX_RUNS_PER_JOB}
+          <button type="button" onclick={loadOlderRuns} disabled={loadingOlderRuns}
+            class="text-sm font-medium text-vault-text hover:underline min-h-8 max-lg:min-h-11 disabled:opacity-50">
+            {loadingOlderRuns ? 'Loading…' : `Load up to ${formatInt(MAX_RUNS_PER_JOB)} per Job`}
+          </button>
+        {/if}
+      </div>
+    {/if}
+    {#if needsReview}
+      <p class="mb-4 text-xs text-text-muted">This list covers every loaded run that still needs review. The Dashboard counts only the last 10 runs of each Job, so its number can be lower.</p>
+    {/if}
+
     <!-- The bulk toolbar appears only once runs are selected (#699). -->
     {#if !isReplicaMode() && selectedRunIds.size > 0}
       <section aria-label="Run acknowledgement" class="flex flex-wrap items-center gap-3 mb-4 rounded-xl border border-border bg-surface-2 px-4 py-2">
         <span class="text-sm text-text tabular-nums">{formatInt(selectedRunIds.size)} selected</span>
         {#if selectedRunIds.size < reviewableRuns.length}
           <button type="button" class="text-sm font-medium text-vault-text hover:underline disabled:opacity-50" onclick={selectAllNeedingReview} disabled={acknowledging}>
-            Select all needing review ({formatInt(reviewableRuns.length)})
+            Select all needing review{limitReached ? ' in the loaded runs' : ''} ({formatInt(reviewableRuns.length)})
           </button>
         {/if}
         <input type="text" bind:value={acknowledgeReason} disabled={acknowledging}
@@ -988,7 +1060,7 @@
               <div class="w-2 h-2 rounded-full bg-vault"></div>
               <h2 class="text-sm font-semibold text-text">{dateLabel}</h2>
               <div class="flex-1 h-px bg-border"></div>
-              <span class="text-xs text-text-dim tabular-nums">{formatInt(runs.length)} run{runs.length !== 1 ? 's' : ''}</span>
+              <span class="text-xs text-text-dim tabular-nums">{formatInt(runsPerDay[dateLabel])} run{runsPerDay[dateLabel] !== 1 ? 's' : ''}</span>
             </div>
 
             <!-- Timeline entries -->
@@ -1294,7 +1366,7 @@
         </div>
       {/if}
 
-      <p class="text-xs text-text-dim mt-3 text-center tabular-nums">{formatInt(filteredRuns.length)} run{filteredRuns.length !== 1 ? 's' : ''} total</p>
+      <p class="text-xs text-text-dim mt-3 text-center tabular-nums">{formatInt(filteredRuns.length)} run{filteredRuns.length !== 1 ? 's' : ''} {limitReached ? 'loaded' : 'total'}</p>
     {/if}
   {/if}
 </div>
