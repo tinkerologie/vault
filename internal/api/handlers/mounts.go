@@ -82,15 +82,6 @@ func (h *MountHandler) MountRestorePoint(w http.ResponseWriter, r *http.Request)
 			respondError(w, http.StatusNotFound, "job or restore point not found")
 			return
 		}
-		for _, reason := range []error{mount.ErrNotDeduplicated, mount.ErrNoManifests} {
-			if errors.Is(err, reason) {
-				respondError(w, http.StatusConflict, reason.Error())
-				return
-			}
-		}
-		if respondDedupLocked(w, err) {
-			return
-		}
 		respondInternalError(w, err)
 		return
 	}

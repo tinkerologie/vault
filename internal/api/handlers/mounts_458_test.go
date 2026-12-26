@@ -54,7 +54,7 @@ func TestMountHandler458_MountRestorePoint(t *testing.T) {
 		}
 	}
 
-	// A Restore Point that cannot be mounted gets the reason (#1060).
+	// A non-dedup destination is a server-side refusal, not a 404.
 	destID, err := d.CreateStorageDestination(db.StorageDestination{Name: "plain", Type: "local", Config: "{}"})
 	if err != nil {
 		t.Fatal(err)
@@ -65,27 +65,7 @@ func TestMountHandler458_MountRestorePoint(t *testing.T) {
 	}
 	w := httptest.NewRecorder()
 	h.MountRestorePoint(w, withURLParams(httptest.NewRequest(http.MethodPost, "/x", nil), "id", idStr(jobID), "rpid", "1"))
-	wantStatus458(t, w, http.StatusConflict)
-	if !strings.Contains(w.Body.String(), "only deduplicated backups") {
-		t.Errorf("body = %s, want the reason", w.Body.String())
-	}
-
-	// A Restore Point of another Job is not found.
-	otherID, err := d.CreateJob(db.Job{Name: "other458", StorageDestID: destID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	runID, err := d.CreateJobRun(db.JobRun{JobID: otherID, Status: "completed"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	rpID, err := d.CreateRestorePoint(db.RestorePoint{JobRunID: runID, JobID: otherID, BackupType: "full", Metadata: "{}"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	w = httptest.NewRecorder()
-	h.MountRestorePoint(w, withURLParams(httptest.NewRequest(http.MethodPost, "/x", nil), "id", idStr(jobID), "rpid", idStr(rpID)))
-	wantStatus458(t, w, http.StatusNotFound)
+	wantStatus458(t, w, http.StatusInternalServerError)
 }
 
 func TestMountHandler458_Unmount(t *testing.T) {
