@@ -112,7 +112,7 @@ export function purgeLogsSummary({ count, failed = false }) {
     ],
     consequences: [
       deleted,
-      'Job runs, their run logs and restore points are not affected.',
+      'Restore points and the results of past runs are kept: find the runs in History. Their log lines no longer show on this page.',
       'This cannot be undone.',
     ],
   }

@@ -2,8 +2,10 @@ package handlers
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -214,6 +216,61 @@ func TestTrendMetricSizeDefault(t *testing.T) {
 				t.Errorf("categories[other] = %d, want 2048", body.Points[0].Categories["other"])
 			}
 		})
+	}
+}
+
+// metric=runs lists each Backup Run that made a backup, so the Dashboard
+// calendar never calls a day with one "No backup" (#1027).
+func TestTrendMetricRuns(t *testing.T) {
+	d := newTestDB(t)
+	destID, err := d.CreateStorageDestination(db.StorageDestination{Name: "trend-runs", Type: "local", Config: `{}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobID, err := d.CreateJob(db.Job{Name: "trend-runs-job", StorageDestID: destID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []struct {
+		status, runType string
+		size, daysAgo   int
+	}{
+		{"success", "backup", 2048, 35},
+		{"partial", "backup", 1024, 20},
+		{"success", "backup", 0, 10}, // nothing new to store
+		{"failed", "backup", 512, 5},
+		{"success", "restore", 4096, 4},
+		{"success", "backup", 2048, 40}, // outside the five weeks
+	} {
+		runID, createErr := d.CreateJobRun(db.JobRun{JobID: jobID, Status: r.status, BackupType: "full", RunType: r.runType})
+		if createErr != nil {
+			t.Fatal(createErr)
+		}
+		started := time.Now().UTC().AddDate(0, 0, -r.daysAgo).Format("2006-01-02 15:04:05")
+		if _, err = d.Exec(`UPDATE job_runs SET size_bytes = ?, started_at = ? WHERE id = ?`, r.size, started, runID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	w := httptest.NewRecorder()
+	NewHistoryHandler(d).Trend(w, newReq(http.MethodGet, "/api/v1/history/trend?period=5w&metric=runs", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d; body: %s", w.Code, w.Body.String())
+	}
+	var body struct {
+		Bucket string          `json:"bucket"`
+		Points []trendRunPoint `json:"points"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	got := []string{}
+	for _, p := range body.Points {
+		got = append(got, fmt.Sprintf("%d %s %d", p.JobID, p.Status, p.TotalBytes))
+	}
+	want := []string{"1 success 2048", "1 partial 1024", "1 success 0"}
+	if body.Bucket != "run" || !slices.Equal(got, want) {
+		t.Errorf("bucket %q, points %q; want run, %q", body.Bucket, got, want)
 	}
 }
 

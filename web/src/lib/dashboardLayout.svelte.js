@@ -39,7 +39,10 @@ export function createDashboardLayout(validIds) {
       for (const [id, span] of Object.entries(rawSpans)) {
         if (isValid(id) && SPAN_OPTIONS.includes(span)) spans[id] = span
       }
-      return { order: order.length ? order : [...DEFAULT_LAYOUT], spans }
+      // An empty saved list is a choice: every tile was removed (#1031). A list
+      // left empty because no id is known is not.
+      const emptied = Array.isArray(arr) && arr.length === 0
+      return { order: order.length || emptied ? order : [...DEFAULT_LAYOUT], spans }
     } catch {
       return { order: [...DEFAULT_LAYOUT], spans: {} }
     }

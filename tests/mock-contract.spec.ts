@@ -113,6 +113,7 @@ test.describe("mock API matches the daemon shape contract", () => {
       "health_summary",
       "history_trend",
       "history_trend_duration",
+      "history_trend_runs",
       "recovery_drills",
       "restore_item_latest",
       "run_logs",
@@ -198,6 +199,15 @@ test.describe("mock API matches the daemon shape contract", () => {
           "GET",
           "/api/v1/history/trend?period=7d&metric=duration",
         ),
+      ),
+    ).toEqual([]);
+  });
+
+  test("GET /history/trend (runs)", async ({ page }) => {
+    expect(
+      diff(
+        "history_trend_runs",
+        await call(page, "GET", "/api/v1/history/trend?period=5w&metric=runs"),
       ),
     ).toEqual([]);
   });

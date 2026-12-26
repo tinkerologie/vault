@@ -638,7 +638,23 @@ A restore of selected files reports the size it actually wrote (`size_source: "r
 | DELETE | `/history`  | Purge all job run history records (irreversible)         |
 | POST   | `/runs/ack` | Acknowledge reviewed backup or restore runs on a primary |
 
-Use `GET /history?limit_per_job=N` for all jobs, or `GET /jobs/{id}/history` for one job. Run records include `acknowledged_at`, `acknowledged_by`, and `acknowledge_reason`. These fields are null until an acknowledgement is recorded. The run's original outcome remains in the same record.
+Three requests list runs, newest first:
+
+- `GET /history?limit_per_job=N` returns the newest N runs of every job (1 to 1,000, default 200).
+- `GET /history?limit=N` returns the newest N runs on the server, whichever jobs they belong to (1 to 1,000).
+- `GET /jobs/{id}/history` returns the runs of one job.
+
+`limit` and `limit_per_job` together return `400`, as does a value that is not a positive integer. Vault lowers a larger value to 1,000.
+
+`GET /history/trend?period=P&metric=M` returns `{"period", "bucket", "metric", "points"}`. `period` is `7d`, `5w` (today and the 35 days before it), `30d` (default), `90d`, `6m`, or `1y`. The metrics are:
+
+- `size` (default): the stored bytes per bucket, in total and per category.
+- `duration`: the average run duration and the number of runs per bucket.
+- `runs`: one point for each Backup Run that made a backup, with `start`, `job_id`, `status`, and `total_bytes`. Partial Backups and runs that stored nothing new are included. Restore Runs and failed, skipped, or cancelled runs are not.
+
+Buckets of `size` and `duration` are UTC days or weeks. Use `runs` to group by a local day.
+
+Run records include `acknowledged_at`, `acknowledged_by`, and `acknowledge_reason`. These fields are null until an acknowledgement is recorded. The run's original outcome remains in the same record.
 
 To acknowledge runs, send `{"ids":[12,34],"reason":"Reviewed"}`. Supply 1 to 1,000 positive run IDs and an optional reason of up to 500 characters. Vault acknowledges failed, error, cancelled, skipped, and partial runs. The response is `{"acknowledged":2,"skipped":0}`. Counts are based on unique IDs. Missing, ineligible, and previously acknowledged runs count as skipped. Invalid JSON returns `400`, invalid field values return `422`, and replicas return `403`.
 
@@ -781,6 +797,17 @@ Vault masks secrets in storage responses. Send the masked value to keep the stor
 `POST /storage/test` accepts an optional `id` to test an edit. It uses the same rule for stored secrets. Without `id`, Vault rejects a masked secret.
 
 `POST /storage/detect-dedup` takes the same `{id?, type, config}` body and reports whether the storage holds a deduplicated repository: `{"dedup_repository": true|false}`. Disaster Recovery Step 1 calls it before it saves its connection. The check is read-only: it looks for `_vault/repo.json`, which a deduplicated repository always has, and writes nothing. Vault returns `400` for an invalid request or config, `404` for an unknown `id`, `502` with the storage error when the storage cannot be read, and `504` when the check times out. A failed check never reports `false`.
+
+## Anomalies
+
+| Method | Endpoint              | Description                                                                                      |
+| ------ | --------------------- | ------------------------------------------------------------------------------------------------ |
+| GET    | `/anomalies`          | List anomalies as `{"anomalies": [...], "next_cursor": ""}`                                      |
+| GET    | `/anomalies/{id}`     | Read one anomaly                                                                                 |
+| POST   | `/anomalies/{id}/ack` | Close one open anomaly with `{"action": "dismiss"}` or `{"action": "mark_expected"}`             |
+| POST   | `/anomalies/ack-bulk` | The same for `ids`. The response is `{"acknowledged": N, "skipped": N}`                          |
+
+`GET /anomalies` accepts `state` (`open`, `acknowledged`, `resolved`, `expected`; more than one with commas, or `all` for every state), `severity`, `scope_kind`, `scope_id`, `since`, `limit` (1 to 500, default 100), `order=id`, and `cursor`. Without `state` it lists open anomalies only. A reason can have up to 500 characters.
 
 ## Replication
 
@@ -1049,6 +1076,8 @@ Connect to `/api/v1/ws` for real-time event streaming. Events include:
 - `runner_queue` — current and queued jobs
 - `config_changed` — emitted after any CRUD mutation (jobs, storage, settings, replication) so dashboards refresh derived state
 - `storage_health` — emitted when a destination health check or backup-run recovery updates persisted health (`storage_dest_id`, `status`, `error`, `last_health_check`)
+- `anomaly.raised` / `anomaly.updated` — a new or changed anomaly. `data` is the same object as `GET /anomalies/{id}` returns
+- `anomaly.bulk_resolved` / `anomaly.bulk_acked` — several anomalies closed at once. Reload the list
 - `import_completed` — emitted after a successful Storage → Import run
 
 ### Progress

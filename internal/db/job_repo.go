@@ -796,7 +796,7 @@ func (d *DB) PurgeEligibleRuns(keepDays int) (int64, error) {
 	return res.RowsAffected()
 }
 
-// ListRecentRuns returns the most recent job runs across all jobs.
+// ListRecentRuns returns the most recent job runs across all jobs, newest first.
 func (d *DB) ListRecentRuns(limit int) ([]JobRun, error) {
 	rows, err := d.Query(
 		`SELECT id, job_id, status, backup_type, COALESCE(run_type, 'backup'), started_at, completed_at, log,
@@ -804,7 +804,7 @@ func (d *DB) ListRecentRuns(limit int) ([]JobRun, error) {
 		CASE WHEN completed_at IS NOT NULL THEN CAST((julianday(completed_at) - julianday(started_at)) * 86400 AS INTEGER) ELSE NULL END,
 		retry_of_run_id, COALESCE(retry_attempt, 0), retry_next_at, stalled_at, COALESCE(stall_reason, ''),
 		acknowledged_at, acknowledged_by, acknowledge_reason, stop_requested_at, stopped_by
-		FROM job_runs ORDER BY started_at DESC LIMIT ?`, limit,
+		FROM job_runs ORDER BY started_at DESC, id DESC LIMIT ?`, limit,
 	)
 	if err != nil {
 		return nil, err
@@ -1001,13 +1001,13 @@ func (d *DB) GetJobRuns(jobID int64, limit int) ([]JobRun, error) {
 
 // GetJobRunsSince returns a job's runs started at or after `since`, with only
 // the lightweight fields callers like the history trend need (id, status,
-// started_at, completed_at, size_bytes) — notably NOT the inline log payload.
+// run_type, started_at, completed_at, size_bytes) — notably NOT the inline log payload.
 // The time filter is applied in SQL via datetime() normalisation so it is
 // correct regardless of how each row's timestamp was stored, and bounding by
 // `since` avoids loading the full run history into memory.
 func (d *DB) GetJobRunsSince(jobID int64, since time.Time) ([]JobRun, error) {
 	rows, err := d.Query(
-		`SELECT id, job_id, status, started_at, completed_at, size_bytes
+		`SELECT id, job_id, status, COALESCE(NULLIF(run_type, ''), 'backup'), started_at, completed_at, size_bytes
 		FROM job_runs
 		WHERE job_id = ? AND datetime(started_at) >= datetime(?)
 		ORDER BY started_at DESC`,
@@ -1020,7 +1020,7 @@ func (d *DB) GetJobRunsSince(jobID int64, since time.Time) ([]JobRun, error) {
 	var runs []JobRun
 	for rows.Next() {
 		var run JobRun
-		if err := rows.Scan(&run.ID, &run.JobID, &run.Status, &run.StartedAt, &run.CompletedAt, &run.SizeBytes); err != nil {
+		if err := rows.Scan(&run.ID, &run.JobID, &run.Status, &run.RunType, &run.StartedAt, &run.CompletedAt, &run.SizeBytes); err != nil {
 			return nil, fmt.Errorf("scanning job run for job %d: %w", jobID, err)
 		}
 		runs = append(runs, run)

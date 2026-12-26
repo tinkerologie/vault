@@ -71,6 +71,17 @@
       return []
     }
   }
+
+  // A run can have hundreds of items: the tile names a few, failed ones first,
+  // and History has the rest (#1031).
+  const MAX_ITEMS = 6
+  function shownItems(items) {
+    if (items.length <= MAX_ITEMS) return { shown: items, more: '' }
+    const failed = items.filter((item) => item.status !== 'ok')
+    const shown = [...failed, ...items.filter((item) => item.status === 'ok')].slice(0, MAX_ITEMS)
+    const hiddenFailed = Math.max(0, failed.length - MAX_ITEMS)
+    return { shown, more: `+${items.length - MAX_ITEMS} more${hiddenFailed ? `, ${hiddenFailed} failed` : ''}` }
+  }
 </script>
 
 <div class="bg-surface-2 border border-border rounded-xl">
@@ -87,7 +98,7 @@
             <span class="text-xs font-medium text-text-dim uppercase tracking-wide">{label}</span>
           </div>
           {#each groupRuns as run (run.id)}
-            {@const items = getRunItems(run)}
+            {@const { shown: items, more } = shownItems(getRunItems(run))}
             {@const speed = runSpeed(run)}
             {@const isRunning = run.status?.toLowerCase() === 'running'}
             <div class="px-5 py-3 flex items-start gap-3">
@@ -141,6 +152,9 @@
                         {/if}
                       </span>
                     {/each}
+                    {#if more}
+                      <a href="#/history?run={run.id}" class="inline-flex items-center min-h-6 text-xs px-1.5 rounded text-vault-text hover:underline">{more}</a>
+                    {/if}
                   </div>
                 {/if}
                 <div class="flex flex-wrap items-center gap-x-3 gap-y-0.5 mt-1 text-xs text-text-dim tabular-nums" data-run-meta>

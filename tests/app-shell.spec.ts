@@ -116,6 +116,14 @@ test.describe('command palette (#691)', () => {
     await expect.poll(overflow).toBeLessThanOrEqual(1);
   });
 
+  // With Caps Lock on, Ctrl+K arrives as 'K' without Shift (#1031).
+  test('Ctrl+K opens the palette with Caps Lock on', async ({ page }) => {
+    await page.goto('/#/jobs');
+    await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
+    await page.evaluate(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'K', ctrlKey: true, bubbles: true, cancelable: true })));
+    await expect(search(page)).toBeFocused();
+  });
+
   test('every sidebar page is in the palette', async ({ page }) => {
     await page.goto('/#/jobs');
     // The sidebar fills in as feature flags load; read it only once it has.

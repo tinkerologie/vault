@@ -6,8 +6,10 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/tinkerologie/vault/internal/anomaly"
 	"github.com/tinkerologie/vault/internal/db"
@@ -580,6 +582,54 @@ func TestAnomalyList_MultiValueState(t *testing.T) {
 	h.List(w, req)
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", w.Code)
+	}
+}
+
+// The All filter of the Anomalies page asks for every state; a request without
+// one still means open (#1028).
+func TestAnomalyList_StateAll(t *testing.T) {
+	h, d := newAnomalyHandler(t)
+	id := seedAnomaly(t, d)
+	if _, err := d.AckAnomaly(id, "dismiss", "user", "", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for query, want := range map[string]int{"": 0, "state=open": 0, "state=all": 1, "state=open,all": 1} {
+		req := newReq(http.MethodGet, "/api/v1/anomalies", nil)
+		req.URL.RawQuery = query
+		w := httptest.NewRecorder()
+		h.List(w, req)
+		var body struct {
+			Anomalies []db.Anomaly `json:"anomalies"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if len(body.Anomalies) != want {
+			t.Errorf("%q lists %d anomalies, want %d", query, len(body.Anomalies), want)
+		}
+	}
+}
+
+// The limit is 500 characters, whatever language they are in (#1028).
+func TestAnomalyAck_ReasonLimitCountsCharacters(t *testing.T) {
+	for reason, want := range map[string]int{
+		strings.Repeat("é", 500): http.StatusOK,
+		strings.Repeat("é", 501): http.StatusUnprocessableEntity,
+	} {
+		h, d := newAnomalyHandler(t)
+		id := strconv.FormatInt(seedAnomaly(t, d), 10)
+
+		w := httptest.NewRecorder()
+		h.AckBulk(w, newReq(http.MethodPost, "/api/v1/anomalies/ack-bulk", []byte(`{"ids":[999],"action":"dismiss","reason":"`+reason+`"}`)))
+		if w.Code != want {
+			t.Errorf("ack-bulk with %d characters = %d, want %d", utf8.RuneCountInString(reason), w.Code, want)
+		}
+
+		w = httptest.NewRecorder()
+		h.Ack(w, withURLParam(newReq(http.MethodPost, "/api/v1/anomalies/"+id+"/ack", []byte(`{"action":"dismiss","reason":"`+reason+`"}`)), "id", id))
+		if w.Code != want {
+			t.Errorf("ack with %d characters = %d, want %d", utf8.RuneCountInString(reason), w.Code, want)
+		}
 	}
 }
 

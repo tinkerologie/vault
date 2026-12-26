@@ -116,8 +116,6 @@
   // --- Per-row ack in-flight ---
   let ackingId = $state(null)
 
-  const TERMINAL_STATES = new Set(['resolved', 'expected'])
-
   onMount(() => {
     loadAnomalies(true)
     loadScopeNames()
@@ -143,23 +141,23 @@
     }
   })
 
-  /** Does an anomaly match the currently-active state filter? */
-  function matchesStateFilter(anomaly) {
-    return !filterState || anomaly.state === filterState
+  /** Would the server list this anomaly under the current filters? */
+  function matchesFilters(anomaly) {
+    const sinceDays = Math.abs(parseInt(filterSince, 10)) // '-7d' is the last 7 days
+    return (!filterState || anomaly.state === filterState)
+      && (!filterSeverity || anomaly.severity === filterSeverity)
+      && (!filterScope || anomaly.scope_kind === filterScope)
+      && (!sinceDays || Date.parse(anomaly.last_seen_at) >= Date.now() - sinceDays * 86400000)
   }
 
   /** Apply a single live anomaly event to the current list in place. */
   function applyLiveAnomaly(anomaly) {
     if (!anomaly) return
     const idx = anomalies.findIndex(a => a.id === anomaly.id)
-    // If the active filter is open and the anomaly became terminal, drop it.
-    if (filterState === 'open' && TERMINAL_STATES.has(anomaly.state)) {
+    if (!matchesFilters(anomaly)) {
+      // No longer matches the active filters – remove if present.
       if (idx >= 0) anomalies = anomalies.filter(a => a.id !== anomaly.id)
-      return
-    }
-    if (!matchesStateFilter(anomaly)) {
-      // No longer matches the active filter – remove if present.
-      if (idx >= 0) anomalies = anomalies.filter(a => a.id !== anomaly.id)
+      selected.delete(anomaly.id)
       return
     }
     // Matches the filter: upsert by id.
@@ -189,7 +187,8 @@
 
   function buildFilter(cursor) {
     return {
-      state: filterState || undefined,
+      // The API lists only open anomalies unless a state is named (#1028).
+      state: filterState || 'all',
       severity: filterSeverity || undefined,
       scope_kind: filterScope || undefined,
       since: filterSince || undefined,
@@ -267,8 +266,9 @@
   async function ackRow(anomaly, action) {
     ackingId = anomaly.id
     try {
-      await api.ackAnomaly(anomaly.id, action, '', 'user')
-      anomalies = anomalies.filter(a => a.id !== anomaly.id)
+      const updated = await api.ackAnomaly(anomaly.id, action, '', 'user')
+      // The row stays, with its new state, when the State filter includes it.
+      applyLiveAnomaly({ ...anomaly, state: action === 'dismiss' ? 'acknowledged' : 'expected', ...updated })
       selected.delete(anomaly.id)
       showToast(`Anomaly ${action === 'dismiss' ? 'dismissed' : 'marked as expected'}`, 'success')
     } catch (e) {

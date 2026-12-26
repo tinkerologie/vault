@@ -43,8 +43,8 @@ export function backupFailures(runs, summary) {
 }
 
 /**
- * The run counts the verdict uses. The sample only covers ten jobs, so the
- * server's counters, which cover every job, decide; the sample can only add.
+ * The run counts the verdict uses. The sample is only the newest runs, so
+ * the server's counters, which cover every job, decide; the sample can only add.
  */
 export function mergeRunCounts(sample, summary) {
   return {

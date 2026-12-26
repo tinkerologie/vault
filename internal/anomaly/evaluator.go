@@ -216,9 +216,10 @@ func (e *Evaluator) runDetector(det Detector, ec EvalContext) (raised []Anomaly,
 	return anomalies, true
 }
 
-// broadcastAnomaly broadcasts a single-anomaly event to the WebSocket hub.
+// broadcastAnomaly broadcasts a single-anomaly event to the WebSocket hub, in
+// the JSON shape of GET /anomalies (#1028).
 func (e *Evaluator) broadcastAnomaly(eventType string, a Anomaly) {
-	e.broadcastData(eventType, a)
+	e.broadcastData(eventType, ToDB(a))
 }
 
 // ScopeDeletedEvent is the WebSocket message to send after deleting a Job, a
