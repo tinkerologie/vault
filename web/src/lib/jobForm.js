@@ -102,6 +102,50 @@ export function retentionSummary(form) {
   if (count <= 0 && days <= 0) return 'Keeps every backup'
   return `${count > 0 ? `Last ${count}` : 'No count limit'} · ${days > 0 ? `${days} days` : 'No age limit'}`
 }
+
+/** The most a retention number can be; the daemon refuses more. */
+export const MAX_RETENTION = 100000
+
+const RETENTION_FIELDS = [
+  ['retention_count', 'Keep Last'],
+  ['retention_days', 'Keep For'],
+  ['keep_latest', 'Latest'],
+  ['keep_daily', 'Daily'],
+  ['keep_weekly', 'Weekly'],
+  ['keep_monthly', 'Monthly'],
+  ['keep_yearly', 'Yearly'],
+]
+
+/**
+ * The numbers of the Job form that cannot be saved as typed, by field name, so
+ * that the editor names them instead of changing them (#1048). An emptied
+ * retention field is not an error: it means no limit (#899).
+ *
+ * @param {Record<string, any>} form
+ * @returns {Record<string, string>}
+ */
+export function numberErrors(form) {
+  /** @type {Record<string, string>} */
+  const errors = {}
+  const check = (key, label, value, min, max) => {
+    const n = Number(value)
+    if (!Number.isInteger(n) || n < min || n > max) errors[key] = `${label} must be a whole number from ${min} to ${max}`
+  }
+  const blank = (v) => v === null || v === undefined || v === ''
+  for (const [key, label] of RETENTION_FIELDS) {
+    if (!blank(form[key])) check(key, label, form[key], 0, MAX_RETENTION)
+  }
+  for (const d of form.secondary_destinations || []) {
+    if (d.inherit_retention !== false) continue
+    for (const [key, label] of RETENTION_FIELDS) {
+      if (!blank(d[key])) check(`secondary-${d.storage_dest_id}-${key}`, `${label} for ${d.storage_dest_name || 'the additional destination'}`, d[key], 0, MAX_RETENTION)
+    }
+  }
+  if (!blank(form.retry_max_override)) check('retry_max_override', 'Max retries', form.retry_max_override, 0, 10)
+  if (form.max_parallel_uploads !== undefined) check('max_parallel_uploads', 'Max parallel uploads', form.max_parallel_uploads ?? '', 1, 16)
+  return errors
+}
+
 const NOTIFY_LABELS = { always: 'All backups', failure: 'Failures only', never: 'Never' }
 const LTR_KEYS = [
   ['keep_latest', 'latest'],

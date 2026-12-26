@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"errors"
 	"log"
 	"strings"
 	"sync"
@@ -379,8 +380,15 @@ func ValidateSchedule(spec string) error {
 	if normalized, ok := parseLastDaySchedule(spec); ok {
 		spec = normalized
 	}
-	_, err := cron.ParseStandard(spec)
-	return err
+	sched, err := cron.ParseStandard(spec)
+	if err != nil {
+		return err
+	}
+	// The parser looks five years ahead, which covers a leap day.
+	if sched.Next(time.Now()).IsZero() {
+		return errors.New("it never runs, because no date matches it")
+	}
+	return nil
 }
 
 // parseLastDaySchedule checks if a cron string contains L in the day-of-month

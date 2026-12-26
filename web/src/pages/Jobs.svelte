@@ -41,7 +41,7 @@
   import StorageForm from '../components/StorageForm.svelte'
   import TypedConfirmField from '../components/TypedConfirmField.svelte'
   import { snapshot, isDirty, createDialogHistory, guardUnload } from '../lib/unsaved.js'
-  import { classifyJobDestinations, configuredSections, sectionSummaries, retentionSummary, retentionLimit, readFormMode, writeFormMode, nameFieldError, parseEditLink, parseRestorePointsLink } from '../lib/jobForm.js'
+  import { classifyJobDestinations, configuredSections, sectionSummaries, retentionSummary, retentionLimit, numberErrors, readFormMode, writeFormMode, nameFieldError, parseEditLink, parseRestorePointsLink } from '../lib/jobForm.js'
   import { getRawHash } from '../lib/router.svelte.js'
   import InlineSpinner from '../components/InlineSpinner.svelte'
   import JobRestorePoints from '../components/JobRestorePoints.svelte'
@@ -1015,6 +1015,11 @@
     }
   }
 
+  // The other advisories have their own notice in the editor.
+  function scriptWarnings(saved) {
+    return (saved?.advisories || []).filter((a) => a.code === 'script_unusable').map((a) => a.message)
+  }
+
   // Set when the Job was saved elsewhere since this editor opened (#1046).
   let saveConflict = $state(null)
 
@@ -1044,13 +1049,15 @@
       const retryDelaysStr = String(payload.retry_delays_override ?? '').trim()
       payload.retry_delays_override = retryDelaysStr === '' ? null : retryDelaysStr
       let jobId
+      let warnings = []
       if (editing) {
         if (!overwrite) payload.if_updated_at = editing.updated_at
-        await api.updateJob(editing.id, payload)
+        warnings = scriptWarnings(await api.updateJob(editing.id, payload))
         jobId = editing.id
         showToast('Job updated successfully', 'success')
       } else {
         const result = await api.createJob(payload)
+        warnings = scriptWarnings(result)
         jobId = result?.id
         showToast('Job created successfully', 'success')
       }
@@ -1062,6 +1069,7 @@
           showToast(`Job saved but failed to start: ${e.message}`, 'warning')
         }
       }
+      if (warnings.length > 0) showToast(`Job saved. ${warnings.join(' ')}`, 'warning')
       baseline = null
       showModal = false
       await loadData()
@@ -1257,14 +1265,24 @@
     return storageList.find(s => s.id === id)?.name || 'Unknown'
   }
 
+  // Why each mounted schedule picker cannot be saved, or '' (#1048).
+  let scheduleErrors = $state({ backup: '', verify: '', full: '', drill: '' })
+  const SCHEDULE_LABELS = { backup: 'Schedule', verify: 'Scheduled verification', full: 'Scheduled full backup', drill: 'Restore Drill schedule' }
+  let scheduleProblem = $derived.by(() => {
+    const key = Object.keys(scheduleErrors).find((k) => scheduleErrors[k])
+    return key ? `${SCHEDULE_LABELS[key]}: ${scheduleErrors[key]}` : ''
+  })
+  let numberProblems = $derived(numberErrors(form))
+  let settingProblem = $derived(scheduleProblem || Object.values(numberProblems)[0] || '')
+
   // Wizard validation. 4 steps, each merging what used to be separate screens:
   // 1 What (type + items) · 2 Where & when (storage + schedule) ·
   // 3 How (mode/type/compression/encryption + Advanced accordions) ·
   // 4 Name & review (name/description + summary).
   let canNext = $derived.by(() => {
     if (step === 1) return form.selectedTypes.length > 0 && form.items.length > 0
-    if (step === 2) return form.storage_dest_id > 0
-    if (step === 3) return vmRestoreVerifyErrors.length === 0
+    if (step === 2) return form.storage_dest_id > 0 && !settingProblem
+    if (step === 3) return vmRestoreVerifyErrors.length === 0 && !settingProblem
     return true
   })
 
@@ -1273,6 +1291,7 @@
     if (step === 1 && form.items.length === 0) return 'Select at least one item to back up'
     if (step === 2 && form.storage_dest_id === 0) return 'Select a storage destination'
     if (step === 3 && vmRestoreVerifyErrors.length > 0) return vmRestoreVerifyErrors[0]
+    if (step > 1 && settingProblem) return settingProblem
     // Review step: the final save needs every requirement, so name the first
     // unmet one (a jumped stepper can reach here with an earlier step blank).
     if (step === 4) {
@@ -1292,6 +1311,7 @@
     if (form.storage_dest_id === 0) return 'Select a storage destination'
     if (vmRestoreVerifyErrors.length > 0) return vmRestoreVerifyErrors[0]
     if (drillImageError) return drillImageError
+    if (settingProblem) return settingProblem
     if (!form.name.trim()) return 'Enter a job name to continue'
     return ''
   })
@@ -1305,7 +1325,8 @@
     form.storage_dest_id > 0 &&
     form.name.trim().length > 0 &&
     vmRestoreVerifyErrors.length === 0 &&
-    !drillImageError
+    !drillImageError &&
+    !settingProblem
   )
   let navBlocked = $derived(!expressMode && step < totalSteps ? !canNext : !canSaveExpress)
 
@@ -2125,7 +2146,7 @@
       <div class="space-y-5">
         <div>
           <span class="block text-sm font-medium text-text-muted mb-1.5">Schedule</span>
-          <ScheduleBuilder bind:value={form.schedule} allowManual />
+          <ScheduleBuilder bind:value={form.schedule} allowManual onerror={(msg) => (scheduleErrors.backup = msg)} />
         </div>
 
         <div>
@@ -2310,7 +2331,7 @@
                 <div>
                   <label for="retention_count" class="block text-xs font-medium text-text-muted mb-1">Keep Last</label>
                   <div class="flex items-center gap-2">
-                    <input id="retention_count" type="number" bind:value={form.retention_count} min="0" placeholder="No limit"
+                    <input id="retention_count" type="number" bind:value={form.retention_count} aria-invalid={numberProblems.retention_count ? 'true' : undefined} aria-describedby={numberProblems.retention_count ? `${uid}-number-retention` : undefined} min="0" placeholder="No limit"
                       class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text" />
                     <span class="text-xs text-text-dim shrink-0">backups</span>
                   </div>
@@ -2318,12 +2339,13 @@
                 <div>
                   <label for="retention_days" class="block text-xs font-medium text-text-muted mb-1">Keep For</label>
                   <div class="flex items-center gap-2">
-                    <input id="retention_days" type="number" bind:value={form.retention_days} min="0" placeholder="No limit"
+                    <input id="retention_days" type="number" bind:value={form.retention_days} aria-invalid={numberProblems.retention_days ? 'true' : undefined} aria-describedby={numberProblems.retention_days ? `${uid}-number-retention` : undefined} min="0" placeholder="No limit"
                       class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text" />
                     <span class="text-xs text-text-dim shrink-0">days</span>
                   </div>
                 </div>
               </div>
+              {@render numberProblem('retention', ['retention_count', 'retention_days'])}
             </details>
           </div>
 
@@ -2335,30 +2357,31 @@
               <div class="grid grid-cols-2 sm:grid-cols-5 gap-3 mt-3 pl-6">
                 <div>
                   <label for="keep_latest" class="block text-xs font-medium text-text-muted mb-1">Latest</label>
-                  <input id="keep_latest" type="number" bind:value={form.keep_latest} min="0" placeholder="0"
+                  <input id="keep_latest" type="number" bind:value={form.keep_latest} aria-invalid={numberProblems.keep_latest ? 'true' : undefined} aria-describedby={numberProblems.keep_latest ? `${uid}-number-ltr` : undefined} min="0" placeholder="0"
                     class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text" />
                 </div>
                 <div>
                   <label for="keep_daily" class="block text-xs font-medium text-text-muted mb-1">Daily</label>
-                  <input id="keep_daily" type="number" bind:value={form.keep_daily} min="0" placeholder="0"
+                  <input id="keep_daily" type="number" bind:value={form.keep_daily} aria-invalid={numberProblems.keep_daily ? 'true' : undefined} aria-describedby={numberProblems.keep_daily ? `${uid}-number-ltr` : undefined} min="0" placeholder="0"
                     class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text" />
                 </div>
                 <div>
                   <label for="keep_weekly" class="block text-xs font-medium text-text-muted mb-1">Weekly</label>
-                  <input id="keep_weekly" type="number" bind:value={form.keep_weekly} min="0" placeholder="0"
+                  <input id="keep_weekly" type="number" bind:value={form.keep_weekly} aria-invalid={numberProblems.keep_weekly ? 'true' : undefined} aria-describedby={numberProblems.keep_weekly ? `${uid}-number-ltr` : undefined} min="0" placeholder="0"
                     class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text" />
                 </div>
                 <div>
                   <label for="keep_monthly" class="block text-xs font-medium text-text-muted mb-1">Monthly</label>
-                  <input id="keep_monthly" type="number" bind:value={form.keep_monthly} min="0" placeholder="0"
+                  <input id="keep_monthly" type="number" bind:value={form.keep_monthly} aria-invalid={numberProblems.keep_monthly ? 'true' : undefined} aria-describedby={numberProblems.keep_monthly ? `${uid}-number-ltr` : undefined} min="0" placeholder="0"
                     class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text" />
                 </div>
                 <div>
                   <label for="keep_yearly" class="block text-xs font-medium text-text-muted mb-1">Yearly</label>
-                  <input id="keep_yearly" type="number" bind:value={form.keep_yearly} min="0" placeholder="0"
+                  <input id="keep_yearly" type="number" bind:value={form.keep_yearly} aria-invalid={numberProblems.keep_yearly ? 'true' : undefined} aria-describedby={numberProblems.keep_yearly ? `${uid}-number-ltr` : undefined} min="0" placeholder="0"
                     class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text" />
                 </div>
               </div>
+              {@render numberProblem('ltr', ['keep_latest', 'keep_daily', 'keep_weekly', 'keep_monthly', 'keep_yearly'])}
               {#if ltrActive}
                 <p class="mt-2 pl-6 text-xs text-warning">Long-Term Retention is active – the simple Retention Policy above is ignored for this job.</p>
                 {#if editing}
@@ -2424,7 +2447,7 @@
                 </label>
                 {#if verifyEnabled}
                   <div class="bg-surface-3/50 border border-border rounded-lg p-3">
-                    <ScheduleBuilder bind:value={form.verify_schedule} />
+                    <ScheduleBuilder bind:value={form.verify_schedule} onerror={(msg) => (scheduleErrors.verify = msg)} />
                   </div>
                   <div>
                     <label for="verify_mode" class="block text-xs font-medium text-text-muted mb-1">Mode</label>
@@ -2445,7 +2468,7 @@
             <details class="group">
               {@render sectionSummary('drillSchedule', 'Scheduled Restore Drills')}
               <div class="mt-3 pl-6">
-                <DrillScheduleOptions bind:value={form.drill_schedule} />
+                <DrillScheduleOptions bind:value={form.drill_schedule} onerror={(msg) => (scheduleErrors.drill = msg)} />
               </div>
             </details>
           </div>
@@ -2463,7 +2486,7 @@
                   </label>
                   {#if fullBackupEnabled}
                     <div class="bg-surface-3/50 border border-border rounded-lg p-3">
-                      <ScheduleBuilder bind:value={form.full_backup_schedule} />
+                      <ScheduleBuilder bind:value={form.full_backup_schedule} onerror={(msg) => (scheduleErrors.full = msg)} />
                     </div>
                     <p class="text-xs text-text-dim">
                       This runs in addition to the job's own schedule above. The
@@ -2899,7 +2922,7 @@
                     type="number"
                     min="0"
                     max="10"
-                    bind:value={form.retry_max_override}
+                    bind:value={form.retry_max_override} aria-invalid={numberProblems.retry_max_override ? 'true' : undefined} aria-describedby={numberProblems.retry_max_override ? `${uid}-number-retry_max_override` : undefined}
                     placeholder="Global default"
                     class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text placeholder:text-text-muted"
                   />
@@ -2909,6 +2932,7 @@
                   <RetryDelaysEditor bind:value={form.retry_delays_override} placeholder="Use global default" />
                 </div>
               </div>
+              {@render numberProblem('retry_max_override', ['retry_max_override'])}
             </details>
           </div>
 
@@ -2926,9 +2950,10 @@
                   type="number"
                   min="1"
                   max="16"
-                  bind:value={form.max_parallel_uploads}
+                  bind:value={form.max_parallel_uploads} aria-invalid={numberProblems.max_parallel_uploads ? 'true' : undefined} aria-describedby={numberProblems.max_parallel_uploads ? `${uid}-number-max_parallel_uploads` : undefined}
                   class="w-full sm:w-32 px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text"
                 />
+                {@render numberProblem('max_parallel_uploads', ['max_parallel_uploads'])}
                 <p class="text-xs text-text-dim mt-1">Higher values are faster on reliable high-bandwidth links. Lower to 1 for slow or rate-limited remotes to avoid dropped connections.</p>
               </div>
             </details>
@@ -3254,6 +3279,13 @@
 </ConfirmDialog>
 
 <!-- A collapsed advanced section's <summary> row: chevron, title, value. -->
+{#snippet numberProblem(id, fields)}
+  {@const problems = fields.map((f) => numberProblems[f]).filter(Boolean)}
+  {#if problems.length > 0}
+    <p id="{uid}-number-{id}" class="mt-2 pl-6 text-xs text-danger" role="alert">{problems.join('. ')}</p>
+  {/if}
+{/snippet}
+
 {#snippet sectionSummary(key, title)}
   <summary aria-describedby="{uid}-value-{key}" class="flex items-center gap-2 min-h-6 cursor-pointer text-sm font-medium text-text-muted hover:text-text">
     <svg aria-hidden="true" class="w-4 h-4 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.chevronRight}/></svg>
