@@ -98,6 +98,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 	r.Use(middleware.Recoverer)
 	r.Use(middleware.Heartbeat("/ping"))
 	r.Use(BodySizeLimit(maxRequestBodySize))
+	r.Use(CompressResponses)
 	validOrigins, invalidOrigins := parseAllowedOrigins(s.config.AllowedOrigins)
 	if len(invalidOrigins) > 0 {
 		// A count, not the values: a rejected entry can be a URL with a login in it.

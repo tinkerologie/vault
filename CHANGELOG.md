@@ -50,6 +50,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- Compress API and web UI responses for browsers that accept it. With a large history the Dashboard and History pages downloaded about 14 MB each time; they now download about 1 MB ([#1026](https://github.com/tinkerologie/vault/issues/1026)).
 - Update the Go, web, CI and pre-commit dependencies, including the SMB, S3, ZFS and VM libraries ([#1000](https://github.com/tinkerologie/vault/pull/1000)).
 - Pin golangci-lint, gosec, govulncheck and goimports in the `Makefile`, so that `make`, the pre-commit hooks, CI and the Ansible build run the same versions. CI now runs `make security-check`, and the scan includes Linux-only files on every host ([#992](https://github.com/tinkerologie/vault/issues/992)).
 - Add `make coverage-patch`, which checks the test coverage of changed lines before a push ([#993](https://github.com/tinkerologie/vault/issues/993)).
@@ -103,6 +104,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- Back up and restore the configuration of the **Unraid Connect** plugin, which it keeps in `dynamix.my.servers`: a Job with a Classic Destination reported success without it, and one with a Deduplicated Destination failed. A plugin that has no configuration folder now backs up its installer to either kind of Destination, is marked **installer only** in the Job editor, and gets a warning in the run log ([#1025](https://github.com/tinkerologie/vault/issues/1025)).
 - Restore incremental and differential backups from Vault 2026.12.00 or earlier after you import them on another server. They failed with "missing base full backup in chain", because those versions did not record which backup each one depends on; Vault now finds it from the other backups in the Job folder. **If you imported such backups before, import them again to repair them.** If a backup in between is missing or unreadable, Vault does not guess, and the dependent backups cannot be restored until you import it ([#1018](https://github.com/tinkerologie/vault/issues/1018)).
 - Say in History and the Activity log when a restore leaves out symbolic links because their targets lead outside the item. Before, only the daemon log said so ([#1019](https://github.com/tinkerologie/vault/issues/1019)).
 - Restored folders keep their setgid and sticky bits. Files never get setuid or setgid back, because a backup can come from storage that others can write to ([#1019](https://github.com/tinkerologie/vault/issues/1019)).

@@ -263,6 +263,22 @@ func ExtendWriteDeadline(d time.Duration) func(http.Handler) http.Handler {
 	}
 }
 
+// CompressResponses compresses JSON and the web UI's text files for clients
+// that accept it: with a large history a page needs more than 10 MB of JSON
+// (#1026). Downloads and event streams have other content types and pass
+// through unchanged. A partial response must keep its bytes, so a request with
+// a Range is never compressed.
+func CompressResponses(next http.Handler) http.Handler {
+	compressed := middleware.Compress(5, "application/json", "text/html", "text/css", "text/javascript", "image/svg+xml")(next)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		compressed.ServeHTTP(w, r)
+	})
+}
+
 // BodySizeLimit returns middleware that limits the request body to maxBytes.
 // Requests exceeding the limit receive a 413 Payload Too Large response.
 func BodySizeLimit(maxBytes int64) func(http.Handler) http.Handler {
