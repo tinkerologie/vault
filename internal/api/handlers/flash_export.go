@@ -271,11 +271,11 @@ func (h *FlashExportHandler) stage(w http.ResponseWriter, r *http.Request, rp db
 func cleanFlashPaths(paths []string) ([]string, error) {
 	out := make([]string, 0, len(paths))
 	for _, p := range paths {
-		p = strings.TrimPrefix(strings.TrimSpace(p), "/")
+		p = strings.TrimPrefix(p, "/")
 		if err := safepath.RejectControlChars(p); err != nil {
 			return nil, fmt.Errorf("invalid path: %w", err)
 		}
-		rel, err := safepath.NormalizeRelative(p, true)
+		rel, err := safepath.NormalizeEntry(p, true)
 		if err != nil {
 			return nil, fmt.Errorf("invalid path %q: %w", p, err)
 		}

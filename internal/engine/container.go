@@ -1883,8 +1883,11 @@ func chunkedPrevBySource(parent *dedup.Manifest, mounts []container.MountPoint, 
 			continue
 		}
 		set := make(map[string]struct{}, len(sub.Files)+len(sub.Links))
-		for p := range sub.Files {
+		for p, e := range sub.Files {
 			set[p] = struct{}{}
+			if e.IsDir {
+				set[dirListingMark+p] = struct{}{}
+			}
 		}
 		for p := range sub.Links {
 			set[p] = struct{}{}
@@ -4519,6 +4522,7 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 	}
 
 	includeSet := newIncludeSet(include)
+	step, inChain := chainStepFrom(ctx)
 	inFile, err := os.Open(srcPath) // #nosec G304 — srcPath is sourceDir + fixed archive name, caller-controlled
 	if err != nil {
 		return fmt.Errorf("opening archive: %w", err)
@@ -4552,6 +4556,9 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 		// MkdirAll fallback (#442); their other contents stay filtered.
 		if !includeSet.matches(header.Name) &&
 			(header.Typeflag != tar.TypeDir || !includeSet.isAncestorOf(header.Name)) {
+			continue
+		}
+		if step.stale(header.Name, header.Typeflag == tar.TypeDir) {
 			continue
 		}
 
@@ -4678,7 +4685,11 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 		dirMode := d.mode
 		applyRestoredMeta(cleanDest, d.path, restoredMeta{mode: &dirMode, uid: d.uid, gid: d.gid, modTime: d.modTime})
 	}
-	return nil
+	if inChain {
+		// A step holds only what changed; CheckSelection covers the chain.
+		return nil
+	}
+	return includeSet.missingError()
 }
 
 // StopContainers stops the given container IDs in order. It returns the IDs

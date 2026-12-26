@@ -290,7 +290,7 @@ func (h *BrowseHandler) listEntries(path string, includeFiles bool) ([]dirEntry,
 		if strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
-		entryPath, err := safepath.JoinUnderBase(path, e.Name(), false)
+		entryPath, err := safepath.JoinEntry(path, e.Name(), false)
 		if err != nil {
 			continue
 		}

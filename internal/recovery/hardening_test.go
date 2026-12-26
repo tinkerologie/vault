@@ -25,7 +25,7 @@ func newTestExtractor(t *testing.T) *extractor {
 	return &extractor{
 		ctx: context.Background(), root: root, handle: handle, names: newNamer(false, false),
 		report: &ItemReport{}, written: map[string]string{}, sizes: map[string]int64{},
-		fromTree: map[string]bool{}, dirTimes: map[string]dirMeta{}, checked: map[string]bool{},
+		dirTimes: map[string]dirMeta{}, checked: map[string]bool{},
 	}
 }
 
@@ -100,8 +100,8 @@ func TestExtractDedupSkipsUnmappableNames(t *testing.T) {
 	if len(x.report.Skipped) != 1 || x.report.Skipped[0].Path != "../../escape" {
 		t.Fatalf("skipped = %+v, want only ../../escape", x.report.Skipped)
 	}
-	if _, err := os.Stat(filepath.Join(x.root, "bad\uFFFD.txt")); err != nil {
-		t.Fatalf("the non-UTF-8 name should be recovered as U+FFFD: %v", err)
+	if _, err := os.Stat(filepath.Join(x.root, "bad\uFFFDFF.txt")); err != nil {
+		t.Fatalf("the non-UTF-8 name should be recovered under a readable name: %v", err)
 	}
 }
 

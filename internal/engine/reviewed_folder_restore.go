@@ -146,6 +146,7 @@ func (h *FolderHandler) RestorePreparedChunked(ctx context.Context, item BackupI
 	if err := manifest.ValidateLinks(); err != nil {
 		return err
 	}
+	root := planRestoredRoot(ctx, item, target.Resolved, target.Original)
 	if err := createReviewedFolder(target.Resolved); err != nil {
 		return err
 	}
@@ -158,5 +159,9 @@ func (h *FolderHandler) RestorePreparedChunked(ctx context.Context, item BackupI
 	if err != nil {
 		return err
 	}
-	return tree.finish(ctx)
+	if err := tree.finish(ctx); err != nil {
+		return err
+	}
+	root.apply(manifest.Root)
+	return nil
 }

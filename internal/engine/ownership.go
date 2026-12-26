@@ -1,7 +1,10 @@
 package engine
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -222,14 +225,57 @@ func carriedEntry(parent, now dedup.ManifestEntry) dedup.ManifestEntry {
 // from.
 func volumePointerEntry(source string, sub dedup.ID) dedup.ManifestEntry {
 	entry := dedup.ManifestEntry{Size: 0, Chunks: []dedup.ID{sub}}
+	if root := rootEntry(source); root != nil {
+		entry.Mode, entry.UID, entry.GID = root.Mode, root.UID, root.GID
+	}
+	return entry
+}
+
+// rootEntry records the mode and owner of a backed-up folder itself, which no
+// archive, listing or Manifest.Files contains. Nil when they cannot be read.
+func rootEntry(source string) *dedup.ManifestEntry {
 	info, err := os.Stat(source)
 	if err != nil {
-		log.Printf("engine: chunked: could not record root metadata for volume %s: %v", source, err)
-		return entry
+		log.Printf("engine: could not record the mode and owner of %s: %v", source, err)
+		return nil
 	}
-	entry.Mode = recordedMode(info)
-	setManifestOwner(&entry, info)
+	entry := &dedup.ManifestEntry{Mode: recordedMode(info), IsDir: true}
+	setManifestOwner(entry, info)
 	return entry
+}
+
+// restoredRoot decides whether a folder restore also sets the mode and owner
+// of the target folder itself (#1035). A folder that the user chose and that
+// was there before keeps its own.
+type restoredRoot struct {
+	path string
+	owns bool
+}
+
+// planRestoredRoot looks at target before the restore creates or empties it.
+// original is false when the user chose another location.
+func planRestoredRoot(ctx context.Context, item BackupItem, target string, original bool) restoredRoot {
+	_, err := os.Lstat(target)
+	owns := errors.Is(err, fs.ErrNotExist)
+	if len(extractRestoreFilePaths(item.Settings)) == 0 {
+		clean, _ := item.Settings[SettingCleanDestination].(bool)
+		owns = owns || original || clean && CanClearRestoreTarget(target)
+	}
+	if step, ok := chainStepFrom(ctx); ok && step.replay != nil {
+		step.replay.ownsRoot = step.replay.ownsRoot || owns
+		owns = step.replay.ownsRoot
+	}
+	return restoredRoot{path: target, owns: owns}
+}
+
+// apply runs once nothing more will be written. recorded is nil for a backup
+// from before this was recorded.
+func (r restoredRoot) apply(recorded *dedup.ManifestEntry) {
+	if !r.owns || recorded == nil {
+		return
+	}
+	uid, gid := recorded.Owner()
+	applyVolumeRootMeta(r.path, recorded.Mode, uid, gid)
 }
 
 // restorePathSafe reports whether p is an absolute path with no ".." element.

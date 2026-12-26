@@ -132,7 +132,7 @@ func volumeRestoreTarget(restoreDest, mountType, name, source string) (string, e
 }
 
 func joinArchiveTarget(destDir, entryName string) (string, error) {
-	targetPath, err := safepath.JoinUnderBase(destDir, filepath.FromSlash(entryName), false)
+	targetPath, err := safepath.JoinEntry(destDir, filepath.FromSlash(entryName), false)
 	if err != nil {
 		return "", fmt.Errorf("invalid archive entry %q: %w", entryName, err)
 	}

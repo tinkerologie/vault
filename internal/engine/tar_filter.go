@@ -18,6 +18,9 @@ type tarIncludeSet struct {
 	dirs []string
 	// ancestors holds every strict parent directory of an exact entry.
 	ancestors map[string]struct{}
+	// found collects the exact entries that matches has seen, or has seen
+	// something below, for missingError.
+	found map[string]struct{}
 }
 
 // newIncludeSet builds a tarIncludeSet from a list of paths. Empty input
@@ -29,6 +32,7 @@ func newIncludeSet(paths []string) tarIncludeSet {
 	set := tarIncludeSet{
 		exact:     make(map[string]struct{}, len(paths)),
 		ancestors: make(map[string]struct{}),
+		found:     make(map[string]struct{}),
 	}
 	for _, p := range paths {
 		p = strings.Trim(strings.ReplaceAll(p, "\\", "/"), "/")
@@ -54,20 +58,20 @@ func (s tarIncludeSet) matches(name string) bool {
 	if s.exact == nil {
 		return true
 	}
-	clean := strings.Trim(strings.ReplaceAll(name, "\\", "/"), "/")
+	// The picker shows names as the sidecar has them.
+	clean := strings.Trim(strings.ReplaceAll(ListedName(name), "\\", "/"), "/")
 	if clean == "" {
 		return false
 	}
-	if _, ok := s.exact[clean]; ok {
-		return true
-	}
-	// Allow descendants of any directory the caller explicitly picked.
+	matched := false
+	// The entry itself, or a descendant of a directory the caller picked.
 	for _, prefix := range s.dirs {
-		if strings.HasPrefix(clean+"/", prefix) || strings.HasPrefix(clean, prefix) {
-			return true
+		if strings.HasPrefix(clean+"/", prefix) {
+			s.found[strings.TrimSuffix(prefix, "/")] = struct{}{}
+			matched = true
 		}
 	}
-	return false
+	return matched
 }
 
 // isAncestorOf reports whether name is a strict ancestor directory of an
@@ -76,7 +80,7 @@ func (s tarIncludeSet) matches(name string) bool {
 // directory entries can still restore its recorded metadata (#442) without
 // pulling in any sibling content.
 func (s tarIncludeSet) isAncestorOf(name string) bool {
-	clean := strings.Trim(strings.ReplaceAll(name, "\\", "/"), "/")
+	clean := strings.Trim(strings.ReplaceAll(ListedName(name), "\\", "/"), "/")
 	_, ok := s.ancestors[clean]
 	return ok
 }

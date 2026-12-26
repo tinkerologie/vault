@@ -292,6 +292,44 @@ func TestExtractChainReplacesOwnLinkWithFile(t *testing.T) {
 	}
 }
 
+// A path that was a file and became a folder, or the reverse, comes back as the
+// newest run had it (#1032).
+func TestExtractChainWithPathsThatChangedType(t *testing.T) {
+	root := t.TempDir()
+	item := Item{Name: "src", Type: "folder"}
+	writeClassicRun(t, root, "Job", "2026-10-01_020000", "full", "2026-10-01T02:00:00Z", item, map[string]string{
+		"data.tar": buildTar(t, []tarEntry{
+			{name: "to-dir", body: "file", typ: tar.TypeReg},
+			{name: "to-file/", typ: tar.TypeDir}, {name: "to-file/in", body: "x", typ: tar.TypeReg},
+			{name: "deleted", body: "x", typ: tar.TypeReg}, {name: "kept", body: "k", typ: tar.TypeReg},
+		}),
+	})
+	writeClassicRun(t, root, "Job", "2026-10-02_020000", "incremental", "2026-10-02T02:00:00Z", item, map[string]string{
+		"data.tar": buildTar(t, []tarEntry{
+			{name: "to-dir/", typ: tar.TypeDir}, {name: "to-dir/in", body: "now a folder", typ: tar.TypeReg},
+			{name: "to-file", body: "now a file", typ: tar.TypeReg},
+		}),
+		"data.tar.listing.json": `{"version":1,"archive":"data.tar","links_marked":true,"files":[{"path":"to-dir","is_dir":true},{"path":"to-dir/in"},{"path":"to-file"},{"path":"kept"}]}`,
+	})
+	s := openFixture(t, root)
+	p, err := s.FindPoint("Job/latest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := s.Extract(t.Context(), p, ExtractOptions{Dest: t.TempDir()})
+	if err != nil || rep.Failed() {
+		t.Fatalf("Extract: %+v, %v", rep, err)
+	}
+	for name, want := range map[string]string{"to-dir/in": "now a folder", "to-file": "now a file", "kept": "k"} {
+		if got, err := os.ReadFile(filepath.Join(rep.Items[0].Dir, name)); err != nil || string(got) != want {
+			t.Errorf("%s = %q, %v; want %q", name, got, err, want)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(rep.Items[0].Dir, "deleted")); err == nil {
+		t.Error("a file deleted before the newest run came back")
+	}
+}
+
 // A volumes manifest is small, so it gets the manifest limit, not the index one.
 func TestReadJSON_HonoursLimit(t *testing.T) {
 	root := t.TempDir()

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"path"
 	"slices"
 	"strings"
@@ -37,6 +38,9 @@ type Manifest struct {
 	// writer records the links of its own run; none are carried forward from
 	// a parent. Call ValidateLinks before using them.
 	Links map[string]ManifestLink `json:"links,omitempty"`
+	// Root is the mode and owner of the item's own folder, which Files never
+	// contains. It is absent in older manifests and has no chunks.
+	Root *ManifestEntry `json:"root,omitempty"`
 }
 
 // ManifestEntry is one path's metadata + chunks. For directories, Chunks is
@@ -64,6 +68,10 @@ type ManifestEntry struct {
 	// file is stored afresh, so a snapshot is never paired with a newer
 	// raw -wal.
 	SQLiteSnapshot bool `json:"sqlite_snapshot,omitempty"`
+
+	// NameRaw is the path's bytes when they are not valid UTF-8. It exists in
+	// the stored form only: see Manifest.MarshalJSON.
+	NameRaw []byte `json:"name_raw,omitempty"`
 }
 
 // Owner returns the recorded numeric owner, or (-1, -1) when the manifest
@@ -88,6 +96,8 @@ type ManifestLink struct {
 	// Numeric owner of the link itself, nil when unknown, as in ManifestEntry.
 	UID *int
 	GID *int
+
+	nameRaw []byte // as ManifestEntry.NameRaw
 }
 
 // Owner returns the link's recorded numeric owner, or (-1, -1) when it has
@@ -105,11 +115,12 @@ type manifestLinkJSON struct {
 	ModTime   string `json:"modtime,omitempty"`
 	UID       *int   `json:"uid,omitempty"`
 	GID       *int   `json:"gid,omitempty"`
+	NameRaw   []byte `json:"name_raw,omitempty"`
 }
 
 // MarshalJSON implements json.Marshaler.
 func (l ManifestLink) MarshalJSON() ([]byte, error) {
-	stored := manifestLinkJSON{Target: l.Target, ModTime: l.ModTime, UID: l.UID, GID: l.GID}
+	stored := manifestLinkJSON{Target: l.Target, ModTime: l.ModTime, UID: l.UID, GID: l.GID, NameRaw: l.nameRaw}
 	if !utf8.ValidString(l.Target) {
 		stored.TargetRaw = []byte(l.Target)
 	}
@@ -122,9 +133,109 @@ func (l *ManifestLink) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &stored); err != nil {
 		return err
 	}
-	*l = ManifestLink{Target: stored.Target, ModTime: stored.ModTime, UID: stored.UID, GID: stored.GID}
+	*l = ManifestLink{Target: stored.Target, ModTime: stored.ModTime, UID: stored.UID, GID: stored.GID, nameRaw: stored.NameRaw}
 	if len(stored.TargetRaw) > 0 {
 		l.Target = string(stored.TargetRaw)
+	}
+	return nil
+}
+
+// storedManifest is Manifest without its JSON methods.
+type storedManifest Manifest
+
+// MarshalJSON implements json.Marshaler. A Linux file name can hold any bytes,
+// but encoding/json replaces those that are not valid UTF-8, so different
+// names became one key and only one file survived (#1034). Such a path is
+// stored under a readable key of its own with its bytes in name_raw. A release
+// that does not know name_raw restores the file under the readable name.
+func (m Manifest) MarshalJSON() ([]byte, error) {
+	m.Files = storedNames(m.Files, func(e ManifestEntry, raw []byte) ManifestEntry { e.NameRaw = raw; return e })
+	m.Links = storedNames(m.Links, func(l ManifestLink, raw []byte) ManifestLink { l.nameRaw = raw; return l })
+	return json.Marshal(storedManifest(m))
+}
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (m *Manifest) UnmarshalJSON(b []byte) error {
+	var stored storedManifest
+	if err := json.Unmarshal(b, &stored); err != nil {
+		return err
+	}
+	if err := originalNames(stored.Files, func(e *ManifestEntry) []byte { raw := e.NameRaw; e.NameRaw = nil; return raw }); err != nil {
+		return err
+	}
+	if err := originalNames(stored.Links, func(l *ManifestLink) []byte { raw := l.nameRaw; l.nameRaw = nil; return raw }); err != nil {
+		return err
+	}
+	*m = Manifest(stored)
+	return nil
+}
+
+// storedNames returns entries keyed as they are stored. It is entries itself
+// when every path is valid UTF-8.
+func storedNames[E any](entries map[string]E, withRaw func(E, []byte) E) map[string]E {
+	var invalid []string
+	for p := range entries {
+		if !utf8.ValidString(p) {
+			invalid = append(invalid, p)
+		}
+	}
+	if len(invalid) == 0 {
+		return entries
+	}
+	stored := maps.Clone(entries)
+	for _, p := range invalid {
+		delete(stored, p)
+	}
+	slices.Sort(invalid) // so that the same tree gives the same manifest
+	for _, p := range invalid {
+		key := ReadableName(p)
+		for {
+			if _, taken := stored[key]; !taken {
+				break
+			}
+			key += "\uFFFD"
+		}
+		stored[key] = withRaw(entries[p], []byte(p))
+	}
+	return stored
+}
+
+// ReadableName returns p itself when it is valid UTF-8. Otherwise it writes each byte that is not valid UTF-8 as U+FFFD and its hex
+// value, so different names, and the folders they are in, stay apart.
+func ReadableName(p string) string {
+	var b strings.Builder
+	for i := 0; i < len(p); {
+		r, size := utf8.DecodeRuneInString(p[i:])
+		if r == utf8.RuneError && size == 1 {
+			fmt.Fprintf(&b, "\uFFFD%02X", p[i])
+		} else {
+			b.WriteString(p[i : i+size])
+		}
+		i += size
+	}
+	return b.String()
+}
+
+// originalNames undoes storedNames in place. Two entries for one path can only
+// come from a damaged or tampered manifest.
+func originalNames[E any](entries map[string]E, takeRaw func(*E) []byte) error {
+	original := map[string]E{}
+	for key, e := range entries {
+		raw := takeRaw(&e)
+		if len(raw) == 0 {
+			continue
+		}
+		if _, taken := original[string(raw)]; taken {
+			return fmt.Errorf("manifest has two entries for %q", raw)
+		}
+		delete(entries, key)
+		original[string(raw)] = e
+	}
+	for p, e := range original {
+		if _, taken := entries[p]; taken {
+			return fmt.Errorf("manifest has two entries for %q", p)
+		}
+		entries[p] = e
 	}
 	return nil
 }

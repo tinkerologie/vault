@@ -106,6 +106,9 @@ func chunkStagedFolder(
 	if err != nil {
 		return dedup.ID{}, fmt.Errorf("staged folder %q: %w", item.Name, err)
 	}
+	if data, metaErr := readRootBounded(root, "folder_meta.json", bounded.ManifestBytes); metaErr == nil {
+		m.Root = decodeFolderMeta(data).Root
+	}
 	manifestID, err := repo.PutManifest(item.Name, m)
 	if err != nil {
 		return dedup.ID{}, fmt.Errorf("staged folder %q: write manifest: %w", item.Name, err)
@@ -632,7 +635,7 @@ func buildManifestFromStagedTar(
 			if _, already := m.Files[rel]; already || atOrBelowLink(m.Links, rel) {
 				continue
 			}
-			if prev, hasPrev := parent.Files[rel]; hasPrev {
+			if prev, hasPrev := parent.Files[rel]; hasPrev && prev.IsDir == le.IsDir {
 				m.Files[rel] = carriedEntry(prev, listedModeAndOwner(le, prev))
 				totalBytes += prev.Size
 			}

@@ -78,6 +78,11 @@ func walkDedup(repo *dedup.Repo, itemType string, m dedup.Manifest, entry func(s
 		path string
 		link dedup.ManifestLink
 	}
+	// A recovery destination, and Windows in particular, may not take a name
+	// that is not valid UTF-8, so its files come back under a readable one.
+	writeEntry, writeLink := entry, link
+	entry = func(name string, e dedup.ManifestEntry) error { return writeEntry(dedup.ReadableName(name), e) }
+	link = func(name string, l dedup.ManifestLink) error { return writeLink(dedup.ReadableName(name), l) }
 	var links []pendingLink
 	if itemType != "container" {
 		if err := m.ValidateLinks(); err != nil {

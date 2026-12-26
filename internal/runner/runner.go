@@ -3770,6 +3770,12 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 			writes = make(map[string]os.FileInfo)
 			ctx = engine.WithRestoreWrites(ctx, writes)
 		}
+		// Every step is written over the one before it, up to the newest
+		// point, whose listing says what is still there (#1032).
+		replay := engine.NewChainReplay(r.chainListing(chain[len(chain)-1], itemName, passphrase))
+		if err := replay.CheckSelection(filePaths); err != nil {
+			return err
+		}
 		replayedSteps := 0
 		for i, rp := range chain {
 			// Skip steps that conclusively did not capture this item (e.g. the
@@ -3782,7 +3788,7 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 				map[string]any{"step": i + 1, "steps": len(chain), "backup_type": rp.BackupType, "restore_point_id": rp.ID})
 			log.Printf("runner: restoring chain step %d/%d (type=%s, id=%d)",
 				i+1, len(chain), rp.BackupType, rp.ID)
-			if err := r.restoreSinglePoint(ctx, rp, itemName, itemType, destination, passphrase, filePaths, cleanDestination && replayedSteps == 0, reporter); err != nil {
+			if err := r.restoreSinglePoint(engine.WithChainStep(ctx, replay, i == len(chain)-1), rp, itemName, itemType, destination, passphrase, filePaths, cleanDestination && replayedSteps == 0, reporter); err != nil {
 				return fmt.Errorf("restoring chain step %d (id=%d): %w", i+1, rp.ID, err)
 			}
 			replayedSteps++
@@ -3806,6 +3812,29 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 	}
 	settleApprovalsIfNoneApply(ctx, itemType)
 	return r.restoreSinglePoint(ctx, restorePoint, itemName, itemType, destination, passphrase, filePaths, cleanDestination, reporter)
+}
+
+// chainListing reads the effective listing of a chain's newest point, or nil
+// when it has none that can be read.
+func (r *Runner) chainListing(newest db.RestorePoint, itemName, passphrase string) *engine.TarIndex {
+	job, err := r.db.GetJob(newest.JobID)
+	if err != nil {
+		return nil
+	}
+	dest, err := r.db.GetStorageDestination(db.EffectiveStorageDestID(newest, job))
+	if err != nil {
+		return nil
+	}
+	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	if err != nil {
+		return nil
+	}
+	defer storage.CloseAdapter(adapter)
+	listing, ok := r.readItemSidecar(adapter, newest, itemName, engine.ListingSuffix, passphrase)
+	if !ok {
+		return nil
+	}
+	return &listing
 }
 
 // pruneChainResurrected removes files that the classic chain overlay wrote
