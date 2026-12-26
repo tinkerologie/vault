@@ -2,6 +2,15 @@ import { describe, expect, it } from 'vitest'
 import { deleteRestorePointSummary, restoreTargetFor, clearingRestoreSummary } from './restore-confirm.js'
 
 describe('restoreTargetFor (#700)', () => {
+  it('names no shared path for one of several items (#1037)', () => {
+    const item = { type: 'plugin', name: 'a' }
+    expect(restoreTargetFor(item, '/mnt/out', null, true)).toEqual({ path: null, description: 'Its own folder in /mnt/out' })
+    const preview = { type: 'plugin', status: 'resolved', write_targets: [{ kind: 'folder', path: '/mnt/out/a', clearable: false }] }
+    expect(restoreTargetFor(item, '/mnt/out', preview, true)).toEqual({
+      path: null, description: 'Its own folder in the custom location', paths: [{ path: '/mnt/out/a', label: 'Folder', effect: 'merge' }],
+    })
+  })
+
   it.each([
     [{ type: 'folder', name: 'media', settings: '{"path":"/mnt/user/media"}' }, '', '/mnt/user/media'],
     [{ type: 'flash', name: 'Flash Drive', settings: { path: '/boot', preset: 'flash' } }, '', '/boot'],

@@ -40,7 +40,11 @@
     verifying = false
     lastImportResult = null
     lastReconstructResult = null
-    if (sess?.status === 'completed') {
+    // A completed session whose history and Vault Jobs were removed since has
+    // nothing to finish: it starts at Scan & Verify again (#1059).
+    const migrated = (sess?.sets || []).some((s) => s.imported_restore_point_id > 0) ||
+      (sess?.schedules || []).some((s) => s.production_job_id > 0)
+    if (sess?.status === 'completed' && migrated) {
       currentStep = 4
       maxReachedStep = 4
     } else {

@@ -707,10 +707,10 @@ func TestRunner_DigestOnlyMixedJobStaysIncrementalAndDifferential(t *testing.T) 
 			if fake.imageLoadCalls != 1 {
 				t.Fatalf("ImageLoad calls = %d, want 1 (inherited image.tar for localapp)", fake.imageLoadCalls)
 			}
-			if got, err := os.ReadFile(filepath.Join(restoreDest, filepath.Base(localVol), "local.txt")); err != nil || string(got) != "local-v1" {
+			if got, err := os.ReadFile(filepath.Join(restoreDest, "localapp", filepath.Base(localVol), "local.txt")); err != nil || string(got) != "local-v1" {
 				t.Fatalf("restored localapp base file = %q (err=%v), want local-v1", got, err)
 			}
-			if got, err := os.ReadFile(filepath.Join(restoreDest, filepath.Base(localVol), "delta.txt")); err != nil || string(got) != "delta-v2" {
+			if got, err := os.ReadFile(filepath.Join(restoreDest, "localapp", filepath.Base(localVol), "delta.txt")); err != nil || string(got) != "delta-v2" {
 				t.Fatalf("restored localapp delta file = %q (err=%v), want delta-v2", got, err)
 			}
 		})

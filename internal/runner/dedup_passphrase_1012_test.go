@@ -133,7 +133,7 @@ func tree1012(t *testing.T, root string) map[string]string {
 	return files
 }
 
-var restoredTree1012 = map[string]string{"one.txt": "content of one", "two.txt": "content of two"}
+var restoredTree1012 = map[string]string{"one/one.txt": "content of one", "two/two.txt": "content of two"}
 
 func TestDedupRestoreUsesSuppliedPassphrase(t *testing.T) {
 	f := newRecovered1012(t, otherServerKey())

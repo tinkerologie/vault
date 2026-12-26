@@ -143,19 +143,29 @@ func TestPreflightMixedRestorePoint(t *testing.T) {
 		status, code                 string
 	}{
 		{"classic item, not encrypted", "none", "", []string{"two"}, "skip", ""},
-		{"classic item, encrypted", "age", "", []string{"two"}, "fail", ""},
+		{"classic item, encrypted", "age", "", []string{"two"}, "fail", "passphrase_required"},
 		{"deduplicated item, Destination locked", "none", "", []string{"one"}, "fail", "passphrase_required"},
 		{"deduplicated item, unlocked", "age", suppliedPassphrase1012, []string{"one"}, "ok", ""},
 		{"both, classic not encrypted", "none", suppliedPassphrase1012, []string{"one", "two"}, "ok", ""},
-		{"both, classic passphrase wrong", "age", suppliedPassphrase1012, []string{"one", "two"}, "fail", ""},
-		{"whole Restore Point, classic passphrase wrong", "age", suppliedPassphrase1012, nil, "fail", ""},
+		{"both, classic passphrase wrong", "age", suppliedPassphrase1012, []string{"one", "two"}, "fail", "passphrase_wrong"},
+		{"whole Restore Point, classic passphrase wrong", "age", suppliedPassphrase1012, nil, "fail", "passphrase_wrong"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			job, err := f.db.GetJob(f.rp.JobID)
 			if err != nil {
 				t.Fatal(err)
 			}
-			job.Encryption = tc.encryption
+			// The stored file decides, whatever the Job says now.
+			classic := filepath.Join(f.storageDir, f.rp.StoragePath, "two")
+			if err := os.RemoveAll(classic); err != nil {
+				t.Fatal(err)
+			}
+			if tc.encryption == "age" {
+				encryptedFile(t, filepath.Join(classic, "data.tar.age"), "classic-1013", "x")
+			} else {
+				mustWrite(t, filepath.Join(classic, "data.tar"), "x")
+				job.Encryption = "age"
+			}
 			c := checkByID(f.r.PreflightRestore(t.Context(), job, f.rp, PreflightRestoreOptions{Passphrase: tc.passphrase, Items: tc.items}), "decryptable")
 			if c.Status != tc.status || c.Code != tc.code {
 				t.Errorf("decryptable = %+v, want %s %q", c, tc.status, tc.code)

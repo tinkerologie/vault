@@ -107,15 +107,15 @@ func TestPreflightRestore_EncryptedPassphrase(t *testing.T) {
 	}
 	defer d.Close() //nolint:errcheck
 	storageDir := t.TempDir()
-	_ = os.MkdirAll(filepath.Join(storageDir, "j/r"), 0o755)
-	_ = os.WriteFile(filepath.Join(storageDir, "j/r/x"), []byte("x"), 0o644)
+	encryptedFile(t, filepath.Join(storageDir, "j/r/x/data.tar.age"), "correct horse", "x")
 	_, job := newLocalDest(t, d, storageDir, false)
 	job.Encryption = "age"
-	hash, _ := crypto.HashPassphrase("correct horse")
+	// The current Backup Passphrase is another one: it does not matter.
+	hash, _ := crypto.HashPassphrase("wrong")
 	if err := d.SetSetting("encryption_passphrase_hash", hash); err != nil {
 		t.Fatal(err)
 	}
-	rp := db.RestorePoint{StoragePath: "j/r", SizeBytes: 10}
+	rp := db.RestorePoint{StoragePath: "j/r", SizeBytes: 10, Metadata: `{"item_sizes":{"x":10}}`}
 	stubFreeSpace(t, 1<<40)
 	r := &Runner{db: d}
 

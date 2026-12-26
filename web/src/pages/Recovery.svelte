@@ -319,8 +319,8 @@
         <ul class="space-y-2">
           {#if serverKeyAtRisk}
             <li class="text-sm text-text" data-server-key-caution>
-              <p class="font-medium">Save a copy of vault.key, or set a Backup Passphrase</p>
-              <p class="text-xs text-text-muted mt-0.5">No Backup Passphrase is set, so vault.key is the only way to open your deduplicated backups, and it lives on the flash drive this server would lose.</p>
+              <p class="font-medium">Save a copy of vault.key</p>
+              <p class="text-xs text-text-muted mt-0.5">Vault has not confirmed that a Backup Passphrase opens all your deduplicated backups, so vault.key can be the only way, and it lives on the flash drive this server would lose. A Backup Passphrase counts from the next backup to each deduplicated Destination.</p>
               <div class="flex flex-wrap items-center gap-3 mt-1.5">
                 <a href="#{SERVER_KEY_HREF}" class="hit-target text-xs text-vault-text hover:underline font-medium">Download vault.key in Settings →</a>
                 <button type="button" onclick={acknowledgeServerKey} disabled={keyAcknowledging} class="hit-target text-xs font-medium text-text-muted hover:text-text underline disabled:opacity-50">

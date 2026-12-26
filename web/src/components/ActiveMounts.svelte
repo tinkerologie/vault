@@ -1,6 +1,7 @@
 <script>
   import { getMounts } from '../lib/mounts.svelte.js'
   import { api } from '../lib/api.js'
+  import { copyText } from '../lib/clipboard.js'
   import { formatDate, relTime } from '../lib/utils.js'
   import InlineSpinner from './InlineSpinner.svelte'
   import { ICONS } from '../lib/icons.js'
@@ -12,16 +13,17 @@
   let copiedId = $state(null)
   let confirmUnmountId = $state(null)
 
-  function copyPath(mount) {
+  let copyFailedId = $state(null)
+
+  async function copyPath(mount) {
     if (!mount?.mount_path) return
-    navigator.clipboard?.writeText(mount.mount_path)
-      .then(() => {
-        copiedId = mount.id
-        setTimeout(() => {
-          if (copiedId === mount.id) copiedId = null
-        }, 2000)
-      })
-      .catch(() => {})
+    const copied = await copyText(mount.mount_path)
+    copyFailedId = copied ? null : mount.id
+    if (!copied) return
+    copiedId = mount.id
+    setTimeout(() => {
+      if (copiedId === mount.id) copiedId = null
+    }, 2000)
   }
 
   async function performUnmount(mount) {
@@ -81,6 +83,7 @@
                   <span>Copy</span>
                 {/if}
               </button>
+              {#if copyFailedId === m.id}<span role="alert" class="text-xs text-danger">Select the path and copy it.</span>{/if}
             </div>
             {#if m.started_at}
               <p class="text-2xs text-text-dim pt-0.5">Mounted {formatDate(m.started_at)} ({relTime(m.started_at)})</p>

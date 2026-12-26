@@ -842,6 +842,7 @@ func TestCompleteSyncStatusHonest(t *testing.T) {
 		// never "failed" (CodeRabbit review finding on #177).
 		{"noop-success-plus-failure", SyncResult{JobsFailed: 1, jobsOK: 1}, "partial"},
 		{"all-failed", SyncResult{JobsFailed: 3}, "failed"},
+		{"reason", SyncResult{JobsFailed: 2, firstFailure: `"nightly": no such backup`}, "failed"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -862,6 +863,9 @@ func TestCompleteSyncStatusHonest(t *testing.T) {
 			}
 			if tc.wantStatus != "success" && src.LastSyncError == "" {
 				t.Errorf("expected a last_sync_error for %s", tc.wantStatus)
+			}
+			if !strings.Contains(src.LastSyncError, tc.result.firstFailure) {
+				t.Errorf("last_sync_error = %q, want the reason %q (#1040)", src.LastSyncError, tc.result.firstFailure)
 			}
 		})
 	}

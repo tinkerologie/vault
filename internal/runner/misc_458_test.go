@@ -113,7 +113,7 @@ func TestClosedDatabasePathsA458(t *testing.T) {
 	if got := r.appdataPath(); got == "" {
 		t.Fatal("appdataPath must fall back to the default")
 	}
-	if c := r.checkDecryptable(db.Job{Encryption: "age"}, "pw"); c.Status != "warn" {
+	if c := r.checkDecryptable(t.Context(), storage.NewLocalAdapter(t.TempDir()), db.Job{Encryption: "age"}, db.RestorePoint{}, PreflightRestoreOptions{Passphrase: "pw"}); c.Status != "warn" {
 		t.Fatalf("checkDecryptable status %q, want warn", c.Status)
 	}
 	if _, _, err := r.ScanStorageOrphans(dest); err == nil {

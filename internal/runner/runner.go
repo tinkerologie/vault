@@ -3188,6 +3188,7 @@ func (r *Runner) runPublishedRestore(ctx context.Context, cancel context.CancelC
 	for _, t := range targets {
 		targetNames = append(targetNames, t.Name)
 	}
+	itemDestinations := RestoreDestinations(destination, targetNames)
 
 	r.broadcast(map[string]any{
 		"type":               "job_run_started",
@@ -3236,6 +3237,7 @@ func (r *Runner) runPublishedRestore(ctx context.Context, cancel context.CancelC
 
 	var (
 		requestReason string
+		cancelled     bool
 		itemsDone     int
 		itemsFailed   int
 		itemResults   []map[string]any
@@ -3247,9 +3249,9 @@ func (r *Runner) runPublishedRestore(ctx context.Context, cancel context.CancelC
 	)
 
 	for _, t := range targets {
-		if errors.Is(context.Cause(ctx), errOperatorRestoreStop) {
+		if restoreStopped(ctx) {
 			itemResults = append(itemResults, map[string]any{"name": t.Name, "type": t.Type, "status": "not_attempted"})
-			requestReason = "stopped_by_operator"
+			cancelled = true
 			continue
 		}
 		reporter := restoreProgressReporter{
@@ -3296,12 +3298,14 @@ func (r *Runner) runPublishedRestore(ctx context.Context, cancel context.CancelC
 		var restoreErr error
 		var operatorDiagnostic string
 		if approved == nil {
-			restoreErr = r.restoreItemWithReporter(itemCtx, restorePoint, t.Name, t.Type, destination, passphrase, t.FilePaths, t.CleanDestination, reporter)
+			restoreErr = r.restoreItemWithReporter(itemCtx, restorePoint, t.Name, t.Type, itemDestinations[t.Name], passphrase, t.FilePaths, t.CleanDestination, reporter)
 		} else {
 			itemCtx = context.WithValue(itemCtx, approvedRestoreKey{}, true)
 			restoreErr = approved.Plan.Work.restore(itemCtx, r, approved, passphrase, reporter)
 		}
-		stopped := errors.Is(context.Cause(ctx), errOperatorRestoreStop) && errors.Is(restoreErr, context.Canceled)
+		// Whatever a wizard restore reports after a stop follows from the
+		// stop: closing the storage connection, for one, gives its own error.
+		stopped := restoreErr != nil && restoreStopped(ctx) && (approved == nil || errors.Is(restoreErr, context.Canceled))
 		if approved != nil && !stopped {
 			if restoreErr != nil {
 				requestReason = approvedRestoreFailure(restoreErr)
@@ -3334,9 +3338,13 @@ func (r *Runner) runPublishedRestore(ctx context.Context, cancel context.CancelC
 			event["vm_readiness"] = vmReadiness
 		}
 		if stopped {
-			requestReason = "stopped_by_operator"
+			cancelled = true
 			result["status"] = "cancelled"
-			r.runLog(runID, runLogLevelWarn, "Restore stopped by operator. The restore location may be partly restored.", nil)
+			message := "Restore cancelled."
+			if errors.Is(context.Cause(ctx), errOperatorRestoreStop) {
+				message = "Restore stopped by operator."
+			}
+			r.runLog(runID, runLogLevelWarn, message+" The restore location may be partly restored.", nil)
 		} else if restoreErr != nil {
 			itemsFailed++
 			result["status"] = "failed"
@@ -3398,8 +3406,8 @@ func (r *Runner) runPublishedRestore(ctx context.Context, cancel context.CancelC
 
 	// Finalise the run.
 	status := "completed"
-	if requestReason == "stopped_by_operator" {
-		status = "cancelled"
+	if cancelled {
+		status, requestReason = "cancelled", "stopped_by_operator"
 	} else if itemsFailed > 0 && itemsDone > 0 {
 		status = "partial"
 	} else if itemsFailed > 0 {
@@ -3706,6 +3714,10 @@ func (r *Runner) restoreItemWithReporter(ctx context.Context, restorePoint db.Re
 		ctx = engine.WithRestoreWarnings(ctx, warnings)
 	}
 	err := r.restoreItemChain(ctx, restorePoint, itemName, itemType, destination, passphrase, filePaths, cleanDestination, reporter)
+	if err != nil && restoreStopped(ctx) {
+		r.logRestoreCancelled(itemName, itemType)
+		return err
+	}
 	r.sendRestoreNotification(restorePoint.JobID, itemName, itemType, err, warnings.List()...)
 	return err
 }
@@ -3718,6 +3730,9 @@ func (r *Runner) restoreItemChain(ctx context.Context, restorePoint db.RestorePo
 		return fmt.Errorf("%w: restore point %d is an unrepaired AppData Backup import; repair it via guided migration first", ErrLegacyRestoreUnsupported, restorePoint.ID)
 	}
 	if err := checkRestorePointImageFormatSupported(restorePoint, itemName); err != nil {
+		return err
+	}
+	if err := r.CheckOriginalLocation(restorePoint.JobID, itemName, itemType, destination); err != nil {
 		return err
 	}
 	flashOpts, isFlash, err := r.FlashRestorePoint(restorePoint, itemName, itemType)
@@ -5255,7 +5270,10 @@ func (r *Runner) stageRestorePointItemFrom(ctx context.Context, job db.Job, dest
 // storage.RestorePartSize and job.EffectiveUploadConcurrency().
 func (r *Runner) downloadRestoreFile(ctx context.Context, adapter storage.Adapter, fi storage.FileInfo, tmpDir, passphrase, compression string, expected map[string]string, onBytes func(int64), partSize int64, concurrency int) error {
 	storageName := filepath.Base(fi.Path)
-	encrypted := strings.HasSuffix(storageName, ".age") && passphrase != ""
+	encrypted := strings.HasSuffix(storageName, ".age")
+	if encrypted && passphrase == "" {
+		return errors.New("this backup is encrypted: enter the Backup Passphrase that was set when it was made")
+	}
 
 	if !encrypted && fi.Size >= 2*partSize && !r.objectIsCompressed(adapter, fi.Path) {
 		return r.downloadParallelPlain(ctx, adapter, fi, tmpDir, expected, onBytes, partSize, concurrency)
@@ -5595,6 +5613,13 @@ func (r *Runner) sendNotification(job db.Job, status string, done, failed int, s
 		return
 	}
 	r.notifier.Dispatch(msg, notify.Route{JobID: job.ID, NotifyOn: job.NotifyOn})
+}
+
+// logRestoreCancelled records an item whose restore a person cancelled. That is
+// not a failure, so it raises no alert (#1043).
+func (r *Runner) logRestoreCancelled(itemName, itemType string) {
+	r.logActivity("warning", "restore", fmt.Sprintf("Restore cancelled: %s", itemName),
+		structuredDetails(map[string]any{"item_name": itemName, "item_type": itemType}))
 }
 
 // sendRestoreNotification records a restore outcome in the Activity Log and
@@ -7292,6 +7317,9 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		}
 		if _, ok := knownItems[job.ID]; ok {
 			rpMeta[importMetaCreatedJob] = true
+		}
+		if v, ok := b["encryption"].(string); ok && v != "" {
+			rpMeta["encryption"] = v
 		}
 		if v, ok := b["item_sizes"].(map[string]any); ok && len(v) > 0 {
 			rpMeta["item_sizes"] = v

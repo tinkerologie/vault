@@ -3,6 +3,7 @@ package mount
 import (
 	"bytes"
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -68,7 +69,8 @@ func TestManager_NonDedupFails(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error mounting non-dedup restore point, got nil")
 	}
-	if err.Error() != "mount: only deduplicated backups support random-access FUSE mounting" {
+	var refused *RefusedError
+	if !errors.As(err, &refused) || refused.Reason != reasonClassic {
 		t.Errorf("unexpected error message: %v", err)
 	}
 }
@@ -138,7 +140,7 @@ func TestManager_MissingManifestFails(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error on missing manifest, got nil")
 	}
-	if !strings.Contains(err.Error(), "mount: no manifests found in restore point") {
+	if !strings.Contains(err.Error(), reasonNoManifests) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
@@ -207,7 +209,7 @@ func TestManager_MiskeyedRepoUsesEscrow(t *testing.T) {
 
 	_ = d.SetSetting("encryption_passphrase", "pw")
 	_, err = mgr.MountRestorePoint(context.Background(), jobID, rpID)
-	if err == nil || !strings.Contains(err.Error(), "no manifests found") {
+	if err == nil || !strings.Contains(err.Error(), reasonNoManifests) {
 		t.Fatalf("with passphrase: %v, want to get past the key check to the empty restore point", err)
 	}
 }

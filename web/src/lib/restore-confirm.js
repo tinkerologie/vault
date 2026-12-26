@@ -16,6 +16,12 @@ const WRITE_TARGET_LABELS = {
   template: () => 'Unraid template',
   disk: (t) => `Disk ${t.mount || ''}`.trim(),
   nvram: () => 'NVRAM',
+  folder: () => 'Folder',
+}
+
+const SERVER_PATHS = {
+  container: 'Exact host paths from the saved configuration',
+  vm: 'Exact host paths from the backed-up VM',
 }
 
 /** What step 3 says when reading the exact host paths needs the Backup Passphrase (#926). */
@@ -30,7 +36,7 @@ const UNRESOLVED_REASONS = {
 }
 
 /**
- * The exact host paths the server resolved for one container or VM restore
+ * The exact host paths the server resolved for one item's restore
  * (write-targets `items[].write_targets`, #716). `effect` is `clearable` for a
  * volume that clearing empties first, `merge` for a volume too shallow to
  * clear, and `overwrite` for a file replaced with the backed-up copy.
@@ -45,12 +51,12 @@ function serverTargets(preview, fallback) {
   const paths = targets.filter((t) => t.path && WRITE_TARGET_LABELS[t.kind]).map((t) => ({
     path: t.path,
     label: WRITE_TARGET_LABELS[t.kind](t),
-    effect: t.kind === 'volume' ? (t.clearable ? 'clearable' : 'merge') : 'overwrite',
+    effect: t.kind === 'volume' || t.kind === 'folder' ? (t.clearable ? 'clearable' : 'merge') : 'overwrite',
   }))
   const domain = targets.find((t) => t.kind === 'domain')?.name
   return {
     path: null,
-    description: preview.type === 'vm' ? 'Exact host paths from the backed-up VM' : 'Exact host paths from the saved configuration',
+    description: SERVER_PATHS[preview.type] || 'Its own folder in the custom location',
     paths,
     ...(domain ? { domain } : {}),
   }
@@ -70,18 +76,21 @@ const PLUGIN_CONFIG_DIRS = { 'dynamix.unraid.net': 'dynamix.my.servers' }
  * @param {{ type?: string, item_type?: string, name?: string, item_name?: string, settings?: any }} item
  * @param {string} [customDestination] the unit's custom restore location, if chosen
  * @param {object} [preview] the server's write targets for this item
+ * @param {boolean} [shared] several items go to the custom location, so each
+ *   gets its own folder there (#1037)
  * @returns {{ path: string | null, description: string, paths?: { path: string, label: string, effect: string }[], domain?: string, unresolved?: string }}
  */
-export function restoreTargetFor(item, customDestination = '', preview = null) {
+export function restoreTargetFor(item, customDestination = '', preview = null, shared = false) {
   const type = effectiveItemType(item)
   const custom = (customDestination || '').trim()
-  if (preview && (type === 'container' || type === 'vm')) {
-    const fallback = custom
-      ? { path: custom, description: 'Custom location' }
-      : { path: null, description: UNRECORDED_TARGETS[type] }
+  const chosen = shared
+    ? { path: null, description: `Its own folder in ${custom}` }
+    : { path: custom, description: 'Custom location' }
+  if (preview && (shared || type === 'container' || type === 'vm')) {
+    const fallback = custom ? chosen : { path: null, description: UNRECORDED_TARGETS[type] }
     return serverTargets({ type, ...preview }, fallback)
   }
-  if (custom) return { path: custom, description: 'Custom location' }
+  if (custom) return chosen
   const name = item?.name || item?.item_name || ''
   const settings = parseConfig(item?.settings) || {}
   if ((type === 'folder' || type === 'flash') && typeof settings.path === 'string' && settings.path) {
