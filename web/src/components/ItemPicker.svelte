@@ -877,6 +877,8 @@
               </div>
               {#if plugin.settings?.has_config}
                 <span class="text-xs px-2 py-0.5 rounded-full shrink-0 bg-hue-blue-bg/15 text-hue-blue">config</span>
+              {:else}
+                <span class="text-xs px-2 py-0.5 rounded-full shrink-0 bg-surface-4 text-text-muted" title="This plugin has no configuration folder, so only its installer is backed up">installer only</span>
               {/if}
             </button>
           {/each}

@@ -1243,6 +1243,24 @@ func (r *Runner) reconcileAutoIncludeContainers(job db.Job, items *[]db.JobItem)
 	}
 }
 
+// warnPluginInstallerOnly says in the run log that a plugin has no
+// configuration folder, so a backup of its installer alone is not taken for a
+// backup of its settings (#1025).
+func (r *Runner) warnPluginInstallerOnly(runID int64, item db.JobItem) {
+	name := item.ItemID
+	if name == "" {
+		name = item.ItemName
+	}
+	if dir, only := pluginInstallerOnly(name); only {
+		r.runLog(runID, runLogLevelWarn,
+			fmt.Sprintf("%s has no configuration folder (%s): only its installer is backed up", item.ItemName, dir),
+			map[string]any{"item_name": item.ItemName, "item_type": item.ItemType, "config_dir": dir})
+	}
+}
+
+// pluginInstallerOnly is a var so tests can stand in for the flash drive.
+var pluginInstallerOnly = engine.PluginInstallerOnly
+
 // newHandler instantiates the engine handler for the given backup item type.
 // Shared by the classic (stageItemLocally / restoreStagedItem) and chunked
 // (backupItemChunked / restoreSinglePointChunked) paths so all five handler

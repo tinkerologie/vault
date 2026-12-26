@@ -477,6 +477,9 @@ func (p *fanoutRun) captureItem(ctx context.Context, item db.JobItem) (int, bool
 		fmt.Sprintf("Backing up %s (%s)%s — item %d of %d",
 			item.ItemName, item.ItemType, once, p.position, len(p.items)),
 		map[string]any{"item_name": item.ItemName, "item_type": item.ItemType, "destinations": len(p.healthy)})
+	if item.ItemType == "plugin" {
+		r.warnPluginInstallerOnly(runID, item)
+	}
 	p.liveItems.start(fanoutItemKey{itemType: item.ItemType, itemName: item.ItemName})
 
 	stageCtx, vmCapture := withVMShutdownCapture(itemCtx, item.ItemType)

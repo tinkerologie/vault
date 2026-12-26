@@ -6,6 +6,7 @@ describe('restoreTargetFor (#700)', () => {
     [{ type: 'folder', name: 'media', settings: '{"path":"/mnt/user/media"}' }, '', '/mnt/user/media'],
     [{ type: 'flash', name: 'Flash Drive', settings: { path: '/boot', preset: 'flash' } }, '', '/boot'],
     [{ type: 'plugin', name: 'unassigned.devices' }, '', '/boot/config/plugins/unassigned.devices'],
+    [{ type: 'plugin', name: 'dynamix.unraid.net' }, '', '/boot/config/plugins/dynamix.my.servers'],
     [{ type: 'zfs', name: 'data', settings: { dataset: 'tank/data' } }, '', 'tank/data'],
     [{ type: 'zfs', name: 'data' }, '', 'data'],
     [{ type: 'container', name: 'plex' }, ' /mnt/user/restore ', '/mnt/user/restore'],

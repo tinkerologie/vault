@@ -9,6 +9,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -72,14 +73,50 @@ func parsePluginDisplayName(data []byte) string {
 // temporary directory; production never reassigns it.
 var pluginsDir = "/boot/config/plugins"
 
-// pluginPath returns the canonical config directory for a plugin under
+// pluginConfigDirs names the config directory of each plugin that does not keep
+// its configuration in a directory of its own name (#1025). The restore wizard
+// shows the same path (web/src/lib/restore-confirm.js).
+var pluginConfigDirs = map[string]string{
+	"dynamix.unraid.net": "dynamix.my.servers", // Unraid Connect
+}
+
+// pluginPath returns the config directory for a plugin under
 // /boot/config/plugins/. Shared by Backup (tar) and BackupChunked (dedup) so
 // both code paths agree on what the plugin's "data" lives in.
 func pluginPath(name string) string {
 	if name == "" {
 		return ""
 	}
+	if dir, ok := pluginConfigDirs[name]; ok {
+		name = dir
+	}
 	return filepath.Join(pluginsDir, name)
+}
+
+// pluginHasConfig reports whether dir is a directory. A missing one is normal:
+// some plugins only have an installer. Any other failure to look is an error,
+// so an unreadable configuration is never taken for an absent one.
+func pluginHasConfig(dir string) (bool, error) {
+	info, err := os.Stat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return info.IsDir(), nil
+}
+
+// PluginInstallerOnly reports whether a backup of the named plugin holds only
+// its installer, and the config directory that does not exist.
+func PluginInstallerOnly(name string) (string, bool) {
+	safeName, err := normalizeRestoreComponent(name)
+	if err != nil {
+		return "", false
+	}
+	dir := pluginPath(safeName)
+	has, err := pluginHasConfig(dir)
+	return dir, err == nil && !has
 }
 
 // checkPluginConfigDir refuses a plugin config directory that is not where it
@@ -180,10 +217,10 @@ func (h *PluginHandler) ListItems() ([]BackupItem, error) {
 		plgPath := filepath.Join(pluginsDir, entry.Name())
 
 		// Check if a per-plugin config directory exists.
-		configDir := filepath.Join(pluginsDir, name)
-		hasConfig := false
-		if info, statErr := os.Stat(configDir); statErr == nil && info.IsDir() {
-			hasConfig = true
+		configDir := pluginPath(name)
+		hasConfig, statErr := pluginHasConfig(configDir)
+		if statErr != nil {
+			log.Printf("plugin: checking config directory of %q: %v", name, statErr)
 		}
 
 		displayName := pluginDisplayName(plgPath)
@@ -249,7 +286,11 @@ func (h *PluginHandler) Backup(ctx context.Context, item BackupItem, destDir str
 	if err := checkPluginConfigDir(configDir); err != nil {
 		return nil, fmt.Errorf("refusing to back up plugin config: %w", err)
 	}
-	if info, err := os.Stat(configDir); err == nil && info.IsDir() {
+	hasConfig, err := pluginHasConfig(configDir)
+	if err != nil {
+		return nil, fmt.Errorf("reading plugin config directory: %w", err)
+	}
+	if hasConfig {
 		effectiveCompression := MaybeDowngradeCompression(configDir, item.Compression)
 		archivePath := filepath.Join(destDir, "config.tar"+archiveExt(effectiveCompression))
 
@@ -410,11 +451,15 @@ func (h *PluginHandler) BackupChunked(ctx context.Context, item BackupItem, repo
 		return dedup.ID{}, fmt.Errorf("invalid plugin name: %w", err)
 	}
 	src, _ := item.Settings["path"].(string)
+	hasConfig := true
 	if src == "" {
 		if err := checkPluginConfigDir(pluginPath(safeName)); err != nil {
 			return dedup.ID{}, fmt.Errorf("plugin: %w", err)
 		}
 		src = pluginPath(safeName)
+		if hasConfig, err = pluginHasConfig(src); err != nil {
+			return dedup.ID{}, fmt.Errorf("plugin: reading config directory: %w", err)
+		}
 	} else if _, err := safepath.CheckFolderLocation(src); err != nil {
 		return dedup.ID{}, fmt.Errorf("plugin: %w", err)
 	}
@@ -434,13 +479,15 @@ func (h *PluginHandler) BackupChunked(ctx context.Context, item BackupItem, repo
 	}
 	proxy := BackupItem{Name: item.Name, Type: "folder", Settings: proxySettings}
 	fh := &FolderHandler{}
-	m, _, _, err := fh.buildChunkedManifest(ctx, proxy, repo, parent, progress)
-	if err != nil {
-		return dedup.ID{}, fmt.Errorf("plugin: chunking config for %q: %w", item.Name, err)
+	m := dedup.Manifest{Version: dedup.ManifestVersion, Item: item.Name, Files: map[string]dedup.ManifestEntry{}}
+	if hasConfig {
+		if m, _, _, err = fh.buildChunkedManifest(ctx, proxy, repo, parent, progress); err != nil {
+			return dedup.ID{}, fmt.Errorf("plugin: chunking config for %q: %w", item.Name, err)
+		}
 	}
 
 	// Record the .plg installer out-of-tree in the manifest. A missing
-	// installer is optional; anything else that is not a plain regular file
+	// installer is optional when there is a configuration; anything else that is not a plain regular file
 	// (a planted symlink, FIFO or directory) fails the backup, through the same
 	// pinned reader as the classic backup (#595). Attached before PutManifest
 	// because the config manifest is not yet flushed and so cannot be read back
@@ -453,7 +500,7 @@ func (h *PluginHandler) BackupChunked(ctx context.Context, item BackupItem, repo
 			return dedup.ID{}, fmt.Errorf("plugin: storing .plg for %q: %w", item.Name, pErr)
 		}
 		m.Installer = &dedup.ManifestEntry{Size: int64(len(plgData)), Chunks: []dedup.ID{chunkID}}
-	case !errors.Is(rErr, os.ErrNotExist):
+	case !hasConfig || !errors.Is(rErr, os.ErrNotExist):
 		return dedup.ID{}, fmt.Errorf("plugin: reading .plg for %q: %w", item.Name, rErr)
 	}
 	manifestID, err := repo.PutManifest(item.Name, m)
@@ -501,6 +548,15 @@ func (h *PluginHandler) RestoreChunked(ctx context.Context, item BackupItem, rep
 	proxySettings := map[string]any{"path": destPath}
 	if rfp := extractRestoreFilePaths(item.Settings); rfp != nil {
 		proxySettings["restore_file_paths"] = rfp
+	}
+	m, err := repo.GetManifest(manifestID)
+	if err != nil {
+		return fmt.Errorf("plugin: reading manifest for %q: %w", item.Name, err)
+	}
+	if m.Installer != nil && len(m.Files) == 0 {
+		// Installer only: leave whatever configuration is there now, as the
+		// classic restore does.
+		return h.restorePluginInstaller(ctx, item, repo, manifestID)
 	}
 	proxy := BackupItem{Name: item.Name, Type: "folder", Settings: proxySettings}
 	fh := &FolderHandler{}

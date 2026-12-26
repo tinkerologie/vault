@@ -56,6 +56,11 @@ function serverTargets(preview, fallback) {
   }
 }
 
+// Plugins that keep their configuration in a folder with another name. Same
+// list as pluginConfigDirs in internal/engine/plugin.go (#1025).
+/** @type {Record<string, string>} */
+const PLUGIN_CONFIG_DIRS = { 'dynamix.unraid.net': 'dynamix.my.servers' }
+
 /**
  * Where one item is restored to. An exact path when the wizard knows it; when
  * the path is only read from the backup at restore time, `path` is null and
@@ -82,7 +87,9 @@ export function restoreTargetFor(item, customDestination = '', preview = null) {
   if ((type === 'folder' || type === 'flash') && typeof settings.path === 'string' && settings.path) {
     return { path: settings.path, description: 'Original location' }
   }
-  if (type === 'plugin' && name) return { path: `/boot/config/plugins/${name}`, description: 'Original location' }
+  if (type === 'plugin' && name) {
+    return { path: `/boot/config/plugins/${PLUGIN_CONFIG_DIRS[name] || name}`, description: 'Original location' }
+  }
   if (type === 'zfs') return { path: settings.dataset || name, description: 'Original dataset' }
   return { path: null, description: UNRECORDED_TARGETS[type] || 'The original location, read from the backup' }
 }
