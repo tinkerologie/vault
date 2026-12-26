@@ -1,5 +1,5 @@
 /* global process */
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { beforeAll, describe, expect, it } from 'vitest'
 import { calendarDays, calendarTotals, sizeTrendChange } from './dashboardCharts.js'
 
 const DAY = 86400000
@@ -28,8 +28,10 @@ describe('sizeTrendChange (#1027)', () => {
 
 describe('calendarDays (#1027)', () => {
   const zone = process.env.TZ
-  beforeAll(() => { process.env.TZ = 'Australia/Brisbane' })
-  afterAll(() => { if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone })
+  beforeAll(() => {
+    process.env.TZ = 'Australia/Brisbane'
+    return () => { if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone }
+  })
   // Saturday 26 December 2026, 10:00 in Brisbane.
   const now = () => new Date('2026-12-26T00:00:00Z')
   const run = (start, total_bytes = 100, status = 'success') => ({ start, status, total_bytes })

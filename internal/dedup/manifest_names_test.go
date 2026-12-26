@@ -15,11 +15,11 @@ func TestManifestKeepsNamesThatAreNotUTF8(t *testing.T) {
 		Version: ManifestVersion,
 		Item:    "item",
 		Files: map[string]ManifestEntry{
-			"caf\xe9":             {IsDir: true},
-			"caf\xe9/a.txt":       {Size: 1, UID: &uid, GID: &uid},
-			"caf\xe8/a.txt":       {Size: 2},
-			"caf\uFFFDE9/a.txt":   {Size: 3}, // the readable form of the first
-			"caf\u00e9/plain.txt": {Size: 4},
+			"r\xe9":             {IsDir: true},
+			"r\xe9/a.txt":       {Size: 1, UID: &uid, GID: &uid},
+			"r\xe8/a.txt":       {Size: 2},
+			"r\uFFFDE9/a.txt":   {Size: 3}, // the readable form of the first
+			"r\u00e9/plain.txt": {Size: 4},
 		},
 		Links: map[string]ManifestLink{"l\xff": {Target: "t\xfe"}, "l\xfe": {Target: "u"}},
 		Root:  &ManifestEntry{Mode: 0o750, UID: &uid, GID: &uid},

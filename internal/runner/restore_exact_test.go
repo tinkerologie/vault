@@ -90,7 +90,7 @@ func TestChainRestoresPathsThatChangedType(t *testing.T) {
 // Names keep their spaces and their bytes (#1033, #1034).
 func TestRestoreKeepsExactNames(t *testing.T) {
 	exactJobs(t, "incremental", func(t *testing.T, j *linkJob) {
-		names := []string{"same.txt", " same.txt", "same.txt ", " ", "d/f", " d/f", "d /f", "x/ ", "new\nline", "back\\slash", "caf\xe9.txt", "caf\xe8.txt", "\xff/f", "\xfe/f"}
+		names := []string{"same.txt", " same.txt", "same.txt ", " ", "d/f", " d/f", "d /f", "x/ ", "new\nline", "back\\slash", "r\xe9.txt", "r\xe8.txt", "\xff/f", "\xfe/f"}
 		for _, name := range names {
 			if err := os.MkdirAll(filepath.Join(j.src, filepath.Dir(name)), 0o755); err != nil {
 				t.Skipf("this filesystem does not take %q: %v", name, err)
@@ -119,10 +119,10 @@ func TestRestoreKeepsExactNames(t *testing.T) {
 
 		// The picker names a file as the listing shows it.
 		out := t.TempDir()
-		if err := j.restore(t, second, out, " same.txt", "caf\uFFFD.txt"); err != nil {
+		if err := j.restore(t, second, out, " same.txt", "r\uFFFD.txt"); err != nil {
 			t.Fatal(err)
 		}
-		if got := treeOf(t, out); len(got) != 3 || got[" same.txt"] != want[" same.txt"] || got["caf\xe9.txt"] != want["caf\xe9.txt"] {
+		if got := treeOf(t, out); len(got) != 3 || got[" same.txt"] != want[" same.txt"] || got["r\xe9.txt"] != want["r\xe9.txt"] {
 			t.Fatalf("partial restore gave %q", got)
 		}
 	})
