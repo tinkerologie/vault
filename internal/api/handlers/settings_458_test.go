@@ -138,6 +138,32 @@ func TestSettingsSetEncryption458_Failures(t *testing.T) {
 	})
 }
 
+// Issue #1068: a write that fails halfway keeps the old passphrase whole, and
+// Vault doesn't answer that encryption is off.
+func TestSettingsSetEncryption_FailedWriteChangesNothing(t *testing.T) {
+	t.Parallel()
+	for name, body := range map[string]string{"remove": `{"passphrase":""}`, "replace": `{"passphrase":"walnut-harbour-77"}`} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h, d := settingsHandler458(t, bytes.Repeat([]byte{1}, 32))
+			w := httptest.NewRecorder()
+			h.SetEncryption(w, httptest.NewRequest(http.MethodPost, "/x", strings.NewReader(`{"passphrase":"hunter-orchid-42"}`)))
+			wantStatus458(t, w, http.StatusOK)
+			failSettingKey458(t, d, "encryption_passphrase_sealed")
+
+			w = httptest.NewRecorder()
+			h.SetEncryption(w, fromVaultHost(httptest.NewRequest(http.MethodPost, "/x", strings.NewReader(body))))
+			wantStatus458(t, w, http.StatusInternalServerError)
+
+			w = httptest.NewRecorder()
+			h.VerifyEncryption(w, httptest.NewRequest(http.MethodPost, "/x", strings.NewReader(`{"passphrase":"hunter-orchid-42"}`)))
+			if !strings.Contains(w.Body.String(), `"valid":true`) {
+				t.Errorf("the old passphrase no longer verifies: %s", w.Body)
+			}
+		})
+	}
+}
+
 func TestSettingsGetEncryptionPassphrase458_UnsealError(t *testing.T) {
 	t.Parallel()
 	h, d := settingsHandler458(t, bytes.Repeat([]byte{2}, 32))

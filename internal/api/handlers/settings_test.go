@@ -18,6 +18,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/diagnostics"
+	"github.com/tinkerologie/vault/internal/restorerequest"
 	"github.com/tinkerologie/vault/internal/snapresume"
 )
 
@@ -775,6 +776,12 @@ func TestSetEncryption_RefusesWeakPassphrase(t *testing.T) {
 	}
 }
 
+// fromVaultHost marks a request as the API middleware does for one that comes
+// from the Vault host.
+func fromVaultHost(r *http.Request) *http.Request {
+	return r.WithContext(restorerequest.WithPrincipal(r.Context(), restorerequest.Principal{LocalReview: true}))
+}
+
 func TestSetEncryption_EmptyPassphraseDisables(t *testing.T) {
 	t.Parallel()
 	h := newTestSettingsHandler(t)
@@ -792,7 +799,7 @@ func TestSetEncryption_EmptyPassphraseDisables(t *testing.T) {
 	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/settings/encryption",
 		strings.NewReader(`{"passphrase":""}`))
 	w2 := httptest.NewRecorder()
-	h.SetEncryption(w2, req2)
+	h.SetEncryption(w2, fromVaultHost(req2))
 
 	if w2.Code != http.StatusOK {
 		t.Fatalf("disable: status = %d, want 200; body: %s", w2.Code, w2.Body.String())

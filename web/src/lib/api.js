@@ -357,7 +357,9 @@ export const api = {
   // Confirms a copy of this server's vault.key is kept off the server (#714).
   acknowledgeServerKey: () => request('POST', '/settings/server-key/acknowledge', {}),
   getEncryptionStatus: () => request('GET', '/settings/encryption'),
-  setEncryption: (passphrase) => request('POST', '/settings/encryption', { passphrase }),
+  // A browser that uses the API key must prove it knows the current passphrase (#1068).
+  setEncryption: (passphrase, currentPassphrase = '') =>
+    request('POST', '/settings/encryption', { passphrase, ...(currentPassphrase && { current_passphrase: currentPassphrase }) }),
   verifyEncryption: (passphrase) => request('POST', '/settings/encryption/verify', { passphrase }),
   getEncryptionPassphrase: () => request('GET', '/settings/encryption/passphrase'),
 

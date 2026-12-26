@@ -85,6 +85,13 @@
   let encMismatch = $derived(!!encPassphrase && !!encConfirm && encPassphrase !== encConfirm)
   let changeNewPass = $state('')
   let changeConfirmPass = $state('')
+  // A browser that uses the API key must give the current passphrase to change
+  // or remove it (#1068). A proxy can add the key without the page knowing, so
+  // the daemon's answer turns the field on too.
+  let currentPass = $state('')
+  let currentPassError = $state('')
+  let daemonAskedCurrentPass = $state(false)
+  let askCurrentPass = $derived(isRemoteKeyClient() || daemonAskedCurrentPass)
   let changeMismatch = $derived(!!changeNewPass && !!changeConfirmPass && changeNewPass !== changeConfirmPass)
 
   // Staging state
@@ -550,6 +557,19 @@
     }
   }
 
+  function clearCurrentPass() {
+    currentPass = ''
+    currentPassError = ''
+  }
+
+  /** Shows a refused current passphrase beside its field. Returns whether it was one. */
+  function currentPassRefused(e) {
+    if (!e.code?.startsWith('current_passphrase_')) return false
+    daemonAskedCurrentPass = true
+    currentPassError = e.code === 'current_passphrase_wrong' ? 'The current passphrase is wrong' : 'Enter the current passphrase'
+    return true
+  }
+
   async function saveEncryption() {
     if (encPassphrase !== encConfirm) {
       showToast('Passphrases do not match', 'error')
@@ -561,14 +581,15 @@
     }
     encSaving = true
     try {
-      await api.setEncryption(encPassphrase)
+      await api.setEncryption(encPassphrase, currentPass)
       encryptionEnabled = true
+      clearCurrentPass()
       encPassphrase = ''
       encConfirm = ''
       markSaved('encryption')
       showToast('Encryption passphrase set', 'success')
     } catch (e) {
-      showToast(e.message, 'error')
+      if (!currentPassRefused(e)) showToast(e.message, 'error')
     } finally {
       encSaving = false
     }
@@ -587,17 +608,24 @@
   }
 
   async function doRemoveEncryption() {
-    confirmEncRemoval = false
     encSaving = true
+    currentPassError = ''
     try {
-      await api.setEncryption('')
+      await api.setEncryption('', currentPass)
+      confirmEncRemoval = false
+      clearCurrentPass()
       encryptionEnabled = false
       revealedPassphrase = ''
       showingPassphrase = false
       changingPassphrase = false
       showToast('Encryption disabled', 'success')
     } catch (e) {
-      showToast(e.message, 'error')
+      // The dialog stays open for another try at the passphrase.
+      if (!currentPassRefused(e)) {
+        confirmEncRemoval = false
+        clearCurrentPass()
+        showToast(e.message, 'error')
+      }
     } finally {
       encSaving = false
     }
@@ -884,12 +912,14 @@
 
   function startChangePassphrase() {
     changingPassphrase = true
+    clearCurrentPass()
     changeNewPass = ''
     changeConfirmPass = ''
   }
 
   function cancelChangePassphrase() {
     changingPassphrase = false
+    clearCurrentPass()
     changeNewPass = ''
     changeConfirmPass = ''
   }
@@ -905,15 +935,16 @@
     }
     encSaving = true
     try {
-      await api.setEncryption(changeNewPass)
+      await api.setEncryption(changeNewPass, currentPass)
       changingPassphrase = false
+      clearCurrentPass()
       changeNewPass = ''
       changeConfirmPass = ''
       revealedPassphrase = ''
       showingPassphrase = false
       showToast('Encryption passphrase changed. Existing backups still require the old passphrase.', 'success')
     } catch (e) {
-      showToast(e.message, 'error')
+      if (!currentPassRefused(e)) showToast(e.message, 'error')
     } finally {
       encSaving = false
     }
@@ -1036,7 +1067,7 @@
     // Passphrase fields start empty and are cleared once saved or cancelled.
     encryption: {
       label: 'Encryption',
-      value: () => [encPassphrase, encConfirm, changingPassphrase ? changeNewPass : '', changingPassphrase ? changeConfirmPass : ''],
+      value: () => [encPassphrase, encConfirm, changingPassphrase ? changeNewPass : '', changingPassphrase ? changeConfirmPass : '', currentPass],
     },
   }
   /** @type {Record<string, string>} */
@@ -1207,6 +1238,22 @@
     return () => { stopUnload(); stopLeave() }
   })
 </script>
+
+{#snippet currentPassField(id)}
+  <div>
+    <label for={id} class="block text-xs font-medium text-text-muted mb-1">Current passphrase</label>
+    <PasswordInput {id} bind:value={currentPass} toggleLabel="Show current passphrase" disabled={encSaving}
+      oninput={() => { currentPassError = '' }}
+      aria-invalid={currentPassError ? 'true' : undefined}
+      aria-describedby={currentPassError ? `${id}-error` : `${id}-hint`}
+      class="w-full px-3 py-2 max-lg:min-h-11 text-sm bg-surface-3 border {currentPassError ? 'border-danger' : 'border-border'} rounded-lg text-text placeholder:text-text-muted" />
+    {#if currentPassError}
+      <p id="{id}-error" role="alert" class="mt-1 text-xs text-danger">{currentPassError}</p>
+    {:else}
+      <p id="{id}-hint" class="mt-1 text-xs text-text-muted">Needed because this browser uses the API key. The Unraid web UI does not ask for it.</p>
+    {/if}
+  </div>
+{/snippet}
 
 {#snippet unsavedNote(dirty, key, extra = '')}
   <span id="unsaved-{key}" role="status" class="text-xs font-medium text-warning flex items-center gap-1.5 {dirty ? extra : ''}">
@@ -1917,6 +1964,7 @@
                 <div class="space-y-3 max-w-sm">
                   <p class="text-sm font-medium text-text">Change encryption key</p>
                   <InlineNotice tone="warning">Existing encrypted backups will still require the old passphrase to restore.</InlineNotice>
+                  {#if askCurrentPass}{@render currentPassField('change-current')}{/if}
                   <div>
                     <label for="change-pass" class="block text-xs font-medium text-text-muted mb-1">New passphrase</label>
                     <PasswordInput id="change-pass" bind:value={changeNewPass} bind:show={showChangePassphrase} toggleLabel="Show passphrases" class="w-full px-3 py-2 max-lg:min-h-11 text-sm bg-surface-3 border border-border rounded-lg text-text placeholder:text-text-muted" />
@@ -1932,7 +1980,7 @@
                     <p id="change-mismatch" class="text-xs text-danger">Passphrases do not match</p>
                   {/if}
                   <div class="flex items-center gap-2">
-                    <button onclick={saveChangePassphrase} aria-describedby={dirty.encryption ? 'unsaved-encryption' : undefined} disabled={encSaving || !changeNewPass || !changeConfirmPass || changeNewPass !== changeConfirmPass} class="px-4 py-2 text-sm font-semibold rounded-lg bg-vault text-on-vault hover:bg-vault-dark transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2">
+                    <button onclick={saveChangePassphrase} aria-describedby={dirty.encryption ? 'unsaved-encryption' : undefined} disabled={encSaving || (askCurrentPass && !currentPass) || !changeNewPass || !changeConfirmPass || changeNewPass !== changeConfirmPass} class="px-4 py-2 text-sm font-semibold rounded-lg bg-vault text-on-vault hover:bg-vault-dark transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2">
                       {#if encSaving}<InlineSpinner />{/if}
                       {encSaving ? 'Saving…' : 'Update Passphrase'}
                     </button>
@@ -1961,6 +2009,7 @@
               <p class="text-xs text-text-muted mb-4">Set a global passphrase to enable age encryption for backup jobs. Jobs must individually opt-in to encryption. Existing encrypted backups always require the original passphrase to restore.</p>
               {#if !isReplicaMode()}
               <div class="space-y-3 max-w-sm">
+                {#if daemonAskedCurrentPass}{@render currentPassField('enc-current')}{/if}
                 <div>
                   <label for="enc-pass" class="block text-xs font-medium text-text-muted mb-1">Passphrase</label>
                   <PasswordInput id="enc-pass" bind:value={encPassphrase} bind:show={showEncPassphrase} toggleLabel="Show passphrases" class="w-full px-3 py-2 max-lg:min-h-11 text-sm bg-surface-3 border border-border rounded-lg text-text placeholder:text-text-muted" />
@@ -2714,9 +2763,14 @@
   consequences={encRemovalConsequences}
   confirmLabel="Remove"
   variant="danger"
+  busy={encSaving}
+  busyLabel="Removing…"
+  confirmDisabled={askCurrentPass && !currentPass}
   onconfirm={doRemoveEncryption}
-  oncancel={() => { confirmEncRemoval = false }}
-/>
+  oncancel={() => { confirmEncRemoval = false; clearCurrentPass() }}
+>
+  {#if askCurrentPass}<div class="mt-4">{@render currentPassField('remove-current')}</div>{/if}
+</ConfirmDialog>
 
 <ConfirmDialog
   show={answerLeave !== null}
