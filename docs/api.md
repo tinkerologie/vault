@@ -935,6 +935,8 @@ The response's `locked_credentials` counts restored storage destinations, replic
 
 `backups` lists the backups you can import. `skipped` lists each backup that Vault found but cannot offer, and each Job folder that it could not list. It is an empty array when there are none. An entry has the same fields as an entry in `not_imported`, and its `reason` is `unsupported_format`, `not_vault_backup` or `storage_unreadable`. See [Import results](#import-results-storageidimport). A folder without a `manifest.json` is not a backup, so `skipped` does not list it.
 
+`vault_db` is the newest copy of the Vault database under `_vault/`, or `null`. Send its `path` to `/storage/{id}/restore-db` as `storage_path`, with the `passphrase` when `encrypted` is true.
+
 ### Import results (`/storage/{id}/import`)
 
 Send the entries from `/storage/{id}/scan` as `backups`, with an optional `passphrase`. The status is `200` when Vault processed the request, also when it imported nothing. `imported`, `already_imported` and the length of `not_imported` add up to `total`, the number of backups you sent.

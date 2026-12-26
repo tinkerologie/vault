@@ -765,18 +765,27 @@ func (h *StorageHandler) Scan(w http.ResponseWriter, r *http.Request) {
 		skipped = []runner.ImportOutcome{}
 	}
 
-	// Check for the centralized vault database backup at _vault/vault.db.
+	// Offer the newest database backup, or the _vault/vault.db that older
+	// versions wrote.
 	var vaultDB map[string]any
 	adapter, adapterErr := storage.NewAdapter(dest.Type, dest.Config)
 	if adapterErr == nil {
-		info, statErr := adapter.Stat("_vault/vault.db")
-		storage.CloseAdapter(adapter)
-		if statErr == nil {
+		if entries, listErr := dbBackups(adapter); listErr != nil {
+			log.Printf("Warning: listing database backups on destination %d failed: %v", id, listErr) // #nosec G706 //nolint:gosec // id is int64 from URL param, err is from an admin-configured adapter
+		} else if len(entries) > 0 {
+			vaultDB = map[string]any{
+				"path":        entries[0].Path,
+				"modified_at": entries[0].Timestamp,
+				"encrypted":   entries[0].Encrypted,
+			}
+		} else if info, statErr := adapter.Stat("_vault/vault.db"); statErr == nil {
 			vaultDB = map[string]any{
 				"path":        "_vault",
 				"modified_at": info.ModTime,
+				"encrypted":   false,
 			}
 		}
+		storage.CloseAdapter(adapter)
 	}
 
 	resp := map[string]any{
@@ -1248,19 +1257,27 @@ func (h *StorageHandler) ListDBBackups(w http.ResponseWriter, r *http.Request) {
 	}
 	defer storage.CloseAdapter(adapter)
 
-	files, err := adapter.List("_vault")
+	entries, err := dbBackups(adapter)
 	if err != nil {
-		if storage.IsNotExist(err) {
-			// A destination that never held a DB backup is normal.
-			respondJSON(w, http.StatusOK, []dbBackupEntry{})
-			return
-		}
 		log.Printf("ListDBBackups: listing _vault on destination %d: %v", id, err) // #nosec G706 //nolint:gosec // id is int64 from URL param, err is from an admin-configured adapter
 		respondError(w, http.StatusBadGateway, "could not read your backup storage — check the connection and try again")
 		return
 	}
+	respondJSON(w, http.StatusOK, entries)
+}
 
+// dbBackups lists the database backups Vault wrote under _vault/, the latest
+// copy first, then newest to oldest.
+func dbBackups(adapter storage.Adapter) ([]dbBackupEntry, error) {
 	entries := []dbBackupEntry{}
+	files, err := adapter.List("_vault")
+	if err != nil {
+		if storage.IsNotExist(err) {
+			// A destination that never held a DB backup is normal.
+			return entries, nil
+		}
+		return nil, err
+	}
 	for _, f := range files {
 		name := path.Base(f.Path)
 		if f.IsDir || !strings.HasPrefix(name, "vault.db.") {
@@ -1289,7 +1306,7 @@ func (h *StorageHandler) ListDBBackups(w http.ResponseWriter, r *http.Request) {
 		}
 		return entries[i].Timestamp.After(entries[j].Timestamp)
 	})
-	respondJSON(w, http.StatusOK, entries)
+	return entries, nil
 }
 
 // DependentJobs returns the list of jobs that reference a storage destination
