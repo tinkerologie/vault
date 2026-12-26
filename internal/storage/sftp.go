@@ -76,6 +76,12 @@ type SFTPAdapter struct {
 }
 
 func NewSFTPAdapter(config SFTPConfig) (*SFTPAdapter, error) {
+	if strings.TrimSpace(config.Host) == "" {
+		return nil, errors.New("sftp: host is required")
+	}
+	if strings.TrimSpace(config.User) == "" {
+		return nil, errors.New("sftp: user is required")
+	}
 	if config.Port == 0 {
 		config.Port = 22
 	}

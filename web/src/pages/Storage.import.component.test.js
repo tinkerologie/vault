@@ -237,3 +237,29 @@ describe('Import Backups for the destination on screen (#1050)', () => {
     await vi.waitFor(() => expect(api.restoreDB).toHaveBeenCalledWith(2, '_vault/vault.db.latest.age', 'secret'))
   })
 })
+
+describe('Storage list (#1051)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    api.listStorage.mockResolvedValue([{ id: 1, name: 'NAS', type: 'local', config: '{"path":"/mnt/x"}', created_at: '2026-10-01T00:00:00Z' }])
+  })
+
+  it('says when it could not check what uses a destination', async () => {
+    render(Storage)
+    const button = await screen.findByRole('button', { name: 'Delete storage: NAS' })
+    api.getDependentJobs.mockRejectedValueOnce(new Error('db busy'))
+    await fireEvent.click(button)
+    expect((await screen.findByText(/could not check which jobs/)).textContent).toContain('db busy')
+  })
+
+  it('keeps the list on the page while it reloads', async () => {
+    render(Storage)
+    const button = await screen.findByRole('button', { name: 'Test: NAS' })
+    let finish
+    api.listStorage.mockImplementationOnce(() => new Promise((r) => { finish = r }))
+    await fireEvent.click(button)
+    await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+    expect(screen.getByRole('button', { name: 'Delete storage: NAS' })).toBeTruthy()
+    finish([])
+  })
+})

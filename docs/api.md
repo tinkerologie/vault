@@ -931,6 +931,8 @@ Restoring a database preserves the configured API Key and the current Assistant 
 
 The response's `locked_credentials` counts restored storage destinations, replication sources and Notification Channels sealed with a different `vault.key`. See [Stored credentials and vault.key](guides/disaster-recovery.md#stored-credentials-and-vaultkey).
 
+`POST /storage` answers `400` when a remote destination has no host (SFTP, SMB, NFS), user (SFTP), share (SMB), export (NFS), URL (WebDAV), bucket or region (S3).
+
 ### Scan results (`/storage/{id}/scan`)
 
 `backups` lists the backups you can import. `skipped` lists each backup that Vault found but cannot offer, and each Job folder that it could not list. It is an empty array when there are none. An entry has the same fields as an entry in `not_imported`, and its `reason` is `unsupported_format`, `not_vault_backup` or `storage_unreadable`. See [Import results](#import-results-storageidimport). A folder without a `manifest.json` is not a backup, so `skipped` does not list it.

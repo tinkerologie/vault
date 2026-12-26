@@ -42,6 +42,7 @@
     secondaryJobCount: 0,
     secondaryJobs: [],
     restorePointCount: 0,
+    lookupError: '',
   })
   let confirmDelete = $state(emptyConfirmDelete())
   // Deleting the backup files too needs the typed word (#689).
@@ -348,7 +349,8 @@
 
   async function loadData() {
     const gen = ++loadGeneration
-    loading = true
+    // The list stays while it reloads, so the page keeps its scroll position (#1051).
+    loading = destinations.length === 0
     try {
       const list = (await api.listStorage()) || []
       if (gen !== loadGeneration) return
@@ -396,8 +398,12 @@
 
   // StorageForm handles create/update itself; on success we show the same
   // toast copy as before, close the modal and reload the list.
-  async function onFormSaved() {
-    showToast(editing ? 'Storage updated successfully' : 'Storage created successfully', 'success')
+  async function onFormSaved(_saved, { missingFolder = '' } = {}) {
+    if (missingFolder) {
+      showToast(`Storage saved, but the folder ${missingFolder} does not exist on this server. Create it, or correct the path, before the next backup.`, 'warning')
+    } else {
+      showToast(editing ? 'Storage updated successfully' : 'Storage created successfully', 'success')
+    }
     formDirty = false
     showModal = false
     await loadData()
@@ -410,6 +416,7 @@
     let secondaryJobCount = 0
     let secondaryJobs = []
     let restorePointCount = 0
+    let lookupError = ''
     try {
       const result = await api.getDependentJobs(id)
       primaryJobs = Array.isArray(result?.primary_jobs)
@@ -419,7 +426,9 @@
       secondaryJobs = Array.isArray(result?.secondary_jobs) ? result.secondary_jobs : []
       secondaryJobCount = result?.secondary_job_count ?? secondaryJobs.length
       restorePointCount = result?.restore_point_count ?? 0
-    } catch { /* ignore */ }
+    } catch (e) {
+      lookupError = e?.message || 'unknown error'
+    }
     deleteWord = ''
     confirmDelete = {
       show: true,
@@ -431,6 +440,7 @@
       secondaryJobCount,
       secondaryJobs,
       restorePointCount,
+      lookupError,
     }
   }
 
@@ -1064,6 +1074,11 @@
 >
   {#snippet description()}Are you sure you want to delete <strong class="text-text">{confirmDelete.name}</strong>?{/snippet}
 
+    {#if confirmDelete.lookupError}
+      <InlineNotice role="alert">
+        Vault could not check which jobs and Restore Points use this storage ({confirmDelete.lookupError}). If any do, Vault refuses to delete it. Close this dialog and try again to see them.
+      </InlineNotice>
+    {/if}
     {#if confirmDelete.primaryJobCount > 0}
       <div class="mt-3 p-3 bg-warning/10 border border-warning/30 rounded-lg" data-primary-delete-warning>
         <p class="text-sm text-warning font-medium flex items-center gap-1.5"><svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.warning}/></svg> {confirmDelete.primaryJobCount} job{confirmDelete.primaryJobCount !== 1 ? 's' : ''} use{confirmDelete.primaryJobCount === 1 ? 's' : ''} this storage as Primary</p>
