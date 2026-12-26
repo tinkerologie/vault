@@ -248,7 +248,6 @@ func (h *FlashExportHandler) flashItem(rp db.RestorePoint, named string) (string
 // stage restores the item into private staging, answering the error itself.
 func (h *FlashExportHandler) stage(w http.ResponseWriter, r *http.Request, rp db.RestorePoint, req flashExportRequest, paths []string) (runner.FlashExport, bool) {
 	keep := req.DisableAutostart != nil && !*req.DisableAutostart
-	var missing *engine.MissingPathsError
 	export, err := h.runner.StageFlashExport(r.Context(), rp, req.Item, req.Passphrase, paths, keep)
 	switch {
 	case err == nil:
@@ -259,8 +258,8 @@ func (h *FlashExportHandler) stage(w http.ResponseWriter, r *http.Request, rp db
 		respondError(w, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, runner.ErrNotFlashBackup):
 		respondError(w, http.StatusBadRequest, err.Error())
-	case errors.As(err, &missing):
-		respondError(w, http.StatusNotFound, missing.Error())
+	case errors.Is(err, engine.ErrEntriesMissing):
+		respondError(w, http.StatusNotFound, "one or more of the chosen files are not in this Restore Point")
 	case respondDedupLocked(w, err):
 	case errors.Is(err, context.Canceled):
 		log.Printf("api: flash export of restore point %d cancelled by the client", rp.ID)
