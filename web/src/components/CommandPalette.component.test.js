@@ -119,6 +119,19 @@ describe('CommandPalette', () => {
     expect(input().getAttribute('aria-activedescendant')).toBe(options()[0].id)
   })
 
+  it('offers a Job created since it was last open, and drops a deleted one (#1031)', async () => {
+    const view = await open()
+    api.getRestorePoints.mockClear()
+    api.listJobs.mockResolvedValueOnce([{ id: 2, name: 'Weekly' }])
+    await view.rerender({ show: false })
+    await view.rerender({ show: true })
+    await flush()
+    const labels = options().map((o) => o.textContent)
+    expect(labels.some((l) => l.includes('Run Job: Weekly'))).toBe(true)
+    expect(labels.some((l) => l.includes('Nightly'))).toBe(false)
+    expect(api.getRestorePoints.mock.calls).toEqual([[2]])
+  })
+
   it('announces how many results match', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
     await open()

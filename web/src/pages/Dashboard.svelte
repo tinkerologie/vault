@@ -2078,6 +2078,10 @@
       </div>
     {/if}
 
+    {#if layout.order.length === 0 && !layout.editMode}
+      <p class="text-sm text-text-muted text-center py-8">The Dashboard has no tiles. Use Customize to add some.</p>
+    {/if}
+
     <!-- Tile grid + add-tiles panel -->
     <div class="dash-layout-row flex gap-4 items-start">
       <div use:watchTileContent class="dash-tile-grid flex-1 min-w-0 {layout.editMode ? 'is-edit' : ''}" role="list">

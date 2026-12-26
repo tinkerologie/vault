@@ -48,7 +48,13 @@ describe('loading', () => {
     expect(l.spans).toEqual({ extra: 6 })
   })
 
-  it('falls back to the defaults when the stored order is empty or not an array', () => {
+  it('keeps a layout from which every tile was removed (#1031)', () => {
+    const l = createDashboardLayout(VALID)
+    for (const id of [...l.order]) l.remove(id)
+    expect(createDashboardLayout(VALID).order).toEqual([])
+  })
+
+  it('falls back to the defaults when the stored order is not an array or has no known tile', () => {
     data[KEY] = JSON.stringify({ order: 'nope' })
     expect(createDashboardLayout(VALID).order).toEqual(DEFAULT_LAYOUT)
     data[KEY] = JSON.stringify(['bogus'])

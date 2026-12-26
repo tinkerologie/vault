@@ -43,6 +43,18 @@ describe('ActivityTimeline', () => {
     expect(document.querySelector('[data-run-meta] time').textContent).toBe('–')
   })
 
+  it('names a few items of a large run, failed ones first, and links to the rest (#1031)', () => {
+    const items = Array.from({ length: 150 }, (_, i) => ({ name: `app-${i}`, status: i === 140 ? 'failed' : 'ok' }))
+    render(ActivityTimeline, { runs: [{ ...RUN, log: JSON.stringify(items) }] })
+    expect(screen.getAllByText(/^app-\d+$/).map((el) => el.textContent?.trim())).toEqual(['app-140', 'app-0', 'app-1', 'app-2', 'app-3', 'app-4'])
+    expect(screen.getByRole('link', { name: '+144 more' }).getAttribute('href')).toBe('#/history?run=1')
+  })
+
+  it('counts the failed items it leaves out', () => {
+    render(ActivityTimeline, { runs: [{ ...RUN, log: JSON.stringify(Array.from({ length: 9 }, (_, i) => ({ name: `app-${i}`, status: 'failed' }))) }] })
+    expect(screen.getByRole('link', { name: '+3 more, 3 failed' })).toBeTruthy()
+  })
+
   it('shows the empty state without runs', () => {
     render(ActivityTimeline, { runs: [] })
     expect(screen.getByText('No recent activity')).toBeTruthy()
