@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, fireEvent, waitFor } from '@testing-library/svelte'
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte'
 
 const ws = vi.hoisted(() => ({ handler: null }))
 
@@ -131,5 +131,40 @@ describe('Job editor with settings that cannot be saved (#1048)', () => {
     await openEditor()
     await save()
     expect(await screen.findByText(/Job saved\. The Pre-Backup Script cannot run/)).toBeTruthy()
+  })
+})
+
+describe('Jobs list actions (#1052)', () => {
+  const three = ['A', 'B', 'C'].map((name, i) => ({ ...job, id: i + 1, name }))
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    localStorage.clear()
+    api.listStorage.mockResolvedValue([{ id: 10, name: 'Local', type: 'local' }])
+    api.listJobs.mockResolvedValue(three)
+  })
+
+  it('shows a failed load with Retry instead of an empty list', async () => {
+    api.listJobs.mockRejectedValueOnce(new Error('db down'))
+    render(Jobs)
+    expect(await screen.findByText('The jobs could not be loaded')).toBeTruthy()
+    expect(screen.queryByText('No backup jobs')).toBeNull()
+    await fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByRole('button', { name: 'Edit job: A' })).toBeTruthy()
+  })
+
+  it('names the jobs to delete, and reloads after a delete that partly fails', async () => {
+    api.deleteJob = vi.fn(async (id) => { if (id === 2) throw new Error('busy') })
+    render(Jobs)
+    await screen.findByRole('button', { name: 'Edit job: A' })
+    await fireEvent.click(screen.getByRole('checkbox', { name: /Select all/ }))
+    await fireEvent.click(within(screen.getByRole('region', { name: 'Bulk actions' })).getByRole('button', { name: /Delete/ }))
+    const dialog = within(await screen.findByRole('dialog', { name: 'Delete 3 Jobs' }))
+    expect(dialog.getAllByRole('listitem').map((li) => li.textContent)).toEqual(['A', 'B', 'C'])
+    api.listJobs.mockResolvedValue([three[1]])
+    await fireEvent.click(dialog.getByRole('button', { name: 'Delete 3 Jobs' }))
+    expect(await screen.findByText('2 of 3 jobs deleted. Failed: B (busy)')).toBeTruthy()
+    await vi.waitFor(() => expect(screen.queryByRole('button', { name: 'Edit job: A' })).toBeNull())
+    expect(screen.getByRole('button', { name: 'Edit job: B' })).toBeTruthy()
   })
 })
