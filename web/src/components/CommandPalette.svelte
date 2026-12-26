@@ -122,6 +122,17 @@
     } catch (err) { console.error('CommandPalette: loadData failed', err) } finally { loading = false }
   }
 
+  // Ctrl+K also works over the confirmation. A new search drops the open
+  // question, so the next Job gets its own dialog with the focus on Cancel.
+  $effect(() => {
+    if (show && !untrack(() => startingJob)) jobToRun = null
+  })
+
+  function askToRun(job) {
+    if (startingJob) showToast(`Still starting ${jobToRun?.name}. Try again in a moment.`, 'info')
+    else jobToRun = { id: job.id, name: job.name }
+  }
+
   async function runConfirmedJob() {
     const job = jobToRun
     if (!job || startingJob) return
@@ -174,7 +185,7 @@
         label: `Run Job: ${job.name}`,
         icon: ICONS.play,
         category: 'Jobs',
-        action: () => { jobToRun = { id: job.id, name: job.name } },
+        action: () => askToRun(job),
       })
     }
     for (const s of storages) {

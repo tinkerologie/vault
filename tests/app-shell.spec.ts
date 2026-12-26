@@ -168,6 +168,21 @@ test.describe('command palette (#691)', () => {
     await expect(dialog).toBeHidden();
     expect(runs).toEqual([]);
 
+    // Ctrl+K over the confirmation: the next Job is a new question.
+    await pick();
+    await dialog.getByRole('button', { name: 'Run Job' }).focus();
+    await page.keyboard.press('Control+k');
+    await expect(search(page)).toBeFocused();
+    await expect(dialog).toBeHidden();
+    await search(page).fill('run job');
+    await expect(page.getByRole('option', { name: /^Run Job:/ })).toHaveCount(2);
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Enter');
+    await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(dialog).toBeHidden();
+    expect(runs).toEqual([]);
+
     await pick();
     await dialog.getByRole('button', { name: 'Run Job' }).click();
     await expect(page.getByText(/^Started job:/)).toBeVisible();

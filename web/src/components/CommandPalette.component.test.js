@@ -175,6 +175,26 @@ describe('CommandPalette', () => {
       expect(screen.getByText('Started job: Nightly')).toBeTruthy()
     })
 
+    it('keeps to the Job that is starting when another is picked', async () => {
+      let done
+      api.listJobs.mockResolvedValueOnce([{ id: 1, name: 'Nightly' }, { id: 2, name: 'Weekly' }])
+      api.runJob.mockReturnValue(new Promise((r) => { done = r }))
+      const view = await open({ onclose: () => view.rerender({ show: false }) })
+      await fireEvent.click(screen.getByText('Run Job: Nightly'))
+      await flush()
+      await fireEvent.click(screen.getByRole('button', { name: 'Run Job' }))
+      api.listJobs.mockResolvedValueOnce([{ id: 1, name: 'Nightly' }, { id: 2, name: 'Weekly' }])
+      await view.rerender({ show: true })
+      await flush()
+      await fireEvent.click(screen.getByText('Run Job: Weekly'))
+      await flush()
+      expect(screen.getByText('Still starting Nightly. Try again in a moment.')).toBeTruthy()
+      done({})
+      await flush()
+      expect(screen.queryByRole('dialog')).toBeNull()
+      expect(api.runJob.mock.calls).toEqual([[1]])
+    })
+
     it('reports a Job that could not start', async () => {
       vi.spyOn(console, 'error').mockImplementation(() => {})
       api.runJob.mockRejectedValue(new Error('daemon busy'))
