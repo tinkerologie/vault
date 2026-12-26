@@ -2148,7 +2148,11 @@
             "storage_path": "string"
           }
         ],
-        "vault_db": "null"
+        "vault_db": {
+          "encrypted": "boolean",
+          "modified_at": "string",
+          "path": "string"
+        }
       },
       "status": 200,
       "url": "/api/v1/storage/1/scan"

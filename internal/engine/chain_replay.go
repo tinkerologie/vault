@@ -83,6 +83,14 @@ func ListedName(name string) string {
 	return string([]rune(name))
 }
 
+// MissingPathsError refuses a selection that names paths the Restore Point does
+// not have.
+type MissingPathsError struct{ list string }
+
+func (e *MissingPathsError) Error() string {
+	return "this Restore Point does not contain: " + e.list
+}
+
 // missingError names the selected paths that matches never found.
 func (s tarIncludeSet) missingError() error {
 	var missing []string
@@ -99,5 +107,5 @@ func (s tarIncludeSet) missingError() error {
 	if n := len(missing) - 5; n > 0 {
 		missing, more = missing[:5], fmt.Sprintf(" and %d more", n)
 	}
-	return fmt.Errorf("this Restore Point does not contain: %s%s", strings.Join(missing, ", "), more)
+	return &MissingPathsError{list: strings.Join(missing, ", ") + more}
 }
