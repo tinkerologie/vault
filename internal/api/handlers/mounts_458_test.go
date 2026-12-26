@@ -54,7 +54,7 @@ func TestMountHandler458_MountRestorePoint(t *testing.T) {
 		}
 	}
 
-	// A non-dedup destination is a server-side refusal, not a 404.
+	// A backup that cannot be mounted is refused with its reason (#1041).
 	destID, err := d.CreateStorageDestination(db.StorageDestination{Name: "plain", Type: "local", Config: "{}"})
 	if err != nil {
 		t.Fatal(err)
@@ -65,7 +65,10 @@ func TestMountHandler458_MountRestorePoint(t *testing.T) {
 	}
 	w := httptest.NewRecorder()
 	h.MountRestorePoint(w, withURLParams(httptest.NewRequest(http.MethodPost, "/x", nil), "id", idStr(jobID), "rpid", "1"))
-	wantStatus458(t, w, http.StatusInternalServerError)
+	wantStatus458(t, w, http.StatusUnprocessableEntity)
+	if !strings.Contains(w.Body.String(), "Only deduplicated backups can be mounted") {
+		t.Errorf("body does not say why: %s", w.Body.String())
+	}
 }
 
 func TestMountHandler458_Unmount(t *testing.T) {

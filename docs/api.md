@@ -222,6 +222,12 @@ folder. Several items each get their own folder inside it, named after the
 item, so that they cannot replace each other's files. A name that is already
 taken gets a number: `data`, `data (2)`.
 
+`POST /jobs/{id}/restore-points/{rpid}/mount` answers `201` with the mount
+session, `404` for an unknown Job or Restore Point, and `422` with the reason in
+`error` when the backup or the server cannot be mounted: a backup that is not
+deduplicated, a Restore Point without files, a repository that this server's key
+and the Backup Passphrase cannot open, or a server without FUSE.
+
 `POST /jobs/{id}/restore` accepts `clean_destination` (default `false`).
 Set it to `true` to clear each item's restore location before Vault writes
 the backup, which deletes files there that the backup does not hold. Omitted

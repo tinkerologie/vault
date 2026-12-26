@@ -8,6 +8,7 @@
   import { outcomeFromCompletion, waitForRestoreOutcome } from '../lib/restore-sync.js'
   import Toast from '../components/Toast.svelte'
   import Spinner from '../components/Spinner.svelte'
+  import LoadError from '../components/LoadError.svelte'
   import EmptyState from '../components/EmptyState.svelte'
   import RestoreRequestList from '../components/RestoreRequestList.svelte'
   import RestoreRequestReview from '../components/RestoreRequestReview.svelte'
@@ -20,6 +21,8 @@
 
   let loading = $state(true)
   let jobs = $state([])
+  let loadError = $state('')
+  let retrying = $state(false)
   let activeSource = $state('vault')
   let sourceInitialized = false
   let toast = $state({ message: '', type: 'info', key: 0 })
@@ -135,9 +138,18 @@
     }
   })
 
+  // The wizard keeps its state: only a page without jobs shows the spinner.
+  async function retryJobs() {
+    loading = jobs.length === 0
+    retrying = true
+    await loadJobs()
+    retrying = false
+  }
+
   async function loadJobs() {
     try {
       jobs = (await api.listJobsForRestore()) || []
+      loadError = ''
       const hasImported = jobs.some(j => isImportedHistoryJob(j))
       const hasStandard = jobs.some(j => !isImportedHistoryJob(j))
       if (!sourceInitialized) {
@@ -149,7 +161,7 @@
         activeSource = 'vault'
       }
     } catch (e) {
-      showToast(e.message, 'error')
+      loadError = e.message || 'The request failed.'
     } finally {
       loading = false
     }
@@ -231,8 +243,16 @@
   {#if !requestId}
     <ActiveMounts onunmount={handleUnmounted} onunmounterror={handleUnmountError} />
 
+    {#if loadError && !loading}
+      <div class="mb-6">
+        <LoadError title={jobs.length > 0 ? 'Could not refresh the jobs. This list can be out of date' : 'Could not load the jobs'} message={loadError} onretry={retryJobs} {retrying} />
+      </div>
+    {/if}
+
     {#if loading}
       <Spinner text="Loading..." />
+    {:else if jobs.length === 0 && loadError}
+      <!-- Unknown is not empty (#1041). -->
     {:else if jobs.length === 0}
       <EmptyState title="No backup jobs" description="Create a backup job first, then come back to restore.">
         {#snippet iconSlot()}

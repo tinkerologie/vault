@@ -251,7 +251,8 @@ func TestMountManifestsErrors458(t *testing.T) {
 		m := &fakeMounter{server: newFakeFuseServer(), errs: []error{errors.New("e1"), errors.New("no fuse device")}}
 		withFakeMounter(t, m)
 		_, err := MountManifests(context.Background(), repo, nil, filepath.Join(t.TempDir(), "mnt"), nil)
-		if err == nil || !strings.Contains(err.Error(), "failed: no fuse device") {
+		var refused *RefusedError
+		if !errors.As(err, &refused) || refused.Reason != reasonNoFUSE || !strings.Contains(err.Error(), "failed: no fuse device") {
 			t.Fatalf("err = %v", err)
 		}
 	})

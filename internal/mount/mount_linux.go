@@ -499,7 +499,7 @@ func MountManifests(ctx context.Context, repo *dedup.Repo, manifests map[string]
 		fsOpts.MountOptions = mountOpts
 		server, err = fuseMount(mountPath, rootNode, fsOpts)
 		if err != nil {
-			return nil, fmt.Errorf("mount: fs.Mount on %s failed: %w", mountPath, err)
+			return nil, &RefusedError{Reason: reasonNoFUSE, Err: fmt.Errorf("fs.Mount on %s failed: %w", mountPath, err)}
 		}
 	}
 

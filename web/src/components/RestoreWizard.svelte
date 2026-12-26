@@ -5,6 +5,7 @@
   import { createStepFocus } from '../lib/dialog.js'
   import { SvelteMap, SvelteSet } from 'svelte/reactivity'
   import { api } from '../lib/api.js'
+  import { copyText } from '../lib/clipboard.js'
   import { onWsMessage } from '../lib/ws.svelte.js'
   import { getProgress, restoreFromStatus } from '../lib/progress.svelte.js'
   import { matchesJobId, outcomeFromCompletion, outcomeFromRun, shouldClearOnSnapshot, waitForRestoreOutcome } from '../lib/restore-sync.js'
@@ -1117,6 +1118,11 @@
     return false
   })
 
+  let mountCopy = $state('')
+  async function copyMountPath() {
+    mountCopy = await copyText(mountedSession.mount_path) ? 'copied' : 'failed'
+  }
+
   async function doMount(unit) {
     const targetUnit = unit || restoreUnits[0]
     if (!targetUnit?.point) return
@@ -1125,6 +1131,7 @@
 
     mounting = true
     mountError = null
+    mountCopy = ''
     try {
       const session = await api.mountRestorePoint(jobId, pointId)
       mountedSession = session
@@ -1546,6 +1553,91 @@
   }
 </script>
 
+<!-- Live Restore Progress Bar & Unit Rows -->
+{#snippet restoreProgress()}
+  {@const progressItems = Object.entries(progress.itemProgress)}
+  {@const activeItemPct = progressItems.reduce((maxPct, [, info]) => info.status === 'running' ? Math.max(maxPct, info.percent || 0) : maxPct, 0)}
+  {@const overallPct = progress.overallTotal > 0 ? Math.min(100, Math.round((((progress.overallDone + progress.overallFailed) + (activeItemPct / 100)) / progress.overallTotal) * 100)) : activeItemPct}
+  {@const elapsedStr = progress.elapsedSec >= 3600 ? `${Math.floor(progress.elapsedSec / 3600)}h ${Math.floor((progress.elapsedSec % 3600) / 60)}m` : progress.elapsedSec >= 60 ? `${Math.floor(progress.elapsedSec / 60)}m ${progress.elapsedSec % 60}s` : `${progress.elapsedSec}s`}
+
+  <section class="bg-surface-2 border border-vault/30 rounded-xl p-4 mt-5" aria-labelledby="rw-progress-heading" data-testid="restore-progress">
+    <div class="flex items-center gap-2 mb-3 flex-wrap">
+      <div aria-hidden="true" class="w-2.5 h-2.5 rounded-full bg-vault animate-pulse shrink-0"></div>
+      <h3 id="rw-progress-heading" bind:this={progressHeadingEl} tabindex="-1" class="text-xs font-semibold uppercase tracking-wider text-text-muted outline-none">
+        {stoppingRunId != null ? 'Stopping restore…' : 'Restore in progress'}
+      </h3>
+      {#if progress.activeRun?.job_name}
+        <span class="text-xs px-2 py-0.5 rounded-full bg-vault/15 text-vault-text font-medium truncate max-w-[45%]">{progress.activeRun.job_name}</span>
+      {/if}
+      <!-- Stops the exact active Restore Run, never the job (#701, #643). -->
+      {#if activeRestoreRun && stoppingRunId == null}
+        {#if canStopRestore}
+          <button type="button" onclick={() => { stopError = ''; stopTarget = activeRestoreRun }}
+            class="ml-auto hit-target text-xs px-3 py-1.5 rounded-lg border border-danger/50 text-danger font-medium hover:bg-danger/10 transition-colors cursor-pointer">
+            Stop restore
+          </button>
+        {:else}
+          <span class="ml-auto text-xs text-text-muted">To stop this restore, open Vault from the signed-in Unraid page.</span>
+        {/if}
+      {/if}
+    </div>
+    {#if stopError}<p role="alert" class="text-xs text-danger mb-2">{stopError}</p>{/if}
+    <div class="flex items-center justify-between text-xs text-text-muted mb-1.5">
+      <span>Overall progress</span>
+      <span class="font-mono text-text-dim tabular-nums font-medium">{overallPct}%</span>
+    </div>
+    <div class="w-full h-2.5 bg-surface-4 rounded-full overflow-hidden">
+      <div class="h-full rounded-full transition-[width] duration-300 ease-[cubic-bezier(0.23,1,0.32,1)] {overallPct < 100 ? 'shimmer-bar' : 'bg-vault'}" style="width: {overallPct}%"></div>
+    </div>
+    <!-- Only the counts are live; the elapsed time changes every second
+         and stays out of the live regions (#686). -->
+    <div class="flex items-center justify-between text-xs text-text-dim mt-2 tabular-nums">
+      <span><span role="status">{progress.overallDone}/{progress.overallTotal} items</span> · {elapsedStr}</span>
+      <span role="status" class="text-danger font-medium">{#if progress.overallFailed > 0}{progress.overallFailed} failed{/if}</span>
+    </div>
+    {#if progress.currentItem}
+      <p class="text-xs text-text-dim mt-2 truncate">
+        Restoring: <span class="text-text font-medium">{progress.currentItem.name}</span>
+        {#if progress.currentItem.item_type} <span class="text-text-muted">({itemTypeSingularLabel(progress.currentItem.item_type)})</span>{/if}
+      </p>
+      <ItemProgress item={progress.currentItem} runType="restore" size="md" />
+    {/if}
+    {#if progress.phaseMessage}
+      <p class="text-xs text-warning animate-pulse mt-1.5">{progress.phaseMessage}</p>
+    {/if}
+
+    <!-- Per-unit status rows -->
+    {#if restoreUnits.length > 1}
+      <div class="mt-4 pt-3 border-t border-border space-y-2">
+        {#each restoreUnits as unit (unit.jobId)}
+          {@const run = unitRuns.get(unit.jobId)}
+          <div class="flex items-center justify-between text-xs p-2.5 rounded-lg bg-surface-3">
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="font-medium text-text truncate">{unit.jobName}</span>
+              <span class="text-text-dim shrink-0">({unit.items.length} item{unit.items.length === 1 ? '' : 's'})</span>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              {#if !run || run.state === 'queued'}
+                <span class="px-2 py-0.5 rounded-full bg-surface-4 text-text-muted font-medium">Queued</span>
+              {:else if run.state === 'running'}
+                <span class="px-2 py-0.5 rounded-full bg-vault/20 text-vault-text font-medium animate-pulse">Running</span>
+              {:else if run.state === 'completed'}
+                <span class="px-2 py-0.5 rounded-full bg-success/20 text-success font-medium">Completed ({run.done}/{run.total})</span>
+              {:else if run.state === 'partial'}
+                <span class="px-2 py-0.5 rounded-full bg-warning/20 text-warning font-medium">Partial ({run.done}/{run.total})</span>
+              {:else if run.state === 'cancelled'}
+                <span class="px-2 py-0.5 rounded-full bg-warning/20 text-warning font-medium">Cancelled ({run.done}/{run.total})</span>
+              {:else if run.state === 'failed' || run.state === 'rejected'}
+                <span class="px-2 py-0.5 rounded-full bg-danger/20 text-danger font-medium" title={run.error || ''}>Failed</span>
+              {/if}
+            </div>
+          </div>
+        {/each}
+      </div>
+    {/if}
+  </section>
+{/snippet}
+
 <div bind:this={wizardRoot}>
   <!-- Step indicator -->
   <div class="flex items-center gap-2 mb-6">
@@ -1574,6 +1666,9 @@
 
   <!-- Says what a change reset (#702). The region stays mounted so updates are announced. -->
   <div role="status" aria-live="polite" class="empty:hidden mb-4">{#if stateNotice && step > 1}<p data-testid="restore-state-notice" class="flex items-start gap-2 rounded-xl border border-info/30 bg-info/10 p-3 text-xs text-text"><svg aria-hidden="true" class="w-4 h-4 text-info shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.info}/></svg><span>{stateNotice}</span></p>{/if}</div>
+
+  <!-- A restore started before a reload, or in another tab, shows here too (#1041). -->
+  {#if step < 3 && isRestoreRunning}<div class="mb-6">{@render restoreProgress()}</div>{/if}
 
   <!-- Step 1: What to restore (multi-select) -->
   {#if step === 1}
@@ -2551,10 +2646,11 @@
           </div>
         </div>
         <div class="flex items-center gap-2">
-          <button type="button" onclick={() => navigator.clipboard?.writeText(mountedSession.mount_path).catch(() => {})}
+          <button type="button" onclick={copyMountPath}
             class="text-xs px-2.5 py-1.5 rounded-lg border border-border bg-surface-3 hover:bg-surface-4 text-text transition-colors cursor-pointer">
-            Copy Path
+            {mountCopy === 'copied' ? 'Copied' : 'Copy Path'}
           </button>
+          {#if mountCopy === 'failed'}<span role="alert" class="text-xs text-danger">Select the path and copy it.</span>{/if}
         </div>
       </div>
     {/if}
@@ -2562,90 +2658,7 @@
       <p class="text-xs text-danger font-medium mt-2">{mountError}</p>
     {/if}
 
-    <!-- Live Restore Progress Bar & Unit Rows -->
-    {#if isRestoreRunning}
-      {@const progressItems = Object.entries(progress.itemProgress)}
-      {@const activeItemPct = progressItems.reduce((maxPct, [, info]) => info.status === 'running' ? Math.max(maxPct, info.percent || 0) : maxPct, 0)}
-      {@const overallPct = progress.overallTotal > 0 ? Math.min(100, Math.round((((progress.overallDone + progress.overallFailed) + (activeItemPct / 100)) / progress.overallTotal) * 100)) : activeItemPct}
-      {@const elapsedStr = progress.elapsedSec >= 3600 ? `${Math.floor(progress.elapsedSec / 3600)}h ${Math.floor((progress.elapsedSec % 3600) / 60)}m` : progress.elapsedSec >= 60 ? `${Math.floor(progress.elapsedSec / 60)}m ${progress.elapsedSec % 60}s` : `${progress.elapsedSec}s`}
-
-      <section class="bg-surface-2 border border-vault/30 rounded-xl p-4 mt-5" aria-labelledby="rw-progress-heading" data-testid="restore-progress">
-        <div class="flex items-center gap-2 mb-3 flex-wrap">
-          <div aria-hidden="true" class="w-2.5 h-2.5 rounded-full bg-vault animate-pulse shrink-0"></div>
-          <h3 id="rw-progress-heading" bind:this={progressHeadingEl} tabindex="-1" class="text-xs font-semibold uppercase tracking-wider text-text-muted outline-none">
-            {stoppingRunId != null ? 'Stopping restore…' : 'Restore in progress'}
-          </h3>
-          {#if progress.activeRun?.job_name}
-            <span class="text-xs px-2 py-0.5 rounded-full bg-vault/15 text-vault-text font-medium truncate max-w-[45%]">{progress.activeRun.job_name}</span>
-          {/if}
-          <!-- Stops the exact active Restore Run, never the job (#701, #643). -->
-          {#if activeRestoreRun && stoppingRunId == null}
-            {#if canStopRestore}
-              <button type="button" onclick={() => { stopError = ''; stopTarget = activeRestoreRun }}
-                class="ml-auto hit-target text-xs px-3 py-1.5 rounded-lg border border-danger/50 text-danger font-medium hover:bg-danger/10 transition-colors cursor-pointer">
-                Stop restore
-              </button>
-            {:else}
-              <span class="ml-auto text-xs text-text-muted">To stop this restore, open Vault from the signed-in Unraid page.</span>
-            {/if}
-          {/if}
-        </div>
-        {#if stopError}<p role="alert" class="text-xs text-danger mb-2">{stopError}</p>{/if}
-        <div class="flex items-center justify-between text-xs text-text-muted mb-1.5">
-          <span>Overall progress</span>
-          <span class="font-mono text-text-dim tabular-nums font-medium">{overallPct}%</span>
-        </div>
-        <div class="w-full h-2.5 bg-surface-4 rounded-full overflow-hidden">
-          <div class="h-full rounded-full transition-[width] duration-300 ease-[cubic-bezier(0.23,1,0.32,1)] {overallPct < 100 ? 'shimmer-bar' : 'bg-vault'}" style="width: {overallPct}%"></div>
-        </div>
-        <!-- Only the counts are live; the elapsed time changes every second
-             and stays out of the live regions (#686). -->
-        <div class="flex items-center justify-between text-xs text-text-dim mt-2 tabular-nums">
-          <span><span role="status">{progress.overallDone}/{progress.overallTotal} items</span> · {elapsedStr}</span>
-          <span role="status" class="text-danger font-medium">{#if progress.overallFailed > 0}{progress.overallFailed} failed{/if}</span>
-        </div>
-        {#if progress.currentItem}
-          <p class="text-xs text-text-dim mt-2 truncate">
-            Restoring: <span class="text-text font-medium">{progress.currentItem.name}</span>
-            {#if progress.currentItem.item_type} <span class="text-text-muted">({itemTypeSingularLabel(progress.currentItem.item_type)})</span>{/if}
-          </p>
-          <ItemProgress item={progress.currentItem} runType="restore" size="md" />
-        {/if}
-        {#if progress.phaseMessage}
-          <p class="text-xs text-warning animate-pulse mt-1.5">{progress.phaseMessage}</p>
-        {/if}
-
-        <!-- Per-unit status rows -->
-        {#if restoreUnits.length > 1}
-          <div class="mt-4 pt-3 border-t border-border space-y-2">
-            {#each restoreUnits as unit (unit.jobId)}
-              {@const run = unitRuns.get(unit.jobId)}
-              <div class="flex items-center justify-between text-xs p-2.5 rounded-lg bg-surface-3">
-                <div class="flex items-center gap-2 min-w-0">
-                  <span class="font-medium text-text truncate">{unit.jobName}</span>
-                  <span class="text-text-dim shrink-0">({unit.items.length} item{unit.items.length === 1 ? '' : 's'})</span>
-                </div>
-                <div class="flex items-center gap-2 shrink-0">
-                  {#if !run || run.state === 'queued'}
-                    <span class="px-2 py-0.5 rounded-full bg-surface-4 text-text-muted font-medium">Queued</span>
-                  {:else if run.state === 'running'}
-                    <span class="px-2 py-0.5 rounded-full bg-vault/20 text-vault-text font-medium animate-pulse">Running</span>
-                  {:else if run.state === 'completed'}
-                    <span class="px-2 py-0.5 rounded-full bg-success/20 text-success font-medium">Completed ({run.done}/{run.total})</span>
-                  {:else if run.state === 'partial'}
-                    <span class="px-2 py-0.5 rounded-full bg-warning/20 text-warning font-medium">Partial ({run.done}/{run.total})</span>
-                  {:else if run.state === 'cancelled'}
-                    <span class="px-2 py-0.5 rounded-full bg-warning/20 text-warning font-medium">Cancelled ({run.done}/{run.total})</span>
-                  {:else if run.state === 'failed' || run.state === 'rejected'}
-                    <span class="px-2 py-0.5 rounded-full bg-danger/20 text-danger font-medium" title={run.error || ''}>Failed</span>
-                  {/if}
-                </div>
-              </div>
-            {/each}
-          </div>
-        {/if}
-      </section>
-    {/if}
+    {#if isRestoreRunning}{@render restoreProgress()}{/if}
 
     <!-- Outcome Banner -->
     {#if restoreOutcome}
