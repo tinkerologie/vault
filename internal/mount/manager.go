@@ -410,6 +410,12 @@ func (m *Manager) sweepIdle(ctx context.Context, now time.Time) {
 	}
 }
 
+// Reasons why a Restore Point cannot be mounted, whatever the server's state.
+var (
+	ErrNotDeduplicated = errors.New("only deduplicated backups support random-access FUSE mounting")
+	ErrNoManifests     = errors.New("no manifests found in restore point")
+)
+
 // MountRestorePoint mounts a deduplicated restore point at a new mount directory.
 func (m *Manager) MountRestorePoint(ctx context.Context, jobID, rpID int64) (*db.MountSession, error) {
 	return m.MountRestorePointTo(ctx, jobID, rpID, "")
@@ -427,6 +433,9 @@ func (m *Manager) MountRestorePointTo(ctx context.Context, jobID, rpID int64, ta
 	}
 
 	rp, rpErr := m.db.GetRestorePoint(rpID)
+	if rpErr == nil && rp.JobID != jobID {
+		return nil, fmt.Errorf("mount: restore point %d of job %d: %w", rpID, jobID, db.ErrNotFound)
+	}
 	destID := job.StorageDestID
 	if rpErr == nil {
 		destID = db.EffectiveStorageDestID(rp, job)
@@ -438,7 +447,7 @@ func (m *Manager) MountRestorePointTo(ctx context.Context, jobID, rpID int64, ta
 	}
 
 	if !dest.DedupEnabled {
-		return nil, errors.New("mount: only deduplicated backups support random-access FUSE mounting")
+		return nil, fmt.Errorf("mount: %w", ErrNotDeduplicated)
 	}
 
 	if rpErr != nil {
@@ -505,7 +514,7 @@ func (m *Manager) MountRestorePointTo(ctx context.Context, jobID, rpID int64, ta
 	}
 
 	if len(manifests) == 0 {
-		return nil, errors.New("mount: no manifests found in restore point")
+		return nil, fmt.Errorf("mount: %w", ErrNoManifests)
 	}
 
 	// Create a preliminary session row in DB to obtain a unique ID
