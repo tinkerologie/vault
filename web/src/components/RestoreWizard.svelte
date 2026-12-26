@@ -16,7 +16,7 @@
     sortRestorePointsForDisplay,
     collectRestorePointDestinations,
   } from '../lib/multi-dest.js'
-  import { jobItemSignatures, reconcileJobState, unitNeedsDestination, pointKey, pickerMatchesPoint, itemsAreDeduplicated, repositoryLockAfter } from '../lib/restore-wizard-state.js'
+  import { jobItemSignatures, reconcileJobState, unitNeedsDestination, pointKey, pickerMatchesPoint, itemsAreDeduplicated, pointEncryption, repositoryLockAfter } from '../lib/restore-wizard-state.js'
   import { formatDate, formatTime, formatBytes, relTime, itemDisplayLabel, itemTypeIcon, itemTypeColor, itemTypeLabel, itemTypeSingularLabel, effectiveItemType, commonItemType, isFlashItem } from '../lib/utils.js'
   import { createFileTreeModel } from '../lib/file-tree-model.js'
   import PathBrowser from './PathBrowser.svelte'
@@ -391,20 +391,28 @@
     return payload
   }
 
+  // Several items restored to one custom location each get a folder there,
+  // which only the server names (#1037).
+  function unitSharesLocation(unit) {
+    const s = getUnitSettings(unit.jobId)
+    return s.showDestOverride && !!s.restoreDestination.trim() && unitItemNames(unit).length > 1
+  }
+
   function unitHasServerPaths(unit) {
-    return unit.items.some(item => item.type === 'container' || item.type === 'vm')
+    return unitSharesLocation(unit) || unit.items.some(item => item.type === 'container' || item.type === 'vm')
   }
 
   // Encrypted classic items cannot be restored without the passphrase. For
   // deduplicated items the pre-flight checks decide (#1013).
   function unitRequiresPassphrase(unit) {
-    return unit.point?.encryption === 'age' && !itemsAreDeduplicated(unit.point, unitItemNames(unit))
+    if (itemsAreDeduplicated(unit.point, unitItemNames(unit))) return false
+    return unit.point?.encryption === 'age' || getUnitSettings(unit.jobId).repositoryLock === 'passphrase'
   }
 
   function unitOffersPassphrase(unit) {
     const lock = getUnitSettings(unit.jobId).repositoryLock
     if (lock === 'no_recovery_copy') return unitRequiresPassphrase(unit)
-    return lock === 'passphrase' || unit.point?.encryption === 'age'
+    return lock === 'passphrase' || unit.point?.encryption === 'age' || unit.point?.encryption === 'unknown'
   }
 
   // An encrypted Restore Point needs the Backup Passphrase before its
@@ -432,7 +440,7 @@
   // possible. `key` names the Restore Point and the exact body. It carries
   // the committed passphrase, so typing never sends a partial one.
   function writeTargetsRequest(unit) {
-    if (!unit?.point || !unitHasServerPaths(unit) || unitNeedsPassphraseForPaths(unit)) return null
+    if (!unit?.point || !unitHasServerPaths(unit) || (unitNeedsPassphraseForPaths(unit) && !unitSharesLocation(unit))) return null
     const payload = unitScopePayload(unit)
     delete payload.passphrase
     const committed = getUnitSettings(unit.jobId).committedPassphrase
@@ -473,7 +481,7 @@
     }
   }
 
-  // Fetches the exact host paths of a unit's containers and VMs (#716). A
+  // Fetches the exact host paths a unit's restore writes (#716). A
   // failure only replaces them with the fallback sentence in step 3.
   async function loadWriteTargets(unit) {
     const req = writeTargetsRequest(unit)
@@ -967,7 +975,7 @@
       ...p,
       jobName: job?.name || jobPointsStatus.get(jobId)?.jobName,
       jobId,
-      encryption: job?.encryption,
+      encryption: pointEncryption(p, pts, job),
       storage_dest_id: p.storage_dest_id || job?.storage_dest_id || 0,
       isPrimaryDestination: isPrimaryRestorePoint(p, job),
     }))
@@ -1461,19 +1469,22 @@
     const s = getUnitSettings(unit.jobId)
     const custom = s.showDestOverride ? s.restoreDestination : ''
     const wt = currentWriteTargets(unit)
-    const needsPassphrase = unitNeedsPassphraseForPaths(unit)
+    const shared = unitSharesLocation(unit)
+    const types = unitItemTypes(unit)
     return unit.items.map(item => {
-      const pathsFromServer = item.type === 'container' || item.type === 'vm'
+      const configPaths = item.type === 'container' || item.type === 'vm'
+      const needsPassphrase = configPaths && unitNeedsPassphraseForPaths(unit)
+      const pathsFromServer = configPaths || shared
       let preview = null
-      if (pathsFromServer && wt?.status === 'done') preview = wt.items.find(p => p.name === item.name && p.type === item.type) || null
+      if (pathsFromServer && wt?.status === 'done') preview = wt.items.find(p => p.name === item.name && p.type === types[item.name]) || null
       else if (pathsFromServer && wt?.status === 'failed') preview = { status: 'unavailable', reason: 'request_failed' }
       return {
         key: itemKey(item),
         name: itemDisplayLabel(item),
         typeLabel: itemTypeSingularLabel(item.type),
-        needsPassphrase: pathsFromServer && needsPassphrase,
+        needsPassphrase,
         loadingPaths: pathsFromServer && !needsPassphrase && (!wt || wt.status === 'loading'),
-        ...restoreTargetFor(item, custom, preview),
+        ...restoreTargetFor(item, custom, preview, shared),
       }
     })
   }
@@ -2140,7 +2151,7 @@
                 onselect={(v) => updateUnitSetting(unit.jobId, { restoreDestination: v })}
                 label="Custom restore location"
               />
-              <p class="text-xs text-text-dim mt-1">Files for {unit.jobName} will be written under this path instead of their original location.</p>
+              <p class="text-xs text-text-dim mt-1">Files for {unit.jobName} will be written under this path instead of their original location.{unitItemNames(unit).length > 1 ? ' Each item gets its own folder there.' : ''}</p>
             </div>
             {#if hasContainer}
               <div class="mt-3 bg-warning/10 border border-warning/30 rounded-xl p-4">
@@ -2288,6 +2299,8 @@
             <p class="text-xs text-text-dim mt-1">
               {#if requiresPassphrase}
                 This backup is encrypted. Its Backup Passphrase is required.
+              {:else if unit.point?.encryption === 'unknown' && !itemsAreDeduplicated(unit.point, unitItemNames(unit))}
+                Needed only if this backup is encrypted. The checks below tell you.
               {:else if s.repositoryLock}
                 Another Server Key made this Deduplicated Destination. Enter the Backup Passphrase that was set when its backups ran.
               {:else}

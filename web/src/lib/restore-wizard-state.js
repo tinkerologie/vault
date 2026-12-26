@@ -7,6 +7,7 @@
  * set changed. Plain JS so it runs under the node Vitest project.
  */
 
+import { parsePointMetadata } from './restore-plan.js'
 import { effectiveItemType, itemDisplayLabel } from './utils.js'
 
 /**
@@ -174,7 +175,31 @@ export function itemsAreDeduplicated(point, names) {
 }
 
 /**
- * What the latest pre-flight says about opening a Deduplicated Destination:
+ * Whether a restore of a Restore Point reads encrypted archives: 'age',
+ * 'none', or 'unknown' when an older point did not record it and the
+ * pre-flight has to tell. The Job's setting can have changed since, so it is
+ * only a hint (#1038). An incremental or
+ * differential point also reads the points it is based on.
+ * @param {{ id?: number, metadata?: any, backup_type?: string, parent_restore_point_id?: number }} point
+ * @param {any[]} points the other points of its Job
+ * @param {{ encryption?: string } | null | undefined} job
+ * @returns {'age' | 'none' | 'unknown'}
+ */
+export function pointEncryption(point, points, job) {
+  const seen = new Set()
+  let unknown = false
+  for (let step = point; step && !seen.has(step); step = step.backup_type === 'full' ? null : points.find((p) => p.id === step.parent_restore_point_id)) {
+    seen.add(step)
+    const meta = parsePointMetadata(step.metadata)
+    const files = Object.values(meta.checksums || {}).flatMap((item) => Object.keys(item || {}))
+    if (meta.encryption ? meta.encryption === 'age' : files.some((name) => name.endsWith('.age'))) return 'age'
+    if (!meta.encryption && files.length === 0) unknown = true
+  }
+  return unknown && job?.encryption === 'age' ? 'unknown' : 'none'
+}
+
+/**
+ * What the latest pre-flight says about opening the backup:
  * 'passphrase' when a Backup Passphrase opens it, 'no_recovery_copy' when none
  * can, '' when it is not locked. 'passphrase' stays after a check that passes,
  * so the passphrase can still be changed, and a pre-flight that did not get as

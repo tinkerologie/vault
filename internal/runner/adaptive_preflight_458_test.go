@@ -262,7 +262,7 @@ func TestCheckRestorePointPresentBranchesA458(t *testing.T) {
 func TestCheckDecryptableNoStoredHashA458(t *testing.T) {
 	r, d := a458Runner(t)
 	a458SetSetting(t, d, "encryption_passphrase_hash", "")
-	if c := r.checkDecryptable(db.Job{Encryption: "age"}, "pw"); c.Status != "warn" {
+	if c := r.checkDecryptable(t.Context(), storage.NewLocalAdapter(t.TempDir()), db.Job{Encryption: "age"}, db.RestorePoint{}, PreflightRestoreOptions{Passphrase: "pw"}); c.Status != "warn" {
 		t.Fatalf("got %+v, want warn", c)
 	}
 }

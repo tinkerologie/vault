@@ -2035,6 +2035,10 @@ func (p *fanoutRun) finishDelivery(ctx context.Context, t *fanoutTarget, timesta
 			"items_failed": t.itemsFailed + captureFailedCount,
 			"job_name":     job.Name,
 			"backup_type":  effectiveBackupType,
+			"encryption":   "none",
+		}
+		if encryptPassphrase != "" {
+			rpMeta["encryption"] = "age"
 		}
 		if len(d.itemSizes) > 0 {
 			rpMeta["item_sizes"] = d.itemSizes

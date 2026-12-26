@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,8 @@ import (
 	"io/fs"
 	"math"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	"github.com/tinkerologie/vault/internal/crypto"
 	"github.com/tinkerologie/vault/internal/db"
@@ -25,14 +28,13 @@ type PreflightCheck struct {
 	Label  string `json:"label"`
 	Status string `json:"status"` // "ok" | "fail" | "warn" | "skip"
 	Detail string `json:"detail,omitempty"`
-	// Code tells a client why the "decryptable" check failed for a
-	// Deduplicated Destination: one of the Preflight* constants. The Detail
-	// text can change, these values cannot.
+	// Code tells a client why the "decryptable" check failed: one of the
+	// Preflight* constants. The Detail text can change, these values cannot.
 	Code string `json:"code,omitempty"`
 }
 
-// Why the "decryptable" check failed for a Deduplicated Destination that this
-// server's key does not open.
+// Why the "decryptable" check failed: an encrypted archive, or a Deduplicated
+// Destination that this server's key does not open.
 const (
 	PreflightPassphraseRequired = "passphrase_required" // the Backup Passphrase is needed and none is available
 	PreflightPassphraseWrong    = "passphrase_wrong"    // the supplied or saved passphrase does not open it
@@ -90,6 +92,9 @@ func (r *Runner) PreflightRestore(ctx context.Context, job db.Job, rp db.Restore
 		add(c)
 	}
 	if c, ok := r.checkFlashPreflight(rp, opts); ok {
+		add(c)
+	}
+	if c, ok := r.checkLocationsPreflight(rp, opts); ok {
 		add(c)
 	}
 
@@ -209,11 +214,11 @@ func checkRestorePointPresent(adapter storage.Adapter, dest db.StorageDestinatio
 func (r *Runner) checkRestorable(ctx context.Context, adapter storage.Adapter, job db.Job, rp db.RestorePoint, opts PreflightRestoreOptions) PreflightCheck {
 	deduplicated, classic := selectedStorageKinds(rp, opts.Items)
 	if !deduplicated {
-		return r.checkDecryptable(job, opts.Passphrase)
+		return r.checkDecryptable(ctx, adapter, job, rp, opts)
 	}
 	c := r.checkRepositoryKey(ctx, adapter, opts.Passphrase)
 	if c.Status == "ok" && classic {
-		if archives := r.checkDecryptable(job, opts.Passphrase); archives.Status != "skip" {
+		if archives := r.checkDecryptable(ctx, adapter, job, rp, opts); archives.Status != "skip" {
 			return archives
 		}
 	}
@@ -270,33 +275,142 @@ func selectedStorageKinds(rp db.RestorePoint, names []string) (deduplicated, cla
 	return deduplicated, classic
 }
 
-// checkDecryptable verifies the supplied passphrase against the configured
-// hash for age-encrypted backups. Unencrypted backups skip the check.
-func (r *Runner) checkDecryptable(job db.Job, passphrase string) PreflightCheck {
+// checkDecryptable says whether the supplied passphrase opens the classic
+// archives a restore of rp reads. Only the stored files settle that: the Job's
+// encryption setting and the current Backup Passphrase can both have changed
+// since (#1038). It opens one small file of the oldest and of the newest
+// encrypted Backup Chain step.
+func (r *Runner) checkDecryptable(ctx context.Context, adapter storage.Adapter, job db.Job, rp db.RestorePoint, opts PreflightRestoreOptions) PreflightCheck {
 	c := PreflightCheck{ID: "decryptable", Label: "Decryptable"}
-	if job.Encryption != "age" {
+	steps := []db.RestorePoint{rp}
+	if rp.BackupType == "incremental" || rp.BackupType == "differential" {
+		if chain, failure := walkRestoreChain(ctx, r.db, rp, 0); failure == nil && len(chain) > 0 {
+			steps = chain
+		}
+	}
+	var encrypted []db.RestorePoint
+	known := false
+	for _, step := range steps {
+		isEncrypted, ok := r.stepEncrypted(ctx, adapter, step, opts.Items)
+		known = known || ok
+		if isEncrypted {
+			encrypted = append(encrypted, step)
+		}
+	}
+	if len(encrypted) == 0 && (known || job.Encryption != "age") {
 		c.Status, c.Detail = "skip", "backup is not encrypted"
 		return c
 	}
-	if passphrase == "" {
-		c.Status, c.Detail = "fail", "this backup is encrypted — a passphrase is required"
+	if opts.Passphrase == "" {
+		c.Status, c.Code, c.Detail = "fail", PreflightPassphraseRequired, "this backup is encrypted — a passphrase is required"
 		return c
 	}
-	hash, err := r.db.GetSetting("encryption_passphrase_hash", docsmeta.DefaultFor("encryption_passphrase_hash"))
-	if err != nil {
-		c.Status, c.Detail = "warn", fmt.Sprintf("could not read the stored passphrase hash: %v", err)
+	if len(encrypted) == 0 {
+		c.Status, c.Detail = "warn", "the backup's files could not be read to check the passphrase"
 		return c
 	}
-	if hash == "" {
-		c.Status, c.Detail = "warn", "no stored passphrase to verify against"
-		return c
+	probes := encrypted[:1]
+	if len(encrypted) > 1 {
+		probes = []db.RestorePoint{encrypted[0], encrypted[len(encrypted)-1]}
 	}
-	if err := crypto.VerifyPassphrase(passphrase, hash); err != nil {
-		c.Status, c.Detail = "fail", "passphrase does not match"
-		return c
+	opened := 0
+	for _, step := range probes {
+		err := r.probePassphrase(ctx, adapter, step, opts.Items, opts.Passphrase)
+		switch {
+		case err == nil:
+			opened++
+		case !crypto.IsWrongPassphrase(err):
+			c.Status, c.Detail = "warn", fmt.Sprintf("the passphrase could not be checked: %v", err)
+			return c
+		}
 	}
-	c.Status, c.Detail = "ok", "passphrase verified"
+	switch opened {
+	case len(probes):
+		c.Status, c.Detail = "ok", "passphrase verified"
+	case 0:
+		c.Status, c.Code, c.Detail = "fail", PreflightPassphraseWrong, "passphrase does not match this backup; enter the Backup Passphrase that was set when it was made"
+	default:
+		c.Status, c.Code, c.Detail = "fail", PreflightPassphraseWrong, "passphrase opens only part of this Backup Chain; the Backup Passphrase was changed between its backups"
+	}
 	return c
+}
+
+// classicItemNames lists the items of step that a restore of names reads from
+// classic archives.
+func (r *Runner) classicItemNames(step db.RestorePoint, names []string) []string {
+	members, _ := step.BackedUpItems()
+	if len(names) == 0 {
+		for name := range members {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		items, _ := r.db.GetJobItems(step.JobID)
+		for _, item := range items {
+			names = append(names, item.ItemName)
+		}
+	}
+	classic := make([]string, 0, len(names))
+	for _, name := range names {
+		if _, found, err := lookupItemManifest(step, name); !found && err == nil && rpContainsItem(step, name) {
+			classic = append(classic, name)
+		}
+	}
+	slices.Sort(classic)
+	return classic
+}
+
+// stepEncrypted reports whether a Restore Point's classic archives are
+// encrypted, from what it recorded or else from its stored files. ok is false
+// when neither tells.
+func (r *Runner) stepEncrypted(ctx context.Context, adapter storage.Adapter, step db.RestorePoint, names []string) (encrypted, ok bool) {
+	if encrypted, ok = step.ArchivesEncrypted(); ok {
+		return encrypted, true
+	}
+	for _, name := range r.classicItemNames(step, names) {
+		files, err := storage.ListContext(ctx, adapter, filepath.Join(step.StoragePath, name))
+		if err != nil {
+			continue
+		}
+		for _, file := range files {
+			ok = ok || !file.IsDir
+			if !file.IsDir && strings.HasSuffix(file.Path, ".age") {
+				return true, true
+			}
+		}
+	}
+	return false, ok
+}
+
+// probePassphrase opens the smallest encrypted file of a Restore Point's
+// selected items. Reading its header is enough to tell a wrong passphrase.
+func (r *Runner) probePassphrase(ctx context.Context, adapter storage.Adapter, step db.RestorePoint, names []string, passphrase string) error {
+	for _, name := range r.classicItemNames(step, names) {
+		files, err := storage.ListContext(ctx, adapter, filepath.Join(step.StoragePath, name))
+		if err != nil {
+			return fmt.Errorf("listing %s: %w", name, err)
+		}
+		files, _, err = selectRestoreObjects(files, parseItemChecksums(step.Metadata, name))
+		if err != nil {
+			return err
+		}
+		files = slices.DeleteFunc(files, func(f storage.FileInfo) bool { return !strings.HasSuffix(f.Path, ".age") })
+		if len(files) == 0 {
+			continue
+		}
+		smallest := slices.MinFunc(files, func(a, b storage.FileInfo) int { return cmp.Compare(a.Size, b.Size) })
+		source, err := storage.ReadContext(ctx, adapter, smallest.Path)
+		if err != nil {
+			return fmt.Errorf("reading %s: %w", smallest.Path, err)
+		}
+		defer source.Close() //nolint:errcheck // read-only probe
+		plain, err := crypto.DecryptReader(passphrase, source)
+		if err != nil {
+			return err
+		}
+		return plain.Close()
+	}
+	return errors.New("no encrypted file of this backup was found")
 }
 
 type restoreSizeEstimate struct {
@@ -478,6 +592,7 @@ func (r *Runner) checkFlashPreflight(rp db.RestorePoint, opts PreflightRestoreOp
 		}
 	}
 	recorded := rp.RecordedItemTypes()
+	destinations := RestoreDestinations(opts.Destination, names)
 	c := PreflightCheck{ID: "boot_drive", Label: "Live boot drive protected"}
 	found := false
 	for _, name := range names {
@@ -492,14 +607,14 @@ func (r *Runner) checkFlashPreflight(rp db.RestorePoint, opts PreflightRestoreOp
 			return c, true
 		}
 		if !isFlash {
-			if err := r.checkBootDriveRoot(rp, name, itemType, opts.Destination); err != nil {
+			if err := r.checkBootDriveRoot(rp, name, itemType, destinations[name]); err != nil {
 				c.Status, c.Detail = "fail", name+": "+err.Error()
 				return c, true
 			}
 			continue
 		}
 		found = true
-		if err := checkFlashDestination(opts.Destination); err != nil {
+		if err := checkFlashDestination(destinations[name]); err != nil {
 			c.Status, c.Detail = "fail", name+": "+err.Error()
 			return c, true
 		}

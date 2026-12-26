@@ -217,6 +217,7 @@ export const mockJob1Points = [
     size_bytes: 10737418240,
     chain_depth: 1,
     metadata: JSON.stringify({
+      encryption: 'none',
       item_sizes: { plex: 5368709120, nextcloud: 5368709120 },
     }),
   },
@@ -232,6 +233,7 @@ export const mockJob2Points = [
     size_bytes: 21474836480,
     chain_depth: 1,
     metadata: JSON.stringify({
+      encryption: 'none',
       item_sizes: { 'home-assistant': 21474836480 },
     }),
   },
@@ -944,12 +946,22 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
     // Restore write targets: each selected container's and VM's exact host
     // paths (#716), remapped under a custom destination.
     if (/\/restore-points\/\d+\/write-targets$/.test(path)) {
-      let selection: { items?: string[]; destination?: string; passphrase?: string } = {};
+      let selection: { items?: string[]; item_types?: Record<string, string>; destination?: string; passphrase?: string } = {};
       try { selection = request.postDataJSON() || {}; } catch { /* empty body */ }
       const check = options.lockedRepository && mockRepositoryKeyCheck(options.lockedRepository.passphrase, selection.passphrase || '');
       const reason = check && { no_recovery_copy: 'no_recovery_copy', passphrase_required: 'backup_metadata_locked', passphrase_wrong: 'passphrase_required' }[check.code ?? ''];
-      const items = (selection.items || []).map(name => mockWriteTargets(name, selection.destination || '')).filter(item => item !== null)
+      // Several items to one custom location each get a folder there (#1037).
+      const names = selection.items || [];
+      const shared = !!selection.destination && names.length > 1;
+      const itemDestination = (name: string) => shared ? `${selection.destination!.replace(/\/+$/, '')}/${name.split('/').pop()}` : selection.destination || '';
+      const items: Record<string, unknown>[] = names.map(name => mockWriteTargets(name, itemDestination(name))).filter(item => item !== null)
         .map(item => reason ? { ...item, status: 'unavailable', reason, write_targets: [] } : item);
+      for (const name of shared ? names : []) {
+        const type = selection.item_types?.[name] || '';
+        if (type === 'folder' || type === 'plugin') {
+          items.push({ name, type, status: 'resolved', write_targets: [{ kind: 'folder', path: itemDestination(name), clearable: true }] });
+        }
+      }
       return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ items }) });
     }
 
@@ -958,7 +970,8 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       let supplied = '';
       let types: Record<string, string> = {};
       let items: string[] = [];
-      try { ({ passphrase: supplied = '', item_types: types = {}, items = [] } = request.postDataJSON() || {}); } catch { /* empty body */ }
+      let destination = '';
+      try { ({ passphrase: supplied = '', item_types: types = {}, items = [], destination = '' } = request.postDataJSON() || {}); } catch { /* empty body */ }
       // The daemon checks Docker networks only for containers (#1004).
       const hasContainer = items.length === 0 || items.some((name) => (types[name] ?? mockWriteTargets(name, '')?.type) === 'container');
       const decryptable = options.lockedRepository
@@ -972,6 +985,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
           checks: [
             { id: 'reachable', label: 'Storage reachable', status: 'ok', detail: 'Main Storage' },
             { id: 'present', label: 'Backup present on storage', status: 'ok', detail: '1 file' },
+            ...(destination && items.length > 1 ? [{ id: 'locations', label: 'Restore locations', status: 'ok', detail: `Each item gets its own folder. ${items.map((name) => `${name}: ${destination}/${name.split('/').pop()}`).join(', ')}` }] : []),
             decryptable,
             { id: 'space', label: 'Restore staging space', status: 'ok', detail: '40.0 GiB free at /mnt/cache (cache). Estimated space for the selected items is 20.0 GiB.' },
             ...(hasContainer ? [{ id: 'networks', label: 'Docker networks', status: 'ok', detail: 'Every Docker network that the selected containers need exists.' }] : []),

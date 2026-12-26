@@ -217,6 +217,11 @@ reason `boot_drive_target`. Deeper folders such as
 `vault recover extract` also checks each item's folder under `--to`, and
 refuses `/proc`, `/sys` and `/dev`.
 
+`POST /jobs/{id}/restore` with a custom `destination` restores one item to that
+folder. Several items each get their own folder inside it, named after the
+item, so that they cannot replace each other's files. A name that is already
+taken gets a number: `data`, `data (2)`.
+
 `POST /jobs/{id}/restore` accepts `clean_destination` (default `false`).
 Set it to `true` to clear each item's restore location before Vault writes
 the backup, which deletes files there that the backup does not hold. Omitted
@@ -307,6 +312,12 @@ and the copy of each item that uses staging. For selected classic archive items,
 expansion, so sufficient recorded space alone leaves the capacity check skipped.
 A space warning is advisory and leaves `ok` true when the other checks pass.
 
+For classic Backup Items, the `decryptable` check looks at the Restore Point's
+own files. It opens a small encrypted file of the Backup Chain with the supplied
+`passphrase`, so a later change of the Job's encryption or of the Backup
+Passphrase does not matter. It fails with the `code` `passphrase_required` or
+`passphrase_wrong` below.
+
 For deduplicated Backup Items, the `decryptable` check says whether the Server
 Key, the supplied `passphrase` or the saved Backup Passphrase opens the
 Destination, whatever the Job's encryption setting. It does not rebuild the
@@ -321,6 +332,12 @@ check has the status `fail` and a `code`. Use `code`, not the `detail` text:
 
 `code` is absent in every other case, for example when storage cannot be read.
 
+The `locations` check is present when several items go to one custom
+`destination`. Its `detail` names the folder of each item. It has the status
+`fail` when no `destination` is given and the Job has several folder or ZFS
+items with the same name: the backup does not tell which original location it
+belongs to. The restore refuses that with HTTP 400.
+
 The checks only read from the Destination. The `networks` check is present when
 the restore includes a container. Its status is `warn` when a container needs a
 Docker network, or the container whose network it shares, and this server does
@@ -333,11 +350,11 @@ network is missing. It does not start a stopped one. For that item, the run's
 
 Write targets accept the same body as preflight and validate it the same way.
 The response has an `items` array with one entry per selected container or
-VM. Each entry lists the exact host paths that restore writes. Vault resolves
+VM, and per folder or plugin when several items go to one custom
+`destination`. Each entry lists the exact host paths that restore writes. Vault resolves
 them from the Restore Point with the same review a Restore Request uses. A
-custom `destination` remaps them the way the restore does. Folder, plugin and
-ZFS items are left out, so `items` is empty when no container or VM is
-selected. The Restore wizard sends this request beside the preflight, so a
+custom `destination` remaps them the way the restore does. Other folder and
+plugin items, and ZFS items, are left out. The Restore wizard sends this request beside the preflight, so a
 slow review never delays the checks. For deduplicated items Vault also tries
 the saved Backup Passphrase, as the restore does.
 
@@ -387,8 +404,8 @@ the saved Backup Passphrase, as the restore does.
 }
 ```
 
-- `kind` is `volume`, `file` or `template` for a container, and `disk`,
-  `nvram` or `domain` for a VM. A `domain` entry has a `name` and no `path`.
+- `kind` is `volume`, `file` or `template` for a container, `disk`,
+  `nvram` or `domain` for a VM, and `folder` for a folder or plugin. A `domain` entry has a `name` and no `path`.
 - `clearable` is true for a volume that `clean_destination` empties first.
   A volume too shallow to clear is merged instead. Files, disks and NVRAM are
   replaced with the backed-up copy.

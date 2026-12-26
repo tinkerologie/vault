@@ -3162,6 +3162,7 @@ func (r *Runner) runPublishedRestore(ctx context.Context, cancel context.CancelC
 	for _, t := range targets {
 		targetNames = append(targetNames, t.Name)
 	}
+	itemDestinations := RestoreDestinations(destination, targetNames)
 
 	r.broadcast(map[string]any{
 		"type":               "job_run_started",
@@ -3270,12 +3271,14 @@ func (r *Runner) runPublishedRestore(ctx context.Context, cancel context.CancelC
 		var restoreErr error
 		var operatorDiagnostic string
 		if approved == nil {
-			restoreErr = r.restoreItemWithReporter(itemCtx, restorePoint, t.Name, t.Type, destination, passphrase, t.FilePaths, t.CleanDestination, reporter)
+			restoreErr = r.restoreItemWithReporter(itemCtx, restorePoint, t.Name, t.Type, itemDestinations[t.Name], passphrase, t.FilePaths, t.CleanDestination, reporter)
 		} else {
 			itemCtx = context.WithValue(itemCtx, approvedRestoreKey{}, true)
 			restoreErr = approved.Plan.Work.restore(itemCtx, r, approved, passphrase, reporter)
 		}
-		stopped := errors.Is(context.Cause(ctx), errOperatorRestoreStop) && errors.Is(restoreErr, context.Canceled)
+		// Whatever a wizard restore reports after a stop follows from the
+		// stop: closing the storage connection, for one, gives its own error.
+		stopped := restoreErr != nil && restoreStopped(ctx) && (approved == nil || errors.Is(restoreErr, context.Canceled))
 		if approved != nil && !stopped {
 			if restoreErr != nil {
 				requestReason = approvedRestoreFailure(restoreErr)
@@ -3692,6 +3695,9 @@ func (r *Runner) restoreItemChain(ctx context.Context, restorePoint db.RestorePo
 		return fmt.Errorf("%w: restore point %d is an unrepaired AppData Backup import; repair it via guided migration first", ErrLegacyRestoreUnsupported, restorePoint.ID)
 	}
 	if err := checkRestorePointImageFormatSupported(restorePoint, itemName); err != nil {
+		return err
+	}
+	if err := r.CheckOriginalLocation(restorePoint.JobID, itemName, itemType, destination); err != nil {
 		return err
 	}
 	flashOpts, isFlash, err := r.FlashRestorePoint(restorePoint, itemName, itemType)
@@ -5229,7 +5235,10 @@ func (r *Runner) stageRestorePointItemFrom(ctx context.Context, job db.Job, dest
 // storage.RestorePartSize and job.EffectiveUploadConcurrency().
 func (r *Runner) downloadRestoreFile(ctx context.Context, adapter storage.Adapter, fi storage.FileInfo, tmpDir, passphrase, compression string, expected map[string]string, onBytes func(int64), partSize int64, concurrency int) error {
 	storageName := filepath.Base(fi.Path)
-	encrypted := strings.HasSuffix(storageName, ".age") && passphrase != ""
+	encrypted := strings.HasSuffix(storageName, ".age")
+	if encrypted && passphrase == "" {
+		return errors.New("this backup is encrypted: enter the Backup Passphrase that was set when it was made")
+	}
 
 	if !encrypted && fi.Size >= 2*partSize && !r.objectIsCompressed(adapter, fi.Path) {
 		return r.downloadParallelPlain(ctx, adapter, fi, tmpDir, expected, onBytes, partSize, concurrency)
@@ -7235,6 +7244,9 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		}
 		if _, ok := knownItems[job.ID]; ok {
 			rpMeta[importMetaCreatedJob] = true
+		}
+		if v, ok := b["encryption"].(string); ok && v != "" {
+			rpMeta["encryption"] = v
 		}
 		if v, ok := b["item_sizes"].(map[string]any); ok && len(v) > 0 {
 			rpMeta["item_sizes"] = v

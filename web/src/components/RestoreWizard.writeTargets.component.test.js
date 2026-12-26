@@ -28,14 +28,14 @@ const PLEX = { item_name: 'plex', item_type: 'container', item_id: 'plex', setti
 const HA = { item_name: 'home-assistant', item_type: 'vm', item_id: 'home-assistant', settings: '{}' }
 const DOCS = { item_name: 'Documents', item_type: 'folder', item_id: 3, settings: '{"path":"/mnt/user/documents"}' }
 
-function pointFor(item, id, created) {
+function pointFor(item, id, created, encryption = 'none') {
   return {
     id,
     job_id: 1,
     backup_type: 'full',
     created_at: created,
     size_bytes: 1024,
-    metadata: JSON.stringify({ item_types: { [item.item_name]: item.item_type }, item_sizes: { [item.item_name]: 1024 } }),
+    metadata: JSON.stringify({ encryption, item_types: { [item.item_name]: item.item_type }, item_sizes: { [item.item_name]: 1024 } }),
   }
 }
 
@@ -50,8 +50,8 @@ function plexTargets(_jobId, _rpId, payload) {
 
 async function openStep3(item, { encryption = 'none', pointId = 7 } = {}) {
   api.getRestorePoints.mockResolvedValue([
-    pointFor(item, 7, '2026-12-13T02:00:00Z'),
-    pointFor(item, 8, '2026-12-12T02:00:00Z'),
+    pointFor(item, 7, '2026-12-13T02:00:00Z', encryption),
+    pointFor(item, 8, '2026-12-12T02:00:00Z', encryption),
   ])
   render(RestoreWizard, { jobs: [{ id: 1, name: 'Test Job', encryption, items: [item], historical_items: [] }], initialJobId: 1 })
   await fireEvent.click(await screen.findByRole('button', { name: /^Next/ }))
@@ -200,6 +200,42 @@ describe('RestoreWizard exact host paths on entering step 3 (#926)', () => {
       // Past any debounce: a pending lookup would have been sent by now.
       await vi.advanceTimersByTimeAsync(1000)
       expect(api.restoreWriteTargets).not.toHaveBeenCalled()
+    })
+  })
+
+  // Two folders sent to one place would replace each other's files (#1037).
+  describe('several items to one custom location', () => {
+    const PHOTOS = { item_name: 'Photos', item_type: 'folder', item_id: 4, settings: '{"path":"/mnt/user/photos"}' }
+
+    async function openBoth(encryption) {
+      const metadata = JSON.stringify({ encryption, item_types: { Documents: 'folder', Photos: 'folder' }, item_sizes: { Documents: 1, Photos: 1 } })
+      api.getRestorePoints.mockResolvedValue([
+        { ...pointFor(DOCS, 7, '2026-12-13T02:00:00Z'), metadata },
+        { ...pointFor(DOCS, 8, '2026-12-12T02:00:00Z'), metadata },
+      ])
+      render(RestoreWizard, { jobs: [{ id: 1, name: 'Test Job', encryption: 'none', items: [DOCS, PHOTOS], historical_items: [] }], initialJobId: 1 })
+      await fireEvent.click(await screen.findByRole('button', { name: /^Next/ }))
+      await choosePoint(7)
+      await fireEvent.click(screen.getByRole('radio', { name: 'Custom location' }))
+      await fireEvent.input(screen.getByLabelText('Custom restore location'), { target: { value: '/mnt/user/out' } })
+    }
+
+    it('shows the folder the daemon gives each item', async () => {
+      api.restoreWriteTargets.mockImplementation((_job, _point, { items, destination }) => Promise.resolve({
+        items: items.map((name) => ({ name, type: 'folder', status: 'resolved', write_targets: [{ kind: 'folder', path: `${destination}/${name}`, clearable: true }] })),
+      }))
+      // The folders are known without the passphrase of an encrypted backup.
+      await openBoth('age')
+      await waitFor(() => expect(targets().textContent).toContain('/mnt/user/out/Documents'))
+      expect(targets().textContent).toContain('/mnt/user/out/Photos')
+      expect(screen.getByText(/Each item gets its own folder there/)).toBeTruthy()
+    })
+
+    it('does not claim the shared path when the lookup fails', async () => {
+      api.restoreWriteTargets.mockRejectedValue(new Error('offline'))
+      await openBoth('none')
+      await waitFor(() => expect(targets().textContent).toContain('Exact paths could not be checked'))
+      expect(targets().textContent).toContain('Its own folder in /mnt/user/out')
     })
   })
 

@@ -1800,12 +1800,13 @@ func (h *JobHandler) parseRestoreScope(w http.ResponseWriter, r *http.Request) (
 
 // previewWriteTargets resolves each selected container and VM restore's host
 // paths with the review the restore itself applies. Other item types are
-// left out: the wizard already knows their location. Reviews run in order on
+// left out: the wizard already knows their location, unless several items go
+// to one custom location and each gets its own folder there. Reviews run in order on
 // one goroutine; when the budget ends the reply goes out at once, even if a
 // review ignores cancellation, and every unfinished item reports cancelled.
 func (h *JobHandler) previewWriteTargets(ctx context.Context, scope restoreScope) []restorerequest.ItemWriteTargets {
 	// A ZFS dataset destination selects only ZFS items, so none reach here.
-	destination := scope.opts.Destination
+	destinations := runner.RestoreDestinations(scope.opts.Destination, restoreTargetNames(scope.targets))
 	unavailable := func(target restoreTarget, reason string) restorerequest.ItemWriteTargets {
 		return restorerequest.ItemWriteTargets{Name: target.Name, Type: target.Type, Status: "unavailable",
 			Reason: reason, WriteTargets: []restorerequest.WriteTarget{}}
@@ -1833,7 +1834,7 @@ func (h *JobHandler) previewWriteTargets(ctx context.Context, scope restoreScope
 				return
 			}
 			results <- review(ctx, h.db, h.runner, restorerequest.Input{
-				JobID: scope.job.ID, RestorePointID: scope.point.ID, ItemName: target.Name, ItemType: target.Type, Destination: destination,
+				JobID: scope.job.ID, RestorePointID: scope.point.ID, ItemName: target.Name, ItemType: target.Type, Destination: destinations[target.Name],
 			}, scope.passphrase)
 		}
 	}()
@@ -1851,12 +1852,30 @@ collect:
 	for i := done; i < reviewed; i++ {
 		items[i] = unavailable(selected[i], "cancelled")
 	}
+	if scope.opts.Destination != "" && len(destinations) > 1 {
+		for _, target := range scope.targets {
+			if target.Type != "folder" && target.Type != "plugin" {
+				continue
+			}
+			folder := destinations[target.Name]
+			items = append(items, restorerequest.ItemWriteTargets{Name: target.Name, Type: target.Type, Status: "resolved",
+				WriteTargets: []restorerequest.WriteTarget{{Kind: "folder", Path: folder, Clearable: engine.CanClearRestoreTarget(folder)}}})
+		}
+	}
 	return items
 }
 
 type restoreTarget struct {
 	Name string
 	Type string
+}
+
+func restoreTargetNames(targets []restoreTarget) []string {
+	names := make([]string, 0, len(targets))
+	for _, t := range targets {
+		names = append(names, t.Name)
+	}
+	return names
 }
 
 // resolveNamedRestoreTargets resolves each requested name to a type. When
@@ -2147,8 +2166,17 @@ func (h *JobHandler) Restore(w http.ResponseWriter, r *http.Request) {
 
 	// The boot-drive boundary is enforced again inside the runner; checking
 	// here answers the caller straight away instead of failing the run.
+	destinations := runner.RestoreDestinations(req.Destination, restoreTargetNames(targets))
 	for _, t := range targets {
-		if err := h.runner.CheckFlashRestoreTarget(*found, t.Name, t.Type, req.Destination); err != nil {
+		if err := h.runner.CheckOriginalLocation(id, t.Name, t.Type, req.Destination); err != nil {
+			if errors.Is(err, runner.ErrAmbiguousRestoreItem) {
+				respondError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			respondInternalError(w, err)
+			return
+		}
+		if err := h.runner.CheckFlashRestoreTarget(*found, t.Name, t.Type, destinations[t.Name]); err != nil {
 			respondFlashRestoreError(w, err)
 			return
 		}
