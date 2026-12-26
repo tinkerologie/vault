@@ -1068,7 +1068,8 @@
   let dirty = $derived(Object.fromEntries(
     Object.keys(sections).map((k) => [k, saved[k] != null && snapshot(sections[k].value()) !== saved[k]]),
   ))
-  let unsavedSections = $derived(readOnly ? [] : Object.keys(sections).filter((k) => dirty[k]).map((k) => sections[k].label))
+  let channelDirty = $state(false)
+  let unsavedSections = $derived(readOnly ? [] : [...Object.keys(sections).filter((k) => dirty[k]).map((k) => sections[k].label), ...(channelDirty ? ['Notification Channel'] : [])])
   let anyUnsaved = $derived(unsavedSections.length > 0)
   const TAB_SECTIONS = {
     general: ['appdata', 'staging', 'history'],
@@ -1844,7 +1845,7 @@
 
       <!-- === NOTIFICATIONS TAB === -->
       {#if activeTab === 'notifications'}
-      <NotificationChannels {readOnly} ontoast={showToast} />
+      <NotificationChannels {readOnly} ontoast={showToast} ondirtychange={(d) => { channelDirty = d }} />
       <GlobalDeadMansSwitch {readOnly} ontoast={showToast} bind:draft={deadMansDraft} bind:saved={deadMansSaved}
         dirty={dirty.deadMans} onadopt={() => markSaved('deadMans')} />
 

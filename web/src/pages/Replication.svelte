@@ -16,6 +16,7 @@
   import InlineSpinner from '../components/InlineSpinner.svelte'
   import { ICONS, ITEM_TYPE_ICONS, PAGE_ICONS } from '../lib/icons.js'
   import { guardUnload, isDirty, snapshot } from '../lib/unsaved.js'
+  import { onBeforeLeave } from '../lib/router.svelte.js'
 
   let loading = $state(true)
   let sources = $state([])
@@ -61,6 +62,17 @@
     confirmDiscard = false
     await tick()
     showModal = false
+  }
+  // Another page, reached by a link, the palette or Back, asks too.
+  let answerLeave = $state(null)
+  function confirmLeave() {
+    if (!edited()) return true
+    return new Promise((resolve) => {
+      answerLeave = (leave) => {
+        answerLeave = null
+        resolve(leave)
+      }
+    })
   }
 
   function defaultForm() {
@@ -111,6 +123,7 @@
     loadData()
     loadDestinations()
     const stopUnloadGuard = guardUnload(edited)
+    const stopLeaveGuard = onBeforeLeave(confirmLeave)
     // Subscribe to WS events – refresh when syncs complete
     const unsub = onWsMessage((msg) => {
       if (msg.type === 'replication_sync_completed' || msg.type === 'replication_sync_failed') {
@@ -121,6 +134,7 @@
     return () => {
       unsub()
       stopUnloadGuard()
+      stopLeaveGuard()
       if (pollTimer) clearInterval(pollTimer)
     }
   })
@@ -625,13 +639,13 @@
   </Modal>
 
 <ConfirmDialog
-  show={confirmDiscard}
+  show={confirmDiscard || !!answerLeave}
   title="Discard changes?"
   message="Your changes to this replication target haven't been saved."
   confirmLabel="Discard"
   cancelLabel="Keep editing"
-  onconfirm={discardForm}
-  oncancel={() => { confirmDiscard = false }}
+  onconfirm={() => (answerLeave ? answerLeave(true) : discardForm())}
+  oncancel={() => { answerLeave?.(false); confirmDiscard = false }}
 />
 
 <!-- Confirm Delete -->

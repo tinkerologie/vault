@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -78,5 +79,28 @@ func TestUpdateUnchangedRefusesAnOlderCopy(t *testing.T) {
 	}
 	if got, _ := d.GetJob(job.ID); got.Description != "first" {
 		t.Errorf("description = %q: a refused update was saved", got.Description)
+	}
+}
+
+// Saves within one second are told apart.
+func TestUpdateUnchangedSeesAChangeWithinTheSameSecond(t *testing.T) {
+	i, _, _ := newIntake(t)
+	read, _, err := i.Create(validJob(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for n := range 3 {
+		name := "renamed " + strings.Repeat("x", n+1)
+		saved, _, err := i.Patch(read.ID, &name, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !saved.UpdatedAt.After(read.UpdatedAt) {
+			t.Fatalf("change %d: updated_at %v is not after %v", n, saved.UpdatedAt, read.UpdatedAt)
+		}
+		if _, _, err := i.UpdateUnchanged(read.ID, read, nil, read.UpdatedAt); !errors.Is(err, ErrJobChanged) {
+			t.Fatalf("change %d: %v, want ErrJobChanged", n, err)
+		}
+		read = saved
 	}
 }

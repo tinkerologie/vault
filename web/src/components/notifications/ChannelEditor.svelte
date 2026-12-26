@@ -2,6 +2,7 @@
   // Create or edit one Notification Channel (ADR 0015). Secrets arrive masked;
   // leaving the marker keeps the stored value. "Send Test" sends the form as it
   // stands, before saving.
+  import { onDestroy } from 'svelte'
   import Modal from '../Modal.svelte'
   import Switch from '../Switch.svelte'
   import PasswordInput from '../PasswordInput.svelte'
@@ -11,8 +12,8 @@
   import { guardUnload, isDirty, snapshot } from '../../lib/unsaved.js'
   import { SEVERITY_OPTIONS, channelPayload, formProblem, missingField, plaintextFields, visibleFields } from '../../lib/notificationChannels.js'
 
-  /** @type {{ form: any, events: { key: string, label: string, group: string }[], providerLabel?: string, onsaved?: (ch: any) => void, onclose?: () => void }} */
-  let { form, events, providerLabel = '', onsaved = () => {}, onclose = () => {} } = $props()
+  /** @type {{ form: any, events: { key: string, label: string, group: string }[], providerLabel?: string, onsaved?: (ch: any) => void, onclose?: () => void, ondirtychange?: (dirty: boolean) => void }} */
+  let { form, events, providerLabel = '', onsaved = () => {}, onclose = () => {}, ondirtychange = () => {} } = $props()
 
   const uid = $props.id()
   // The editor owns its copy; the caller passes a fresh one for each open.
@@ -41,6 +42,9 @@
     else onclose()
   }
   $effect(() => guardUnload(edited))
+  // The page's leave guard covers this draft as well.
+  $effect(() => ondirtychange(edited()))
+  onDestroy(() => ondirtychange(false))
 
   function toggleEvent(key, on) {
     draft.events = on ? [...draft.events, key] : draft.events.filter((k) => k !== key)

@@ -17,6 +17,7 @@ const ws = vi.hoisted(() => ({ handlers: new Set() }))
 vi.mock('../lib/ws.svelte.js', () => ({ onWsMessage: (fn) => { ws.handlers.add(fn); return () => ws.handlers.delete(fn) } }))
 
 import Replication from './Replication.svelte'
+import { getRoute, navigate } from '../lib/router.svelte.js'
 
 const source = (over = {}) => ({
   id: 7, name: 'peer', type: 'remote_vault', url: 'http://peer.lan:24085',
@@ -137,6 +138,22 @@ describe('Leaving the Replication form (#1062)', () => {
     await fireEvent.click(await screen.findByRole('button', { name: 'Discard' }))
     await vi.waitFor(() => expect(screen.queryByLabelText('Name')).toBeNull())
     expect(api.updateReplicationSource).not.toHaveBeenCalled()
+  })
+
+  it('asks before another page opens', async () => {
+    await navigate('/replication')
+    await openEdit(source())
+    await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'renamed' } })
+    const staying = navigate('/jobs')
+    await screen.findByText('Discard changes?')
+    await fireEvent.click(screen.getByRole('button', { name: 'Keep editing' }))
+    await staying
+    expect(getRoute()).toBe('/replication')
+    expect(screen.getByLabelText('Name').value).toBe('renamed')
+    const leaving = navigate('/jobs')
+    await fireEvent.click(await screen.findByRole('button', { name: 'Discard' }))
+    await leaving
+    expect(getRoute()).toBe('/jobs')
   })
 
   it('closes an untouched form without asking', async () => {

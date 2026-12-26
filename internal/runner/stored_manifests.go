@@ -19,17 +19,16 @@ import (
 // without this their data would look unused (#1044).
 //
 // A run that cannot be read is an error, because it may refer to data.
-func storedManifestIDs(adapter storage.Adapter, known []string, unseal manifestUnsealer) ([]dedup.ID, error) {
+func storedManifestIDs(adapter storage.Adapter, destType string, known []string, unseal manifestUnsealer) ([]dedup.ID, error) {
 	skip := make(map[string]struct{}, 2*len(known))
 	for _, p := range known {
 		clean := strings.Trim(path.Clean(p), "/")
 		skip[clean] = struct{}{}
-		// S3 stores path segments under a sanitised name.
-		segments := strings.Split(clean, "/")
-		for i, s := range segments {
-			segments[i] = storage.SanitizeKeySegment(s)
+		// S3 lists a path under the name it stored it as. Nowhere else may
+		// "Job A" stand for "Job_A", which can be another Job's.
+		if destType == "s3" {
+			skip[storage.StoredPath(destType, clean)] = struct{}{}
 		}
-		skip[strings.Join(segments, "/")] = struct{}{}
 	}
 	jobDirs, err := adapter.List("")
 	if err != nil {
@@ -141,12 +140,15 @@ func SameStorageLocation(a, b db.StorageDestination) bool {
 		pa, pb := extractLocalDestPath(a.Config), extractLocalDestPath(b.Config)
 		return pa != "" && pb != "" && resolveOrphanPath(pa) == resolveOrphanPath(pb)
 	}
-	ca, okA := locationOf(a.Config)
-	cb, okB := locationOf(b.Config)
+	ca, okA := locationOf(a.Type, a.Config)
+	cb, okB := locationOf(b.Type, b.Config)
 	return okA && okB && ca == cb
 }
 
-func locationOf(config string) (string, bool) {
+// defaultPorts are the ports the adapters use when a Destination names none.
+var defaultPorts = map[string]int{"sftp": 22, "smb": 445}
+
+func locationOf(destType, config string) (string, bool) {
 	var cfg map[string]any
 	if json.Unmarshal([]byte(config), &cfg) != nil {
 		return "", false
@@ -166,8 +168,10 @@ func locationOf(config string) (string, bool) {
 		}
 		b.WriteString(value + "\x00")
 	}
-	if port, ok := cfg["port"].(float64); ok && port != 0 {
-		fmt.Fprintf(&b, "%d", int(port))
+	port := defaultPorts[destType]
+	if set, ok := cfg["port"].(float64); ok && set != 0 {
+		port = int(set)
 	}
+	fmt.Fprintf(&b, "%d", port)
 	return b.String(), true
 }

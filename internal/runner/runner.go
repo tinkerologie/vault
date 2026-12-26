@@ -1896,7 +1896,11 @@ func CollectLiveManifestIDs(repo *dedup.Repo, d *db.DB, destID int64) ([]dedup.I
 	if err != nil {
 		return nil, err
 	}
-	stored, err := storedManifestIDs(repo.Adapter(), known, repoUnsealer(repo))
+	dest, err := d.GetStorageDestination(destID)
+	if err != nil {
+		return nil, err
+	}
+	stored, err := storedManifestIDs(repo.Adapter(), dest.Type, known, repoUnsealer(repo))
 	if err != nil {
 		return nil, err
 	}
@@ -6355,7 +6359,7 @@ func (r *Runner) dedupRepoUnused(adapter storage.Adapter, dest db.StorageDestina
 	if err := CheckDedupLocation(r.db, dest); err != nil {
 		return err
 	}
-	kept, err := storedManifestIDs(adapter, nil, r.destManifestUnsealer(adapter, dest))
+	kept, err := storedManifestIDs(adapter, dest.Type, nil, r.destManifestUnsealer(adapter, dest))
 	if err != nil {
 		return err
 	}

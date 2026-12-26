@@ -220,7 +220,11 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 
 	itemsToBackUp := len(items) - countCoordinateOnly(items)
 	configuredItems := len(items)
-	items, sharedItems, sharedOwners := db.SplitSharedStorageFolders(items)
+	storedAs := make([]func(string) string, 0, len(targets))
+	for _, t := range targets {
+		storedAs = append(storedAs, func(folder string) string { return storage.StoredPath(t.dest.Type, folder) })
+	}
+	items, sharedItems, sharedOwners := db.SplitSharedStorageFolders(items, storedAs...)
 	run := db.JobRun{
 		JobID:        job.ID,
 		Status:       "running",
@@ -1523,11 +1527,11 @@ func (r *Runner) markMixedParents(healthy []*fanoutTarget, items []db.JobItem) {
 		written := make(map[string]int, len(results))
 		for _, res := range results {
 			if res.Status == "ok" {
-				written[db.JobItem{ItemType: res.Type, ItemName: res.Name}.StorageFolder()]++
+				written[storage.StoredPath(t.dest.Type, db.JobItem{ItemType: res.Type, ItemName: res.Name}.StorageFolder())]++
 			}
 		}
 		for _, item := range items {
-			if folder := item.StorageFolder(); folder != "" && written[folder] > 1 {
+			if folder := item.StorageFolder(); folder != "" && written[storage.StoredPath(t.dest.Type, folder)] > 1 {
 				if t.mixedParents == nil {
 					t.mixedParents = make(map[string]bool)
 				}

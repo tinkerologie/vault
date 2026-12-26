@@ -224,10 +224,15 @@ func (d *DB) UpdateJob(job Job) error {
 	return err
 }
 
+// nextJobVersion is the updated_at of a saved Job. The editor compares it to see
+// whether the Job changed since it was read (#1046), so two saves within one
+// second must not share it.
+const nextJobVersion = `COALESCE(MAX(datetime('now'), datetime(updated_at, '+1 second')), CURRENT_TIMESTAMP)`
+
 // UpdateJobDrillSchedule sets only a Job's drill_schedule (#855), for the
 // Disaster Recovery page. The caller validates the expression.
 func (d *DB) UpdateJobDrillSchedule(ctx context.Context, jobID int64, schedule string) error {
-	res, err := d.ExecContext(ctx, `UPDATE jobs SET drill_schedule = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, schedule, jobID)
+	res, err := d.ExecContext(ctx, `UPDATE jobs SET drill_schedule = ?, updated_at = `+nextJobVersion+` WHERE id = ?`, schedule, jobID)
 	if err != nil {
 		return fmt.Errorf("update drill schedule of job %d: %w", jobID, err)
 	}
@@ -254,7 +259,7 @@ func (d *DB) PatchJob(ctx context.Context, id int64, name *string, enabled *bool
 		return Job{}, nil, err
 	}
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE jobs SET name = COALESCE(?, name), enabled = COALESCE(?, enabled), updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+		`UPDATE jobs SET name = COALESCE(?, name), enabled = COALESCE(?, enabled), updated_at = `+nextJobVersion+` WHERE id = ?`,
 		name, enabled, id); err != nil {
 		return Job{}, nil, fmt.Errorf("patch job: %w", err)
 	}
@@ -310,7 +315,7 @@ func updateJob(ctx context.Context, q jobSQL, job Job) (sql.Result, error) {
 		vm_shutdown_timeout_seconds=?, vm_shutdown_failure_policy=?, auto_update_containers=?,
 		auto_update_observe_seconds=?,
 		drill_schedule=?,
-		updated_at=CURRENT_TIMESTAMP WHERE id=?`,
+		updated_at=`+nextJobVersion+` WHERE id=?`,
 		job.Name, job.Description, job.Enabled, job.Schedule, job.BackupTypeChain,
 		job.RetentionCount, job.RetentionDays, job.Compression, job.CompressionLevel, job.Encryption, job.ContainerMode,
 		job.VMMode, job.PreScript, job.PostScript, job.NotifyOn, job.VerifyBackup, nullableID(job.StorageDestID),

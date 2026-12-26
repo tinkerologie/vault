@@ -12,7 +12,7 @@
   import { PROVIDER_FIELDS, blankChannel, editableChannel, deliveryStatus } from '../../lib/notificationChannels.js'
 
   /** @type {{ readOnly?: boolean, ontoast?: (message: string, type: string) => void }} */
-  let { readOnly = false, ontoast = () => {} } = $props()
+  let { readOnly = false, ontoast = () => {}, ondirtychange = () => {} } = $props()
 
   let loading = $state(true)
   let loadError = $state('')
@@ -241,6 +241,7 @@
       providerLabel={providerLabel(editing.type)}
       {onsaved}
       onclose={() => (editing = null)}
+      {ondirtychange}
     />
   {/if}
 {/key}

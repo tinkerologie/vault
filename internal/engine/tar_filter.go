@@ -13,9 +13,6 @@ type tarIncludeSet struct {
 	// exact holds the literal entry names (forward-slash separated, no
 	// leading slash) the user picked from the file tree.
 	exact map[string]struct{}
-	// dirs holds those exact entries that look like directory prefixes
-	// (always treated as such for the "include descendants" rule below).
-	dirs []string
 	// ancestors holds every strict parent directory of an exact entry.
 	ancestors map[string]struct{}
 	// found collects the exact entries that matches has seen, or has seen
@@ -40,11 +37,6 @@ func newIncludeSet(paths []string) tarIncludeSet {
 			continue
 		}
 		set.exact[p] = struct{}{}
-		// If the path was explicitly added with a trailing slash in the
-		// caller's intent, or if it looks like an enclosing directory
-		// (no extension and no segments below it), we also include any
-		// descendant entry whose name has this as a prefix.
-		set.dirs = append(set.dirs, p+"/")
 		for parent := path.Dir(p); parent != "." && parent != "/"; parent = path.Dir(parent) {
 			set.ancestors[parent] = struct{}{}
 		}
@@ -64,14 +56,19 @@ func (s tarIncludeSet) matches(name string) bool {
 		return false
 	}
 	matched := false
-	// The entry itself, or a descendant of a directory the caller picked.
-	for _, prefix := range s.dirs {
-		if strings.HasPrefix(clean+"/", prefix) {
-			s.found[strings.TrimSuffix(prefix, "/")] = struct{}{}
+	// The entry itself, or a descendant of a directory the caller picked. The
+	// walk goes up from the entry, so a selection of many files stays fast.
+	for p := clean; ; {
+		if _, ok := s.exact[p]; ok {
+			s.found[p] = struct{}{}
 			matched = true
 		}
+		end := strings.LastIndexByte(p, '/')
+		if end < 0 {
+			return matched
+		}
+		p = p[:end]
 	}
-	return matched
 }
 
 // isAncestorOf reports whether name is a strict ancestor directory of an

@@ -255,6 +255,9 @@ type restoredRoot struct {
 // planRestoredRoot looks at target before the restore creates or empties it.
 // original is false when the user chose another location.
 func planRestoredRoot(ctx context.Context, item BackupItem, target string, original bool) restoredRoot {
+	if !restorePathSafe(target) || strings.Contains(target, "../") || strings.Contains(target, "..\\") {
+		return restoredRoot{}
+	}
 	_, err := os.Lstat(target)
 	owns := errors.Is(err, fs.ErrNotExist)
 	if len(extractRestoreFilePaths(item.Settings)) == 0 {
@@ -275,7 +278,9 @@ func (r restoredRoot) apply(recorded *dedup.ManifestEntry) {
 		return
 	}
 	uid, gid := recorded.Owner()
-	applyVolumeRootMeta(r.path, recorded.Mode, uid, gid)
+	// A record is there, so a mode of zero is the folder's own.
+	mode := os.FileMode(recorded.Mode)
+	applyRestoredMeta("", r.path, restoredMeta{mode: &mode, uid: uid, gid: gid})
 }
 
 // restorePathSafe reports whether p is an absolute path with no ".." element.

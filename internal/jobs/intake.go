@@ -17,6 +17,7 @@ import (
 	"github.com/tinkerologie/vault/internal/flash"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/safepath"
+	"github.com/tinkerologie/vault/internal/storage"
 )
 
 // ScheduleReloader reloads the cron scheduler so a changed Job takes effect
@@ -409,9 +410,6 @@ func checkMutation(job db.Job, items []db.JobItem) func(db.JobMutationState) err
 		if state.DestinationFound && state.Destination.IsReadOnlyLegacy() && (state.Current == nil || !state.Current.IsLegacyHistory()) {
 			return invalid("storage_dest_id", "cannot assign a backup job to a read-only legacy storage destination")
 		}
-		if err := checkSharedStorageFolders(items, state.Items); err != nil {
-			return err
-		}
 		overlapItems := items
 		if overlapItems == nil {
 			overlapItems = state.Items
@@ -441,7 +439,7 @@ func checkMutation(job db.Job, items []db.JobItem) func(db.JobMutationState) err
 				return invalid("", "%s", reason)
 			}
 		}
-		return nil
+		return checkSharedStorageFolders(state, overlapItems, destID, effectiveSecondaries)
 	}
 }
 
@@ -449,12 +447,31 @@ func checkMutation(job db.Job, items []db.JobItem) func(db.JobMutationState) err
 // where the later one replaces the earlier (#1045). A clash the Job already
 // has is let through, so that the Job can still be edited and repaired; its
 // runs back up the first item and fail the others.
-func checkSharedStorageFolders(items, saved []db.JobItem) error {
-	_, shared, owners := db.SplitSharedStorageFolders(items)
+func checkSharedStorageFolders(state db.JobMutationState, items []db.JobItem, destID int64, secondaries []db.JobDestination) error {
+	attached := map[int64]bool{}
+	if state.Current != nil {
+		attached[state.Current.StorageDestID] = true
+		for _, sd := range state.Current.SecondaryDestinations {
+			attached[sd.StorageDestID] = true
+		}
+	}
+	var storedAs, storedAsBefore []func(string) string
+	add := func(id int64, dest db.StorageDestination) {
+		form := func(folder string) string { return storage.StoredPath(dest.Type, folder) }
+		storedAs = append(storedAs, form)
+		if attached[id] {
+			storedAsBefore = append(storedAsBefore, form)
+		}
+	}
+	add(destID, state.Destination)
+	for _, sd := range secondaries {
+		add(sd.StorageDestID, state.SecondaryDestinations[sd.StorageDestID])
+	}
+	_, shared, owners := db.SplitSharedStorageFolders(items, storedAs...)
 	if len(shared) == 0 {
 		return nil
 	}
-	_, had, _ := db.SplitSharedStorageFolders(saved)
+	_, had, _ := db.SplitSharedStorageFolders(state.Items, storedAsBefore...)
 	known := make(map[string]int, len(had))
 	for _, item := range had {
 		known[item.StorageFolder()]++

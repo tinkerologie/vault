@@ -182,7 +182,7 @@ type extractor struct {
 
 	// A chain only: the newest step's listing (display path -> is a
 	// directory), the trees it covers, and whether an earlier step is written.
-	listed  map[string]bool
+	listed  map[string]listedKind
 	covered map[string]treeArchive
 	older   bool
 }
@@ -663,7 +663,7 @@ func (x *extractor) untar(r io.Reader, tree treeArchive) error {
 		if display == "" || !x.wanted(display) {
 			continue
 		}
-		if isDir := hdr.Typeflag == tar.TypeDir; x.stale(display, isDir) {
+		if isDir := hdr.Typeflag == tar.TypeDir; x.stale(display, isDir, hdr.Typeflag == tar.TypeSymlink) {
 			if !isDir {
 				x.report.Pruned++
 			}
@@ -829,7 +829,7 @@ func (s *Session) readNewestListing(x *extractor, newest Point, item Item, trees
 	if err != nil {
 		return err
 	}
-	x.listed, x.covered = map[string]bool{}, map[string]treeArchive{}
+	x.listed, x.covered = map[string]listedKind{}, map[string]treeArchive{}
 	for _, f := range files {
 		if !isSidecar(f.Path) || !strings.HasSuffix(strings.TrimSuffix(f.Path, ".age"), engine.ListingSuffix) {
 			continue
@@ -846,9 +846,9 @@ func (s *Session) readNewestListing(x *extractor, newest Point, item Item, trees
 		for _, e := range listing.Files {
 			if rel, err := cleanBackupPath(e.Path); err == nil {
 				if tree.isFile {
-					x.listed[tree.prefix] = false
+					x.listed[tree.prefix] = listedKind{linkKnown: true}
 				} else {
-					x.listed[path.Join(tree.prefix, rel)] = e.IsDir
+					x.listed[path.Join(tree.prefix, rel)] = listedKind{dir: e.IsDir, link: e.IsSymlink, linkKnown: e.IsSymlink || listing.LinksMarked}
 				}
 			}
 		}
@@ -859,13 +859,17 @@ func (s *Session) readNewestListing(x *extractor, newest Point, item Item, trees
 	return nil
 }
 
+// listedKind is what the newest listing says an entry is. linkKnown is false
+// for a listing of an earlier release, which does not say which are links.
+type listedKind struct{ dir, link, linkKnown bool }
+
 // stale reports whether an entry of an earlier chain step must not be written.
-func (x *extractor) stale(display string, isDir bool) bool {
+func (x *extractor) stale(display string, isDir, isLink bool) bool {
 	if !x.older || !underAnyTree(display, x.covered) {
 		return false
 	}
-	listedDir, listed := x.listed[display]
-	return !listed || listedDir != isDir
+	kind, listed := x.listed[display]
+	return !listed || kind.dir != isDir || kind.linkKnown && kind.link != isLink
 }
 
 func underAnyTree(display string, trees map[string]treeArchive) bool {

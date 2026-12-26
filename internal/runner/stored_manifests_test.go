@@ -139,9 +139,17 @@ func TestStoredManifestsFailClosed(t *testing.T) {
 	write("site/file", "x")
 	write("classic/run/manifest.json", `{"job_name":"classic","run_id":1,"backup_type":"full","items_done":1}`)
 	write("sealed/run/manifest.json", `{"vault_manifest_enc":1,"key":"age","algo":"age","payload":"AAAA"}`)
-	ids, err := storedManifestIDs(adapter, nil, repoUnsealer(repo))
+	ids, err := storedManifestIDs(adapter, "local", nil, repoUnsealer(repo))
 	if err != nil || len(ids) != 1 {
 		t.Fatalf("ids = %x, %v; want the one of the kept run", ids, err)
+	}
+
+	// Only S3 stores "Job A" as "Job_A"; elsewhere that is another Job's.
+	write("Job_A/run/manifest.json", `{"job_name":"Job_A","run_id":1,"backup_type":"full","items_done":1,"item_manifests":{"a":"`+strings.Repeat("ab", 32)+`"}}`)
+	for destType, want := range map[string]int{"local": 2, "s3": 1} {
+		if ids, err := storedManifestIDs(adapter, destType, []string{"Job A/run"}, repoUnsealer(repo)); err != nil || len(ids) != want {
+			t.Errorf("%s: ids = %x, %v; want %d", destType, ids, err, want)
+		}
 	}
 
 	for name, body := range map[string]string{
@@ -149,10 +157,10 @@ func TestStoredManifestsFailClosed(t *testing.T) {
 		"bad ID":       `{"job_name":"later","run_id":1,"backup_type":"full","items_done":1,"item_manifests":{"a":"zz"}}`,
 	} {
 		write("later/run/manifest.json", body)
-		if _, err := storedManifestIDs(adapter, nil, repoUnsealer(repo)); err == nil || !strings.Contains(err.Error(), "later/run") {
+		if _, err := storedManifestIDs(adapter, "local", nil, repoUnsealer(repo)); err == nil || !strings.Contains(err.Error(), "later/run") {
 			t.Errorf("%s: %v", name, err)
 		}
-		if _, err := storedManifestIDs(adapter, []string{"later/run"}, repoUnsealer(repo)); err != nil {
+		if _, err := storedManifestIDs(adapter, "local", []string{"later/run"}, repoUnsealer(repo)); err != nil {
 			t.Errorf("%s: a run that the database knows was read: %v", name, err)
 		}
 	}
@@ -209,6 +217,9 @@ func TestSameStorageLocation(t *testing.T) {
 	}{
 		{"sftp", `{"host":"NAS","base_path":"/b/"}`, "sftp", `{"host":"nas","path":"/b","user":"x"}`, true},
 		{"sftp", `{"host":"nas","port":22,"base_path":"/b"}`, "sftp", `{"host":"nas","port":2222,"base_path":"/b"}`, false},
+		{"sftp", `{"host":"nas","base_path":"/b"}`, "sftp", `{"host":"nas","port":22,"base_path":"/b"}`, true},
+		{"smb", `{"host":"h","share":"s","port":445}`, "smb", `{"host":"h","share":"s"}`, true},
+		{"smb", `{"host":"h","share":"s","port":1445}`, "smb", `{"host":"h","share":"s"}`, false},
 		{"s3", `{"bucket":"b","base_path":"one"}`, "s3", `{"bucket":"b","base_path":"two"}`, false},
 		{"smb", `{"host":"h","share":"S"}`, "smb", `{"host":"h","share":"s"}`, true},
 		{"smb", `{"host":"h","share":"s"}`, "nfs", `{"host":"h","share":"s"}`, false},

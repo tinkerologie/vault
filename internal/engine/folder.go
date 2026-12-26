@@ -364,7 +364,7 @@ func (h *FolderHandler) Restore(ctx context.Context, item BackupItem, sourceDir 
 		return fmt.Errorf("backup archive not found: %w", err)
 	}
 
-	root := planRestoredRoot(ctx, item, destPath, !isCustom || reviewed && target.Original)
+	root := planRestoredRoot(ctx, item, destPath, reviewed && target.Original || !reviewed && !isCustom)
 	if reviewed {
 		err = createReviewedFolder(destPath)
 	} else {

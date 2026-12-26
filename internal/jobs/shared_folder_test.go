@@ -62,3 +62,52 @@ func TestItemsSharingAStorageFolderAreRefused(t *testing.T) {
 		t.Fatalf("repairing the Job: %v", err)
 	}
 }
+
+// Names that differ only for this server can be one folder on the Destination.
+func TestItemsSharingAFolderOnTheDestinationAreRefused(t *testing.T) {
+	i, d, _ := newIntake(t)
+	destination := func(name, destType string) int64 {
+		id, err := d.CreateStorageDestination(db.StorageDestination{Name: name, Type: destType, Config: `{}`})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	s3, smb := destination("bucket", "s3"), destination("share", "smb")
+	item := func(name string) db.JobItem {
+		return db.JobItem{ItemType: "folder", ItemName: name, ItemID: "/mnt/user/" + name, Settings: `{"path":"/mnt/user/` + name + `"}`}
+	}
+	spaced, cased := []db.JobItem{item("Project A"), item("Project_A")}, []db.JobItem{item("Media"), item("media")}
+	create := func(name string, dest int64, secondary int64, items []db.JobItem) (db.Job, []db.JobItem, error) {
+		job := validJob()
+		job.Name = name
+		if dest != 0 {
+			job.StorageDestID = dest
+		}
+		if secondary != 0 {
+			job.SecondaryDestinations = []db.JobDestination{{StorageDestID: secondary}}
+		}
+		return i.Create(job, items)
+	}
+	for name, err := range map[string]error{
+		"s3":           func() error { _, _, err := create("a", s3, 0, spaced); return err }(),
+		"s3 secondary": func() error { _, _, err := create("b", 0, s3, spaced); return err }(),
+		"smb":          func() error { _, _, err := create("c", smb, 0, cased); return err }(),
+	} {
+		if ve, ok := IsValidation(err); !ok || !strings.Contains(ve.Message, "same backup folder") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if _, _, err := create("d", smb, 0, spaced); err != nil {
+		t.Errorf("different names on SMB: %v", err)
+	}
+	job, _, err := create("e", 0, 0, spaced)
+	if err != nil {
+		t.Fatalf("different names on a local Destination: %v", err)
+	}
+	// Moving the Job is checked too, also when the items are not sent.
+	job.StorageDestID = s3
+	if _, _, err := i.Update(job.ID, job, nil); err == nil {
+		t.Error("the Job moved to a Destination where its items share a folder")
+	}
+}

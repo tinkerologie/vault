@@ -553,7 +553,7 @@ func (h *PluginHandler) RestoreChunked(ctx context.Context, item BackupItem, rep
 	if err != nil {
 		return fmt.Errorf("plugin: reading manifest for %q: %w", item.Name, err)
 	}
-	if m.Installer != nil && len(m.Files) == 0 {
+	if m.Installer != nil && len(m.Files) == 0 && len(m.Links) == 0 {
 		// Installer only: leave whatever configuration is there now, as the
 		// classic restore does.
 		return h.restorePluginInstaller(ctx, item, repo, manifestID)
