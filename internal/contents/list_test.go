@@ -242,6 +242,23 @@ func TestListReadsEarlierStepsOnlyWhenNeeded(t *testing.T) {
 	}
 }
 
+// Object storage has no directories, so a step that was lost lists as empty. A
+// step without a volume map cannot say that it does not hold a volume.
+func TestListContainerStepWithoutVolumeMap(t *testing.T) {
+	newest := stepFiles{"volumes.json": volumesJSON(stored("/config", "a.tar")), "a.tar" + index: tree("c")}
+	for name, lost := range map[string]stepFiles{"nothing left": {"other.txt": []byte("x")}, "map lost": {"a.tar" + index: tree("old")}} {
+		s := newStore(t)
+		q := s.chain("container", lost, newest)
+		if l, err := s.list(q); err != nil || gaps(l) != "0:/config" || !errors.Is(l.Incomplete(), contents.ErrMissing) {
+			t.Errorf("%s: recorded = %+v, %v", name, l, err)
+		}
+		q.FromArchives = true
+		if l, err := s.list(q); err != nil || gaps(l) != "0:" || !errors.Is(l.Incomplete(), contents.ErrMissing) {
+			t.Errorf("%s: from archives = %+v, %v; want the whole step as a gap", name, l, err)
+		}
+	}
+}
+
 func TestListSizesAndMarks(t *testing.T) {
 	s := newStore(t)
 	entries := []engine.TarIndexEntry{

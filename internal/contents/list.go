@@ -242,6 +242,20 @@ func (s *step) holds(v Volume) (stepVolume, bool) {
 	return s.volumes[best], true
 }
 
+// fault returns why the step cannot say what it holds, for a chain that ends in
+// newest. Not holding the item is no fault. A container's step without a volume
+// map is one: its volumes cannot be told apart, and storage without directories
+// lists a step that was lost as empty.
+func (s *step) fault(newest *step) error {
+	switch {
+	case errors.Is(s.err, errAbsent):
+		return nil
+	case s.err == nil && newest.mapped && !s.mapped:
+		return fmt.Errorf("%s: %w", volumesFile, ErrMissing)
+	}
+	return s.err
+}
+
 func (c *chain) step(i int) *step {
 	if c.steps[i] == nil {
 		c.steps[i] = c.open(c.q.Chain[i], i == len(c.q.Chain)-1)
@@ -380,7 +394,7 @@ func (c *chain) list() Listing {
 	var l Listing
 	if c.q.FromArchives {
 		for i := range c.q.Chain {
-			if err := c.step(i).err; err != nil && !errors.Is(err, errAbsent) {
+			if err := c.step(i).fault(c.step(last)); err != nil {
 				l.Gaps = append(l.Gaps, Gap{Step: i, Err: err})
 			}
 		}
@@ -463,13 +477,13 @@ func (c *chain) merge(v Volume, newest *step) merge {
 	// says what it held when that is enough.
 	for i := len(c.q.Chain) - 1; i >= 0; i-- {
 		s := c.step(i)
-		if s.err != nil {
-			if !errors.Is(s.err, errAbsent) && !c.q.FromArchives {
-				m.gaps = append(m.gaps, Gap{Step: i, Volume: v.Destination, Err: s.err})
+		if err := s.fault(newest); err != nil {
+			if !c.q.FromArchives { // list reports it once for all volumes
+				m.gaps = append(m.gaps, Gap{Step: i, Volume: v.Destination, Err: err})
 			}
 			continue
 		}
-		if s.empty {
+		if s.err != nil || s.empty {
 			continue
 		}
 		held, ok := s.holds(v)
