@@ -2,11 +2,9 @@ package runner
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
 	"slices"
-	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/maintlock"
@@ -187,42 +185,19 @@ func (r *Runner) pruneStaleDestination(ctx context.Context, jobID, runID, destID
 	}
 }
 
-// expiredRestorePoints returns the Job's points that retention deletes from
-// destID, and how many it holds there. It judges all of the Job's points,
-// because a chain on another Destination may need one of these (#1079).
+// expiredRestorePoints returns the Job's points that a sweep of destID deletes
+// now, and how many it holds there. The caller holds the Destination's lock, or
+// a point that is deleted or added meanwhile would be judged wrongly. The points
+// have only the fields of ListRestorePointsForRetention.
 func (r *Runner) expiredRestorePoints(ctx context.Context, job db.Job, destID int64) (expired []db.RestorePoint, held int, err error) {
-	all, err := r.db.ListRestorePointsContext(ctx, job.ID)
-	if err != nil {
-		return nil, 0, fmt.Errorf("list restore points: %w", err)
-	}
-	untouched, err := UntouchedByRetention(r.db, job, all)
+	points, err := r.db.ListRestorePointsForRetention(ctx, job.ID)
 	if err != nil {
 		return nil, 0, err
 	}
-	for _, rp := range all {
-		if db.EffectiveStorageDestID(rp, job) == destID {
-			held++
-		}
+	evaluation, err := retention.New(ctx, r.db, job, points)
+	if err != nil {
+		return nil, 0, err
 	}
-	return retention.Evaluate(retention.Input{
-		Job: job, Points: all, Untouched: untouched, ProtectNeededCopies: true, Now: time.Now(),
-	}).Expired(destID), held, nil
-}
-
-// UntouchedByRetention returns the Destinations among points that no sweep
-// deletes from: read-only ones, and those Vault no longer has.
-func UntouchedByRetention(database *db.DB, job db.Job, points []db.RestorePoint) (map[int64]bool, error) {
-	untouched := make(map[int64]bool)
-	for _, rp := range points {
-		destID := db.EffectiveStorageDestID(rp, job)
-		if _, checked := untouched[destID]; checked {
-			continue
-		}
-		dest, err := database.GetStorageDestination(destID)
-		if err != nil && !errors.Is(err, db.ErrNotFound) {
-			return nil, fmt.Errorf("read storage destination %d: %w", destID, err)
-		}
-		untouched[destID] = err != nil || dest.IsReadOnlyLegacy()
-	}
-	return untouched, nil
+	expired, held = evaluation.Sweep(destID)
+	return expired, held, nil
 }

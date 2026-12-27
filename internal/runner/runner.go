@@ -5540,6 +5540,17 @@ func (r *Runner) enforceRetention(ctx context.Context, dest db.StorageDestinatio
 		log.Printf("runner: skipping retention for legacy history job %d (%q)", job.ID, job.Name)
 		return
 	}
+	// A Restore Drill, import or replication sync may hold the Destination
+	// (#850). Leave the points to the next run rather than stall this Backup
+	// Run or delete a point mid-drill. The evaluation comes after the claim, so
+	// that it sees every point the last holder recorded or deleted.
+	releaseDest, claimed := maintlock.TryExclusiveDestination(r.db, dest.ID)
+	if !claimed {
+		log.Printf("runner: deferring retention sweep for job %d on destination %d (%q): destination is held by another operation",
+			job.ID, dest.ID, dest.Name)
+		return
+	}
+	defer releaseDest()
 	expired, held, err := r.expiredRestorePoints(ctx, job, dest.ID)
 	if err != nil {
 		log.Printf("runner: retention for job %d dest %d: %v", job.ID, dest.ID, err)
@@ -5550,17 +5561,6 @@ func (r *Runner) enforceRetention(ctx context.Context, dest db.StorageDestinatio
 	if len(expired) == 0 {
 		return
 	}
-
-	// A Restore Drill, import or replication sync may hold the Destination
-	// (#850). Leave the points to the next run rather than stall this Backup
-	// Run or delete a point mid-drill.
-	releaseDest, claimed := maintlock.TryExclusiveDestination(r.db, dest.ID)
-	if !claimed {
-		log.Printf("runner: deferring retention sweep for job %d on destination %d (%q): destination is held by another operation (%d restore point(s) left for next sweep)",
-			job.ID, dest.ID, dest.Name, len(expired))
-		return
-	}
-	defer releaseDest()
 	r.deleteRestorePointsHeld(ctx, dest, job.ID, "retention", expired, heldDeleteOptions{})
 }
 
@@ -5584,7 +5584,8 @@ type heldDeleteResult struct {
 }
 
 // deleteRestorePointsHeld deletes expired points, files first, while the
-// caller holds dest's exclusive maintenance lock.
+// caller holds dest's exclusive maintenance lock. It reads each point in full
+// just before it deletes it, so expired needs only IDs.
 func (r *Runner) deleteRestorePointsHeld(ctx context.Context, dest db.StorageDestination, jobID int64, label string, expired []db.RestorePoint, opts heldDeleteOptions) (res heldDeleteResult) {
 	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
 	if err != nil {
@@ -5598,7 +5599,7 @@ func (r *Runner) deleteRestorePointsHeld(ctx context.Context, dest db.StorageDes
 	stopOnCancel := context.AfterFunc(ctx, func() { storage.CloseAdapter(adapter) })
 	defer stopOnCancel()
 
-	for _, rp := range expired {
+	for _, listed := range expired {
 		if ctx.Err() != nil {
 			log.Printf("runner: %s sweep for job %d cancelled; remaining restore points untouched until the next run", label, jobID)
 			return res
@@ -5606,6 +5607,16 @@ func (r *Runner) deleteRestorePointsHeld(ctx context.Context, dest db.StorageDes
 		if opts.proceed != nil && !opts.proceed() {
 			res.stopped = true
 			return res
+		}
+		rp, err := r.db.GetRestorePointContext(ctx, listed.ID)
+		if errors.Is(err, db.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			// Without the record, its files could not be found again.
+			log.Printf("runner: failed to read restore point %d for job %d, so it stays: %v", listed.ID, jobID, err)
+			res.kept++
+			continue
 		}
 		// Best-effort cleanup of libvirt checkpoints associated with VM
 		// items in this restore point. Failures are logged and ignored

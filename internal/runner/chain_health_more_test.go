@@ -18,7 +18,7 @@ func TestAnnotateRestorePointsPublicWrapper(t *testing.T) {
 		{ID: 1, BackupType: "full", CreatedAt: now.Add(-time.Hour)},
 		{ID: 2, BackupType: "incremental", ParentRestorePointID: 1, CreatedAt: now},
 	}
-	annotated := AnnotateRestorePoints(job, points)
+	annotated := annotate(t, job, points)
 	if len(annotated) != 2 {
 		t.Fatalf("len=%d, want 2", len(annotated))
 	}
@@ -73,7 +73,7 @@ func TestAnnotateRestorePointsLTRPath(t *testing.T) {
 		{ID: 2, BackupType: "incremental", ParentRestorePointID: 1, CreatedAt: now.Add(-24 * time.Hour)},
 		{ID: 3, BackupType: "incremental", ParentRestorePointID: 2, CreatedAt: now},
 	}
-	annotated := annotateRestorePoints(job, points, now)
+	annotated := annotate(t, job, points)
 	if len(annotated) != 3 {
 		t.Fatalf("got %d, want 3", len(annotated))
 	}

@@ -131,7 +131,7 @@ Do not delete `.vault` or `.vault-stage` while Vault is running. Pool discovery 
 │   ├── outbound/          # Two-tier SSRF-safe HTTP transport
 │   ├── recovery/          # Server-less, read-only backup recovery (vault recover)
 │   ├── replication/       # Pull-mode client + syncer
-│   ├── retention/         # Which Restore Points a Retention Policy keeps (pure)
+│   ├── retention/         # Which Restore Points a Retention Policy keeps
 │   ├── runner/            # Job orchestration, compression, retention, verify
 │   ├── scheduler/         # Cron scheduler
 │   ├── storage/           # Adapter interface + factory

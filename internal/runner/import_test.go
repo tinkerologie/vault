@@ -17,7 +17,7 @@ import (
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
-func setupTestRunner(t *testing.T) (*Runner, *db.DB, string) {
+func setupTestRunner(t testing.TB) (*Runner, *db.DB, string) {
 	t.Helper()
 	dbPath := filepath.Join(t.TempDir(), "test.db")
 	database, err := db.Open(dbPath)

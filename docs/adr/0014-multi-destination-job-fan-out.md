@@ -4,7 +4,7 @@ status: accepted
 
 # Primary plus Secondary Destination fan-out per Job
 
-Amended by [ADR 0019](0019-one-backup-run-pipeline-with-stop-unit-capture.md): one Backup Run pipeline with Stop Unit capture.
+Amended by [ADR 0019](0019-one-backup-run-pipeline-with-stop-unit-capture.md): one Backup Run pipeline with Stop Unit capture. Amended on 2026-12-27 for [#1079](https://github.com/tinkerologie/vault/issues/1079): retention protects ancestors across Destinations, see [below](#amendment-ancestors-on-other-destinations-1079).
 
 Issue [#803](https://github.com/tinkerologie/vault/issues/803) asks for a single **Job** to back up to multiple **Destinations** so workloads (especially Docker containers) do not have to stop twice for two separate Jobs. We considered three architectures: (1) keeping a required **Primary Destination** with 0..N optional **Secondary Destinations** on one Job, (2) replacing `jobs.storage_dest_id` with equal peer Destinations, and (3) introducing a separate "Backup Copy Job" type.
 
@@ -21,5 +21,14 @@ Issue [#803](https://github.com/tinkerologie/vault/issues/803) asks for a single
 - Every Restore Point, Backup Chain lookup, Restore Request, Verification, and Retention pass must scope by `restore_points.storage_dest_id` rather than assuming `jobs.storage_dest_id`.
 - Multi-destination Jobs require sufficient **Staging Area** (or local Primary) capacity to hold one frozen capture while containers are restarted and fan-out runs. _Amended by [ADR 0019](0019-one-backup-run-pipeline-with-stop-unit-capture.md):_ every Backup Run, including single-Destination Jobs, now runs this pipeline one **Stop Unit** at a time, so staging must hold the largest Stop Unit rather than one frozen capture of the whole run.
 - Clarifies [ADR 0013](0013-native-appdata-job-conversion-and-imported-history-retirement.md): the single-Destination restriction continues to apply to read-only **Imported History Jobs** and **Replicated Jobs**, while standard Vault Jobs support Primary + Secondary fan-out.
+
+## Amendment: ancestors on other Destinations (#1079)
+
+Dated 2026-12-27. A Backup Chain is normally on one Destination, but a Job whose Primary changed can have an incremental on one Destination whose parent is on another. Pruning each Destination without looking at the others deleted such parents.
+
+- Each Destination still has its own policy, and that policy still chooses only from the Restore Points on that Destination.
+- A sweep of one Destination looks at all of the Job's Restore Points. It keeps every ancestor of a point that stays, and of every point still recorded on another Destination, also when the policy will expire that point there. That Destination may be unreachable, held or read-only, so its points may stay.
+- An ancestor kept only for points that expire goes in a later sweep, once they are gone. Deleting takes one sweep longer, and no sweep leaves a Restore Point without its parent.
+- The sweep, the preview and the **Retained for chain** label use one evaluation ([internal/retention](../../internal/retention/retention.go)).
 
 Sources: [GLOSSARY.md](../../GLOSSARY.md), [ADR 0004](0004-destination-owned-deduplication.md), [ADR 0007](0007-atomic-job-aggregate-mutation.md), [issue #803](https://github.com/tinkerologie/vault/issues/803).

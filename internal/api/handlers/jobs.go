@@ -530,7 +530,11 @@ func (h *JobHandler) GetRestorePoints(w http.ResponseWriter, r *http.Request) {
 		respondInternalError(w, err)
 		return
 	}
-	annotated := runner.AnnotateRestorePoints(job, rps)
+	annotated, err := runner.AnnotateRestorePoints(r.Context(), h.db, job, rps)
+	if err != nil {
+		respondInternalError(w, err)
+		return
+	}
 	if annotated == nil {
 		annotated = []runner.AnnotatedRestorePoint{}
 	}
@@ -830,14 +834,12 @@ func (h *JobHandler) RetentionPreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	untouched, err := runner.UntouchedByRetention(h.db, job, rps)
+	evaluation, err := retention.New(r.Context(), h.db, job, rps)
 	if err != nil {
 		respondInternalError(w, err)
 		return
 	}
-	plan := retention.Preview(retention.Input{
-		Job: job, Points: rps, Draft: &draft, Untouched: untouched, Now: time.Now(),
-	})
+	plan := evaluation.WithDraft(draft).Preview()
 	directIDs := make([]int64, 0, len(rps))
 	protectedIDs := make([]int64, 0, len(rps))
 	deleteIDs := make([]int64, 0, len(rps))

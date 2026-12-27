@@ -1,11 +1,28 @@
 package runner
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
 )
+
+// writable stands for a database in which no Destination is read-only.
+type writable struct{}
+
+func (writable) GetStorageDestinationContext(_ context.Context, id int64) (db.StorageDestination, error) {
+	return db.StorageDestination{ID: id}, nil
+}
+
+func annotate(t *testing.T, job db.Job, points []db.RestorePoint) []AnnotatedRestorePoint {
+	t.Helper()
+	annotated, err := AnnotateRestorePoints(t.Context(), writable{}, job, points)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return annotated
+}
 
 func TestAnnotateRestorePointsMarksBrokenChain(t *testing.T) {
 	t.Parallel()
@@ -19,7 +36,7 @@ func TestAnnotateRestorePointsMarksBrokenChain(t *testing.T) {
 		CreatedAt:            now,
 	}}
 
-	annotated := annotateRestorePoints(job, points, now)
+	annotated := annotate(t, job, points)
 	if len(annotated) != 1 {
 		t.Fatalf("got %d points, want 1", len(annotated))
 	}
@@ -53,7 +70,7 @@ func TestAnnotateRestorePointsMarksRetentionPreservedParent(t *testing.T) {
 		},
 	}
 
-	annotated := annotateRestorePoints(job, points, now)
+	annotated := annotate(t, job, points)
 	byID := make(map[int64]AnnotatedRestorePoint, len(annotated))
 	for _, rp := range annotated {
 		byID[rp.ID] = rp
@@ -104,7 +121,7 @@ func TestAnnotateRestorePointsUsesNewestOrderForRetention(t *testing.T) {
 		},
 	}
 
-	annotated := annotateRestorePoints(job, points, now)
+	annotated := annotate(t, job, points)
 	byID := make(map[int64]AnnotatedRestorePoint, len(annotated))
 	for _, rp := range annotated {
 		byID[rp.ID] = rp
@@ -159,7 +176,7 @@ func TestAnnotateRestorePointsSurfacesBaseFullBackup(t *testing.T) {
 		},
 	}
 
-	annotated := annotateRestorePoints(job, points, diffTime.Add(2*time.Hour))
+	annotated := annotate(t, job, points)
 	byID := make(map[int64]AnnotatedRestorePoint, len(annotated))
 	for _, rp := range annotated {
 		byID[rp.ID] = rp
