@@ -179,7 +179,7 @@ func TestApprovedFolderRestoreRefusesBeforeWritingTarget(t *testing.T) {
 		point := f.point(t, "full", "bad-manifest/full", 0, `{"item_manifests":{"archive":"not-hex"}}`)
 		target := fldcovTarget(t)
 		err := f.restore(t.Context(), f.approved(point, []ApprovedRestoreStep{{Point: point}}, target))
-		if !errors.Is(err, ErrReviewedRestoreChanged) || !errors.Is(err, errInvalidItemManifest) {
+		if !errors.Is(err, ErrReviewedRestoreChanged) || !errors.Is(err, db.ErrInvalidItemManifest) {
 			t.Fatalf("changed manifest: %v", err)
 		}
 		requireFldcovUntouched(t, target)

@@ -403,7 +403,7 @@ func TestMarkMissingDedupParentsCountsOnlyNotFound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetLastRestorePointForDest: %v", err)
 	}
-	manifest, ok := resolveManifestID(rp, "data")
+	manifest, ok, _ := rp.ItemManifest("data")
 	if !ok {
 		t.Fatalf("restore point has no manifest: %s", rp.Metadata)
 	}

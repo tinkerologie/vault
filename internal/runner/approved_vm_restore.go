@@ -384,7 +384,7 @@ func vmReviewReason(err error) string {
 }
 
 func listVMReviewStep(adapter storage.Adapter, point db.RestorePoint, name string) ([]storage.FileInfo, error) {
-	if _, chunked, err := lookupItemManifest(point, name); chunked || err != nil {
+	if _, chunked, err := point.ItemManifest(name); chunked || err != nil {
 		return nil, errVMManifest
 	}
 	prefix := filepath.Join(point.StoragePath, name)

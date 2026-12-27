@@ -142,7 +142,7 @@ func InspectRecovery(ctx context.Context, database *db.DB, id int64, item ItemSe
 		return RecoveryEvidence{}, err
 	}
 	points, failure := walkRestoreChain(ctx, database, point, maxEvidenceChainDepth)
-	_, deduplicated, selectedManifestErr := lookupItemManifest(point, item.ItemName)
+	_, deduplicated, selectedManifestErr := point.ItemManifest(item.ItemName)
 	if failure != nil && failure.reason == "depth_limit" && standaloneImportedDedup(point, deduplicated) {
 		points = []db.RestorePoint{point}
 		failure = nil
@@ -184,14 +184,14 @@ func InspectRecovery(ctx context.Context, database *db.DB, id int64, item ItemSe
 			ItemTypeEvidence: recordedItemType(step, item), DataRequired: required}
 		var unsupportedImageFormat bool
 		if item.ItemType == "container" && member != Missing {
-			_, stepDedup := resolveManifestID(step, item.ItemName)
+			_, stepDedup, _ := step.ItemManifest(item.ItemName)
 			entry.ImageFormat, entry.ImageDigest, unsupportedImageFormat = containerStepImageMeta(step, item.ItemName, stepDedup)
 		}
 		if required {
 			entry.Artifacts = Unknown
 			manifestErr := selectedManifestErr
 			if !selected {
-				_, _, manifestErr = lookupItemManifest(step, item.ItemName)
+				_, _, manifestErr = step.ItemManifest(item.ItemName)
 			}
 			if manifestErr != nil || unsupportedImageFormat {
 				entry.Artifacts = Broken
@@ -213,7 +213,7 @@ func InspectRecovery(ctx context.Context, database *db.DB, id int64, item ItemSe
 				replayEvidenceUnavailable = replayEvidenceUnavailable || probe.replayEvidenceUnavailable
 				result.Chain.Steps[i].ClassicObjects = probe.objects
 				result.Chain.Steps[i].Artifacts = status
-				if _, manifest, manifestErr := lookupItemManifest(points[i], item.ItemName); !manifest && manifestErr == nil && status == Confirmed {
+				if _, manifest, manifestErr := points[i].ItemManifest(item.ItemName); !manifest && manifestErr == nil && status == Confirmed {
 					result.Chain.Steps[i].ItemTypeEvidence = Confirmed
 					if points[i].ID == point.ID {
 						result.ItemTypeEvidence = Confirmed
@@ -436,7 +436,7 @@ func sameAdapterPointer(wrapped RecoveryMetadata, reviewed storage.Adapter) bool
 }
 
 func (p *evidenceProbe) inspect(ctx context.Context, database *db.DB, destID int64, point db.RestorePoint, item ItemSelection, selectedDeduplicated bool) Status {
-	if manifestID, ok := resolveManifestID(point, item.ItemName); ok {
+	if manifestID, ok, _ := point.ItemManifest(item.ItemName); ok {
 		// Classic container and VM restore stages classic files from every
 		// step. Those paths cannot consume an ancestor's dedup manifest.
 		if item.ItemType == "vm" || (item.ItemType == "container" && !selectedDeduplicated) {

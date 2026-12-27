@@ -396,6 +396,66 @@ func TestManager458_BroadcastUnmarshalableIsDropped(t *testing.T) {
 	mgr.broadcast("y", map[string]any{"ok": true})
 }
 
+// A mount shows the items it can read and records a warning that names each one
+// it cannot (#1075).
+func TestMountWarnsAboutItemsItCannotShow(t *testing.T) {
+	_, _, _ = redirectRoots(t)
+	f := newMount458Fixture(t)
+	a := f.putManifest(t, "alpha")
+	missing := strings.Repeat("ff", 32)
+	var shown map[string]dedup.Manifest
+	stubMountManifests(t, func(_ context.Context, _ *dedup.Repo, m map[string]dedup.Manifest, p string, _ func()) (MountHandle, error) {
+		shown = m
+		return &fakeHandle{path: p}, nil
+	})
+	stubUnmount(t, func(string) error { return nil })
+	mgr := NewManager(f.d, nil, f.serverKey)
+	mgr.SetBaseMountDir(filepath.Join(f.dir, "mnt"))
+	alpha := `"alpha":"` + hex.EncodeToString(a[:]) + `"`
+
+	for name, tc := range map[string]struct {
+		rp   db.RestorePoint
+		want string // the warning, or "" for none
+	}{
+		"invalid and unreadable": {
+			db.RestorePoint{Metadata: `{"item_manifests":{` + alpha + `,"beta":"zz","gone":"` + missing + `","nil":null,"vm":""}}`},
+			`"beta", "gone", "nil"`,
+		},
+		"row ID replaces its own invalid entry": {db.RestorePoint{ManifestID: a[:], Metadata: `{"item_manifests":{"alpha":"zz"}}`}, ""},
+		"row ID with unreadable metadata":       {db.RestorePoint{ManifestID: a[:], Metadata: `{bad`}, "unreadable metadata"},
+		"all readable":                          {db.RestorePoint{ManifestID: a[:], Metadata: `{"item_manifests":{` + alpha + `,"vm":""}}`}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := f.d.Exec(`DELETE FROM activity_log`); err != nil {
+				t.Fatal(err)
+			}
+			sess, err := mgr.MountRestorePoint(t.Context(), f.jobID, f.restorePoint(t, tc.rp))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := shown["alpha"]; !ok || len(shown) != 1 {
+				t.Errorf("shown = %v, want alpha only", shown)
+			}
+			logs, err := f.d.ListActivityLogs(10, "", 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.want == "" {
+				if len(logs) != 0 || sess.Error != "" {
+					t.Errorf("unexpected warning: %+v, session error %q", logs, sess.Error)
+				}
+				return
+			}
+			if len(logs) != 1 || logs[0].Level != "warn" || !strings.Contains(logs[0].Message, tc.want) {
+				t.Errorf("activity = %+v, want one warning naming %s", logs, tc.want)
+			}
+			if sess.Status != "active" || !strings.Contains(sess.Error, tc.want) {
+				t.Errorf("session = %+v, want it active and naming %s", sess, tc.want)
+			}
+		})
+	}
+}
+
 // The sweeper goroutine itself runs sweepIdle on every tick.
 func TestManager458_IdleSweeperTicks(t *testing.T) {
 	_, _, _ = redirectRoots(t)

@@ -209,7 +209,7 @@ func TestRunDedupGCBranchesB458(t *testing.T) {
 		t.Fatalf("list rps: %v", err)
 	}
 	var existing string
-	if id, ok := ResolveItemManifestID(rps[0], "src"); ok {
+	if id, ok, _ := rps[0].ItemManifest("src"); ok {
 		existing = hex.EncodeToString(id[:])
 	}
 	runID, _ := d.CreateJobRun(db.JobRun{JobID: jobID, Status: "completed", BackupType: "full"})

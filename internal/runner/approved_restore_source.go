@@ -87,7 +87,7 @@ func runApprovedRead[T any](work func() (T, error)) <-chan approvedRead[T] {
 func (r *Runner) CheckApprovedRestorePassphrase(ctx context.Context, plan ApprovedRestorePlan, passphrase string) error {
 	var chunked bool
 	for _, step := range plan.Steps {
-		_, isChunked, err := lookupItemManifest(step.Point, plan.Item.ItemName)
+		_, isChunked, err := step.Point.ItemManifest(plan.Item.ItemName)
 		if err != nil {
 			return changedApprovedRestore(err)
 		}

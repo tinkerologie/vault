@@ -59,7 +59,7 @@ func (work FolderRestoreWork) restore(ctx context.Context, r *Runner, approved *
 	}
 	steps := make([]preparedFolderStep, 0, len(plan.Steps))
 	for i, step := range plan.Steps {
-		manifestID, chunked, err := lookupItemManifest(step.Point, plan.Item.ItemName)
+		manifestID, chunked, err := step.Point.ItemManifest(plan.Item.ItemName)
 		if err != nil {
 			return changedApprovedRestore(err)
 		}
