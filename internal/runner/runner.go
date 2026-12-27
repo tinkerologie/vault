@@ -7105,12 +7105,6 @@ func itemCapturedInParentRP(parentRP *db.RestorePoint, itemName string) bool {
 	return rpContainsItem(*parentRP, itemName)
 }
 
-// parseItemChecksums is RestorePoint.ItemChecksums for callers that have only
-// the metadata.
-func parseItemChecksums(metadata, itemName string) map[string]string {
-	return db.RestorePoint{Metadata: metadata}.ItemChecksums(itemName)
-}
-
 // structuredDetails marshals data to a JSON string for activity log details.
 // Falls back to fmt.Sprint if marshalling fails.
 func structuredDetails(data any) string {
