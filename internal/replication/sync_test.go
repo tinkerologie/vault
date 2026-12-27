@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tinkerologie/vault/internal/testutil"
+
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/ws"
 )
@@ -671,6 +673,7 @@ func TestEnsureLocalJobReusesExisting(t *testing.T) {
 		StorageDestID: destID,
 	}
 	// Pre-create the job that ensureLocalJob would otherwise create.
+	testutil.AddReplicationSource(t, d, 1)
 	preID, err := d.CreateReplicatedJob(db.Job{
 		Name:          "[Source] Remote Job",
 		StorageDestID: destID,
@@ -701,6 +704,7 @@ func TestEnsureLocalJobCreatesNew(t *testing.T) {
 	})
 	src := db.ReplicationSource{ID: 2, Name: "src2", URL: "http://x", StorageDestID: destID}
 	s := NewSyncer(d, nil)
+	testutil.AddReplicationSource(t, d, 2)
 	id, err := s.ensureLocalJob(src, src.StorageDestID, RemoteJob{
 		Name: "RJ", BackupTypeChain: "full", Compression: "zstd",
 	})

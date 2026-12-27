@@ -14,4 +14,6 @@ Use the [glossary](GLOSSARY.md) for technical terms. See the [architecture decis
 - [HTTP routes](internal/api/routes.go), [middleware](internal/api/middleware.go), [MCP](internal/mcp/) and [WebSocket hub](internal/ws/) expose the daemon.
 - [Web application](web/src/) contains the embedded UI. The [plugin](plugin/) and [Ansible](ansible/) contain the Unraid packaging and deployment code.
 
+Retention evaluation, the Restore Point record and backup contents name modules, so they are here and not in the glossary: an operator meets only the Retention Policy, the Restore Point and its files.
+
 See the [architecture overview](docs/architecture.md) for runtime flow, persistence and recovery. Before you change a caller, examine the applicable source code.

@@ -1,6 +1,10 @@
 package db
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/tinkerologie/vault/internal/testutil"
+)
 
 func TestListRestorePointOwners(t *testing.T) {
 	t.Parallel()
@@ -13,6 +17,7 @@ func TestListRestorePointOwners(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	testutil.AddReplicationSource(t, d, 7)
 	mk := func(job Job, path string) int64 {
 		t.Helper()
 		var id int64
