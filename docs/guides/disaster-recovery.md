@@ -417,6 +417,10 @@ Keep that file private — it contains your storage credentials.
   chain, and files deleted before the chosen backup are removed again.
 - `--raw` copies a classic backup's archives out without unpacking them.
 
+**Damaged backups.** `vault recover` extracts everything it can read. A damaged file, or a run of the chain that is lost, does not stop the rest. The summary marks the item `INCOMPLETE` and names what is missing, and the command fails so that a script notices. An archive that Vault cannot match to its volume goes into `_vault-metadata/<run>/` as it is stored. `contents` prints what it can list, and says when the list may lack files.
+
+**Nested mounts.** When a container mounts one volume inside another, the files at that path come from the inner volume, as the container sees them. The report says how many files of the outer volume are hidden that way. For a classic backup, use `--raw` to get them.
+
 Stored checksums are verified while extracting. A summary is printed and a
 `vault-recover-report-<time>.json` file is written into the `--to` folder.
 
