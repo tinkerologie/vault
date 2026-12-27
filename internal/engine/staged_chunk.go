@@ -561,7 +561,7 @@ func buildManifestFromStagedTar(
 		}
 	}
 
-	tr := tar.NewReader(dr)
+	tr := NewTarReader(dr)
 	var totalBytes int64
 	for {
 		if err := ctx.Err(); err != nil {
@@ -683,7 +683,7 @@ func chunkSingleFileFromStagedTar(ctx context.Context, root *os.Root, archiveNam
 	}
 	defer func() { _ = closeDecomp() }()
 
-	tr := tar.NewReader(dr)
+	tr := NewTarReader(dr)
 	for {
 		if err := ctx.Err(); err != nil {
 			return dedup.ManifestEntry{}, err

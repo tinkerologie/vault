@@ -30,6 +30,7 @@ func TestApprovedRestoreFailureClassification(t *testing.T) {
 	}
 	for err, want := range map[error]string{
 		engine.ErrRestoreArchiveEntryTooLarge: "extraction size limit",
+		engine.ErrArchiveCutOff:               "incomplete or invalid",
 		syscall.ENOSPC:                        "ran out of space",
 		fs.ErrPermission:                      "permissions",
 		fs.ErrNotExist:                        "missing",
