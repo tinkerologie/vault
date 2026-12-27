@@ -32,7 +32,8 @@ type Entry struct {
 // Listing is what an item's backup holds.
 type Listing struct {
 	Entries []Entry
-	// Missing says what could not be read, so that Entries may lack files.
+	// Missing says what could not be read, so that Entries may lack files, or
+	// name files that cannot be recovered as they were.
 	Missing []error
 }
 
@@ -301,10 +302,7 @@ func (s *Session) treeArchives(ctx context.Context, rd *contents.Reader, chain [
 	trees := &itemTrees{steps: make([]map[string][]treeArchive, len(chain))}
 	switch item.Type {
 	case "folder", "plugin":
-		archive := "data.tar"
-		if item.Type == "plugin" {
-			archive = "config.tar"
-		}
+		archive := treeArchiveOf(item.Type)
 		for i := range trees.steps {
 			trees.steps[i] = map[string][]treeArchive{archive: {{}}}
 		}
@@ -352,6 +350,45 @@ type itemTrees struct {
 	gaps    []contents.Gap
 }
 
+// all returns the trees of the item: its volumes, or the one of a folder.
+func (t *itemTrees) all() []treeArchive {
+	if t.volumes == nil {
+		return []treeArchive{{}}
+	}
+	return t.volumes
+}
+
+// of returns the tree that a path of the item belongs to: the innermost one.
+func (t *itemTrees) of(display string) string {
+	in := ""
+	for _, tree := range t.all() {
+		if len(tree.prefix) > len(in) && (display == tree.prefix || strings.HasPrefix(display, tree.prefix+"/")) {
+			in = tree.prefix
+		}
+	}
+	return in
+}
+
+// lostAt returns, by prefix, the trees that a step has no known archive of
+// although it can have held them, with the reason.
+func (t *itemTrees) lostAt(step int) map[string]error {
+	placed := map[string]bool{}
+	for _, trees := range t.steps[step] {
+		for _, tree := range trees {
+			placed[tree.prefix] = true
+		}
+	}
+	lost := map[string]error{}
+	for _, g := range t.gaps {
+		for _, tree := range t.all() {
+			if g.Step == step && !placed[tree.prefix] && (g.Volume == "" || strings.TrimPrefix(g.Volume, "/") == tree.prefix) {
+				lost[tree.prefix] = g.Err
+			}
+		}
+	}
+	return lost
+}
+
 // unreadMap returns why the volume map of a step cannot be read, if so.
 func (t *itemTrees) unreadMap(step int) error {
 	for _, g := range t.gaps {
@@ -370,6 +407,131 @@ func openItem(rd *contents.Reader, p Point, item Item) (*contents.Item, error) {
 		return &contents.Item{}, nil
 	}
 	return stored, err
+}
+
+// checkArchives adds to Missing the archives of a chain that are gone and that
+// hold the newest copy of a listed file, or may do so. The lists do not show
+// that.
+func (s *Session) checkArchives(ctx context.Context, rd *contents.Reader, chain []Point, item Item, out *Listing) error {
+	trees, err := s.treeArchives(ctx, rd, chain, item)
+	if err != nil || trees == nil {
+		return err
+	}
+	known := map[string]bool{}
+	for _, err := range out.Missing {
+		known[err.Error()] = true
+	}
+	files := map[string]string{} // display path -> tree
+	for _, e := range out.Entries {
+		if !e.IsDir {
+			files[e.Path] = trees.of(e.Path)
+		}
+	}
+	x := &extractor{mounts: trees.mounts}
+	pathsOf := func(tree treeArchive, index *engine.TarIndex) map[string]bool {
+		if index == nil {
+			return nil
+		}
+		held := map[string]bool{}
+		x.eachListed(tree, *index, func(display string, e engine.TarIndexEntry) { held[display] = !e.IsDir })
+		return held
+	}
+	later := map[string]bool{} // the files that a later step has
+	lose := func(p Point, tree treeArchive, held map[string]bool, cause error) {
+		for display, in := range files {
+			if in != tree.prefix || later[display] || held != nil && !held[display] {
+				continue
+			}
+			at := p.StoragePath
+			if item.Type == "container" {
+				at += ", volume /" + tree.prefix
+			}
+			if err := fmt.Errorf("read %s: %w", at, cause); !known[err.Error()] {
+				known[err.Error()] = true
+				out.Missing = append(out.Missing, err)
+			}
+			return
+		}
+	}
+	for i := len(chain) - 1; i >= 0; i-- {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		p := chain[i]
+		if _, holds := p.Item(item.Name); !holds {
+			continue
+		}
+		id, deduplicated, err := p.manifestID(item.Name)
+		var stored *contents.Item
+		switch {
+		case err != nil:
+		case deduplicated:
+			var repo *dedup.Repo
+			if repo, err = s.dedupRepo(ctx); err == nil {
+				_, err = repo.GetManifest(id)
+			}
+			if err == nil {
+				return nil // it has every file, so no earlier step counts
+			}
+			err = fmt.Errorf("read dedup manifest: %w", err)
+		default:
+			stored, err = openItem(rd, p, item)
+		}
+		if err != nil {
+			for _, tree := range trees.all() {
+				lose(p, tree, nil, err)
+			}
+			continue
+		}
+		here := map[string]bool{}
+		for _, key := range slices.Sorted(maps.Keys(trees.steps[i])) {
+			there, sidecar := false, false
+			for _, f := range stored.Files() {
+				if archiveKey(f.Path) == key {
+					there = there || !isSidecar(f.Path)
+					sidecar = sidecar || isSidecar(f.Path)
+				}
+			}
+			index := archiveIndex(stored, key)
+			for _, tree := range trees.steps[i][key] {
+				held := pathsOf(tree, index)
+				if there {
+					maps.Copy(here, held)
+				} else if sidecar || item.Type != "plugin" { // one with only its installer has no archive (#1025)
+					lose(p, tree, held, fmt.Errorf("%s: %w", key, contents.ErrMissing))
+				}
+			}
+		}
+		lost := trees.lostAt(i)
+		for _, tree := range trees.all() {
+			if err := lost[tree.prefix]; err != nil {
+				lose(p, tree, nil, err)
+			}
+		}
+		maps.Copy(later, here)
+	}
+	return nil
+}
+
+// archiveIndex returns the list of what an archive holds, or nil when the list
+// cannot be read. The archive itself may be gone.
+func archiveIndex(stored *contents.Item, key string) *engine.TarIndex {
+	for _, f := range stored.Files() {
+		if archiveKey(f.Path) == key && contents.IsSidecar(f.Path, engine.IndexSuffix) {
+			if index, err := stored.Index(path.Base(f.Path)); err == nil {
+				return &index
+			}
+		}
+	}
+	return nil
+}
+
+// treeArchiveOf names the archive of a folder or plugin.
+func treeArchiveOf(itemType string) string {
+	if itemType == "plugin" {
+		return "config.tar"
+	}
+	return "data.tar"
 }
 
 // classicContents lists a classic item as extracting it would leave it: its
@@ -392,6 +554,9 @@ func (s *Session) classicContents(ctx context.Context, p Point, item Item) (List
 		}
 		if len(out.Entries) == 0 {
 			return Listing{}, errors.New("this backup has no file index; use `vault recover extract` to unpack it")
+		}
+		if err := s.checkArchives(ctx, rd, chain, item, &out); err != nil {
+			return Listing{}, err
 		}
 	} else if damaged != nil {
 		out.Missing = append(out.Missing, damaged)

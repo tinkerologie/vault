@@ -431,6 +431,10 @@ func TestMountWarnsAboutItemsItCannotShow(t *testing.T) {
 			db.RestorePoint{ManifestID: a[:], Metadata: `{"item_sizes":{"alpha":1,"vm":2,"zfs":3},"item_manifests":{` + alpha + `,"vm":""}}`},
 			"", `ordinary archives, which a mount cannot show. Restore them to look at their files: "vm", "zfs"`,
 		},
+		"imported, classic items not certain": {
+			db.RestorePoint{Metadata: `{"item_manifests":{` + alpha + `},"manifest_items":[{"name":"zfs"},{"name":"alpha"},{"name":"vm"},{"type":"vm"}]}`},
+			"", `may also hold these items as ordinary archives, which a mount cannot show. Restore them to look at their files: "vm", "zfs"`,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := f.d.Exec(`DELETE FROM activity_log`); err != nil {

@@ -620,6 +620,11 @@ func readableManifests(repo *dedup.Repo, rp db.RestorePoint, jobName string) (ma
 	if classic := classicItems(rp, ids); len(classic) > 0 {
 		note = "These items are saved as ordinary archives, which a mount cannot show. Restore them to look at their files: " + db.QuoteItemNames(classic) + "."
 	}
+	if len(ids.Items) > 0 {
+		if possible := rp.UnconfirmedItems(); len(possible) > 0 {
+			note = strings.TrimSpace(note + " This backup may also hold these items as ordinary archives, which a mount cannot show. Restore them to look at their files: " + db.QuoteItemNames(possible) + ".")
+		}
+	}
 	return manifests, warning, note, nil
 }
 

@@ -26,7 +26,8 @@ func newTestExtractor(t *testing.T) *extractor {
 		ctx: context.Background(), root: root, handle: handle, names: newNamer(false, false),
 		report: &ItemReport{}, written: map[string]string{}, sizes: map[string]int64{},
 		dirTimes: map[string]dirMeta{}, checked: map[string]bool{},
-		hidden: map[string]int{}, filled: map[string]bool{}, unopened: map[string]error{},
+		hidden: map[string]int{}, filled: map[string]bool{}, damaged: map[string]error{},
+		from: map[string]origin{}, skippedAt: map[string]int{},
 	}
 }
 
