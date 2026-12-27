@@ -11,15 +11,9 @@ import (
 	"github.com/tinkerologie/vault/internal/notify"
 )
 
-// newVMHandler builds the VM engine handler. Tests swap it for a fake, since
-// the real one needs libvirt.
-var newVMHandler = func() (engine.Handler, error) {
-	h, err := engine.NewVMHandler()
-	if err != nil {
-		return nil, err
-	}
-	return h, nil
-}
+// vmHandler is the VM engine handler. Tests swap it for a fake, since the real
+// one needs libvirt.
+var vmHandler engine.Handler = engine.LocalVMs{}
 
 // applyVMShutdownSettings hands a Job's cold VM shutdown timeout and
 // failure policy to the engine (#836).

@@ -68,13 +68,11 @@ func GatherInventory() LiveInventory {
 			inv.ContainersAvailable = true
 		}
 	}
-	if vh, err := NewVMHandler(); err == nil {
-		if items, err := vh.ListItems(); err == nil {
-			for _, it := range items {
-				inv.VMs[it.Name] = true
-			}
-			inv.VMsAvailable = true
+	if items, err := (LocalVMs{}).ListItems(); err == nil {
+		for _, it := range items {
+			inv.VMs[it.Name] = true
 		}
+		inv.VMsAvailable = true
 	}
 	if zh, err := NewZFSHandler(); err == nil {
 		if items, err := zh.ListItems(); err == nil {

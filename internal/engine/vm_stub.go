@@ -10,8 +10,9 @@ import (
 // VMHandler is a stub for non-Linux platforms where libvirt is not available.
 type VMHandler struct{}
 
-// NewVMHandler returns an error on non-Linux platforms.
-func NewVMHandler() (*VMHandler, error) {
+// newVMHandler returns an error on non-Linux platforms. It is a variable, like
+// connectLibvirt on Linux, so that tests can reach the code behind it.
+var newVMHandler = func() (*VMHandler, error) {
 	return nil, fmt.Errorf("VM backup handler is not supported on this platform (requires Linux)")
 }
 

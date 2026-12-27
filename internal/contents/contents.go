@@ -167,6 +167,19 @@ func (r *storedReader) fault(name string, err error) error {
 	return fmt.Errorf("%s: %w: %w", name, ErrCorrupt, err)
 }
 
+// finish reads what a decoder left of the stored file. Storage that verifies a file
+// can say only at the end that it is damaged.
+func (r *storedReader) finish(name string) error {
+	n, err := io.Copy(io.Discard, io.LimitReader(r, bounded.IndexBytes))
+	if err == nil && n == bounded.IndexBytes {
+		err = bounded.ErrTooLarge
+	}
+	if err != nil {
+		return r.fault(name, err)
+	}
+	return nil
+}
+
 type plainReader struct {
 	io.Reader
 	src   *storedReader
@@ -191,7 +204,7 @@ func (it *Item) read(name string, decode func(io.Reader) error) error {
 	if err := decode(rc); err != nil {
 		return rc.src.fault(stored, err)
 	}
-	return nil
+	return rc.src.finish(stored)
 }
 
 // IsSidecar reports whether a stored name is an archive's sidecar of the given
@@ -257,6 +270,24 @@ func (it *Item) Volumes() ([]Volume, error) {
 		})
 	}
 	return it.volumes.volumes, it.volumes.err
+}
+
+// config reads the container's config.json.
+func (it *Item) config() (data []byte, err error) {
+	err = it.read("config.json", func(r io.Reader) (err error) {
+		data, err = bounded.ReadAll(r, bounded.ManifestBytes)
+		return err
+	})
+	return data, err
+}
+
+// PluginMeta reads the details of a classic plugin backup.
+func (it *Item) PluginMeta() (engine.PluginMeta, error) {
+	var meta engine.PluginMeta
+	err := it.read(engine.PluginMetaFile, func(r io.Reader) error {
+		return bounded.DecodeJSON(r, bounded.ManifestBytes, &meta)
+	})
+	return meta, err
 }
 
 // volumeArchive returns the name of the archive that holds the volume, without

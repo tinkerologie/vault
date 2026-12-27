@@ -172,7 +172,11 @@ func (r *Reader) List(ctx context.Context, q Query) (Listing, error) {
 // whose archive is not stored is a gap too; Archives still has the name that the
 // step recorded.
 func (r *Reader) Volumes(ctx context.Context, q Query) (ChainVolumes, error) {
-	c := newChain(ctx, r, q)
+	return newChain(ctx, r, q).chainVolumes()
+}
+
+func (c *chain) chainVolumes() (ChainVolumes, error) {
+	ctx, q := c.ctx, c.q
 	last := len(q.Chain) - 1
 	newest := c.step(last)
 	if newest.err != nil {
@@ -182,13 +186,16 @@ func (r *Reader) Volumes(ctx context.Context, q Query) (ChainVolumes, error) {
 		return ChainVolumes{}, fmt.Errorf("%s: %w", volumesFile, ErrMissing)
 	}
 	var out ChainVolumes
+	steps := make([]*engine.VolumeStep, len(q.Chain))
 	for i, st := range q.Chain {
 		if err := ctx.Err(); err != nil {
 			return ChainVolumes{}, err
 		}
 		if st.Manifest != nil {
-			continue // it has no archives
+			steps[i] = &engine.VolumeStep{} // it has no archives
+			continue
 		}
+		steps[i] = c.step(i).chainStep()
 		if err := c.step(i).fault(newest); err != nil {
 			out.Gaps = append(out.Gaps, Gap{Step: i, Err: err})
 		}
@@ -205,31 +212,26 @@ func (r *Reader) Volumes(ctx context.Context, q Query) (ChainVolumes, error) {
 			continue
 		}
 		cv := ChainVolume{Destination: v.Destination, Archives: make([]string, len(q.Chain))}
-		stored := false
-		var gaps []Gap
+		found := false
+		read := engine.ArchivesRead(steps, engine.VolumeManifestEntry(v.Volume))
 		for i, st := range q.Chain {
 			if st.Manifest != nil {
-				stored = true // in its manifest
+				found = true // in its manifest
 				continue
 			}
 			held, ok := c.step(i).holds(v.Volume)
 			if !ok {
 				continue
 			}
-			if held.IsFile {
-				gaps = nil // only the last archive of a single file counts
+			found = true
+			if !held.stored && read[i] >= 0 {
+				out.Gaps = append(out.Gaps, Gap{Step: i, Volume: v.Destination, Err: errNoArchive})
 			}
-			if !held.stored {
-				gaps = append(gaps, Gap{Step: i, Volume: v.Destination, Err: errNoArchive})
+			if held.Archive != "" {
+				cv.Archives[i], cv.IsFile = held.Archive, held.IsFile
 			}
-			if held.Archive == "" {
-				continue
-			}
-			cv.Archives[i], cv.IsFile = held.Archive, held.IsFile
-			stored = true
 		}
-		out.Gaps = append(out.Gaps, gaps...)
-		if !stored && lost == 0 && v.SkipReason == engine.SkipReasonUnchanged {
+		if !found && lost == 0 && v.SkipReason == engine.SkipReasonUnchanged {
 			out.Gaps = append(out.Gaps, Gap{Step: last, Volume: v.Destination, Err: errNotHeld})
 		}
 		out.Volumes = append(out.Volumes, cv)
@@ -270,6 +272,9 @@ type chain struct {
 	steps  []*step
 	found  bool // a list was read
 	unused bool // a step is Unused
+	// unmapped takes the volumes of a step without a volumes.json from what else
+	// it stores, to find what it lost.
+	unmapped bool
 }
 
 func newChain(ctx context.Context, r *Reader, q Query) *chain {
@@ -285,20 +290,14 @@ type step struct {
 	err     error
 	volumes []stepVolume
 	mapped  bool // the volumes come from a container's volume map
+	noMap   bool // they come from engine.UnmappedStep instead; mapped is set too
+	unsure  bool // see engine.VolumeStep
 	// complete says that the step holds the whole item and not only what
 	// changed: it is deduplicated.
 	complete bool
 	// empty says that the step stored the item without any files to list.
 	empty bool
-	index *volumeIndex // of volumes, for holds
-}
-
-// volumeIndex finds a step's stored volumes. The values are positions.
-type volumeIndex struct {
-	mounts   map[[2]string]int // by source and destination, the last one
-	sources  map[string]int    // by source, the first one
-	dests    map[string]int    // by destination, the first one
-	noSource map[string]int    // the same, of volumes without a source
+	of    *engine.VolumeStep // volumes, for the rules in engine
 }
 
 type stepVolume struct {
@@ -314,51 +313,25 @@ func (v Volume) leftOut() bool {
 	return v.Destination == "" || engine.VolumeManifestEntry(v).LeftOut()
 }
 
-// holds returns the step's own entry for the volume if the step stores it. The
-// source identifies a volume; the destination does for a source mounted twice,
-// and for a step that did not record its source.
+// holds returns the step's own entry for the volume if the step stores it; see
+// engine.VolumeStep.Find.
 func (s *step) holds(v Volume) (stepVolume, bool) {
-	if s.index == nil {
-		s.index = newVolumeIndex(s.volumes)
-	}
-	dest := path.Clean(v.Destination)
-	at, ok := s.index.mounts[[2]string{v.Source, dest}]
-	switch {
-	case ok:
-	case v.Source == "":
-		at, ok = s.index.dests[dest]
-	default:
-		if at, ok = s.index.noSource[dest]; !ok {
-			at, ok = s.index.sources[v.Source]
-		}
-	}
+	at, ok := s.chainStep().Find(engine.VolumeManifestEntry(v))
 	if !ok {
 		return stepVolume{}, false
 	}
 	return s.volumes[at], true
 }
 
-func newVolumeIndex(volumes []stepVolume) *volumeIndex {
-	x := &volumeIndex{mounts: map[[2]string]int{}, sources: map[string]int{}, dests: map[string]int{}, noSource: map[string]int{}}
-	first := func(m map[string]int, key string, i int) {
-		if _, ok := m[key]; !ok {
-			m[key] = i
+// chainStep is the step as the rules in engine take it.
+func (s *step) chainStep() *engine.VolumeStep {
+	if s.of == nil {
+		s.of = &engine.VolumeStep{Volumes: make([]engine.VolumeManifestEntry, len(s.volumes)), NoMap: s.noMap, Unsure: s.unsure}
+		for i, v := range s.volumes {
+			s.of.Volumes[i] = engine.VolumeManifestEntry(v.Volume)
 		}
 	}
-	for i, v := range volumes {
-		if !v.BackedUp {
-			continue
-		}
-		dest := path.Clean(v.Destination)
-		x.mounts[[2]string{v.Source, dest}] = i
-		first(x.dests, dest, i)
-		if v.Source == "" {
-			first(x.noSource, dest, i)
-		} else {
-			first(x.sources, v.Source, i)
-		}
-	}
-	return x
+	return s.of
 }
 
 // fault returns why the step cannot say what it holds, for a chain that ends in
@@ -404,6 +377,9 @@ func (c *chain) open(st Step, newest bool) *step {
 		volumes, err := it.Volumes()
 		if err == nil {
 			return &step{mapped: true, volumes: archivedVolumes(it, volumes)}
+		}
+		if c.unmapped && errors.Is(err, ErrMissing) {
+			return c.openUnmapped(it, newest)
 		}
 		if !newest {
 			if placed := c.placeByName(it); len(placed) > 0 {
@@ -460,23 +436,47 @@ func archivedVolumes(it *Item, volumes []Volume) []stepVolume {
 // name says no more than the position the mount had in that run (#352).
 func (c *chain) placeByName(it *Item) []stepVolume {
 	var placed []Volume
-	for _, v := range c.step(len(c.q.Chain) - 1).volumes {
-		if v.Source == "" {
-			continue
+	for _, v := range c.unmappedVolumes(it, nil, c.step(len(c.q.Chain)-1).chainStep().Volumes).Volumes {
+		if v.BackedUp && it.named("", engine.TarBaseName(v.Archive)) != "" {
+			placed = append(placed, Volume(v))
 		}
-		archive := it.named("", engine.VolumeArchiveCandidates("", v.Source, -1)[0])
-		if archive == "" {
-			continue
-		}
-		v.BackedUp, v.SkipReason, v.Archive = true, "", strings.TrimSuffix(archive, encryptedSuffix)
-		if !v.IsFile && it.named(engine.ListingSuffix, engine.TarBaseName(archive)) == "" {
-			// Vault writes no listing for a single file.
-			idx, err := it.Index(it.volumeSidecar(v.Archive, engine.IndexSuffix))
-			v.IsFile = err == nil && len(idx.Files) == 1 && idx.Files[0].Path == path.Base(v.Source)
-		}
-		placed = append(placed, v.Volume)
 	}
 	return archivedVolumes(it, placed)
+}
+
+// openUnmapped opens a container's step that has no volumes.json.
+func (c *chain) openUnmapped(it *Item, newest bool) *step {
+	config, err := it.config()
+	if err != nil && (newest || !errors.Is(err, ErrMissing) && !errors.Is(err, ErrCorrupt)) {
+		return &step{err: fmt.Errorf("%w: %w", ErrUnopened, err)}
+	}
+	var last []engine.VolumeManifestEntry
+	if !newest {
+		last = c.step(len(c.q.Chain) - 1).chainStep().Volumes
+	}
+	of := c.unmappedVolumes(it, config, last)
+	volumes := make([]Volume, len(of.Volumes))
+	for i, v := range of.Volumes {
+		volumes[i] = Volume(v)
+	}
+	return &step{mapped: true, noMap: true, unsure: of.Unsure, volumes: archivedVolumes(it, volumes)}
+}
+
+func (c *chain) unmappedVolumes(it *Item, config []byte, newest []engine.VolumeManifestEntry) *engine.VolumeStep {
+	names := make([]string, len(it.files))
+	for i, f := range it.files {
+		names[i] = strings.TrimSuffix(path.Base(f.Path), encryptedSuffix)
+	}
+	s := engine.UnmappedStep(config, newest, names)
+	for i := range s.Volumes {
+		if v := &s.Volumes[i]; v.BackedUp && !v.IsFile {
+			listed := it.named(engine.ListingSuffix, engine.TarBaseName(v.Archive)) != ""
+			v.IsFile = engine.HoldsSingleFile(v.Source, listed, func() (engine.TarIndex, error) {
+				return it.Index(it.volumeSidecar(v.Archive, engine.IndexSuffix))
+			})
+		}
+	}
+	return s
 }
 
 // openDeduplicated reads a step whose manifest holds the whole item. Its files
@@ -533,9 +533,14 @@ func (c *chain) readArchive(it *Item, kind string, newest bool) (engine.TarIndex
 			continue
 		}
 		idx, err := engine.ReadTarIndex(rc)
+		if err != nil {
+			err = rc.src.fault(stored, err)
+		} else {
+			err = rc.src.finish(stored)
+		}
 		_ = rc.Close()
 		if err != nil {
-			return engine.TarIndex{}, rc.src.fault(stored, err)
+			return engine.TarIndex{}, err
 		}
 		if len(names) > 1 {
 			err = fmt.Errorf("%w (%d)", ErrAmbiguous, len(names))

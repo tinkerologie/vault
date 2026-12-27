@@ -55,6 +55,7 @@ func (v *stagedVolume) backup(t *testing.T, parent *dedup.Manifest, exclude ...a
 	if parent != nil {
 		settings["changed_since"] = time.Now().Add(time.Minute).UTC().Format(time.RFC3339)
 		settings[SettingUnchangedVolumeLinks] = true
+		settings["prev_volume_listing_paths"] = listedNow(t, v.src)
 	}
 	item := BackupItem{Name: "test", Type: "container", Settings: settings}
 	stage := t.TempDir()
@@ -222,7 +223,8 @@ func TestStagedUnchangedVolumeWithUnreadableParentFails(t *testing.T) {
 
 	settings := map[string]any{
 		"appdata_only": false, "id": "abc123", SettingUnchangedVolumeLinks: true,
-		"changed_since": time.Now().Add(time.Minute).UTC().Format(time.RFC3339),
+		"changed_since":             time.Now().Add(time.Minute).UTC().Format(time.RFC3339),
+		"prev_volume_listing_paths": listedNow(t, v.src),
 	}
 	item := BackupItem{Name: "test", Type: "container", Settings: settings}
 	stage := t.TempDir()
@@ -268,7 +270,8 @@ func TestUnchangedVolumeLinksAreReadBeforeTheStop(t *testing.T) {
 	}}
 	item := BackupItem{Name: "test", Type: "container", Settings: map[string]any{
 		"appdata_only": false, "id": "abc123", SettingUnchangedVolumeLinks: true,
-		"changed_since": since.UTC().Format(time.RFC3339),
+		"changed_since":             since.UTC().Format(time.RFC3339),
+		"prev_volume_listing_paths": listedNow(t, media, config),
 	}}
 	result, err := (&ContainerHandler{cli: docker}).Backup(t.Context(), item, t.TempDir(), noopProgress)
 	if err != nil {

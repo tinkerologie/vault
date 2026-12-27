@@ -150,6 +150,14 @@ func (d *itemReader) addDrillDownload(ctx context.Context, chain []db.RestorePoi
 	if itemType != "container" {
 		return nil
 	}
+	var newest *engine.VolumeStep
+	if len(steps) > 0 {
+		if last, err := d.Open(path.Join(steps[len(steps)-1].StoragePath, itemName)); err == nil {
+			if vols, err := last.Volumes(); err == nil {
+				newest = volumeStep(vols)
+			}
+		}
+	}
 	for _, step := range steps {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -162,7 +170,7 @@ func (d *itemReader) addDrillDownload(ctx context.Context, chain []db.RestorePoi
 			return fmt.Errorf("listing step %d files: %w", step.ID, err)
 		}
 		vols, _ := stored.Volumes() // without them every archive counts
-		sd := buildContainerStepDownload(stored.Files(), step.ItemChecksums(itemName), vols)
+		sd := buildContainerStepDownload(stored.Files(), step.ItemChecksums(itemName), vols, newest)
 		listing.DownloadSteps = append(listing.DownloadSteps, sd)
 		listing.DownloadBytes += sd.TotalBytes()
 	}

@@ -57,7 +57,7 @@ type libvirtClient interface {
 
 var _ libvirtClient = (*libvirt.Libvirt)(nil)
 
-// connectLibvirt is the constructor NewVMHandler and reconnectIfAborted use to
+// connectLibvirt is the constructor newVMHandler and reconnectIfAborted use to
 // reach the hypervisor. Production always calls dialLibvirt; it is a variable
 // only so tests can return a fake client instead of touching a real libvirtd.
 var connectLibvirt = func(uri *url.URL) (net.Conn, libvirtClient, error) {
@@ -100,26 +100,36 @@ func dialLibvirt(uri *url.URL) (net.Conn, *libvirt.Libvirt, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	// A deadline over the handshake only; cleared once connected, since the
-	// connection is long-lived and idle between RPCs.
-	if err := sock.SetDeadline(time.Now().Add(libvirtConnectTimeout)); err != nil {
-		_ = sock.Close()
-		return nil, nil, fmt.Errorf("setting libvirt handshake deadline: %w", err)
-	}
-	conn := libvirt.NewWithDialer(dialers.NewAlreadyConnected(sock))
-	if err := conn.ConnectToURI(libvirt.RemoteURI(uri)); err != nil {
-		_ = sock.Close()
+	conn, err := openLibvirt(sock, uri, libvirtConnectTimeout)
+	if err != nil {
 		return nil, nil, err
-	}
-	if err := sock.SetDeadline(time.Time{}); err != nil {
-		_ = sock.Close()
-		return nil, nil, fmt.Errorf("clearing libvirt handshake deadline: %w", err)
 	}
 	return sock, conn, nil
 }
 
-// NewVMHandler creates a new VMHandler connected to the local QEMU hypervisor.
-func NewVMHandler() (*VMHandler, error) {
+// openLibvirt performs the connect handshake on sock within timeout, and
+// closes sock if that fails.
+func openLibvirt(sock net.Conn, uri *url.URL, timeout time.Duration) (*libvirt.Libvirt, error) {
+	// Close the socket rather than set a read deadline on it: go-libvirt's
+	// reader takes an expired deadline for a temporary error and reads again at
+	// once, so the handshake would never end and would use a whole CPU core
+	// (#1070).
+	expiry := time.AfterFunc(timeout, func() { _ = sock.Close() })
+	conn := libvirt.NewWithDialer(dialers.NewAlreadyConnected(sock))
+	err := conn.ConnectToURI(libvirt.RemoteURI(uri))
+	if !expiry.Stop() {
+		return nil, fmt.Errorf("libvirt did not answer within %s", timeout)
+	}
+	if err != nil {
+		_ = sock.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+// newVMHandler creates a new VMHandler connected to the local QEMU hypervisor.
+// Only WithVMHandler calls it, because it also closes the handler.
+func newVMHandler() (*VMHandler, error) {
 	uri, err := url.Parse(string(libvirt.QEMUSystem))
 	if err != nil {
 		return nil, fmt.Errorf("parsing libvirt URI: %w", err)
@@ -170,8 +180,34 @@ func (h *VMHandler) Close() error {
 	return err
 }
 
+// vmListTimeout bounds ListItems. Its callers have no way to cancel it, so a
+// libvirtd that stops answering would keep the call and its connection forever.
+var vmListTimeout = time.Minute
+
+// vmProbeTimeout bounds ProbeActivity, which a backup waits for with the Runner's
+// lock held. vmCheckpointTimeout bounds DeleteCheckpoint, for which QEMU can have to
+// merge a dirty bitmap of each disk. Variables only so that tests can shorten them.
+var (
+	vmProbeTimeout      = time.Minute
+	vmCheckpointTimeout = 5 * time.Minute
+)
+
 // ListItems enumerates all libvirt domains as BackupItems.
 func (h *VMHandler) ListItems() ([]BackupItem, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), vmListTimeout)
+	defer cancel()
+	stopAbort := h.abortLibvirtOnCancel(ctx, 0)
+	items, err := h.listDomains()
+	stopAbort()
+	// A domain that could not be read is listed without its details, so a lost
+	// connection shows only here.
+	if h.aborted {
+		return nil, fmt.Errorf("listing domains: libvirt did not answer within %s", vmListTimeout)
+	}
+	return items, err
+}
+
+func (h *VMHandler) listDomains() ([]BackupItem, error) {
 	domains, _, err := h.conn.ConnectListAllDomains(1, libvirt.ConnectListDomainsActive|libvirt.ConnectListDomainsInactive)
 	if err != nil {
 		return nil, fmt.Errorf("listing domains: %w", err)
@@ -552,6 +588,18 @@ func (h *VMHandler) DeleteCheckpoint(domainName, checkpointName string) error {
 	if checkpointName == "" {
 		return nil
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), vmCheckpointTimeout)
+	defer cancel()
+	stopAbort := h.abortLibvirtOnCancel(ctx, 0)
+	err := h.deleteCheckpoint(domainName, checkpointName)
+	stopAbort()
+	if h.aborted {
+		return fmt.Errorf("deleting checkpoint %s: libvirt did not answer within %s", checkpointName, vmCheckpointTimeout)
+	}
+	return err
+}
+
+func (h *VMHandler) deleteCheckpoint(domainName, checkpointName string) error {
 	dom, err := h.conn.DomainLookupByName(domainName)
 	if err != nil {
 		if isLibvirtNoDomainError(err) {
@@ -989,7 +1037,7 @@ func (h *VMHandler) waitForLibvirtDomainRunning(ctx context.Context, dom libvirt
 // outcome issue #265 is about. This is a last resort for an unresponsive
 // daemon, where waiting 15 minutes instead of 6 costs nothing next to the
 // forever it replaces, so the margin is deliberately generous.
-const vmAbortGrace = 15 * time.Minute
+var vmAbortGrace = 15 * time.Minute
 
 // abortLibvirtOnCancel forces in-flight libvirt RPCs to fail once ctx has been
 // cancelled and the grace period has elapsed. It returns a stop function the
@@ -1032,7 +1080,7 @@ func (h *VMHandler) abortLibvirtOnCancel(ctx context.Context, grace time.Duratio
 		select {
 		case <-done:
 		case <-time.After(grace):
-			log.Printf("engine/vm: run cancelled but a libvirt call is still outstanding after %s — closing the libvirt socket to unblock it", grace)
+			log.Printf("engine/vm: a libvirt call is still outstanding %s after its work was cancelled or timed out — closing the libvirt socket to unblock it", grace)
 			h.mu.Lock()
 			sock, aborted := h.sock, h.sock != nil
 			h.aborted = aborted
@@ -1706,12 +1754,19 @@ func checkStagingSpaceForDisks(destDir, vmName string, disks []domainDisk) error
 // comes from the cpuTime delta of DomainGetInfo across ~1s; network stats
 // are not sampled in this first cut (CPU is a strong busy proxy for VMs and
 // needs no XML interface parsing). Failures return an unknown sample
-// (fail-open).
+// (fail-open), and so does a libvirtd that stops answering.
+func (h *VMHandler) ProbeActivity(ctx context.Context, name string) ActivitySample {
+	ctx, cancel := context.WithTimeout(ctx, vmProbeTimeout)
+	defer cancel()
+	defer h.abortLibvirtOnCancel(ctx, 0)()
+	return h.sampleActivity(ctx, name)
+}
+
 // vmActivitySampleInterval is the CPU sampling window for ProbeActivity. A
 // variable only so tests can shorten it; production never reassigns it.
 var vmActivitySampleInterval = 1 * time.Second
 
-func (h *VMHandler) ProbeActivity(ctx context.Context, name string) ActivitySample {
+func (h *VMHandler) sampleActivity(ctx context.Context, name string) ActivitySample {
 	dom, err := h.conn.DomainLookupByName(name)
 	if err != nil {
 		return ActivitySample{}

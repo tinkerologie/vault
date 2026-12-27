@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"slices"
@@ -666,5 +667,127 @@ func TestListMergesUnsortedSteps(t *testing.T) {
 	q.FromArchives = true
 	if l, err := s.list(q); err != nil || paths(l.Files) != "a,b,c,d,x,y,z" {
 		t.Errorf("files = %s, %v", paths(l.Files), err)
+	}
+}
+
+func TestLostArchives(t *testing.T) {
+	type step = stepFiles
+	config, data := stored("/config", "volume_a.tar"), stored("/data", "volume_b.tar")
+	file := with(config, "is_file", true)
+	for name, tc := range map[string]struct {
+		itemType string
+		steps    []step
+		pick     []string
+		want     string // step:volume:needed
+	}{
+		"whole":                  {"container", []step{{"volumes.json": volumesJSON(config), "volume_a.tar": nil}}, nil, ""},
+		"unknown contents":       {"container", []step{{"volumes.json": volumesJSON(config, data), "volume_b.tar": nil}}, nil, "0:/config:true"},
+		"volume was empty":       {"container", []step{{"volumes.json": volumesJSON(config), "volume_a.tar.index.json": tree()}}, nil, "0:/config:false"},
+		"unchanged and gone":     {"container", []step{{"volumes.json": volumesJSON(config)}, {"volumes.json": volumesJSON(unchanged("/config"))}}, nil, "0:/config:true"},
+		"left out later":         {"container", []step{{"volumes.json": volumesJSON(config)}, {"volumes.json": volumesJSON(skipped("/config", "matches exclusion pattern"))}}, nil, ""},
+		"single file, replaced":  {"container", []step{{"volumes.json": volumesJSON(file)}, {"volumes.json": volumesJSON(file), "volume_a.tar": nil}}, nil, ""},
+		"single file, newest":    {"container", []step{{"volumes.json": volumesJSON(file), "volume_a.tar": nil}, {"volumes.json": volumesJSON(file)}}, nil, "1:/config:true"},
+		"single file, unchanged": {"container", []step{{"volumes.json": volumesJSON(file)}, {"volumes.json": volumesJSON(unchanged("/config"))}}, nil, "0:/config:true"},
+		"folder, then a file":    {"container", []step{{"volumes.json": volumesJSON(config)}, {"volumes.json": volumesJSON(file), "volume_a.tar": nil}}, nil, ""},
+		"file, then a folder":    {"container", []step{{"volumes.json": volumesJSON(file)}, {"volumes.json": volumesJSON(config), "volume_a.tar": nil}}, nil, ""},
+		"no step stored it":      {"container", []step{{"volumes.json": volumesJSON(data), "volume_b.tar": nil}, {"volumes.json": volumesJSON(unchanged("/config"), unchanged("/data"))}}, nil, "1:/config:true"},
+		"another volume picked":  {"container", []step{{"volumes.json": volumesJSON(config, data), "volume_b.tar": nil}}, []string{"/data/x"}, "0:/config:false"},
+		"all stored again": {"container", []step{
+			{"volumes.json": volumesJSON(config), "volume_a.tar.index.json": tree("x")},
+			{"volumes.json": volumesJSON(config), "volume_a.tar": nil, "volume_a.tar.index.json": tree("x")}}, nil, "0:/config:false"},
+		"deleted since": {"folder", []step{
+			{"data.tar.index.json": tree("old", "x")},
+			{"data.tar": nil, "data.tar.index.json": tree("x"), "data.tar.listing.json": tree("x")}}, nil, "0::false"},
+		"kept since": {"folder", []step{
+			{"data.tar.index.json": tree("old", "x")},
+			{"data.tar": nil, "data.tar.index.json": tree("x"), "data.tar.listing.json": tree("old", "x")}}, nil, "0::true"},
+		"no list, picked later": {"folder", []step{{"folder_meta.json": nil}, {"data.tar": nil, "data.tar.index.json": tree("x")}}, []string{"x"}, "0::false"},
+		"no list, picked other": {"folder", []step{{"folder_meta.json": nil}, {"data.tar": nil, "data.tar.index.json": tree("x")}}, []string{"y"}, "0::true"},
+		"plugin":                {"plugin", []step{{"x.plg": nil}}, nil, "0::true"},
+		"VM":                    {"vm", []step{{"vm_meta.json": nil}}, nil, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newStore(t)
+			got, err := (&contents.Reader{Adapter: s}).LostArchives(t.Context(), s.chain(tc.itemType, tc.steps...), tc.pick)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var out []string
+			for _, l := range got {
+				out = append(out, fmt.Sprintf("%d:%s:%v", l.Step, l.Volume, l.Needed))
+			}
+			if strings.Join(out, ",") != tc.want {
+				t.Errorf("lost %v, want %q", out, tc.want)
+			}
+		})
+	}
+	s := newStore(t)
+	if _, err := (&contents.Reader{Adapter: s}).LostArchives(t.Context(), s.chain("container", step1NoMap()), nil); !errors.Is(err, contents.ErrMissing) {
+		t.Errorf("without a volumes.json: %v", err)
+	}
+	if got, err := (&contents.Reader{Adapter: s}).LostArchives(t.Context(), contents.Query{Type: "folder"}, nil); got != nil || err != nil {
+		t.Errorf("without a chain: %v, %v", got, err)
+	}
+}
+
+func step1NoMap() stepFiles { return stepFiles{"volume_a.tar": nil} }
+
+// countingStore counts how often each file is read.
+type countingStore struct {
+	*store
+	reads map[string]int
+}
+
+func (s countingStore) Read(name string) (io.ReadCloser, error) {
+	s.reads[name]++
+	return s.store.Read(name)
+}
+
+// Several steps of a tree can have lost their archive, for example after a cleanup
+// of the folder. The list of each step is still downloaded once (#1088).
+func TestLostArchivesReadsEachListOnce(t *testing.T) {
+	for itemType, base := range map[string]string{"container": "volume_a.tar", "folder": "data.tar"} {
+		s := countingStore{newStore(t), map[string]int{}}
+		var steps []stepFiles
+		for range 6 {
+			step := stepFiles{base + ".index.json": tree("x"), base + ".listing.json": tree("x")}
+			if itemType == "container" {
+				step["volumes.json"] = volumesJSON(stored("/config", base))
+			}
+			steps = append(steps, step)
+		}
+		lost, err := (&contents.Reader{Adapter: s}).LostArchives(t.Context(), s.chain(itemType, steps...), nil)
+		if err != nil || len(lost) != 6 {
+			t.Fatalf("lost %+v, %v", lost, err)
+		}
+		for i, l := range lost {
+			if l.Step != i || l.Needed != (i == 5) {
+				t.Errorf("lost[%d] = %+v", i, l)
+			}
+		}
+		for name, n := range s.reads {
+			// The index of a lost archive counts for it and for the steps before.
+			if n > 2 {
+				t.Errorf("%s was read %d times", name, n)
+			}
+		}
+	}
+}
+
+// Stop ends the check between two lost volumes, whose lists can be long (#1088).
+func TestLostArchivesStopsBetweenVolumes(t *testing.T) {
+	s := newStore(t)
+	q := s.chain("container", stepFiles{
+		"volumes.json":  volumesJSON(stored("/a", "a.tar"), stored("/b", "b.tar"), stored("/c", "c.tar")),
+		"a.tar" + index: tree("a"), "b.tar" + index: tree("b"), "c.tar" + index: tree("c"),
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	s.onRead = func(p string) {
+		if strings.HasSuffix(p, "c.tar"+index) { // it starts with the last one
+			cancel()
+		}
+	}
+	if _, err := (&contents.Reader{Adapter: s}).LostArchives(ctx, q, nil); !errors.Is(err, context.Canceled) || s.opened != 2 {
+		t.Errorf("LostArchives = %v after opening %d files, want 2", err, s.opened)
 	}
 }

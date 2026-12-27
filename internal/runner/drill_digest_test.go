@@ -32,7 +32,7 @@ func TestDrillStaging_ImageRefSidecarBudget(t *testing.T) {
 		{Path: "rp/app/volume_0.tar", Size: 1000},
 	}
 	vols := []contents.Volume{{Destination: "/config", BackedUp: true, Archive: "volume_0.tar"}}
-	sd := buildContainerStepDownload(entries, nil, vols)
+	sd := buildContainerStepDownload(entries, nil, vols, nil)
 	if sd.BaseBytes != 380 || sd.MergeBytes != 380 {
 		t.Fatalf("StepDownload = %+v, want BaseBytes=380 MergeBytes=380", sd)
 	}

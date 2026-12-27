@@ -1457,6 +1457,8 @@ func TestBackupDifferentialStopBehaviour(t *testing.T) {
 					"appdata_only":  false,
 					"id":            "abc123",
 					"changed_since": reference.UTC().Format(time.RFC3339),
+
+					"prev_volume_listing_paths": listedNow(t, volSrc),
 				},
 			}
 

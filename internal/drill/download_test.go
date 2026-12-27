@@ -2,40 +2,6 @@ package drill
 
 import "testing"
 
-func TestVolumeSelected(t *testing.T) {
-	all := []string{"/config", "/config/cache", "/media", "/etc/app.conf"}
-	for _, tc := range []struct {
-		name      string
-		selection []string
-		dest      string
-		allDests  []string
-		want      bool
-	}{
-		{"empty selection selects everything", nil, "/media", all, true},
-		{"empty destination never matches", []string{"/config/app.db"}, "", all, false},
-		{"blank selection entry ignored", []string{"", "   "}, "/config", all, false},
-		{"exact mount match", []string{"/config"}, "/config", all, true},
-		{"file mount match", []string{"/etc/app.conf"}, "/etc/app.conf", all, true},
-		{"ancestor directory selects nested mount", []string{"/config"}, "/config/cache", all, true},
-		{"child path selects containing mount", []string{"/config/app.db"}, "/config", all, true},
-		{"deepest nested mount owns path", []string{"/config/cache/tmp.db"}, "/config/cache", all, true},
-		{"parent mount does not own nested mount path", []string{"/config/cache/tmp.db"}, "/config", all, false},
-		{"sibling prefix does not match", []string{"/configuration/app.db"}, "/config", all, false},
-		{"unselected volume skipped", []string{"/config/app.db"}, "/media", all, false},
-		{"root mount owns unmatched path", []string{"/var/app.db"}, "/", []string{"/", "/config"}, true},
-		{"root mount defers to deeper mount", []string{"/config/app.db"}, "/", []string{"/", "/config"}, false},
-		{"empty allDests falls back to dest", []string{"/config/app.db"}, "/config", nil, true},
-		{"windows separators normalised", []string{`\config\sub\app.db`}, "/config", all, true},
-		{"blank entry in allDests ignored", []string{"/config/app.db"}, "/config", []string{"", "/config"}, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := VolumeSelected(tc.selection, tc.dest, tc.allDests); got != tc.want {
-				t.Errorf("VolumeSelected(%v, %q, %v) = %v, want %v", tc.selection, tc.dest, tc.allDests, got, tc.want)
-			}
-		})
-	}
-}
-
 func TestListingDownloadBytesFor(t *testing.T) {
 	// Without DownloadSteps, falls back to DownloadBytes (clamped non-negative).
 	if got := (Listing{DownloadBytes: 1234}).DownloadBytesFor([]string{"app.db"}); got != 1234 {
@@ -49,16 +15,16 @@ func TestListingDownloadBytesFor(t *testing.T) {
 		BaseBytes:       500,
 		AllDestinations: []string{"/config", "/media"},
 		Volumes: []VolumeDownload{
-			{Destination: "/config", Size: 1000},
-			{Destination: "/media", Size: 9000000},
+			{Destinations: []string{"/config"}, Size: 1000},
+			{Destinations: []string{"/media"}, Size: 9000000},
 		},
 	}
 	step2 := StepDownload{
 		BaseBytes:       300,
 		AllDestinations: []string{"/config", "/media"},
 		Volumes: []VolumeDownload{
-			{Destination: "/config", Size: 200},
-			{Destination: "/media", Size: 5000000},
+			{Destinations: []string{"/config"}, Size: 200},
+			{Destinations: []string{"/media"}, Size: 5000000},
 		},
 	}
 	if got := step1.TotalBytes(); got != 9001500 {
@@ -85,8 +51,8 @@ func TestListingDownloadBytesFor(t *testing.T) {
 		BaseBytes:       100,
 		AllDestinations: []string{"/config"},
 		Volumes: []VolumeDownload{
-			{Destination: "/config", Size: 0},
-			{Destination: "", Size: 50},
+			{Destinations: []string{"/config"}, Size: 0},
+			{Destinations: []string{""}, Size: 50},
 		},
 	}
 	if got := (Listing{DownloadSteps: []StepDownload{stepWithZero}}).DownloadBytesFor([]string{"/config/app.db"}); got != 100 {
@@ -106,8 +72,8 @@ func TestListingChainMergeBytesFor(t *testing.T) {
 		MergeBytes:      500,          // selective merge skips database.sql
 		AllDestinations: []string{"/config", "/media"},
 		Volumes: []VolumeDownload{
-			{Destination: "/config", Size: 1000},
-			{Destination: "/media", Size: 9000000},
+			{Destinations: []string{"/config"}, Size: 1000},
+			{Destinations: []string{"/media"}, Size: 9000000},
 		},
 	}
 	step2 := StepDownload{
@@ -115,8 +81,8 @@ func TestListingChainMergeBytesFor(t *testing.T) {
 		MergeBytes:      300,
 		AllDestinations: []string{"/config", "/media"},
 		Volumes: []VolumeDownload{
-			{Destination: "/config", Size: 200},
-			{Destination: "/media", Size: 5000000},
+			{Destinations: []string{"/config"}, Size: 200},
+			{Destinations: []string{"/media"}, Size: 5000000},
 		},
 	}
 
@@ -144,5 +110,21 @@ func TestListingChainMergeBytesFor(t *testing.T) {
 	negSteps := Listing{DownloadSteps: []StepDownload{{MergeBytes: -10}, {MergeBytes: -20}}}
 	if got := negSteps.ChainMergeBytesFor([]string{"/config/app.db"}, -5); got != 0 {
 		t.Fatalf("negative ChainMergeBytesFor = %d, want 0", got)
+	}
+}
+
+// Of an older step, one archive can serve several mounts of the last one, or none.
+func TestDownloadBytesOfASharedArchive(t *testing.T) {
+	l := Listing{DownloadSteps: []StepDownload{{
+		AllDestinations: []string{"/config", "/again"},
+		Volumes:         []VolumeDownload{{Destinations: []string{"/config", "/again"}, Size: 10}, {Size: 500}},
+	}}}
+	for pick, want := range map[string]int64{"/config/a": 10, "/again/a": 10, "/other/a": 0} {
+		if got := l.DownloadBytesFor([]string{pick}); got != want {
+			t.Errorf("%s: %d bytes, want %d", pick, got, want)
+		}
+	}
+	if got := l.DownloadBytesFor(nil); got != 510 {
+		t.Errorf("everything: %d bytes", got)
 	}
 }

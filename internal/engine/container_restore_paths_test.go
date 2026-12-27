@@ -134,12 +134,32 @@ func TestContainerVolumeIncludes(t *testing.T) {
 			want:      []string{"cache/f.yml"},
 			wantVol:   true,
 		},
+		{
+			name:      "a mount without a destination",
+			selection: []string{"/config/app.db"},
+			wantVol:   false,
+		},
+		{
+			name:      "a root mount defers to a deeper mount",
+			selection: []string{"/config/app.db"},
+			dest:      "/",
+			allDests:  []string{"/", "/config"},
+			wantVol:   false,
+		},
+		{
+			name:      "backslashes, and an empty entry in the mount list",
+			selection: []string{`\config\sub\app.db`},
+			dest:      "/config",
+			allDests:  []string{"", "/config"},
+			want:      []string{"sub/app.db"},
+			wantVol:   true,
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got, wanted := containerVolumeIncludes(tc.selection, tc.dest, tc.allDests)
+			got, wanted := NewVolumeSelection(tc.selection, tc.allDests).In(tc.dest)
 			if wanted != tc.wantVol {
 				t.Fatalf("volume wanted = %v, want %v", wanted, tc.wantVol)
 			}
@@ -178,7 +198,7 @@ func TestContainerMountsAgreeWithTheSelection(t *testing.T) {
 		below := mounts.Below(dest)
 		for _, rel := range []string{"a", "app.conf", "app.conf2", "cache", "cache/x", "cached/x", "deep", "deep/x", "cache/deep/x"} {
 			p := ContainerVolumePath(dest, rel)
-			_, restored := containerVolumeIncludes([]string{p}, dest, dests)
+			_, restored := NewVolumeSelection([]string{p}, dests).In(dest)
 			if covered := below != nil && below(p, false); covered == restored {
 				t.Errorf("%s in %s: covered %v, restored %v", p, dest, covered, restored)
 			}

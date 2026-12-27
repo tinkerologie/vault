@@ -94,13 +94,9 @@ func TestLoadParentVolumeListingPaths(t *testing.T) {
 			want: nil,
 		},
 		{
-			// All-or-nothing (issue #320 review follow-up): one backed-up
-			// volume's listing resolving while another's is missing must
-			// return nil — a partial map would keep changed_since set and
-			// leave the unresolved volume on mtime-only filtering, silently
-			// dropping a NEW stale-mtime file. The caller degrades to a full
-			// archive instead.
-			name: "partial listing resolution returns nil",
+			// The engine archives a volume that is not in the map in full, so
+			// one missing listing leaves the other volumes alone (#1084).
+			name: "a volume without a listing is left out",
 			files: map[string]string{
 				itemPrefix + "/volumes.json": `[
 					{"index":0,"source":"` + sourcePath + `","destination":"/data","backed_up":true,"archive":"volume_0.tar"},
@@ -108,7 +104,7 @@ func TestLoadParentVolumeListingPaths(t *testing.T) {
 				]`,
 				itemPrefix + "/volume_0.tar.listing.json": `{"version":1,"links_marked":true,"archive":"volume_0.tar","files":[{"path":"old.txt"}]}`,
 			},
-			want: nil,
+			want: map[string][]string{sourcePath: {"old.txt"}},
 		},
 	}
 
@@ -147,8 +143,8 @@ func TestLoadParentVolumeListingPaths(t *testing.T) {
 }
 
 // A volume the parent left out as unchanged takes its listing from the step that
-// last archived it. Without that listing the run is a full capture, because a
-// new file with an old modification time would be lost without notice.
+// last archived it. Without that listing the volume has no baseline. A broken
+// chain leaves no volume with one.
 func TestLoadParentVolumeListingPathsOfUnchangedVolume(t *testing.T) {
 	t.Parallel()
 	const (
@@ -179,11 +175,29 @@ func TestLoadParentVolumeListingPathsOfUnchangedVolume(t *testing.T) {
 			},
 			want: map[string][]string{"/a": {"old-a"}, "/b": {"b"}},
 		},
-		"volume the full backup does not know": {full: `{"source":"/other"}`},
-		"volume the full backup excluded":      {full: `{"source":"/b","skip_reason":"matches exclusion pattern"}`},
+		"volume the full backup does not know": {
+			full: `{"source":"/other"}`,
+			want: map[string][]string{"/a": {"new-a"}},
+		},
+		"volume the full backup excluded": {
+			full: `{"source":"/b","skip_reason":"matches exclusion pattern"}`,
+			want: map[string][]string{"/a": {"new-a"}},
+		},
+		"source mounted twice, archived for one mount": {
+			full: `{"source":"/b","archive":"b.tar"}`,
+			edit: func(files map[string]string) {
+				files["job/3/app/volumes.json"] = `[` + archived + `,{"source":"/a","skip_reason":"unchanged since reference"}]`
+			},
+			want: map[string][]string{"/a": {"new-a"}},
+		},
+		"unreadable volumes.json two steps back": {
+			full: `{"source":"/b","archive":"b.tar"}`,
+			edit: func(files map[string]string) { files["job/1/app/volumes.json"] = "{" },
+		},
 		"unreadable listing": {
 			full: `{"source":"/b","archive":"b.tar"}`,
 			edit: func(files map[string]string) { files["job/1/app/b.tar.listing.json"] = "{" },
+			want: map[string][]string{"/a": {"new-a"}},
 		},
 		"chain without its full backup": {
 			full: `{"source":"/b","archive":"b.tar"}`, orphan: true,

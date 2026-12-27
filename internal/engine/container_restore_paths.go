@@ -2,6 +2,7 @@ package engine
 
 import (
 	"path"
+	"slices"
 	"strings"
 )
 
@@ -20,9 +21,9 @@ func ContainerVolumePath(destination, rel string) string {
 	return path.Join("/", destination, rel)
 }
 
-// containerVolumeIncludes maps a picker selection onto one volume.
+// VolumeSelection maps a picker selection onto the volumes of a container.
 //
-// It returns the volume-relative paths to extract and whether the volume is
+// In returns the volume-relative paths to extract and whether the volume is
 // wanted at all. Three outcomes:
 //
 //   - (nil, true) — restore the whole volume. The selection is empty (no picker
@@ -44,50 +45,70 @@ func ContainerVolumePath(destination, rel string) string {
 // path belongs only to the DEEPEST destination that contains it. Conversely a
 // selected directory covers the mounts nested beneath it, which is why picking
 // /config restores /config/cache too.
-func containerVolumeIncludes(selection []string, destination string, allDests []string) ([]string, bool) {
-	if len(selection) == 0 {
+//
+// Prepare it once for all volumes, because a volumes.json can name very many.
+type VolumeSelection struct {
+	all   bool
+	picks []pickedPath
+}
+
+// pickedPath is a selected path and the deepest mount that contains it, or "".
+type pickedPath struct{ path, owner string }
+
+// NewVolumeSelection prepares a picker selection for a backup with these mounts.
+func NewVolumeSelection(selection, allDests []string) VolumeSelection {
+	s := VolumeSelection{all: len(selection) == 0}
+	if s.all {
+		return s
+	}
+	mounts := NewContainerMounts(allDests)
+	for _, sel := range selection {
+		if p := normaliseContainerPath(sel); p != "" {
+			s.picks = append(s.picks, pickedPath{p, mounts.owner(p)})
+		}
+	}
+	return s
+}
+
+// In returns what the selection takes from the volume mounted at destination.
+func (s VolumeSelection) In(destination string) (paths []string, wanted bool) {
+	if s.all {
 		return nil, true
 	}
 	dest := normaliseContainerPath(destination)
-	var rels []string
-	for _, sel := range selection {
-		p := normaliseContainerPath(sel)
-		if p == "" {
-			continue
-		}
-		if p == dest {
-			// The mount point itself: the whole volume, however deep the rest
-			// of the selection goes.
-			return nil, true
-		}
-		if containsPath(dest, p) {
-			// A directory this mount nests inside was picked, so the mount
-			// comes with it.
+	if dest == "" {
+		return nil, false
+	}
+	for _, pick := range s.picks {
+		p := pick.path
+		if p == dest || containsPath(dest, p) {
+			// The mount point itself, or a directory this mount nests inside:
+			// the whole volume, however deep the rest of the selection goes.
 			return nil, true
 		}
 		if !containsPath(p, dest) {
 			continue
 		}
-		if deepestDest(p, allDests, dest) != dest {
+		if pick.owner != "" && pick.owner != dest {
 			// A deeper mount owns this path; that volume will extract it.
 			continue
 		}
-		if dest == "/" {
-			rels = append(rels, strings.TrimPrefix(p, "/"))
-			continue
-		}
-		if rel, ok := strings.CutPrefix(p, dest+"/"); ok && rel != "" {
-			rels = append(rels, rel)
-		}
+		paths = append(paths, strings.TrimPrefix(strings.TrimPrefix(p, dest), "/"))
 	}
-	if len(rels) == 0 {
-		return nil, false
-	}
-	return rels, true
+	return paths, len(paths) > 0
+}
+
+// Any reports whether the selection takes something from a volume at one of the
+// destinations.
+func (s VolumeSelection) Any(destinations []string) bool {
+	return slices.ContainsFunc(destinations, func(d string) bool {
+		_, wanted := s.In(d)
+		return wanted
+	})
 }
 
 // ContainerMounts answers which mount of a container owns a path. It gives the
-// same answer as containerVolumeIncludes, for many volumes and paths.
+// same answer as VolumeSelection, for many volumes and paths.
 type ContainerMounts struct {
 	dests map[string]bool
 	above map[string]bool // directories with a mount somewhere below them
@@ -111,6 +132,16 @@ func NewContainerMounts(destinations []string) ContainerMounts {
 		}
 	}
 	return m
+}
+
+// owner returns the deepest mount that is or contains the normalised path p, or "".
+func (m ContainerMounts) owner(p string) string {
+	for ; !m.dests[p]; p = path.Dir(p) {
+		if p == "/" {
+			return ""
+		}
+	}
+	return p
 }
 
 // Below returns a function that reports whether a mount below destination owns
@@ -144,27 +175,6 @@ func containsPath(child, parent string) bool {
 		return child != "/"
 	}
 	return strings.HasPrefix(child, parent+"/")
-}
-
-// deepestDest returns the longest mount destination in dests that contains p.
-// fallback is returned when dests is empty or names nothing containing p, so a
-// caller with no mount list behaves exactly as it did before nesting was
-// considered.
-func deepestDest(p string, dests []string, fallback string) string {
-	best := ""
-	for _, d := range dests {
-		nd := normaliseContainerPath(d)
-		if nd == "" || (nd != p && !containsPath(p, nd)) {
-			continue
-		}
-		if len(nd) > len(best) {
-			best = nd
-		}
-	}
-	if best == "" {
-		return fallback
-	}
-	return best
 }
 
 // normaliseContainerPath puts a container-internal path into the single form

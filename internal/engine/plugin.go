@@ -343,13 +343,9 @@ func (h *PluginHandler) Backup(ctx context.Context, item BackupItem, destDir str
 
 	// Step 3: Save metadata.
 	progress(item.Name, 80, "saving metadata")
-	meta := map[string]string{
-		"name":       pluginName,
-		"plg_file":   pluginName + ".plg",
-		"config_dir": configDir,
-	}
+	meta := PluginMeta{Name: pluginName, PlgFile: pluginName + ".plg", ConfigDir: configDir, HasConfig: hasConfig}
 	metaJSON, _ := json.MarshalIndent(meta, "", "  ")
-	metaPath := filepath.Join(destDir, "plugin_meta.json")
+	metaPath := filepath.Join(destDir, PluginMetaFile)
 	if err := os.WriteFile(metaPath, metaJSON, 0644); err != nil {
 		return nil, fmt.Errorf("writing plugin metadata: %w", err)
 	}
@@ -369,14 +365,9 @@ func (h *PluginHandler) Restore(ctx context.Context, item BackupItem, sourceDir 
 	pluginName := item.Name
 
 	// Try to read metadata for plugin name.
-	metaPath := filepath.Join(sourceDir, "plugin_meta.json")
-	if data, err := os.ReadFile(metaPath); err == nil { // #nosec G304 — metaPath is sourceDir (caller-controlled temp dir) + fixed filename
-		var meta struct {
-			Name string `json:"name"`
-		}
-		if jsonErr := json.Unmarshal(data, &meta); jsonErr == nil && meta.Name != "" {
-			pluginName = meta.Name
-		}
+	meta := readPluginMeta(sourceDir)
+	if meta.Name != "" {
+		pluginName = meta.Name
 	}
 
 	safePluginName, err := normalizeRestoreComponent(pluginName)
@@ -384,6 +375,11 @@ func (h *PluginHandler) Restore(ctx context.Context, item BackupItem, sourceDir 
 		return err
 	}
 	pluginName = safePluginName
+
+	configArchive, err := pluginConfigArchive(ctx, sourceDir, meta)
+	if err != nil {
+		return err
+	}
 
 	// Step 1: Restore the .plg file.
 	progress(item.Name, 30, "restoring plugin file")
@@ -398,7 +394,7 @@ func (h *PluginHandler) Restore(ctx context.Context, item BackupItem, sourceDir 
 
 	// Step 2: Restore config directory.
 	progress(item.Name, 60, "restoring config")
-	if configArchive, err := findArchive(sourceDir, "config.tar"); err == nil {
+	if configArchive != "" {
 		// Honour an alternate destination, the same way the chunked path and
 		// ContainerHandler.Restore do. Without this the setting was silently
 		// dropped and the config always landed back in /boot/config/plugins

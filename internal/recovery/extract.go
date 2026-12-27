@@ -1045,20 +1045,13 @@ func (x *extractor) untar(r io.Reader, trees ...treeArchive) error {
 		return damagedError{err}
 	}
 	defer closeFn() //nolint:errcheck // read-only stream
-	end := &tarEnd{r: plain}
-	tr := tar.NewReader(end)
+	tr := engine.NewTarReader(plain)
 	for {
 		if err := x.ctx.Err(); err != nil {
 			return err
 		}
-		// Zeros that end the last file are not the trailer. Next repeats an error.
-		_, _ = io.Copy(io.Discard, tr)
-		end.zeros = 0
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
-			if end.zeros < tarTrailer {
-				return damagedError{errors.New("read archive: it is cut off")}
-			}
 			return nil
 		}
 		if err != nil {
@@ -1078,32 +1071,9 @@ func (x *extractor) untar(r io.Reader, trees ...treeArchive) error {
 	}
 }
 
-// tarTrailer is how many zero bytes end a tar archive.
-const tarTrailer = 1024
-
-// tarEnd counts the zero bytes at the end of what was read. tar.Reader takes an
-// archive that is cut off between two files for a whole one.
-type tarEnd struct {
-	r     io.Reader
-	zeros int
-}
-
-func (e *tarEnd) Read(p []byte) (int, error) {
-	n, err := e.r.Read(p)
-	i := n
-	for i > 0 && p[i-1] == 0 {
-		i--
-	}
-	if i > 0 {
-		e.zeros = 0
-	}
-	e.zeros += n - i
-	return n, err
-}
-
 // untarEntry extracts one entry of an archive into one tree. A file's content is
 // copied from first when an earlier tree has it.
-func (x *extractor) untarEntry(tr *tar.Reader, hdr *tar.Header, rel string, tree treeArchive, first *string) error {
+func (x *extractor) untarEntry(tr io.Reader, hdr *tar.Header, rel string, tree treeArchive, first *string) error {
 	display := path.Join(tree.prefix, rel)
 	if tree.isFile {
 		display = tree.prefix

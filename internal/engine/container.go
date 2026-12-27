@@ -25,6 +25,7 @@ import (
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
 
+	"github.com/tinkerologie/vault/internal/bounded"
 	"github.com/tinkerologie/vault/internal/bufpool"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
@@ -190,6 +191,22 @@ func safeVolumeArchiveName(name string) bool {
 	return strings.Contains(name, ".tar")
 }
 
+// readStagedMeta reads one of the small JSON files of a staged backup. Its content
+// comes from backup storage, so its size is limited.
+func readStagedMeta(dir, name string) ([]byte, error) {
+	f, err := os.Open(filepath.Join(dir, name)) // #nosec G304 — dir is a vault-controlled staging directory
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if info, err := f.Stat(); err != nil {
+		return nil, err
+	} else if info.Size() > bounded.ManifestBytes {
+		return nil, fmt.Errorf("%w of %d bytes", bounded.ErrTooLarge, bounded.ManifestBytes)
+	}
+	return bounded.ReadAll(f, bounded.ManifestBytes)
+}
+
 // readVolumeManifest reads a staged restore point's volumes.json, reporting
 // separately whether the file was present at all.
 //
@@ -198,7 +215,7 @@ func safeVolumeArchiveName(name string) bool {
 // written. Treating a corrupt manifest as absent would re-enable the
 // loop-position fallback and hand mounts each other's archives (issue #352).
 func readVolumeManifest(dir string) ([]VolumeManifestEntry, bool, error) {
-	data, err := os.ReadFile(filepath.Join(dir, "volumes.json")) // #nosec G304 — dir is a vault-controlled staging directory
+	data, err := readStagedMeta(dir, volumesFile)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, false, nil
@@ -1247,7 +1264,13 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 	// Previous backup's per-volume effective listings (mount source host path ->
 	// volume-relative path set), used to detect NEW files with stale mtimes in
 	// differential/incremental runs (issue #320).
+	//
+	// A volume that is not in it has no baseline and is archived in full, never
+	// filtered by modification time alone (#1084).
 	prevBySource := prevVolumeListingSet(item.Settings)
+	if prevBySource == nil {
+		prevBySource = map[string]map[string]struct{}{}
+	}
 
 	// The symlink resolution each of those listings was keyed to, so a mount
 	// whose symlink was repointed since the parent backup is captured in full
@@ -1582,11 +1605,18 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				log.Printf("engine: volume %s resolves to %s, which is not what the parent backup recorded — capturing it in full",
 					mount.Source, resolvedSource)
 			}
-			// A parent listing that cannot be trusted leaves nothing to
-			// filter against, so the volume is captured in full rather than
-			// filtered on mtime alone — which is what dropped stale-mtime
-			// new files in the first place.
-			filterVolume := hasChangedSince && reuseListing
+			prevPaths, hasBaseline := prevBySource[mount.Source]
+			// Only a folder has a listing. A file that took the place of one
+			// is new, whatever its modification time says.
+			srcInfo, err := os.Lstat(readSource)
+			if err != nil {
+				return fmt.Errorf("stat volume %s: %w", mount.Source, err)
+			}
+			// A parent listing that is missing or cannot be trusted leaves
+			// nothing to filter against, so the volume is captured in full
+			// rather than filtered on mtime alone — which is what dropped
+			// stale-mtime new files in the first place.
+			filterVolume := hasChangedSince && filtersVolume(srcInfo, hasBaseline, reuseListing)
 
 			// The volume's SQLite databases, once snapshotted (#791).
 			// Released once the archive and its listing are written.
@@ -1600,14 +1630,14 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				if filterVolume {
 					volCS = sqliteReference(item.Settings)
 				}
-				volCtx, releaseSQLite = sq.prepareMount(ctx, item.Name, mount, readSource, mapExclusionsToVolume(exclusions, mount.Destination), volCS, parentInListing(prevBySource[mount.Source]), q.readsSnapshot())
+				volCtx, releaseSQLite = sq.prepareMount(ctx, item.Name, mount, readSource, mapExclusionsToVolume(exclusions, mount.Destination), volCS, parentInListing(prevPaths), q.readsSnapshot())
 			}
 
 			if filterVolume {
 				changed, cached := volChanges[mount.Source]
 				if !cached {
 					var err error
-					changed, err = volLinks.pathChanged(ctx, mount.Destination, readSource, changedSince, prevBySource[mount.Source])
+					changed, err = volLinks.pathChanged(ctx, mount.Destination, readSource, changedSince, prevPaths)
 					if err != nil {
 						return fmt.Errorf("checking volume %s changes: %w", mount.Source, err)
 					}
@@ -1617,12 +1647,10 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				// sqlite_changed_since, so the SQLite check runs before the
 				// volume is skipped as unchanged.
 				if !changed && sq != nil {
-					if info, lErr := os.Lstat(readSource); lErr == nil && info.IsDir() {
-						prepareSQLite()
-						changed = sqliteVolumeSetFrom(volCtx).snapshotted()
-						if !changed {
-							releaseSQLite()
-						}
+					prepareSQLite()
+					changed = sqliteVolumeSetFrom(volCtx).snapshotted()
+					if !changed {
+						releaseSQLite()
 					}
 				}
 				if !changed {
@@ -1632,12 +1660,6 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 					volLinks.record(result, mount.Destination)
 					continue
 				}
-			}
-
-			// Detect file-based bind mounts (e.g. Tailscale hook files).
-			srcInfo, err := os.Lstat(readSource)
-			if err != nil {
-				return fmt.Errorf("stat volume %s: %w", mount.Source, err)
 			}
 
 			// Auto-downgrade compression for media-heavy volumes (single-file
@@ -1663,7 +1685,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				var volSkipped []string
 				var archiveErr error
 				if filterVolume {
-					volSkipped, archiveErr = tarDirectoryFilteredReporting(volCtx, readSource, volDest, changedSince, volExclusions, effectiveCompression, prevBySource[mount.Source])
+					volSkipped, archiveErr = tarDirectoryFilteredReporting(volCtx, readSource, volDest, changedSince, volExclusions, effectiveCompression, prevPaths)
 				} else {
 					volSkipped, archiveErr = tarDirectoryReporting(volCtx, readSource, volDest, volExclusions, effectiveCompression)
 				}
@@ -1691,7 +1713,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 					result.Files = append(result.Files, backupFileInfo(volDest+ListingSuffix))
 				}
 				releaseSQLite()
-			} else {
+			} else { // a file-based bind mount (e.g. Tailscale hook files)
 				// Auto-skip non-regular inodes (sockets, named pipes, devices,
 				// irregular). archive/tar refuses to write headers for these
 				// types and would fail the entire backup with errors like
@@ -1699,7 +1721,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				// to runtime sockets such as /var/run/docker.sock are never
 				// useful to back up — skip them with a clear reason rather
 				// than aborting the whole job (issue #70).
-				if srcInfo.Mode()&(os.ModeSocket|os.ModeNamedPipe|os.ModeDevice|os.ModeCharDevice|os.ModeIrregular) != 0 {
+				if unsupportedInode(srcInfo) {
 					reason := fmt.Sprintf("unsupported inode type (%s)", srcInfo.Mode().Type().String())
 					log.Printf("engine: skipping volume %s for %s: %s", mount.Source, item.Name, reason)
 					entry.BackedUp = false
@@ -1737,7 +1759,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 		// Save volumes manifest so restore knows which mounts were backed up.
 		if len(manifest) > 0 {
 			manifestData, _ := json.MarshalIndent(manifest, "", "  ")
-			manifestPath := filepath.Join(destDir, "volumes.json")
+			manifestPath := filepath.Join(destDir, volumesFile)
 			if err := os.WriteFile(manifestPath, manifestData, 0600); err != nil {
 				log.Printf("engine: warning: failed to write volumes manifest: %v", err)
 			}
@@ -1794,6 +1816,31 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 	return result, nil
 }
 
+// unsupportedInode reports whether info is a socket, named pipe, device or other
+// kind of file that archive/tar refuses to store.
+func unsupportedInode(info os.FileInfo) bool {
+	return info.Mode()&(os.ModeSocket|os.ModeNamedPipe|os.ModeDevice|os.ModeCharDevice|os.ModeIrregular) != 0
+}
+
+// filtersVolume is the rule for which volumes an incremental archives only the
+// changes of: a folder with a readable listing in the parent, of the same tree. All
+// others are archived in full, so the decision to stop the container uses it too.
+func filtersVolume(info os.FileInfo, hasBaseline, sameTree bool) bool {
+	return info.IsDir() && hasBaseline && sameTree
+}
+
+// fileMountListing is the only entry in the baseline of a single-file mount. Only a
+// Deduplicated Destination's parent gives one.
+func fileMountListing(size int64, modTime string) string {
+	return metadataListingEntry(".", size, "", modTime)
+}
+
+// holdsFileMount reports whether the baseline is of a single file as info has it.
+func holdsFileMount(prevPaths map[string]struct{}, info os.FileInfo) bool {
+	_, same := prevPaths[fileMountListing(info.Size(), info.ModTime().UTC().Format(time.RFC3339))]
+	return same && !info.IsDir()
+}
+
 // anyVolumeChangedSince reports whether at least one backupable, restorable,
 // non-skipped, non-excluded volume in mounts has been modified after
 // changedSince. It applies the same skip filters — in the same order — as
@@ -1804,7 +1851,10 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 // prevBySource maps a mount source host path to the paths recorded in the
 // parent restore point's per-volume effective listing; a file absent from that
 // listing is treated as NEW (and therefore changed) even when its mtime
-// predates changedSince (issue #320). A nil map degrades to mtime-only.
+// predates changedSince (issue #320). A volume that filtersVolume rejects is archived
+// in full, so it counts as changed (#1084), unless it is of a kind that the backup
+// loop skips, or a single file that the parent holds as it is. A nil map degrades
+// to mtime-only.
 //
 // links, which can be nil, notes the symbolic links of the unchanged volumes.
 //
@@ -1842,10 +1892,17 @@ func anyVolumeChangedSince(ctx context.Context, mounts []container.MountPoint, e
 			// Skipped by the backup loop; never walked (issue #742).
 			continue
 		}
-		changed := true
-		if reuseParentVolumeListing(mnt.Source, resolved, prevResolvedBySource) {
-			var err error
-			changed, err = links.pathChanged(ctx, mnt.Destination, resolved, changedSince, prevBySource[mnt.Source])
+		info, err := os.Lstat(resolved)
+		if err != nil {
+			return nil, false, fmt.Errorf("stat volume %s: %w", mnt.Source, err)
+		}
+		if unsupportedInode(info) {
+			continue
+		}
+		prevPaths, hasBaseline := prevBySource[mnt.Source]
+		changed := !holdsFileMount(prevPaths, info)
+		if prevBySource == nil || filtersVolume(info, hasBaseline, reuseParentVolumeListing(mnt.Source, resolved, prevResolvedBySource)) {
+			changed, err = links.pathChanged(ctx, mnt.Destination, resolved, changedSince, prevPaths)
 			if err != nil {
 				return nil, false, fmt.Errorf("checking volume %s changes: %w", mnt.Source, err)
 			}
@@ -1878,6 +1935,10 @@ func chunkedPrevBySource(parent *dedup.Manifest, mounts []container.MountPoint, 
 	out := make(map[string]map[string]struct{})
 	for _, mnt := range mounts {
 		if !backupableMount(string(mnt.Type)) || mnt.Source == "" || mnt.Destination == "" {
+			continue
+		}
+		if file, ok := parent.Files[containerVolFilePrefix+mnt.Destination]; ok {
+			out[mnt.Source] = map[string]struct{}{fileMountListing(file.Size, file.ModTime): {}}
 			continue
 		}
 		pe, ok := parent.Files[containerVolPrefix+mnt.Destination]
@@ -1996,8 +2057,7 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 
 	// Step 1: Read and authorise the container config.
 	progress(item.Name, 5, "reading config")
-	configPath := filepath.Join(sourceDir, "config.json")
-	configData, err := os.ReadFile(configPath) // #nosec G304 — sourceDir is vault-controlled temp directory
+	configData, err := readStagedMeta(sourceDir, "config.json")
 	if err != nil {
 		return fmt.Errorf("reading config: %w", err)
 	}
@@ -2116,6 +2176,7 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 			allDests = append(allDests, mount.Destination)
 		}
 	}
+	picked := NewVolumeSelection(selection, allDests)
 
 	// Authorize every volume this restore will write before writing any. It
 	// resolves archives the same way as the loop below, so a mount the manifest
@@ -2127,7 +2188,7 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 			if !backupableMount(mount.Type) {
 				continue
 			}
-			if _, wanted := containerVolumeIncludes(selection, mount.Destination, allDests); !wanted {
+			if _, wanted := picked.In(mount.Destination); !wanted {
 				continue
 			}
 			entry, found := findVolumeManifestEntry(savedManifest, mount.Source, i)
@@ -2158,7 +2219,7 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 		if !backupableMount(mount.Type) {
 			continue
 		}
-		volIncludes, volWanted := containerVolumeIncludes(selection, mount.Destination, allDests)
+		volIncludes, volWanted := picked.In(mount.Destination)
 		if !volWanted {
 			log.Printf("engine: restore: skipping volume %s — the selected files are all outside it", mount.Destination)
 			continue
@@ -3611,6 +3672,7 @@ func restoreChunkedVolumeContents(ctx context.Context, m dedup.Manifest, repo Co
 			allDests = append(allDests, dest)
 		}
 	}
+	picked := NewVolumeSelection(selection, allDests)
 	for k, v := range m.Files {
 		if !strings.HasPrefix(k, containerVolPrefix) {
 			continue
@@ -3628,7 +3690,7 @@ func restoreChunkedVolumeContents(ctx context.Context, m dedup.Manifest, repo Co
 		// absolute paths, which map onto this volume's own relative paths
 		// (issue #275). A volume the selection never names is skipped outright
 		// rather than extracted whole.
-		volIncludes, volWanted := containerVolumeIncludes(selection, dest, allDests)
+		volIncludes, volWanted := picked.In(dest)
 		if !volWanted {
 			log.Printf("engine: chunked restore: skipping volume %s — the selected files are all outside it", dest)
 			continue
@@ -3695,7 +3757,7 @@ func restoreChunkedVolumeContents(ctx context.Context, m dedup.Manifest, repo Co
 		// helper rather than a membership test so that picking a parent
 		// directory brings the file mounts nested under it along, which is
 		// what the tree in the picker implies.
-		if _, wanted := containerVolumeIncludes(selection, dest, allDests); !wanted {
+		if _, wanted := picked.In(dest); !wanted {
 			log.Printf("engine: chunked restore: skipping file mount %s — it is not in the selection", dest)
 			continue
 		}
@@ -4029,7 +4091,7 @@ func untarFile(ctx context.Context, srcPath, destPath string) error {
 	}
 	defer func() { _ = closeDecompress() }()
 
-	tr := tar.NewReader(dr)
+	tr := NewTarReader(dr)
 	for {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
@@ -4040,7 +4102,7 @@ func untarFile(ctx context.Context, srcPath, destPath string) error {
 			return fmt.Errorf("no regular file found in archive")
 		}
 		if err != nil {
-			return fmt.Errorf("reading tar entry: %w", err)
+			return fmt.Errorf("reading tar entry of %s: %w", filepath.Base(srcPath), err)
 		}
 		if header.Typeflag != tar.TypeReg {
 			continue
@@ -4067,6 +4129,10 @@ func untarFile(ctx context.Context, srcPath, destPath string) error {
 		}
 		if err := f.Close(); err != nil {
 			return fmt.Errorf("closing file %s: %w", destPath, err)
+		}
+		// Only the file is wanted, whatever comes after it.
+		if _, err := tr.Next(); errors.Is(err, ErrArchiveCutOff) {
+			return fmt.Errorf("reading tar entry of %s: %w", filepath.Base(srcPath), err)
 		}
 		// A file bind mount restored over an existing file keeps that file's
 		// mode and owner unless they are set explicitly — and a container
@@ -4545,7 +4611,7 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 
 	var dirs []dirRestoreMeta
 	sqliteGuard := newSQLiteRestoreGuard()
-	tr := tar.NewReader(dr)
+	tr := NewTarReader(dr)
 	for {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
@@ -4556,7 +4622,7 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 			break
 		}
 		if err != nil {
-			return fmt.Errorf("reading tar entry: %w", err)
+			return fmt.Errorf("reading tar entry of %s: %w", filepath.Base(srcPath), err)
 		}
 
 		// Directories on the way to a selected entry are restored too so

@@ -157,7 +157,7 @@ type DockerProbe struct {
 	Error          string `json:"error,omitempty"`
 }
 
-// LibvirtProbe records the outcome of a NewVMHandler() + ListItems()
+// LibvirtProbe records the outcome of a WithVMHandler() + ListItems()
 // probe. Available=false on non-Linux builds via the build-tagged stub.
 type LibvirtProbe struct {
 	Available bool   `json:"available"`

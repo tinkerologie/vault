@@ -11,7 +11,7 @@ import (
 // are no-ops because callers may invoke them from cleanup paths regardless
 // of platform.
 //
-// NewVMHandler itself is already covered by TestNewVMHandlerPlatform in
+// newVMHandler itself is already covered by TestVMHandlerPlatform in
 // vm_test.go (which compiles on all platforms), so we don't repeat it here.
 
 func TestVMHandlerListItemsStubReturnsError(t *testing.T) {

@@ -42,9 +42,9 @@ func (f *fakeVMHandler) ListItems() ([]engine.BackupItem, error) { return nil, n
 
 func withFakeVMHandler(t *testing.T, h engine.Handler) {
 	t.Helper()
-	old := newVMHandler
-	newVMHandler = func() (engine.Handler, error) { return h, nil }
-	t.Cleanup(func() { newVMHandler = old })
+	old := vmHandler
+	vmHandler = h
+	t.Cleanup(func() { vmHandler = old })
 }
 
 // writeVMBackup stages what a successful VM backup leaves behind.
