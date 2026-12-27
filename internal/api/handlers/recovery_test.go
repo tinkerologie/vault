@@ -16,7 +16,7 @@ import (
 
 func TestNewRecoveryHandler(t *testing.T) {
 	d := newTestDB(t)
-	h := NewRecoveryHandler(d, "v1.2.3", destintake.New(d, nil, nil))
+	h := NewRecoveryHandler(d, "v1.2.3", destintake.New(d, nil, nil, nil))
 	if h == nil {
 		t.Fatal("expected non-nil handler")
 	}
@@ -27,7 +27,7 @@ func TestNewRecoveryHandler(t *testing.T) {
 
 func TestRecoveryGetPlan_EmptyDB(t *testing.T) {
 	d := newTestDB(t)
-	h := NewRecoveryHandler(d, "v0.0.1", destintake.New(d, nil, nil))
+	h := NewRecoveryHandler(d, "v0.0.1", destintake.New(d, nil, nil, nil))
 
 	w := httptest.NewRecorder()
 	r := newReq(http.MethodGet, "/api/v1/recovery/plan", nil)
@@ -70,7 +70,7 @@ func TestRecoveryGetPlan_EmptyDB(t *testing.T) {
 
 func TestRecoveryGetPlan_WithContainerItems(t *testing.T) {
 	d := newTestDB(t)
-	h := NewRecoveryHandler(d, "v1.0.0", destintake.New(d, nil, nil))
+	h := NewRecoveryHandler(d, "v1.0.0", destintake.New(d, nil, nil, nil))
 
 	destID, err := d.CreateStorageDestination(db.StorageDestination{
 		Name: "recovery-dest", Type: "local", Config: `{"path":"/tmp"}`,
@@ -159,7 +159,7 @@ func TestRecoveryGetPlan_WithContainerItems(t *testing.T) {
 
 func TestRecoveryGetPlan_WithMixedItems(t *testing.T) {
 	d := newTestDB(t)
-	h := NewRecoveryHandler(d, "v1.0.0", destintake.New(d, nil, nil))
+	h := NewRecoveryHandler(d, "v1.0.0", destintake.New(d, nil, nil, nil))
 
 	destID, err := d.CreateStorageDestination(db.StorageDestination{
 		Name: "mixed-dest", Type: "local", Config: `{"path":"/tmp"}`,
@@ -258,7 +258,7 @@ func TestRecoveryGetPlan_WithMixedItems(t *testing.T) {
 
 func TestRecoveryGetPlan_StepStatuses(t *testing.T) {
 	d := newTestDB(t)
-	h := NewRecoveryHandler(d, "v1.0.0", destintake.New(d, nil, nil))
+	h := NewRecoveryHandler(d, "v1.0.0", destintake.New(d, nil, nil, nil))
 
 	destID, _ := d.CreateStorageDestination(db.StorageDestination{
 		Name: "status-dest", Type: "local", Config: `{"path":"/tmp"}`,
@@ -295,7 +295,7 @@ func TestRecoveryGetPlan_StepStatuses(t *testing.T) {
 
 func TestRecoveryGetPlan_InstallStepAlwaysReady(t *testing.T) {
 	d := newTestDB(t)
-	h := NewRecoveryHandler(d, "v1.0.0", destintake.New(d, nil, nil))
+	h := NewRecoveryHandler(d, "v1.0.0", destintake.New(d, nil, nil, nil))
 
 	w := httptest.NewRecorder()
 	r := newReq(http.MethodGet, "/api/v1/recovery/plan", nil)
@@ -316,7 +316,7 @@ func TestRecoveryGetPlan_InstallStepAlwaysReady(t *testing.T) {
 
 func TestPathAudit(t *testing.T) {
 	d := newTestDB(t)
-	h := NewRecoveryHandler(d, "v1.0.0", destintake.New(d, nil, nil))
+	h := NewRecoveryHandler(d, "v1.0.0", destintake.New(d, nil, nil, nil))
 
 	goodDir := t.TempDir()
 	goodID, err := d.CreateStorageDestination(db.StorageDestination{
@@ -404,7 +404,7 @@ func TestPathAudit(t *testing.T) {
 // protected directory is refused per row.
 func TestPathRemapRejectsUnsafeStorageRoot514(t *testing.T) {
 	d := newTestDB(t)
-	h := NewRecoveryHandler(d, "v1.0.0", destintake.New(d, nil, nil))
+	h := NewRecoveryHandler(d, "v1.0.0", destintake.New(d, nil, nil, nil))
 	destID, err := d.CreateStorageDestination(db.StorageDestination{
 		Name: "remap-514", Type: "local", Config: `{"path":"/mnt/gone/away"}`,
 	})
@@ -431,7 +431,7 @@ func TestPathRemapRejectsUnsafeStorageRoot514(t *testing.T) {
 
 func TestPathRemap(t *testing.T) {
 	d := newTestDB(t)
-	h := NewRecoveryHandler(d, "v1.0.0", destintake.New(d, nil, nil))
+	h := NewRecoveryHandler(d, "v1.0.0", destintake.New(d, nil, nil, nil))
 
 	destID, err := d.CreateStorageDestination(db.StorageDestination{
 		Name: "remap-dest", Type: "local", Config: `{"path":"/mnt/gone/away"}`,
@@ -546,7 +546,7 @@ func TestPathRemap(t *testing.T) {
 
 func TestPathRemapGuards(t *testing.T) {
 	d := newTestDB(t)
-	h := NewRecoveryHandler(d, "v1.0.0", destintake.New(d, nil, nil))
+	h := NewRecoveryHandler(d, "v1.0.0", destintake.New(d, nil, nil, nil))
 
 	sftpID, err := d.CreateStorageDestination(db.StorageDestination{
 		Name: "guard-sftp", Type: "sftp", Config: `{"path":"/remote"}`,
@@ -634,7 +634,7 @@ func itoa(n int64) string { return strconv.FormatInt(n, 10) }
 func TestPathRemapFiresConfigChangeHook(t *testing.T) {
 	d := newTestDB(t)
 	calls := 0
-	h := NewRecoveryHandler(d, "v1.0.0", destintake.New(d, nil, func() { calls++ }))
+	h := NewRecoveryHandler(d, "v1.0.0", destintake.New(d, nil, nil, func() { calls++ }))
 	h.SetConfigChangeHook(func() { calls++ })
 
 	destID, err := d.CreateStorageDestination(db.StorageDestination{
@@ -879,7 +879,7 @@ func TestRecoveryGetPlan_DeduplicatesItemsAcrossJobs(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			d := newTestDB(t)
 			tt.setup(t, d)
-			h := NewRecoveryHandler(d, "v1.0.0", destintake.New(d, nil, nil))
+			h := NewRecoveryHandler(d, "v1.0.0", destintake.New(d, nil, nil, nil))
 
 			w := httptest.NewRecorder()
 			h.GetPlan(w, newReq(http.MethodGet, "/api/v1/recovery/plan", nil))

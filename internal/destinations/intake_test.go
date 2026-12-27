@@ -52,7 +52,11 @@ func newIntake(t *testing.T) (*Intake, *db.DB, *effects) {
 	}
 	t.Cleanup(func() { _ = d.Close() })
 	e := &effects{runner: runner.New(d, nil, make([]byte, 32))}
-	return New(d, e, func() { e.log = append(e.log, "flush") }), d, e
+	reload := func() error {
+		e.log = append(e.log, "reload")
+		return errors.New("a failed reload is only logged")
+	}
+	return New(d, e, reload, func() { e.log = append(e.log, "flush") }), d, e
 }
 
 func localConfig(path string) string {
@@ -112,7 +116,7 @@ func TestSavedChangeRunsEachEffectOnce(t *testing.T) {
 
 func TestEffectsAreOptional(t *testing.T) {
 	_, d, _ := newIntake(t)
-	create(t, New(d, nil, nil), local(t, "nas"))
+	create(t, New(d, nil, nil, nil), local(t, "nas"))
 }
 
 func TestCreate(t *testing.T) {

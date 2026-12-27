@@ -18,6 +18,9 @@ import (
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
+// ScheduleReloader reloads the scheduler, which never reloads on its own.
+type ScheduleReloader = func() error
+
 // ConfigChangeHook schedules a configuration flush after a change.
 type ConfigChangeHook = func()
 
@@ -34,6 +37,7 @@ type Runner interface {
 type Intake struct {
 	db       *db.DB
 	runner   Runner
+	reload   ScheduleReloader
 	onChange ConfigChangeHook
 
 	// mu makes a change's checks and its write one step, so two simultaneous
@@ -45,10 +49,11 @@ type Intake struct {
 	emptying map[int64]db.StorageDestination
 }
 
-// New builds the Destination Intake module. r and onChange may each be nil, in
-// which case that effect is skipped. Without r, backup files cannot be deleted.
-func New(database *db.DB, r Runner, onChange ConfigChangeHook) *Intake {
-	return &Intake{db: database, runner: r, onChange: onChange, emptying: map[int64]db.StorageDestination{}}
+// New builds the Destination Intake module. r, reload and onChange may each be
+// nil, in which case that effect is skipped. Without r, backup files cannot be
+// deleted.
+func New(database *db.DB, r Runner, reload ScheduleReloader, onChange ConfigChangeHook) *Intake {
+	return &Intake{db: database, runner: r, reload: reload, onChange: onChange, emptying: map[int64]db.StorageDestination{}}
 }
 
 // Change is a partial edit of a Destination: a nil field keeps the saved value.

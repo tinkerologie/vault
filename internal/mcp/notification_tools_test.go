@@ -40,7 +40,7 @@ func setupNotificationMCPTest(t *testing.T, readOnly bool, env notify.Env) (*mcp
 	go hub.Run()
 
 	r := runner.New(database, hub, nil)
-	srv := New(database, r, jobintake.New(database, r, nil, nil, nil), destintake.New(database, r, nil), replication.NewSources(database, r, nil, nil), Config{
+	srv := New(database, r, jobintake.New(database, r, nil, nil, nil), destintake.New(database, r, nil, nil), replication.NewSources(database, r, nil, nil), Config{
 		Version:   "test-version",
 		ReadOnly:  readOnly,
 		NotifyEnv: env,

@@ -30,9 +30,9 @@ import (
 // newTestStorageHandler gives a handler its own Destination Intake.
 func newTestStorageHandler(d *db.DB, r *runner.Runner, serverKey []byte) *StorageHandler {
 	if r == nil {
-		return NewStorageHandler(d, nil, serverKey, destintake.New(d, nil, nil))
+		return NewStorageHandler(d, nil, serverKey, destintake.New(d, nil, nil, nil))
 	}
-	return NewStorageHandler(d, r, serverKey, destintake.New(d, r, nil))
+	return NewStorageHandler(d, r, serverKey, destintake.New(d, r, nil, nil))
 }
 
 // newDedupStorageHandler provisions a StorageHandler backed by a real DB
