@@ -88,15 +88,15 @@ func TestCopyFileSourceNotFound(t *testing.T) {
 	}
 }
 
-func TestNewVMHandlerPlatform(t *testing.T) {
-	// On non-Linux platforms, NewVMHandler should return an error.
+func TestVMHandlerPlatform(t *testing.T) {
+	// On non-Linux platforms, newVMHandler should return an error.
 	// On Linux without libvirt, it will also return an error.
 	// Either way, we just verify the function exists and returns.
-	_, err := NewVMHandler()
+	_, err := newVMHandler()
 	if err == nil {
 		t.Skip("libvirt available, skipping platform check")
 	}
-	t.Logf("NewVMHandler() returned expected error: %v", err)
+	t.Logf("newVMHandler() returned expected error: %v", err)
 }
 
 func TestParseDomainDisksWithTargets(t *testing.T) {

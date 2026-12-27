@@ -55,12 +55,7 @@ func (r *Runner) adaptiveBusyReason(ctx context.Context, items []db.JobItem) str
 			}
 			sample = ch.ProbeActivity(ctx, item.ItemName)
 		case "vm":
-			vh, err := engine.NewVMHandler()
-			if err != nil {
-				continue
-			}
-			sample = vh.ProbeActivity(ctx, item.ItemName)
-			_ = vh.Close()
+			sample = engine.LocalVMs{}.ProbeActivity(ctx, item.ItemName)
 		case "folder":
 			var s map[string]any
 			if json.Unmarshal([]byte(item.Settings), &s) != nil {
