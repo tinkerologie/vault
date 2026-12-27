@@ -255,7 +255,7 @@ func TestRestoreDB_StatDedupErrorAndScanCanceled(t *testing.T) {
 		hub := ws.NewHub()
 		go hub.Run()
 		r := runner.New(d, hub, make([]byte, 32))
-		h := NewStorageHandler(d, r, make([]byte, 32))
+		h := newTestStorageHandler(d, r, make([]byte, 32))
 
 		if err := h.db.SetSetting("stat_err_marker", "before"); err != nil {
 			t.Fatal(err)

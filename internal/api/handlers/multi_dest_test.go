@@ -15,7 +15,7 @@ import (
 
 func TestJobsAndStorageMultiDestREST(t *testing.T) {
 	h, d := newJobHandlerDB(t)
-	sh := NewStorageHandler(d, h.runner, nil)
+	sh := newTestStorageHandler(d, h.runner, nil)
 
 	primDir := filepath.Join(t.TempDir(), "prim")
 	secDir := filepath.Join(t.TempDir(), "sec")

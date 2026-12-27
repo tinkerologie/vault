@@ -24,7 +24,7 @@ func TestRecoveryPlan_SharesTheHealthClassification(t *testing.T) {
 	}
 
 	w := httptest.NewRecorder()
-	NewRecoveryHandler(d, "v").GetPlan(w, httptest.NewRequest(http.MethodGet, "/api/v1/recovery/plan", nil))
+	NewRecoveryHandler(d, "v", nil).GetPlan(w, httptest.NewRequest(http.MethodGet, "/api/v1/recovery/plan", nil))
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d: %s", w.Code, w.Body)
 	}

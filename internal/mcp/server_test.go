@@ -8,7 +8,9 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/tinkerologie/vault/internal/db"
+	destintake "github.com/tinkerologie/vault/internal/destinations"
 	jobintake "github.com/tinkerologie/vault/internal/jobs"
+	"github.com/tinkerologie/vault/internal/replication"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/ws"
 )
@@ -27,7 +29,7 @@ func setupTest(t *testing.T) (*mcp.ClientSession, *db.DB) {
 	go hub.Run()
 
 	r := runner.New(database, hub, nil)
-	srv := New(database, r, jobintake.New(database, r, nil, nil, nil), Config{Version: "test-version"})
+	srv := New(database, r, jobintake.New(database, r, nil, nil, nil), destintake.New(database, r, nil), replication.NewSources(database, r, nil, nil), Config{Version: "test-version"})
 
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
 

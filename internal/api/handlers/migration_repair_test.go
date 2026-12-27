@@ -65,7 +65,7 @@ func setupRepairHandlerTest(t *testing.T) (*MigrationHandler, *StorageHandler, *
 	svc := migration.NewService(database, migration.WithPluginCandidates(nil))
 	migHandler := NewMigrationHandler(svc)
 	r := runner.New(database, nil, nil)
-	storH := NewStorageHandler(database, r, nil)
+	storH := newTestStorageHandler(database, r, nil)
 	return migHandler, storH, database, backupRoot, destID
 }
 

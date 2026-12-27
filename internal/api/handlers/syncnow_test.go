@@ -36,7 +36,7 @@ func TestReplicationSyncNow_Accepted(t *testing.T) {
 	syncer := replication.NewSyncer(d, hub)
 
 	h := NewReplicationHandler(d, func() *replication.Syncer { return syncer },
-		make([]byte, 32), nil, nil)
+		make([]byte, 32), replication.NewSources(d, nil, nil, nil))
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/replication/x/sync", nil)
 	req = withURLParam(req, "id", strconv.FormatInt(srcID, 10))

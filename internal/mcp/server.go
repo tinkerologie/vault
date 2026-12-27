@@ -5,24 +5,22 @@ package mcpserver
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/tinkerologie/vault/internal/anomaly"
 	"github.com/tinkerologie/vault/internal/api/handlers"
 	"github.com/tinkerologie/vault/internal/credentials"
 	"github.com/tinkerologie/vault/internal/db"
+	destintake "github.com/tinkerologie/vault/internal/destinations"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/health"
 	jobintake "github.com/tinkerologie/vault/internal/jobs"
-	"github.com/tinkerologie/vault/internal/maintlock"
 	"github.com/tinkerologie/vault/internal/notify"
+	"github.com/tinkerologie/vault/internal/replication"
 	"github.com/tinkerologie/vault/internal/restorerequest"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/storage"
@@ -36,7 +34,12 @@ type MCPServer struct {
 	// Job write below goes through it; none of them may touch s.db directly.
 	// Before it existed, jobs created here were never handed to the scheduler
 	// and so silently never ran.
-	intake            *jobintake.Intake
+	intake *jobintake.Intake
+	// destinations is Destination Intake, shared with the REST adapter in the
+	// same way. Creating, updating and deleting a Destination go through it.
+	destinations *destintake.Intake
+	// sources deletes Replication Sources, shared with the REST adapter.
+	sources           *replication.Sources
 	server            *mcp.Server
 	config            Config
 	notifyEnv         notify.Env
@@ -57,7 +60,7 @@ type Config struct {
 }
 
 // New creates a new MCP server with all Vault tools registered.
-func New(database *db.DB, r *runner.Runner, intake *jobintake.Intake, configs ...Config) *MCPServer {
+func New(database *db.DB, r *runner.Runner, intake *jobintake.Intake, destinations *destintake.Intake, sources *replication.Sources, configs ...Config) *MCPServer {
 	cfg := Config{Version: "dev"}
 	if len(configs) > 0 {
 		cfg = configs[0]
@@ -70,6 +73,8 @@ func New(database *db.DB, r *runner.Runner, intake *jobintake.Intake, configs ..
 		db:                database,
 		runner:            r,
 		intake:            intake,
+		destinations:      destinations,
+		sources:           sources,
 		config:            cfg,
 		notifyEnv:         cfg.NotifyEnv,
 		notifyTestLimiter: newSlidingWindowLimiter(handlers.ChannelTestRatePerMinute, time.Minute),
@@ -787,17 +792,6 @@ func (s *MCPServer) addGetJobHistoryTool() {
 // newStorageAdapter is a variable so tests can observe an adapter's lifecycle.
 var newStorageAdapter = storage.NewAdapter
 
-// validateStorageConfig builds (and closes) an adapter from the config, which
-// rejects unknown types, malformed configs and unsafe local roots.
-func validateStorageConfig(storageType, configJSON string) error {
-	adapter, err := storage.NewAdapter(storageType, configJSON)
-	if err != nil {
-		return fmt.Errorf("invalid storage config: %w", err)
-	}
-	storage.CloseAdapter(adapter)
-	return nil
-}
-
 type createStorageInput struct {
 	Name            string `json:"name"`
 	Type            string `json:"type"`
@@ -807,8 +801,6 @@ type createStorageInput struct {
 	HealthCheckOnDemand bool `json:"health_check_on_demand,omitempty" jsonschema:"true to skip the periodic background health check, for storage powered off between backup windows; each Backup Run still checks it when it starts"`
 }
 
-// addCreateStorageTool registers create_storage. The config is validated by
-// building an adapter, so unsafe local roots are rejected (#514).
 func (s *MCPServer) addCreateStorageTool() {
 	mcp.AddTool(s.server, &mcp.Tool{
 		Name:        "create_storage",
@@ -821,16 +813,11 @@ func (s *MCPServer) addCreateStorageTool() {
 			CountsAsOffsite:     input.CountsAsOffsite,
 			HealthCheckOnDemand: input.HealthCheckOnDemand,
 		}
-		// Validate like the REST API does, so an unsafe local root (#514)
-		// or a broken config is never persisted.
-		if err := validateStorageConfig(dest.Type, dest.Config); err != nil {
-			return nil, nil, err
-		}
-		id, err := s.db.CreateStorageDestination(dest)
+		saved, err := s.destinations.Create(dest)
 		if err != nil {
 			return nil, nil, fmt.Errorf("creating storage: %w", err)
 		}
-		r, _ := textResult(map[string]any{"id": id, "message": "storage created"})
+		r, _ := textResult(map[string]any{"id": saved.ID, "message": "storage created"})
 		return r, nil, nil
 	})
 }
@@ -838,74 +825,35 @@ func (s *MCPServer) addCreateStorageTool() {
 type updateStorageInput struct {
 	ID                   int64  `json:"id"`
 	Name                 string `json:"name,omitempty"`
-	Type                 string `json:"type,omitempty"`
+	Type                 string `json:"type,omitempty" jsonschema:"fixed when the destination is created; omit it or send the current type"`
 	Config               string `json:"config,omitempty"`
 	CountsAsOffsite      *bool  `json:"counts_as_offsite,omitempty" jsonschema:"whether Restore Points here count as an offsite copy; omit to keep the current setting"`
 	ResetCountsAsOffsite bool   `json:"reset_counts_as_offsite,omitempty" jsonschema:"set true to clear the counts_as_offsite override and use the backend default; cannot be combined with counts_as_offsite"`
 	HealthCheckOnDemand  *bool  `json:"health_check_on_demand,omitempty" jsonschema:"true to skip the periodic background health check (each Backup Run still checks the destination when it starts), false to check it periodically again; omit to keep the current setting"`
 }
 
-// addUpdateStorageTool registers update_storage. A changed type or config is
-// re-validated by building an adapter before it is saved.
 func (s *MCPServer) addUpdateStorageTool() {
 	mcp.AddTool(s.server, &mcp.Tool{
 		Name:        "update_storage",
-		Description: "Update an existing storage destination. Only provided fields are changed.",
+		Description: "Update an existing storage destination. Only provided fields are changed. The type cannot be changed, and read-only legacy destinations cannot be updated.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, input updateStorageInput) (*mcp.CallToolResult, any, error) {
 		if input.ResetCountsAsOffsite && input.CountsAsOffsite != nil {
 			return nil, nil, fmt.Errorf("cannot specify both counts_as_offsite and reset_counts_as_offsite")
 		}
-		dest, err := s.db.GetStorageDestination(input.ID)
-		if err != nil {
-			return nil, nil, fmt.Errorf("getting storage %d: %w", input.ID, err)
-		}
+		change := destintake.Change{HealthCheckOnDemand: input.HealthCheckOnDemand}
 		if input.Name != "" {
-			dest.Name = input.Name
+			change.Name = &input.Name
 		}
-		if input.ResetCountsAsOffsite {
-			dest.CountsAsOffsite = nil
-		} else if input.CountsAsOffsite != nil {
-			dest.CountsAsOffsite = input.CountsAsOffsite
-		}
-		storedType := dest.Type
 		if input.Type != "" {
-			dest.Type = input.Type
+			change.Type = &input.Type
 		}
-		// get_storage returns masked secrets, so a client that edits and sends
-		// that config back must not overwrite them with the marker, or use them
-		// to send a stored secret to another server. A type change alone is
-		// checked as an edit that leaves every field masked.
-		edited := input.Config
-		if credentials.IsLocked(edited) {
-			return nil, nil, fmt.Errorf("config must not contain sealed values")
-		}
-		if edited == "" {
-			edited = credentials.Mask(dest.Config)
-		}
-		merged, mErr := credentials.MergeStorageEdit(storedType, dest.Type, edited, dest.Config)
-		if mErr != nil {
-			return nil, nil, mErr
-		}
-		before := dest
 		if input.Config != "" {
-			dest.Config = merged
+			change.Config = &input.Config
 		}
-		if input.Type != "" || input.Config != "" {
-			if err := storage.ValidateConfig(dest.Type, dest.Config); err != nil {
-				return nil, nil, fmt.Errorf("invalid storage config: %w", err)
-			}
-			if !runner.SameStorageLocation(before, dest) {
-				if err := runner.CheckDedupLocation(s.db, dest); err != nil {
-					return nil, nil, err
-				}
-			}
+		if input.ResetCountsAsOffsite || input.CountsAsOffsite != nil {
+			change.CountsAsOffsite = &destintake.OffsiteOverride{Value: input.CountsAsOffsite}
 		}
-		if input.HealthCheckOnDemand != nil {
-			// Switching it on also clears the periodic check's stale
-			// failure and breaker, atomically (#961).
-			dest.HealthCheckOnDemand = *input.HealthCheckOnDemand
-		}
-		if err := s.db.UpdateStorageDestination(dest); err != nil {
+		if _, err := s.destinations.Update(input.ID, change); err != nil {
 			return nil, nil, fmt.Errorf("updating storage %d: %w", input.ID, err)
 		}
 		r, _ := textResult(map[string]any{"message": "storage updated", "id": input.ID})
@@ -920,36 +868,15 @@ type deleteStorageInput struct {
 func (s *MCPServer) addDeleteStorageTool() {
 	mcp.AddTool(s.server, &mcp.Tool{
 		Name:        "delete_storage",
-		Description: "Delete a storage destination. Fails if jobs still use it as Primary or it still holds Restore Points.",
+		Description: "Delete a storage destination. Fails if jobs still use it as Primary or it still holds Restore Points. Read-only legacy destinations cannot be deleted.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, input deleteStorageInput) (*mcp.CallToolResult, any, error) {
-		secondaryCount, err := s.db.CountSecondaryJobsByStorageDestID(input.ID)
+		out, err := s.destinations.Delete(input.ID, destintake.DeleteOptions{})
 		if err != nil {
-			return nil, nil, fmt.Errorf("checking secondary dependent jobs: %w", err)
-		}
-		// Claim the Destination (ADR 0006) so no run, import or sync holding it
-		// records a Restore Point while it goes away, and count inside the delete
-		// transaction so a point recorded just before still blocks it (#857).
-		release, claimed := maintlock.TryExclusiveDestination(s.db, input.ID)
-		if !claimed {
-			return nil, nil, fmt.Errorf("cannot delete storage %d: it is in use by a backup, import or maintenance task; try again when it finishes", input.ID)
-		}
-		defer release()
-		if err := s.db.DeleteStorageDestinationUnlessInUse(input.ID); err != nil {
-			var inUse *db.StorageDestinationInUseError
-			if errors.As(err, &inUse) {
-				if inUse.PrimaryJobs > 0 {
-					return nil, nil, fmt.Errorf("cannot delete storage %d: %d jobs still reference it", input.ID, inUse.PrimaryJobs)
-				}
-				return nil, nil, fmt.Errorf("cannot delete storage %d: it still holds %d restore points", input.ID, inUse.RestorePoints)
-			}
-			return nil, nil, fmt.Errorf("deleting storage %d: %w", input.ID, err)
-		}
-		if s.runner != nil {
-			s.runner.Broadcast(anomaly.ScopeDeletedEvent("destination_id", input.ID))
+			return nil, nil, fmt.Errorf("cannot delete storage %d: %w", input.ID, err)
 		}
 		resp := map[string]any{"message": "storage deleted"}
-		if secondaryCount > 0 {
-			resp["detached_jobs"] = secondaryCount
+		if out.DetachedJobs > 0 {
+			resp["detached_jobs"] = out.DetachedJobs
 		}
 		r, _ := textResult(resp)
 		return r, nil, nil
@@ -1155,14 +1082,8 @@ func (s *MCPServer) addDeleteReplicationTool() {
 		Name:        "delete_replication",
 		Description: "Delete a replication source and its replicated jobs",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, input deleteReplicationInput) (*mcp.CallToolResult, any, error) {
-		if err := s.db.DeleteReplicatedJobs(input.ID); err != nil {
-			log.Printf("mcp: warning: failed to delete replicated jobs for source %d: %v", input.ID, err)
-		}
-		if err := s.db.DeleteReplicationSource(input.ID); err != nil {
+		if err := s.sources.Delete(input.ID); err != nil {
 			return nil, nil, fmt.Errorf("deleting replication source %d: %w", input.ID, err)
-		}
-		if s.runner != nil {
-			s.runner.Broadcast(anomaly.ScopeDeletedEvent("replication_source_id", input.ID))
 		}
 		r, _ := textResult(map[string]any{"message": "replication source deleted"})
 		return r, nil, nil
