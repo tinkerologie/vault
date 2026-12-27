@@ -483,7 +483,7 @@ func TestMergeContainerChainStagingSelected(t *testing.T) {
 	t.Parallel()
 	step := func(files map[string]map[string]string) string {
 		dir := t.TempDir()
-		var vols []volumeManifestEntry
+		var vols []VolumeManifestEntry
 		i := 0
 		for dest, contents := range files {
 			src := filepath.Join(dir, "src", strings.TrimPrefix(dest, "/"))
@@ -500,7 +500,7 @@ func TestMergeContainerChainStagingSelected(t *testing.T) {
 			if err := tarDirectory(context.Background(), src, filepath.Join(dir, archive), nil, CompressionNone); err != nil {
 				t.Fatal(err)
 			}
-			vols = append(vols, volumeManifestEntry{Index: i, Source: "/mnt/cache/appdata" + dest, Destination: dest, BackedUp: true, Archive: archive})
+			vols = append(vols, VolumeManifestEntry{Index: i, Source: "/mnt/cache/appdata" + dest, Destination: dest, BackedUp: true, Archive: archive})
 			i++
 		}
 		data, _ := json.Marshal(vols)
@@ -720,13 +720,13 @@ func TestMergeContainerChainStagingDigestAndArchiveSources(t *testing.T) {
 // takes them from the step that last stored the volume, not from an older one,
 // and leaves every other entry alone.
 func TestMergeContainerChainStagingKeepsVolumeRoots(t *testing.T) {
-	stored := func(source string, mode uint32, uid int) volumeManifestEntry {
-		return volumeManifestEntry{Source: source, Destination: source, BackedUp: true, RootMode: mode, RootUID: uid, RootGID: 100}
+	stored := func(source string, mode uint32, uid int) VolumeManifestEntry {
+		return VolumeManifestEntry{Source: source, Destination: source, BackedUp: true, RootMode: mode, RootUID: uid, RootGID: 100}
 	}
-	skipped := func(source, reason string) volumeManifestEntry {
-		return volumeManifestEntry{Source: source, Destination: source, SkipReason: reason}
+	skipped := func(source, reason string) VolumeManifestEntry {
+		return VolumeManifestEntry{Source: source, Destination: source, SkipReason: reason}
 	}
-	steps := [][]volumeManifestEntry{
+	steps := [][]VolumeManifestEntry{
 		{stored("/a", 0o700, 1), stored("/b", 0o755, 99), stored("/c", 0o755, 99), stored("/legacy", 0, 0), skipped("/shared", "excluded"), stored("/shared", 0o770, 7)},
 		{stored("/a", 0o2775, 99), skipped("/b", SkipReasonUnchanged), stored("/c", 0o755, 99), skipped("/legacy", SkipReasonUnchanged)},
 		{skipped("/a", SkipReasonUnchanged), skipped("/b", SkipReasonUnchanged), skipped("/c", "excluded"), skipped("/legacy", SkipReasonUnchanged), skipped("/new", SkipReasonUnchanged), skipped("/shared", SkipReasonUnchanged), stored("/d", 0o711, 5)},

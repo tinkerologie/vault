@@ -292,13 +292,7 @@ func (d *DB) scanRunDestinationBatch(ctx context.Context, query string, args []a
 	return rows.Err()
 }
 
-// CountSecondaryJobsByStorageDestID returns the number of Jobs that attach
-// storageDestID as a Secondary Destination.
-func (d *DB) CountSecondaryJobsByStorageDestID(storageDestID int64) (int, error) {
-	var count int
-	err := d.QueryRow(`SELECT COUNT(*) FROM job_destinations WHERE storage_dest_id = ?`, storageDestID).Scan(&count)
-	return count, err
-}
+const countSecondaryJobsByStorageDestSQL = "SELECT COUNT(*) FROM job_destinations WHERE storage_dest_id = ?"
 
 // ListSecondaryJobsByStorageDestID returns id/name pairs of every Job that
 // attaches storageDestID as a Secondary Destination, ordered by name.

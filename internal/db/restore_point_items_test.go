@@ -99,6 +99,39 @@ func TestRestorePointBackedUpItems(t *testing.T) {
 	}
 }
 
+func TestRestorePointLacks(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name, metadata string
+		lacks, may     []string
+	}{
+		{"recorded items", `{"item_sizes":{"plex":1}}`, []string{"added"}, []string{"plex"}},
+		{"mixed point of an older import", `{"imported":true,"item_manifests":{"docs":"ab"},"manifest_items":[{"name":"docs"},{"name":"win11"}]}`, []string{"added"}, []string{"docs", "win11"}},
+		{"classic point of an older import", `{"imported":true,"manifest_items":[{"name":"plex"}]}`, []string{"added"}, []string{"plex"}},
+		{"import without an item list", `{"imported":true}`, nil, []string{"plex"}},
+		{"import with an empty item list", `{"imported":true,"manifest_items":[]}`, nil, []string{"plex"}},
+		{"import with an unnamed item", `{"imported":true,"manifest_items":[{"name":"plex"},{"type":"vm"}]}`, nil, []string{"plex", "win11"}},
+		{"import with an unreadable item", `{"imported":true,"manifest_items":[{"name":"plex"},7]}`, nil, []string{"plex", "win11"}},
+		{"unreadable metadata", `{not json`, nil, []string{"plex"}},
+		{"no metadata", ``, nil, []string{"plex"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			lacks := RestorePoint{Metadata: tt.metadata}.Lacks()
+			for _, name := range tt.lacks {
+				if !lacks(name) {
+					t.Errorf("%q may be in the point, want it certain to be absent", name)
+				}
+			}
+			for _, name := range tt.may {
+				if lacks(name) {
+					t.Errorf("%q is said to be absent, want it possible", name)
+				}
+			}
+		})
+	}
+}
+
 func keys(m map[string]struct{}) []string {
 	out := make([]string, 0, len(m))
 	for k := range m {

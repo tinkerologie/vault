@@ -337,7 +337,7 @@ func TestContainerRestoreMissingArchivesAreSkipped458(t *testing.T) {
 	fx := newRestoreFixture458(t, false)
 	// Mark the named volume as excluded at backup time, and drop every
 	// archive so the bind mounts have nothing to resolve either.
-	manifest := []volumeManifestEntry{
+	manifest := []VolumeManifestEntry{
 		{Index: 0, Source: fx.volDir, Destination: "/config", BackedUp: true, Archive: "gone.tar"},
 		{Index: 2, Source: fx.namedDir, Destination: "/data", BackedUp: false, SkipReason: "matches exclusion pattern"},
 	}

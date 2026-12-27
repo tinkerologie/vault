@@ -237,6 +237,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 		// and MCP enforce the same policy" structural rather than a
 		// convention a later caller can quietly break.
 		intake := jobintake.New(s.db, s.runner, reloadScheduler, s.configChangeHook, browseH.ValidatePath)
+		intake.SetEmptyingCheck(destinations.EmptyingFiles)
 		s.jobIntake = intake
 
 		jobH := handlers.NewJobHandler(s.db, s.runner, reloadScheduler, intake)

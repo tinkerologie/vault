@@ -31,9 +31,6 @@ func NewSources(database *db.DB, b Broadcaster, reload func() error, onChange fu
 // Delete removes the Replication Source at id with the Jobs replicated from it,
 // and runs the effects. A source that does not exist is not an error.
 func (s *Sources) Delete(id int64) error {
-	if err := s.db.DeleteReplicatedJobs(id); err != nil {
-		log.Printf("Warning: failed to delete replicated jobs for source %d: %v", id, err)
-	}
 	if err := s.db.DeleteReplicationSource(id); err != nil {
 		return err
 	}

@@ -18,7 +18,7 @@ import (
 
 // ---------------------------------------------------------------------------
 // jobs.go — error branches in List, GetRestorePoints, DeleteRestorePoint,
-// RestorePointContents, singleArchiveIndex.
+// RestorePointContents, the archive listing.
 // ---------------------------------------------------------------------------
 
 // TestJobList_DBClosedError closes the DB before invoking the handler so the
@@ -102,7 +102,7 @@ func TestRestorePointContents_InvalidRPID(t *testing.T) {
 
 // TestRestorePointContents_NoSidecar succeeds in opening the destination
 // adapter but finds no tar-index file, returning 404. This is the path that
-// drives singleArchiveIndex with empty archiveName and an empty (but
+// drives the archive listing with empty archiveName and an empty (but
 // existing) directory.
 func TestRestorePointContents_NoSidecar(t *testing.T) {
 	t.Parallel()
@@ -143,7 +143,7 @@ func TestRestorePointContents_NoSidecar(t *testing.T) {
 		t.Fatalf("create restore point: %v", err)
 	}
 	// Pre-create the per-item directory so adapter.List() succeeds and
-	// returns an empty slice → singleArchiveIndex yields zero
+	// returns an empty slice → the archive listing yields zero
 	// candidates → handler returns 404.
 	itemDir := filepath.Join(storageDir, "rp-1", "anything")
 	if err := os.MkdirAll(itemDir, 0o755); err != nil {
@@ -162,7 +162,7 @@ func TestRestorePointContents_NoSidecar(t *testing.T) {
 }
 
 // TestRestorePointContents_WithArchiveNameBuildsCandidates drives the
-// archiveName != "" branch of singleArchiveIndex: the candidates are
+// archiveName != "" branch of the archive listing: the candidates are
 // built directly and the adapter's Read fails for both (so we get 404).
 func TestRestorePointContents_WithArchiveNameBuildsCandidates(t *testing.T) {
 	t.Parallel()
@@ -204,7 +204,7 @@ func TestRestorePointContents_WithArchiveNameBuildsCandidates(t *testing.T) {
 }
 
 // TestRestorePointContents_WithArchiveAndAgeSuffix drives the
-// strings.TrimSuffix(archiveName, ".age") branch of singleArchiveIndex.
+// strings.TrimSuffix(archiveName, ".age") branch of the archive listing.
 func TestRestorePointContents_WithArchiveAndAgeSuffix(t *testing.T) {
 	t.Parallel()
 	h, d := newJobHandlerDB(t)

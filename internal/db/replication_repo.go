@@ -193,10 +193,21 @@ func (d *DB) UpdateReplicationSyncResult(id int64, status, syncError string, job
 	return nil
 }
 
-// DeleteReplicationSource removes a replication source by ID.
+// DeleteReplicationSource deletes a replication source together with the Jobs
+// replicated from it and their data, and resolves the open Anomalies of those
+// Jobs. It is one step, so a running sync cannot add a Job in between.
 func (d *DB) DeleteReplicationSource(id int64) error {
-	_, err := d.Exec("DELETE FROM replication_sources WHERE id = ?", id)
-	return err
+	err := d.deleteAndResolveAnomalies(func(tx *sql.Tx) error {
+		if _, err := tx.Exec("DELETE FROM jobs WHERE source_id = ?", id); err != nil {
+			return err
+		}
+		_, err := tx.Exec("DELETE FROM replication_sources WHERE id = ?", id)
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("delete replication source %d: %w", id, err)
+	}
+	return nil
 }
 
 // ListReplicatedJobs returns all jobs that were replicated from a given source.
@@ -235,21 +246,28 @@ func (d *DB) ListReplicatedJobs(sourceID int64) ([]Job, error) {
 
 // CreateReplicatedJob creates a job record for a replicated backup, linking it
 // to the replication source. It uses the target source's storage destination.
+// It is ErrNotFound when the source was deleted, as a running sync may find.
 func (d *DB) CreateReplicatedJob(job Job) (int64, error) {
 	res, err := d.Exec(
 		`INSERT INTO jobs (name, description, enabled, schedule, backup_type_chain,
 		retention_count, retention_days, compression, encryption, container_mode, vm_mode,
 		pre_script, post_script, notify_on, verify_backup, storage_dest_id, source_id,
 		container_image_digest_only)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+		WHERE EXISTS (SELECT 1 FROM replication_sources WHERE id = ?)`,
 		job.Name, job.Description, job.Enabled, job.Schedule, job.BackupTypeChain,
 		job.RetentionCount, job.RetentionDays, job.Compression, job.Encryption,
 		job.ContainerMode, job.VMMode, job.PreScript, job.PostScript, job.NotifyOn,
 		job.VerifyBackup, nullableID(job.StorageDestID), job.SourceID,
-		job.ContainerImageDigestOnly,
+		job.ContainerImageDigestOnly, job.SourceID,
 	)
 	if err != nil {
 		return 0, err
+	}
+	if created, err := res.RowsAffected(); err != nil {
+		return 0, err
+	} else if created == 0 {
+		return 0, fmt.Errorf("replication source %d: %w", job.SourceID, ErrNotFound)
 	}
 	return res.LastInsertId()
 }
@@ -283,17 +301,4 @@ func (d *DB) AdoptReplicationDestination(sourceID, destID int64) (bool, error) {
 	srcRows, _ := src.RowsAffected()
 	jobRows, _ := jobs.RowsAffected()
 	return srcRows+jobRows > 0, nil
-}
-
-// DeleteReplicatedJobs removes all jobs and their associated data that were
-// replicated from a given source, and resolves their open Anomalies.
-func (d *DB) DeleteReplicatedJobs(sourceID int64) error {
-	err := d.deleteAndResolveAnomalies(func(tx *sql.Tx) error {
-		_, err := tx.Exec("DELETE FROM jobs WHERE source_id = ?", sourceID)
-		return err
-	})
-	if err != nil {
-		return fmt.Errorf("delete replicated jobs of source %d: %w", sourceID, err)
-	}
-	return nil
 }

@@ -471,10 +471,12 @@ func (m *Manager) MountRestorePointTo(ctx context.Context, jobID, rpID int64, ta
 		return nil, fmt.Errorf("mount: open dedup repo: %w", err)
 	}
 
-	manifests, warning, err := readableManifests(repo, rp, job.Name)
+	manifests, warning, note, err := readableManifests(repo, rp, job.Name)
 	if err != nil {
 		return nil, err
 	}
+
+	notShown := strings.TrimSpace(warning + " " + note)
 
 	// Create a preliminary session row in DB to obtain a unique ID
 	sessID, err := m.db.CreateMountSession(db.MountSession{
@@ -482,7 +484,7 @@ func (m *Manager) MountRestorePointTo(ctx context.Context, jobID, rpID int64, ta
 		RestorePointID: &rpID,
 		StorageDestID:  dest.ID,
 		MountPath:      "",
-		Error:          warning,
+		Error:          notShown,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("mount: create session record: %w", err)
@@ -558,7 +560,7 @@ func (m *Manager) MountRestorePointTo(ctx context.Context, jobID, rpID int64, ta
 			Status:         "active",
 			StartedAt:      time.Now(),
 			LastActivityAt: time.Now(),
-			Error:          warning,
+			Error:          notShown,
 		}
 	}
 
@@ -567,19 +569,19 @@ func (m *Manager) MountRestorePointTo(ctx context.Context, jobID, rpID int64, ta
 }
 
 // readableManifests returns the manifests of the items that a mount of rp can
-// show, by item name. warning says which items it cannot show, or is empty. It
-// is an error when there is nothing to show.
-func readableManifests(repo *dedup.Repo, rp db.RestorePoint, jobName string) (manifests map[string]dedup.Manifest, warning string, err error) {
+// show, by item name. warning says which items it cannot read, and note which
+// classic ones it leaves out; each may be empty. It is an error when there is
+// nothing to show.
+func readableManifests(repo *dedup.Repo, rp db.RestorePoint, jobName string) (manifests map[string]dedup.Manifest, warning, note string, err error) {
 	ids, idsErr := rp.ManifestIDs()
 	manifests = make(map[string]dedup.Manifest, len(ids.Items))
 	hidden := make(map[string]bool)
+	var unread []error
 	for _, item := range slices.Sorted(maps.Keys(ids.Items)) {
 		id := ids.Items[item]
 		manifest, getErr := repo.GetManifest(id)
 		if getErr != nil {
-			getErr = fmt.Errorf("mount: get manifest %x for item %s: %w", id[:4], item, getErr)
-			log.Printf("WARN %v", getErr)
-			err = cmp.Or(err, getErr)
+			unread = append(unread, fmt.Errorf("mount: get manifest %x for item %s: %w", id[:4], item, getErr))
 			hidden[item] = true
 			continue
 		}
@@ -596,23 +598,45 @@ func readableManifests(repo *dedup.Repo, rp db.RestorePoint, jobName string) (ma
 	if len(manifests) == 0 && ids.Row != nil {
 		manifest, getErr := repo.GetManifest(*ids.Row)
 		if getErr != nil {
-			return nil, "", cmp.Or(err, fmt.Errorf("mount: get manifest %x: %w", ids.Row[:8], getErr))
+			return nil, "", "", cmp.Or(errors.Join(unread...), fmt.Errorf("mount: get manifest %x: %w", ids.Row[:8], getErr))
 		}
 		name := cmp.Or(manifest.Item, jobName)
 		manifests[name] = manifest
 		delete(hidden, name)
 	}
 	if len(manifests) == 0 {
-		return nil, "", cmp.Or(err, error(&RefusedError{Reason: reasonNoManifests}))
+		return nil, "", "", cmp.Or(errors.Join(unread...), error(&RefusedError{Reason: reasonNoManifests}))
+	}
+	for _, err := range unread { // the mount goes ahead, so nobody else reports them
+		log.Printf("WARN %v", err)
 	}
 
 	switch {
 	case len(hidden) > 0:
-		warning = "Vault cannot read the backup data of these items, so they are not shown: " + db.QuoteItemNames(slices.Sorted(maps.Keys(hidden)))
+		warning = "Vault cannot read the backup data of these items, so they are not shown: " + db.QuoteItemNames(slices.Sorted(maps.Keys(hidden))) + "."
 	case fault != nil && len(fault.Items) == 0:
-		warning = fmt.Sprintf("Some items may not be shown: %v", fault)
+		warning = fmt.Sprintf("Some items may not be shown: %v.", fault)
 	}
-	return manifests, warning, nil
+	if classic := classicItems(rp, ids); len(classic) > 0 {
+		note = "These items are saved as ordinary archives, which a mount cannot show. Restore them to look at their files: " + db.QuoteItemNames(classic) + "."
+	}
+	return manifests, warning, note, nil
+}
+
+// classicItems returns the items that a mixed point records as classic ones,
+// sorted. A point without a manifest per item has only one item.
+func classicItems(rp db.RestorePoint, ids db.ManifestIDs) []string {
+	if len(ids.Items) == 0 {
+		return nil
+	}
+	var classic []string
+	items, _ := rp.BackedUpItems()
+	for _, item := range slices.Sorted(maps.Keys(items)) {
+		if _, dedup, err := rp.ItemManifest(item); err == nil && !dedup {
+			classic = append(classic, item)
+		}
+	}
+	return classic
 }
 
 // Unmount cleanly unmounts an active or orphaned mount session.

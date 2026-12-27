@@ -3,6 +3,8 @@ package db
 import (
 	"testing"
 	"time"
+
+	"github.com/tinkerologie/vault/internal/testutil"
 )
 
 func replicatedFixture(t *testing.T) (*DB, int64) {
@@ -12,6 +14,7 @@ func replicatedFixture(t *testing.T) (*DB, int64) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	testutil.AddReplicationSource(t, d, 1)
 	jobID, err := d.CreateReplicatedJob(Job{Name: "[peer] j", StorageDestID: destID, SourceID: 1})
 	if err != nil {
 		t.Fatal(err)
@@ -179,9 +182,10 @@ func TestAdoptReplicationDestination585(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	otherSrc, _ := d.CreateReplicationSource(ReplicationSource{Name: "t", URL: "http://x"})
 	unbound, _ := d.CreateReplicatedJob(Job{Name: "[s] unbound", SourceID: srcID})
 	bound, _ := d.CreateReplicatedJob(Job{Name: "[s] bound", SourceID: srcID, StorageDestID: b})
-	other, _ := d.CreateReplicatedJob(Job{Name: "[t] other", SourceID: srcID + 1})
+	other, _ := d.CreateReplicatedJob(Job{Name: "[t] other", SourceID: otherSrc})
 
 	if changed, err := d.AdoptReplicationDestination(srcID, a); err != nil || !changed {
 		t.Fatalf("first adoption = %v, %v; want a change", changed, err)

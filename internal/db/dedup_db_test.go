@@ -250,7 +250,7 @@ func TestDedupRoutingAggregatesAndDeleteStorageDestination(t *testing.T) {
 	}
 
 	// Deleting dest1 must explicitly purge dest1 rows in dedup.db while leaving dest2 intact.
-	if err := d.DeleteStorageDestination(dest1); err != nil {
+	if _, err := d.DeleteStorageDestination(dest1); err != nil {
 		t.Fatalf("DeleteStorageDestination: %v", err)
 	}
 	has1, err = d.HasDedupPacks(context.Background(), dest1)
@@ -452,7 +452,7 @@ func TestDedupDB_OpenOptionsAndWithoutDedup(t *testing.T) {
 	if _, err := noDedup.ExecDedup("SELECT 1"); !errors.Is(err, ErrDedupDBNotConfigured) {
 		t.Errorf("ExecDedup err = %v, want ErrDedupDBNotConfigured", err)
 	}
-	if err := noDedup.DeleteStorageDestination(destID); err != nil {
+	if _, err := noDedup.DeleteStorageDestination(destID); err != nil {
 		t.Errorf("DeleteStorageDestination on WithoutDedup err = %v, want nil", err)
 	}
 }
@@ -522,7 +522,7 @@ func TestDedupDB_HandleFailureRollbackAndIntegrityErrors(t *testing.T) {
 
 	// Closing underlying dedup writer causes DeleteStorageDestination to roll back primary DB!
 	_ = h.writer.Close()
-	if err := d.DeleteStorageDestination(destID); err == nil {
+	if _, err := d.DeleteStorageDestination(destID); err == nil {
 		t.Fatal("expected DeleteStorageDestination error when dedup writer is closed")
 	}
 	if _, err := d.GetStorageDestination(destID); err != nil {

@@ -141,7 +141,7 @@ func TestRetentionPreviewPerDestination(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := d.DeleteStorageDestination(dests[deleted]); err != nil {
+			if _, err := d.DeleteStorageDestination(dests[deleted]); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := d.Exec(`UPDATE storage_destinations SET read_only = 1 WHERE id = ?`, dests[readOnly]); err != nil {

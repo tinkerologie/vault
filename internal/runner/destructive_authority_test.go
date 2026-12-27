@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tinkerologie/vault/internal/testutil"
+
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/engine"
@@ -109,6 +111,7 @@ func TestOrphanScanFailsClosed(t *testing.T) {
 	t.Parallel()
 	r, database, root := setupTestRunner(t)
 	dest := createNamedLocalDest(t, database, "orphan-scan", root)
+	testutil.AddReplicationSource(t, database, 9)
 	jobID, err := database.CreateReplicatedJob(db.Job{Name: "[S] J", SourceID: 9})
 	if err != nil {
 		t.Fatal(err)

@@ -67,7 +67,7 @@ func TestRunVerifyMissingJobAndDestC458(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := d.DeleteStorageDestination(dest.ID); err != nil {
+	if _, err := d.DeleteStorageDestination(dest.ID); err != nil {
 		t.Skipf("cannot delete destination with jobs attached: %v", err)
 	}
 	if _, err := r.RunVerify(db.RestorePoint{ID: 1, JobID: jobID}, VerifyModeQuick); err == nil || !strings.Contains(err.Error(), "storage destination") {

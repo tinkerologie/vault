@@ -79,7 +79,7 @@ func writeClassicDigestFixture(t *testing.T, volDir string) string {
 	if err := os.WriteFile(filepath.Join(srcDir, volArchive), buf.Bytes(), 0600); err != nil {
 		t.Fatal(err)
 	}
-	manifest := []volumeManifestEntry{
+	manifest := []VolumeManifestEntry{
 		{Index: 0, Source: volDir, Destination: "/data", Archive: volArchive, BackedUp: true},
 	}
 	manifestBytes, err := json.Marshal(manifest)

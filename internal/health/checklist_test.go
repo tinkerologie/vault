@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/testutil"
 )
 
 var checklistNow = time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
@@ -140,6 +141,7 @@ func TestChecklistFirstCleanBackupStep(t *testing.T) {
 			cleanBackup(t, d, db.Job{Name: "imported", JobKind: db.JobKindLegacyHistory})
 		}, false},
 		{"Replicated Job", func(t *testing.T, d *db.DB) {
+			testutil.AddReplicationSource(t, d, 7)
 			cleanBackup(t, d, db.Job{Name: "replica", Enabled: true, SourceID: 7})
 		}, false},
 	}

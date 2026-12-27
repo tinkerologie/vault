@@ -93,12 +93,19 @@ func DestinationSharing(d *db.DB, dest db.StorageDestination, relevant func(db.S
 	if err != nil {
 		return "", fmt.Errorf("list storage destinations: %w", err)
 	}
+	return destinationSharing(dest, all, relevant, StorageLocation), nil
+}
+
+func destinationSharing(dest db.StorageDestination, all []db.StorageDestination, relevant func(db.StorageDestination) bool, locate func(db.StorageDestination) string) string {
+	at := locate(dest)
 	for _, other := range all {
-		if other.ID != dest.ID && relevant(other) && SameStorageLocation(dest, other) {
-			return other.Name, nil
+		if other.ID != dest.ID && other.Type == dest.Type && relevant(other) {
+			if there := locate(other); there != "" && there == at {
+				return other.Name
+			}
 		}
 	}
-	return "", nil
+	return ""
 }
 
 // CheckDedupLocation refuses a second Deduplicated Destination for one
@@ -108,11 +115,20 @@ func CheckDedupLocation(d *db.DB, dest db.StorageDestination) error {
 	if !dest.DedupEnabled {
 		return nil
 	}
-	name, err := DestinationSharing(d, dest, func(o db.StorageDestination) bool { return o.DedupEnabled })
+	all, err := d.ListStorageDestinations()
 	if err != nil {
-		return err
+		return fmt.Errorf("list storage destinations: %w", err)
 	}
-	if name != "" {
+	return CheckDedupLocationAmong(dest, all, StorageLocation)
+}
+
+// CheckDedupLocationAmong is CheckDedupLocation against the Destinations in all.
+// locate stands in for StorageLocation, which can wait for a hung mount.
+func CheckDedupLocationAmong(dest db.StorageDestination, all []db.StorageDestination, locate func(db.StorageDestination) string) error {
+	if !dest.DedupEnabled {
+		return nil
+	}
+	if name := destinationSharing(dest, all, func(o db.StorageDestination) bool { return o.DedupEnabled }, locate); name != "" {
 		return fmt.Errorf("%w: %q", ErrDedupLocationShared, name)
 	}
 	return nil
@@ -128,16 +144,27 @@ var locationKeys = []string{"host", "share", "export", "bucket", "endpoint", "ur
 // SameStorageLocation reports whether two Destinations store in the same place,
 // as far as their settings show.
 func SameStorageLocation(a, b db.StorageDestination) bool {
-	if a.Type != b.Type {
-		return false
+	at := StorageLocation(a)
+	return at != "" && at == StorageLocation(b)
+}
+
+// StorageLocation identifies the place where a Destination stores, as far as its
+// settings show: two that store in the same place give the same value. It is ""
+// when the settings do not say. For a local Destination it follows symbolic
+// links, so it can wait for as long as a hung mount does.
+func StorageLocation(dest db.StorageDestination) string {
+	if dest.Type == "local" {
+		path := extractLocalDestPath(dest.Config)
+		if path == "" {
+			return ""
+		}
+		return "local\x00" + resolveOrphanPath(path)
 	}
-	if a.Type == "local" {
-		pa, pb := extractLocalDestPath(a.Config), extractLocalDestPath(b.Config)
-		return pa != "" && pb != "" && resolveOrphanPath(pa) == resolveOrphanPath(pb)
+	where, ok := locationOf(dest.Type, dest.Config)
+	if !ok {
+		return ""
 	}
-	ca, okA := locationOf(a.Type, a.Config)
-	cb, okB := locationOf(b.Type, b.Config)
-	return okA && okB && ca == cb
+	return dest.Type + "\x00" + where
 }
 
 // defaultPorts are the ports the adapters use when a Destination names none.

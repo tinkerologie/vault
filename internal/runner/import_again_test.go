@@ -80,7 +80,7 @@ func importAgainState(t *testing.T, d *db.DB) (job db.Job, items []string, full,
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, p := range AnnotateRestorePoints(job, points) {
+	for _, p := range annotate(t, job, points) {
 		if p.BackupType == "full" {
 			full = p
 		} else {

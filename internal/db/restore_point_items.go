@@ -31,8 +31,8 @@ func (rp RestorePoint) decodeMetadata(v any) error {
 // contain, from its item_sizes and item_manifests.
 //
 // complete is false when it may contain others, or its metadata cannot be read.
-// An item that is not listed is then unknown, not absent, and callers should be
-// permissive, for example by using the whole archive. Points made before
+// An item that is not listed is then not certain to be absent: ask Lacks. Points
+// made before
 // 2026.03.00 record no items. Before 2027.1, a manifest.json did not say which
 // classic items were backed up, so a point imported from one lists only the
 // deduplicated items.
@@ -64,6 +64,40 @@ func (rp RestorePoint) BackedUpItems() (items map[string]struct{}, complete bool
 		}
 	}
 	return items, true
+}
+
+// Lacks returns a function that reports whether an item is certain not to be in
+// the Restore Point. Callers must be permissive about any other item, for
+// example by using the whole archive.
+//
+// Where BackedUpItems is not complete, the manifest_items of an imported point
+// still name every item that its Backup Run could have captured. An item that is
+// in neither was added to the Job later.
+func (rp RestorePoint) Lacks() func(itemName string) bool {
+	possible, complete := rp.BackedUpItems()
+	if !complete {
+		var meta struct {
+			ManifestItems []struct {
+				Name string `json:"name"`
+			} `json:"manifest_items"`
+		}
+		if rp.decodeMetadata(&meta) != nil || len(meta.ManifestItems) == 0 {
+			return func(string) bool { return false }
+		}
+		if possible == nil {
+			possible = make(map[string]struct{}, len(meta.ManifestItems))
+		}
+		for _, item := range meta.ManifestItems {
+			if item.Name == "" { // a list that cannot be read in full proves nothing
+				return func(string) bool { return false }
+			}
+			possible[item.Name] = struct{}{}
+		}
+	}
+	return func(itemName string) bool {
+		_, found := possible[itemName]
+		return !found
+	}
 }
 
 // ItemSizes returns the per-item byte sizes recorded when the backup ran, and
