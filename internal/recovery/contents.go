@@ -4,12 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"path"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
 
-	"github.com/tinkerologie/vault/internal/bounded"
+	"github.com/tinkerologie/vault/internal/contents"
 	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/storage"
@@ -220,76 +219,55 @@ func archiveKey(name string) string {
 
 // isSidecar reports whether a stored file is a tar index or listing sidecar.
 func isSidecar(name string) bool {
-	base := strings.TrimSuffix(path.Base(name), ".age")
-	return strings.Contains(base, ".tar") &&
-		(strings.HasSuffix(base, engine.IndexSuffix) || strings.HasSuffix(base, engine.ListingSuffix))
+	return contents.IsSidecar(name, engine.IndexSuffix) || contents.IsSidecar(name, engine.ListingSuffix)
 }
 
 // treeArchives returns the classic archives of an item that hold a file tree,
 // keyed by archiveKey. Other files (container images, VM disks, metadata) are
 // recovered as-is. A container's volume map comes from its volumes.json; when
 // that file exists but cannot be read (or decrypted) it is an error, rather
-// than silently recovering the volume archives as opaque files.
-func (s *Session) treeArchives(p Point, item Item) (map[string]treeArchive, error) {
+// than silently recovering the volume archives as opaque files. The volumes are
+// returned as well.
+func (s *Session) treeArchives(p Point, item Item) (map[string]treeArchive, []contents.Volume, error) {
 	switch item.Type {
 	case "folder":
-		return map[string]treeArchive{"data.tar": {}}, nil
+		return map[string]treeArchive{"data.tar": {}}, nil, nil
 	case "plugin":
-		return map[string]treeArchive{"config.tar": {}}, nil
+		return map[string]treeArchive{"config.tar": {}}, nil, nil
 	case "container":
-		var vols []struct {
-			Destination string `json:"destination"`
-			BackedUp    bool   `json:"backed_up"`
-			Archive     string `json:"archive"`
-			IsFile      bool   `json:"is_file"`
-		}
 		out := map[string]treeArchive{}
-		found := false
-		for _, name := range []string{"volumes.json", "volumes.json.age"} {
-			err := s.readJSON(path.Join(p.StoragePath, item.Name, name), bounded.ManifestBytes, &vols)
-			if err == nil {
-				found = true
-				break
-			}
-			if !storage.IsNotExist(err) {
-				return nil, fmt.Errorf("read %s volume map %s: %w", item.Name, name, err)
-			}
+		stored, err := s.storedItem(p, item.Name)
+		if err != nil {
+			return nil, nil, err
 		}
-		if !found {
+		vols, err := stored.Volumes()
+		if errors.Is(err, contents.ErrMissing) {
 			// No volume map recorded: the volume archives are recovered
 			// as stored files rather than unpacked.
-			return out, nil
+			return out, nil, nil
+		}
+		if err != nil {
+			return nil, nil, fmt.Errorf("read %s volume map: %w", item.Name, err)
 		}
 		for _, v := range vols {
 			if v.BackedUp && v.Archive != "" {
 				out[archiveKey(v.Archive)] = treeArchive{prefix: strings.TrimPrefix(v.Destination, "/"), isFile: v.IsFile}
 			}
 		}
-		return out, nil
+		return out, vols, nil
 	default:
-		return nil, nil
+		return nil, nil, nil
 	}
 }
 
-// itemFiles lists the stored objects of one item in one restore point.
-func (s *Session) itemFiles(p Point, item string) ([]storage.FileInfo, error) {
-	files, err := s.adapter.List(path.Join(p.StoragePath, item))
-	if err != nil {
-		if storage.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
+// storedItem opens what one restore point stores for one item. An item without
+// a directory holds nothing.
+func (s *Session) storedItem(p Point, item string) (*contents.Item, error) {
+	stored, err := contents.OpenItem(s.adapter, path.Join(p.StoragePath, item), s.passphrase)
+	if storage.IsNotExist(err) {
+		return &contents.Item{}, nil
 	}
-	out := files[:0]
-	for _, f := range files {
-		if !f.IsDir {
-			// Adapters built on filepath return OS separators; recovery
-			// works in storage paths, which are always '/'-separated.
-			f.Path = filepath.ToSlash(f.Path)
-			out = append(out, f)
-		}
-	}
-	return out, nil
+	return stored, err
 }
 
 // classicContents builds a classic item's file list from its sidecars: the
@@ -300,43 +278,48 @@ func (s *Session) classicContents(p Point, item Item) ([]Entry, error) {
 	if err != nil {
 		return nil, err
 	}
-	trees, err := s.treeArchives(p, item)
+	trees, vols, err := s.treeArchives(p, item)
 	if err != nil {
 		return nil, err
 	}
 	byPath := map[string]Entry{}
-	add := func(sidecar string, idx engine.TarIndex) {
-		tree, ok := trees[archiveKey(sidecar)]
-		if !ok {
-			return
-		}
-		for _, f := range idx.Files {
-			rel, err := cleanBackupPath(f.Path)
-			if err != nil {
+	add := func(root string, files []engine.TarIndexEntry) {
+		for _, f := range files {
+			// A path that leaves its volume is not something to recover.
+			full, err := cleanBackupPath(f.Path)
+			if err != nil || root != "" && full != root && !strings.HasPrefix(full, root+"/") {
 				continue
-			}
-			full := path.Join(tree.prefix, rel)
-			if tree.isFile {
-				full = tree.prefix
 			}
 			byPath[full] = Entry{Path: full, Size: f.Size, IsDir: f.IsDir, IsSymlink: f.IsSymlink, Mode: parseMode(f.Mode), ModTime: f.ModTime}
 		}
 	}
 	readSidecars := func(step Point, suffix string) (bool, error) {
-		files, err := s.itemFiles(step, item.Name)
+		stored, err := s.storedItem(step, item.Name)
 		if err != nil {
 			return false, err
 		}
 		found := false
-		for _, f := range files {
-			if !strings.HasSuffix(strings.TrimSuffix(f.Path, ".age"), suffix) || !isSidecar(f.Path) {
-				continue
+		if item.Type == "container" {
+			for _, vf := range stored.VolumeFiles(vols, suffix) {
+				if errors.Is(vf.Err, contents.ErrMissing) {
+					continue
+				}
+				if vf.Err != nil {
+					return false, fmt.Errorf("read %s: %w", step.StoragePath, vf.Err)
+				}
+				add(strings.TrimPrefix(engine.ContainerVolumePath(vf.Volume.Destination, ""), "/"), vf.Files)
+				found = true
 			}
-			var idx engine.TarIndex
-			if err := s.readJSON(f.Path, bounded.IndexBytes, &idx); err != nil {
-				return false, fmt.Errorf("read %s: %w", f.Path, err)
+			return found, nil
+		}
+		for _, name := range stored.Sidecars(suffix) {
+			idx, err := stored.Index(name)
+			if err != nil {
+				return false, fmt.Errorf("read %s: %w", step.StoragePath, err)
 			}
-			add(f.Path, idx)
+			if _, ok := trees[archiveKey(name)]; ok {
+				add("", idx.Files)
+			}
 			found = true
 		}
 		return found, nil
@@ -362,11 +345,11 @@ func (s *Session) classicContents(p Point, item Item) ([]Entry, error) {
 	}
 	// Files that are not tree archives (VM disks, container images, metadata)
 	// are listed as stored, under their recovered name.
-	files, err := s.itemFiles(newest, item.Name)
+	stored, err := s.storedItem(newest, item.Name)
 	if err != nil {
 		return nil, err
 	}
-	for _, f := range files {
+	for _, f := range stored.Files() {
 		if isSidecar(f.Path) {
 			continue
 		}

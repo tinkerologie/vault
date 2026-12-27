@@ -4,13 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path"
 	"sort"
 	"strings"
 
-	"github.com/tinkerologie/vault/internal/crypto"
+	"github.com/tinkerologie/vault/internal/contents"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/drill"
@@ -70,7 +69,11 @@ func (r *Runner) listFilesForDrill(ctx context.Context, rp db.RestorePoint, item
 	if err != nil {
 		return drill.Listing{}, fmt.Errorf("getting destination: %w", err)
 	}
-	if mID, isDedup, _ := rp.ItemManifest(itemName); isDedup {
+	mID, isDedup, err := rp.ItemManifest(itemName)
+	if err != nil {
+		return drill.Listing{}, err
+	}
+	if isDedup {
 		getManifest, closeRepo, err := r.OpenDedupManifestsContext(withReadOnlyDestination(ctx), dest)
 		if err != nil {
 			return drill.Listing{}, err
@@ -253,64 +256,37 @@ func (r *Runner) drillSidecarFiles(ctx context.Context, adapter storage.Adapter,
 	if err := ctx.Err(); err != nil {
 		return sidecarFiles{}, err
 	}
-	itemPrefix := path.Join(rp.StoragePath, itemName)
-	entries, err := adapter.List(itemPrefix)
+	stored, err := contents.OpenItem(adapter, path.Join(rp.StoragePath, itemName), pass)
 	if err != nil {
 		return sidecarFiles{}, fmt.Errorf("listing the item's files: %w", err)
 	}
-	byName := make(map[string]string, len(entries))
-	for _, e := range entries {
-		if !e.IsDir {
-			byName[path.Base(e.Path)] = e.Path
-		}
-	}
-	read := func(name string) (engine.TarIndex, bool, error) {
-		p, ok := byName[name]
-		if !ok {
-			if p, ok = byName[name+".age"]; !ok {
-				return engine.TarIndex{}, false, nil
-			}
-		}
-		rc, err := openDrillSidecar(adapter, p, pass)
-		if err != nil {
-			return engine.TarIndex{}, true, err
-		}
-		defer rc.Close()
-		idx, err := engine.ReadTarIndex(rc)
-		return idx, true, err
-	}
-
 	if itemType == "container" {
-		if _, ok := byName["volumes.json"]; ok || byName["volumes.json.age"] != "" {
-			sf, err := drillVolumeFiles(adapter, byName, suffix, pass, read)
-			sf.entries = entries
-			return sf, err
+		volumes, err := stored.Volumes()
+		if err == nil {
+			return drillVolumeFiles(stored, volumes, suffix)
+		}
+		if !errors.Is(err, contents.ErrMissing) {
+			return sidecarFiles{}, fmt.Errorf("%w: %w", errDrillListingIncomplete, err)
 		}
 	}
-	var names []string
-	for base := range byName {
-		if isSidecarBase(base, suffix) {
-			names = append(names, strings.TrimSuffix(base, ".age"))
-		}
-	}
-	sort.Strings(names)
+	names := stored.Sidecars(suffix)
 	if len(names) == 0 {
-		return sidecarFiles{entries: entries}, nil
+		return sidecarFiles{entries: stored.Files()}, nil
 	}
 	if len(names) > 1 {
 		// A folder has one archive. Two lists cannot both be the item.
 		return sidecarFiles{}, fmt.Errorf("%d %s sidecars for one item: %w", len(names), suffix, errDrillListingIncomplete)
 	}
-	idx, _, err := read(names[0])
+	idx, err := stored.Index(names[0])
 	if err != nil {
-		return sidecarFiles{}, fmt.Errorf("reading %s: %w: %w", names[0], errDrillListingIncomplete, err)
+		return sidecarFiles{}, fmt.Errorf("%w: %w", errDrillListingIncomplete, err)
 	}
-	return sidecarFiles{files: idx.Files, found: true, entries: entries}, nil
+	return sidecarFiles{files: idx.Files, found: true, entries: stored.Files()}, nil
 }
 
 type stepCatalog struct {
 	entries []storage.FileInfo
-	vols    []classicVolumeEntry
+	vols    []contents.Volume
 }
 
 func (r *Runner) populateContainerDownloadSteps(
@@ -327,21 +303,15 @@ func (r *Runner) populateContainerDownloadSteps(
 		}
 		cat, ok := catalogs[step.ID]
 		if !ok {
-			entries, err := adapter.List(path.Join(step.StoragePath, itemName))
+			stored, err := contents.OpenItem(adapter, path.Join(step.StoragePath, itemName), pass)
 			if err != nil {
 				if storage.IsNotExist(err) {
 					continue
 				}
 				return fmt.Errorf("listing step %d files: %w", step.ID, err)
 			}
-			byName := make(map[string]string, len(entries))
-			for _, e := range entries {
-				if !e.IsDir {
-					byName[path.Base(e.Path)] = e.Path
-				}
-			}
-			vols, _, _ := readClassicVolumesJSON(adapter, byName, pass)
-			cat = stepCatalog{entries: entries, vols: vols}
+			vols, _ := stored.Volumes() // without them every archive counts
+			cat = stepCatalog{entries: stored.Files(), vols: vols}
 		}
 		sd := buildContainerStepDownload(cat.entries, parseItemChecksums(step.Metadata, itemName), cat.vols)
 		listing.DownloadSteps = append(listing.DownloadSteps, sd)
@@ -358,67 +328,24 @@ type sidecarFiles struct {
 	found            bool
 	missing, present []string
 	entries          []storage.FileInfo
-	vols             []classicVolumeEntry
+	vols             []contents.Volume
 }
 
 // drillVolumeFiles merges a container's per-volume sidecars. A volume whose
 // sidecar cannot be read is an error; one this point does not hold is
 // reported in missing for the caller to judge.
-func drillVolumeFiles(adapter storage.Adapter, byName map[string]string, suffix, pass string, read func(string) (engine.TarIndex, bool, error)) (sidecarFiles, error) {
-	volumes, _, err := readClassicVolumesJSON(adapter, byName, pass)
-	if err != nil {
-		return sidecarFiles{}, fmt.Errorf("%w: %w", errDrillListingIncomplete, err)
-	}
-	out := sidecarFiles{found: true, vols: volumes}
-	for _, v := range volumes {
-		if !v.BackedUp || v.Archive == "" || v.Destination == "" {
-			continue
-		}
-		idx, found, err := read(v.Archive + suffix)
-		if err != nil {
-			return sidecarFiles{}, fmt.Errorf("volume %s: %w: %w", v.Destination, errDrillListingIncomplete, err)
-		}
-		if !found {
-			out.missing = append(out.missing, v.Destination)
-			continue
-		}
-		out.present = append(out.present, v.Destination)
-		for _, f := range idx.Files {
-			if v.IsFile {
-				f.Path = engine.ContainerVolumePath(v.Destination, "")
-			} else {
-				f.Path = engine.ContainerVolumePath(v.Destination, f.Path)
-			}
-			out.files = append(out.files, f)
+func drillVolumeFiles(stored *contents.Item, volumes []contents.Volume, suffix string) (sidecarFiles, error) {
+	out := sidecarFiles{found: true, entries: stored.Files(), vols: volumes}
+	for _, vf := range stored.VolumeFiles(volumes, suffix) {
+		switch {
+		case errors.Is(vf.Err, contents.ErrMissing):
+			out.missing = append(out.missing, vf.Volume.Destination)
+		case vf.Err != nil:
+			return sidecarFiles{}, fmt.Errorf("volume %s: %w: %w", vf.Volume.Destination, errDrillListingIncomplete, vf.Err)
+		default:
+			out.present = append(out.present, vf.Volume.Destination)
+			out.files = append(out.files, vf.Files...)
 		}
 	}
 	return out, nil
 }
-
-// openDrillSidecar opens a stored sidecar, decrypting an .age one.
-func openDrillSidecar(adapter storage.Adapter, p, pass string) (io.ReadCloser, error) {
-	rc, err := adapter.Read(p)
-	if err != nil {
-		return nil, err
-	}
-	if !strings.HasSuffix(p, ".age") {
-		return rc, nil
-	}
-	if pass == "" {
-		_ = rc.Close()
-		return nil, errors.New("the file list is encrypted and no passphrase is configured")
-	}
-	dec, err := crypto.DecryptReader(pass, rc)
-	if err != nil {
-		_ = rc.Close()
-		return nil, err
-	}
-	return struct {
-		io.Reader
-		io.Closer
-	}{dec, closeBoth{dec, rc}}, nil
-}
-
-type closeBoth [2]io.Closer
-
-func (c closeBoth) Close() error { return errors.Join(c[0].Close(), c[1].Close()) }

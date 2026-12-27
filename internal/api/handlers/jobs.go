@@ -17,8 +17,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
-	"github.com/tinkerologie/vault/internal/bounded"
-	"github.com/tinkerologie/vault/internal/crypto"
+	"github.com/tinkerologie/vault/internal/contents"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/engine"
@@ -768,7 +767,12 @@ func (h *JobHandler) RestorePointContents(w http.ResponseWriter, r *http.Request
 	// Dedup points carry a complete manifest and restore directly from it —
 	// no chain merge (and no resurrection, issue #231). Check before the
 	// chain branch so dedup increments browse as exactly their manifest.
-	if mID, isDedup, _ := rp.ItemManifest(itemName); isDedup {
+	mID, isDedup, err := rp.ItemManifest(itemName)
+	if err != nil {
+		respondError(w, http.StatusNotFound, "the manifest ID of this item is invalid; file browsing is unavailable for this restore point")
+		return
+	}
+	if isDedup {
 		// One repo open serves the item manifest and every volume
 		// sub-manifest it points at.
 		getManifest, closeSession, err := h.runner.OpenDedupManifestsContext(r.Context(), dest)
@@ -1028,7 +1032,11 @@ func (h *JobHandler) resolvedPointItemTypes(ctx context.Context, rp db.RestorePo
 // manifest for chunked points, otherwise the tar-index sidecar (decrypting
 // .age sidecars with the configured passphrase).
 func (h *JobHandler) itemIndexForPoint(ctx context.Context, getAdapter func() (storage.Adapter, error), rp db.RestorePoint, dest db.StorageDestination, itemName, itemType, archiveName string) (engine.TarIndex, error) {
-	if mID, isDedup, _ := rp.ItemManifest(itemName); isDedup {
+	mID, isDedup, err := rp.ItemManifest(itemName)
+	if err != nil {
+		return engine.TarIndex{}, err
+	}
+	if isDedup {
 		getManifest, closeSession, err := h.runner.OpenDedupManifestsContext(ctx, dest)
 		if err != nil {
 			return engine.TarIndex{}, err
@@ -1127,187 +1135,66 @@ func (h *JobHandler) classicItemIndex(adapter storage.Adapter, storagePath, item
 // but never safe to prune a chain against — an omitted volume would take every
 // inherited path with it.
 func (h *JobHandler) containerVolumeIndex(adapter storage.Adapter, itemPrefix, itemName, suffix string) (engine.TarIndex, bool, bool, error) {
-	entries, err := adapter.List(itemPrefix)
+	stored, err := contents.OpenItem(adapter, itemPrefix, h.runner.ResolvePassphrase())
 	if err != nil {
 		return engine.TarIndex{}, false, false, err
 	}
-	byName := make(map[string]string, len(entries))
-	for _, e := range entries {
-		if !e.IsDir {
-			byName[path.Base(e.Path)] = e.Path
-		}
-	}
-	open := func(name string) (io.ReadCloser, error) {
-		p, ok := byName[name]
-		if !ok {
-			if p, ok = byName[name+".age"]; !ok {
-				return nil, errNoIndexSidecar
-			}
-		}
-		return h.openMaybeEncrypted(adapter, p)
-	}
-
-	manifestRC, err := open("volumes.json")
+	volumes, err := stored.Volumes()
 	if err != nil {
-		// No manifest (or it cannot be decrypted): nothing to attribute
-		// volume paths with.
-		return engine.TarIndex{}, false, false, nil
-	}
-	var volumes []struct {
-		Destination string `json:"destination"`
-		BackedUp    bool   `json:"backed_up"`
-		Archive     string `json:"archive,omitempty"`
-		IsFile      bool   `json:"is_file,omitempty"`
-	}
-	decodeErr := bounded.DecodeJSON(manifestRC, bounded.ManifestBytes, &volumes)
-	_ = manifestRC.Close()
-	if decodeErr != nil {
+		// No manifest, or an unreadable one: nothing to attribute volume
+		// paths with.
+		if !errors.Is(err, contents.ErrMissing) {
+			log.Printf("api: restore contents: volume list under %q: %v", itemPrefix, err) // #nosec G706 //nolint:gosec // itemPrefix is built from vault-controlled storage paths
+		}
 		return engine.TarIndex{}, false, false, nil
 	}
 
 	complete := true
-	mounts := make([]string, 0, len(volumes))
-	for _, v := range volumes {
-		if v.Destination != "" {
-			mounts = append(mounts, v.Destination)
-		}
-	}
 	files := make([]engine.TarIndexEntry, 0, len(volumes))
-	for _, v := range volumes {
-		if !v.BackedUp || v.Archive == "" || v.Destination == "" {
-			continue
-		}
-		rc, openErr := open(v.Archive + suffix)
-		if openErr != nil {
+	for _, vf := range stored.VolumeFiles(volumes, suffix) {
+		if vf.Err != nil {
 			// A volume archived in an earlier step of a chain has no index
 			// here; the chain merge picks it up from that step. Degrading the
 			// listing beats failing the whole request over one volume.
 			complete = false
-			log.Printf("api: restore contents: no %s sidecar for a volume archive under %q — omitting it", suffix, itemPrefix) // #nosec G706 //nolint:gosec // itemPrefix is built from vault-controlled storage paths
+			log.Printf("api: restore contents: omitting a volume under %q: %v", itemPrefix, vf.Err) // #nosec G706 //nolint:gosec // itemPrefix is built from vault-controlled storage paths
 			continue
 		}
-		volIdx, readErr := engine.ReadTarIndex(rc)
-		_ = rc.Close()
-		if readErr != nil {
-			complete = false
-			log.Printf("api: restore contents: unreadable volume %s under %q: %v — omitting it", suffix, itemPrefix, readErr) // #nosec G706 //nolint:gosec // itemPrefix is vault-controlled, err is from the index decoder
-			continue
-		}
-		if v.IsFile {
-			// A single-file bind mount: the destination IS the file, and the
-			// archive holds it under its base name.
-			for _, f := range volIdx.Files {
-				f.Path = engine.ContainerVolumePath(v.Destination, "")
-				files = append(files, f)
-			}
-			continue
-		}
-		for _, f := range volIdx.Files {
-			f.Path = engine.ContainerVolumePath(v.Destination, f.Path)
-			if f.IsSymlink && !engine.ContainerVolumeOwns(v.Destination, f.Path, mounts) {
-				continue // a deeper mount covers this link, and a pick restores that
-			}
-			files = append(files, f)
-		}
+		files = append(files, vf.Files...)
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
 	return engine.TarIndex{Version: 1, Archive: itemName, Files: files}, true, complete, nil
 }
 
-// openMaybeEncrypted opens a stored sidecar, transparently decrypting an .age
-// path with the configured passphrase.
-func (h *JobHandler) openMaybeEncrypted(adapter storage.Adapter, storedPath string) (io.ReadCloser, error) {
-	rc, err := adapter.Read(storedPath)
-	if err != nil {
-		return nil, err
-	}
-	if !strings.HasSuffix(storedPath, ".age") {
-		return rc, nil
-	}
-	pass := h.runner.ResolvePassphrase()
-	if pass == "" {
-		_ = rc.Close()
-		return nil, errIndexEncryptedNoPassphrase
-	}
-	dec, err := crypto.DecryptReader(pass, rc)
-	if err != nil {
-		_ = rc.Close()
-		return nil, err
-	}
-	return multiCloseReader{Reader: dec, closes: []io.Closer{dec, rc}}, nil
-}
-
-// multiCloseReader closes a decrypting reader and the underlying storage reader
-// together, so a caller only has to close what it was handed.
-type multiCloseReader struct {
-	io.Reader
-	closes []io.Closer
-}
-
-func (r multiCloseReader) Close() error {
-	var firstErr error
-	for _, c := range r.closes {
-		if err := c.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	return firstErr
-}
-
-// singleArchiveIndex reads one archive's tar index sidecar — the pre-existing
-// behaviour, still used for non-container items and for an explicitly
-// addressed archive.
+// singleArchiveIndex reads one archive's tar index sidecar: that of
+// archiveName, or the first readable one of the item. It serves items that are
+// not containers, and an explicitly addressed archive.
 func (h *JobHandler) singleArchiveIndex(adapter storage.Adapter, itemPrefix, archiveName string) (engine.TarIndex, error) {
-	candidates, err := resolveIndexCandidates(adapter, itemPrefix, archiveName)
-	if err != nil {
+	stored, err := contents.OpenItem(adapter, itemPrefix, h.runner.ResolvePassphrase())
+	var names []string
+	switch {
+	case err != nil && archiveName != "":
+		return engine.TarIndex{}, errNoIndexSidecar
+	case err != nil:
 		return engine.TarIndex{}, err
+	case archiveName != "":
+		names = []string{strings.TrimSuffix(archiveName, ".age") + engine.IndexSuffix}
+	default:
+		names = stored.Sidecars(engine.IndexSuffix)
 	}
-	for _, candidate := range candidates {
-		rc, openErr := h.openMaybeEncrypted(adapter, candidate)
-		if errors.Is(openErr, errIndexEncryptedNoPassphrase) {
-			return engine.TarIndex{}, openErr
+	for _, name := range names {
+		rc, openErr := stored.Open(name)
+		if errors.Is(openErr, contents.ErrNoPassphrase) {
+			return engine.TarIndex{}, errIndexEncryptedNoPassphrase
 		}
 		if openErr != nil {
 			continue
 		}
 		idx, readErr := engine.ReadTarIndex(rc)
 		_ = rc.Close()
-		if readErr != nil {
-			return engine.TarIndex{}, readErr
-		}
-		return idx, nil
+		return idx, readErr
 	}
 	return engine.TarIndex{}, errNoIndexSidecar
-}
-
-// resolveIndexCandidates returns the list of storage paths to probe for the
-// requested archive's tar index sidecar. When `archiveName` is supplied the
-// list is just the two encryption variants of `<itemPrefix>/<archive>.index.json`.
-// Otherwise the item directory is listed and any `*.index.json[.age]` files
-// found are returned in their natural order (alphabetical from List()).
-func resolveIndexCandidates(adapter storage.Adapter, itemPrefix, archiveName string) ([]string, error) {
-	if archiveName != "" {
-		// Strip any user-supplied .age suffix so we always probe the plain
-		// path first then the encrypted variant.
-		base := strings.TrimSuffix(archiveName, ".age")
-		stem := path.Join(itemPrefix, base+engine.IndexSuffix)
-		return []string{stem, stem + ".age"}, nil
-	}
-	entries, err := adapter.List(itemPrefix)
-	if err != nil {
-		return nil, err
-	}
-	var out []string
-	for _, e := range entries {
-		if e.IsDir {
-			continue
-		}
-		base := path.Base(e.Path)
-		if strings.HasSuffix(base, engine.IndexSuffix) || strings.HasSuffix(base, engine.IndexSuffix+".age") {
-			out = append(out, e.Path)
-		}
-	}
-	return out, nil
 }
 
 // RetentionPreview returns the impact of a hypothetical Long-Term Retention
