@@ -66,7 +66,7 @@ func (s *Session) Contents(ctx context.Context, p Point, itemName string) (Listi
 // operation, in which it reads nothing twice.
 func (s *Session) reader(ctx context.Context) *contents.Reader {
 	return &contents.Reader{Adapter: s.adapter, Passphrase: s.passphrase, Manifests: func() (contents.Manifests, error) {
-		repo, err := s.dedupRepoContext(ctx)
+		repo, err := s.dedupRepo(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -136,7 +136,7 @@ func (s *Session) dedupContents(ctx context.Context, p Point, item Item, id dedu
 	if err != nil || item.Type != "container" {
 		return out, err
 	}
-	repo, err := s.dedupRepoContext(ctx)
+	repo, err := s.dedupRepo(ctx)
 	if err != nil {
 		return Listing{}, err
 	}

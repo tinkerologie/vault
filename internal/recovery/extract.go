@@ -267,7 +267,7 @@ func (s *Session) extractItem(ctx context.Context, p Point, item Item, root stri
 		if opts.Raw {
 			return errors.New("--raw applies to classic backups only; dedup backups have no archives to copy")
 		}
-		repo, err := s.dedupRepoContext(ctx)
+		repo, err := s.dedupRepo(ctx)
 		if err != nil {
 			return err
 		}
@@ -327,7 +327,7 @@ func (s *Session) extractStep(x *extractor, rd *contents.Reader, chain []Point, 
 		return x.lose(step, trees, err)
 	}
 	if deduplicated {
-		repo, err := s.dedupRepoContext(x.ctx)
+		repo, err := s.dedupRepo(x.ctx)
 		if err != nil {
 			return err
 		}
