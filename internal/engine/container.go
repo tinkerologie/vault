@@ -2155,6 +2155,7 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 			allDests = append(allDests, mount.Destination)
 		}
 	}
+	picked := NewVolumeSelection(selection, allDests)
 
 	// Authorize every volume this restore will write before writing any. It
 	// resolves archives the same way as the loop below, so a mount the manifest
@@ -2166,7 +2167,7 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 			if !backupableMount(mount.Type) {
 				continue
 			}
-			if _, wanted := containerVolumeIncludes(selection, mount.Destination, allDests); !wanted {
+			if _, wanted := picked.In(mount.Destination); !wanted {
 				continue
 			}
 			entry, found := findVolumeManifestEntry(savedManifest, mount.Source, i)
@@ -2197,7 +2198,7 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 		if !backupableMount(mount.Type) {
 			continue
 		}
-		volIncludes, volWanted := containerVolumeIncludes(selection, mount.Destination, allDests)
+		volIncludes, volWanted := picked.In(mount.Destination)
 		if !volWanted {
 			log.Printf("engine: restore: skipping volume %s — the selected files are all outside it", mount.Destination)
 			continue
@@ -3650,6 +3651,7 @@ func restoreChunkedVolumeContents(ctx context.Context, m dedup.Manifest, repo Co
 			allDests = append(allDests, dest)
 		}
 	}
+	picked := NewVolumeSelection(selection, allDests)
 	for k, v := range m.Files {
 		if !strings.HasPrefix(k, containerVolPrefix) {
 			continue
@@ -3667,7 +3669,7 @@ func restoreChunkedVolumeContents(ctx context.Context, m dedup.Manifest, repo Co
 		// absolute paths, which map onto this volume's own relative paths
 		// (issue #275). A volume the selection never names is skipped outright
 		// rather than extracted whole.
-		volIncludes, volWanted := containerVolumeIncludes(selection, dest, allDests)
+		volIncludes, volWanted := picked.In(dest)
 		if !volWanted {
 			log.Printf("engine: chunked restore: skipping volume %s — the selected files are all outside it", dest)
 			continue
@@ -3734,7 +3736,7 @@ func restoreChunkedVolumeContents(ctx context.Context, m dedup.Manifest, repo Co
 		// helper rather than a membership test so that picking a parent
 		// directory brings the file mounts nested under it along, which is
 		// what the tree in the picker implies.
-		if _, wanted := containerVolumeIncludes(selection, dest, allDests); !wanted {
+		if _, wanted := picked.In(dest); !wanted {
 			log.Printf("engine: chunked restore: skipping file mount %s — it is not in the selection", dest)
 			continue
 		}

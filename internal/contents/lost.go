@@ -68,19 +68,22 @@ func (c *chain) lostVolumes(selection []string) ([]LostArchive, error) {
 	if err != nil {
 		return nil, err
 	}
-	mounts := last.chainStep().Destinations()
+	picked := engine.NewVolumeSelection(selection, last.chainStep().Destinations())
 	lost := make([]LostArchive, len(found))
 	later := map[int]*laterFiles{} // by volume
 	// The losses of a volume are in the order of the steps. From the last one
 	// back, the lists of the later steps are read once.
 	for n, l := range slices.Backward(found) {
+		if err := c.ctx.Err(); err != nil {
+			return nil, err
+		}
 		lost[n] = LostArchive{Loss: l.Loss, Step: l.Step}
 		if l.Loss == engine.MapLost {
 			lost[n].Name, lost[n].Needed = volumesFile, true
 			continue
 		}
 		v := last.volumes[l.Volume].Volume
-		paths, wanted := engine.ContainerVolumeSelection(selection, v.Destination, mounts)
+		paths, wanted := picked.In(v.Destination)
 		lost[n].Volume, lost[n].Needed = v.Destination, wanted
 		switch l.Loss {
 		case engine.ArchiveUnknown:

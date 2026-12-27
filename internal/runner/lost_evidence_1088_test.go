@@ -1,8 +1,11 @@
 package runner
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -306,5 +309,110 @@ func TestDrillWithoutAnUnneededArchive(t *testing.T) {
 	}
 	if changes := c.docker.taken(); len(changes) > 0 {
 		t.Errorf("a drill changed Docker: %v", changes)
+	}
+}
+
+// The lists of a compressed archive keep its whole name in staging, and the archive
+// does not. The merge still finds them (#1088).
+func TestMergeFindsTheListsOfACompressedArchive(t *testing.T) {
+	for _, compression := range []string{"none", "gzip", "zstd"} {
+		for _, lost := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, map lost=%v", compression, lost), func(t *testing.T) {
+				root := t.TempDir()
+				conf, config := filepath.Join(root, "app.conf"), filepath.Join(root, "config")
+				writeOld(t, conf, "a file at first")
+				writeOld(t, filepath.Join(config, "plugins", "old.txt"), "old")
+				writeOld(t, filepath.Join(config, "notes"), "a file at first")
+				docker := evidenceDocker(t)
+				docker.created, docker.mounts = time.Now().Add(-72*time.Hour), map[string]string{"/etc/app": conf, "/config": config}
+				x := newIncompleteFixture(t, incompleteFormat{false, compression, "none"}, "app", "container", map[string]any{"no_stop": true, "appdata_only": false})
+				full := x.backup("full")
+				// A single file becomes a folder.
+				if err := os.Remove(conf); err != nil {
+					t.Fatal(err)
+				}
+				writeOld(t, filepath.Join(conf, "part.txt"), "part")
+				want := map[string]string{"part.txt": "part", "old.txt": "old", "notes": "a file at first"}
+				if !lost { // and in a volume, a folder becomes a file and a file a folder
+					if err := errors.Join(os.RemoveAll(filepath.Join(config, "plugins")), os.Remove(filepath.Join(config, "notes")), os.WriteFile(filepath.Join(config, "plugins"), []byte("a file now"), 0o644)); err != nil {
+						t.Fatal(err)
+					}
+					writeOld(t, filepath.Join(config, "notes", "new.txt"), "new")
+					want = map[string]string{"part.txt": "part", "plugins": "a file now", "new.txt": "new"}
+				}
+				inc := x.backup("incremental")
+				if lost {
+					x.lose(full, "volumes.json")
+				}
+				dest, err := x.restore(inc, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := restoredFiles(t, dest); !maps.Equal(got, want) {
+					t.Errorf("restored %v, want %v", got, want)
+				}
+			})
+		}
+	}
+}
+
+// A volumes.json that anyone can put on the storage must not take seconds (#1088).
+func TestManyMountsDoNotSlowASelectionDown(t *testing.T) {
+	evidenceDocker(t)
+	const mounts, limit = 16_000, 3 * time.Second // 10 seconds or more when it is quadratic
+	type entry map[string]any
+	store := func(t *testing.T, of func(i int) entry) (*incompleteFixture, db.RestorePoint) {
+		entries := make([]entry, mounts)
+		for i := range entries {
+			entries[i] = of(i)
+			entries[i]["backed_up"] = true
+		}
+		raw, err := json.Marshal(entries)
+		if err != nil {
+			t.Fatal(err)
+		}
+		x := newIncompleteFixture(t, incompleteFormat{false, "none", "none"}, "app", "container", nil)
+		files := map[string]string{"config.json": evidenceInspect(evidenceConfig), "volumes.json": string(raw), "volume_0.tar": evidenceTar(t, "a"),
+			"volume_0.tar" + engine.IndexSuffix: `{"version":1,"files":[{"path":"a","size":1}]}`, "volume_0.tar" + engine.ListingSuffix: `{"version":1,"files":[{"path":"a","size":1}]}`}
+		full := x.store("full", 0, false, files)
+		return x, x.store("incremental", full.ID, false, files)
+	}
+	quick := func(t *testing.T, what string, do func()) {
+		start := time.Now()
+		do()
+		if took := time.Since(start); took > limit {
+			t.Errorf("%s of %d mounts took %v", what, mounts, took)
+		}
+	}
+	t.Run("lost archives at one path", func(t *testing.T) {
+		x, rp := store(t, func(i int) entry {
+			return entry{"index": i + 1, "source": fmt.Sprintf("/mnt/user/appdata/%d", i), "destination": "/d", "archive": fmt.Sprintf("volume_%d.tar", i+1)}
+		})
+		quick(t, "a restore", func() {
+			dest, err := x.restore(rp, "", "/d/a")
+			x.refused(dest, err, "volume_")
+		})
+	})
+	for name, dest := range map[string]func(i int) string{
+		"one archive at many paths": func(i int) string { return fmt.Sprintf("/d/%d", i) },
+		"one archive at one path":   func(int) string { return "/d" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			x, rp := store(t, func(i int) entry {
+				return entry{"index": 0, "source": evidenceConfig, "destination": dest(i), "archive": "volume_0.tar"}
+			})
+			listing, err := x.r.ListForDrill(t.Context(), rp, "app", "container")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, pick := range []string{"/d/a", "/elsewhere/a"} {
+				quick(t, "the size of a drill", func() { listing.DownloadBytesFor([]string{pick}) })
+				quick(t, "a drill", func() {
+					ctx, cancel := context.WithTimeout(t.Context(), 4*limit)
+					defer cancel()
+					_ = x.r.ExtractForDrill(ctx, rp, "app", "container", []string{pick}, t.TempDir(), t.TempDir())
+				})
+			}
+		})
 	}
 }

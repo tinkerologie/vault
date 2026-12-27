@@ -773,3 +773,21 @@ func TestLostArchivesReadsEachListOnce(t *testing.T) {
 		}
 	}
 }
+
+// Stop ends the check between two lost volumes, whose lists can be long (#1088).
+func TestLostArchivesStopsBetweenVolumes(t *testing.T) {
+	s := newStore(t)
+	q := s.chain("container", stepFiles{
+		"volumes.json":  volumesJSON(stored("/a", "a.tar"), stored("/b", "b.tar"), stored("/c", "c.tar")),
+		"a.tar" + index: tree("a"), "b.tar" + index: tree("b"), "c.tar" + index: tree("c"),
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	s.onRead = func(p string) {
+		if strings.HasSuffix(p, "c.tar"+index) { // it starts with the last one
+			cancel()
+		}
+	}
+	if _, err := (&contents.Reader{Adapter: s}).LostArchives(ctx, q, nil); !errors.Is(err, context.Canceled) || s.opened != 2 {
+		t.Errorf("LostArchives = %v after opening %d files, want 2", err, s.opened)
+	}
+}

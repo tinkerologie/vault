@@ -6,7 +6,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/tinkerologie/vault/internal/contents"
@@ -180,7 +179,7 @@ func (r *Runner) stageContainerDrillFilter(
 ) ([]storage.FileInfo, int, error) {
 	selection := engine.RestoreSelection(ctx)
 	var byArchive map[string][]string
-	var allDests []string
+	var picked engine.VolumeSelection
 	volManifestIdx := -1
 	for i, fi := range restoreFiles {
 		if localRestoreName(path.Base(fi.Path)) == "volumes.json" {
@@ -199,7 +198,9 @@ func (r *Runner) stageContainerDrillFilter(
 		if err != nil {
 			return nil, 0, err
 		}
+		var allDests []string
 		byArchive, allDests = drillArchives(vols, storedFilesFrom(ctx).newest)
+		picked = engine.NewVolumeSelection(selection, allDests)
 	}
 
 	if requireImageRef {
@@ -241,7 +242,7 @@ func (r *Runner) stageContainerDrillFilter(
 			continue
 		case drillFileVolume:
 			if len(selection) > 0 {
-				if dests, ok := byArchive[tarBase]; ok && !slices.ContainsFunc(dests, func(dest string) bool { return drill.VolumeSelected(selection, dest, allDests) }) {
+				if dests, ok := byArchive[tarBase]; ok && !picked.Any(dests) {
 					continue
 				}
 			}
