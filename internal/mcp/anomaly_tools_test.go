@@ -12,6 +12,7 @@ import (
 	"github.com/tinkerologie/vault/internal/db"
 	destintake "github.com/tinkerologie/vault/internal/destinations"
 	jobintake "github.com/tinkerologie/vault/internal/jobs"
+	"github.com/tinkerologie/vault/internal/replication"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/testutil"
 	"github.com/tinkerologie/vault/internal/ws"
@@ -31,7 +32,7 @@ func setupReadOnlyTest(t *testing.T) (*mcp.ClientSession, *db.DB) {
 	go hub.Run()
 
 	r := runner.New(database, hub, nil)
-	srv := New(database, r, jobintake.New(database, r, nil, nil, nil), destintake.New(database, r, nil), Config{Version: "test-readonly", ReadOnly: true})
+	srv := New(database, r, jobintake.New(database, r, nil, nil, nil), destintake.New(database, r, nil), replication.NewSources(database, r, nil, nil), Config{Version: "test-readonly", ReadOnly: true})
 
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
 

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -14,11 +15,15 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/maintlock"
+	"github.com/tinkerologie/vault/internal/scheduler"
 )
 
 // REST and MCP share one Destination Intake, so either way a saved change
 // schedules one configuration flush and sends one change broadcast, and a
-// refused one does neither (#1072).
+// refused one does neither (#1072, #1073).
 func TestDestinationChangesFlushAndBroadcastFromRESTAndMCP(t *testing.T) {
 	srv := NewServer(testDB(t), ServerConfig{Addr: ":0"})
 	var flushes atomic.Int64
@@ -73,6 +78,26 @@ func TestDestinationChangesFlushAndBroadcastFromRESTAndMCP(t *testing.T) {
 		raw, _ := json.Marshal(map[string]string{"path": t.TempDir()})
 		return string(raw)
 	}
+	remap := func(updates ...map[string]any) bool {
+		t.Helper()
+		raw, _ := json.Marshal(map[string]any{"updates": updates})
+		resp, err := http.Post(ts.URL+"/api/v1/recovery/path-remap", "application/json", strings.NewReader(string(raw)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out struct{ Results []struct{ Applied bool } }
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || len(out.Results) != len(updates) {
+			t.Fatalf("path-remap results = %+v (err %v)", out, err)
+		}
+		return out.Results[0].Applied
+	}
+
+	hold := func(id int64, change func() bool) bool {
+		release := maintlock.HoldDestination(srv.db, id)
+		defer release()
+		return change()
+	}
 
 	steps := []struct {
 		name  string
@@ -92,6 +117,18 @@ func TestDestinationChangesFlushAndBroadcastFromRESTAndMCP(t *testing.T) {
 			return tool("create_storage", map[string]any{"name": "bad", "type": "local", "config": `{"path":"/"}`})
 		}},
 		{"refused MCP update", false, func() bool { return tool("update_storage", map[string]any{"id": 2, "config": `{"path":"/"}`}) }},
+		{"path remap", true, func() bool {
+			return remap(map[string]any{"kind": "storage", "id": 1, "new_path": t.TempDir()})
+		}},
+		{"refused path remap", false, func() bool {
+			return remap(map[string]any{"kind": "storage", "id": 1, "new_path": "/"})
+		}},
+		{"refused REST delete", false, func() bool { return hold(1, func() bool { return rest(http.MethodDelete, "/1", nil) }) }},
+		{"refused MCP delete", false, func() bool {
+			return hold(2, func() bool { return tool("delete_storage", map[string]any{"id": 2}) })
+		}},
+		{"REST delete", true, func() bool { return rest(http.MethodDelete, "/1", nil) }},
+		{"MCP delete", true, func() bool { return tool("delete_storage", map[string]any{"id": 2}) }},
 	}
 	for n, step := range steps {
 		flushes.Store(0)
@@ -128,5 +165,107 @@ func TestDestinationChangesFlushAndBroadcastFromRESTAndMCP(t *testing.T) {
 		if broadcasts != want {
 			t.Errorf("%s: change broadcasts = %d, want %d", step.name, broadcasts, want)
 		}
+	}
+}
+
+// A Replication Source deleted through MCP stops being scheduled at once, and
+// the change is flushed and broadcast, as after a REST delete (#1073).
+func TestReplicationSourceDeleteEffectsFromRESTAndMCP(t *testing.T) {
+	for _, via := range []string{"REST", "MCP"} {
+		t.Run(via, func(t *testing.T) {
+			d := testDB(t)
+			srv := NewServer(d, ServerConfig{Addr: ":0"})
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			id, err := d.CreateReplicationSource(db.ReplicationSource{
+				Name: "peer", Type: "remote_vault", URL: "http://fixture.invalid", Config: "{}", Schedule: "@every 1s", Enabled: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var flushes atomic.Int64
+			srv.SetConfigChangeHook(func() { flushes.Add(1) })
+			// The real scheduler, so the test sees whether the schedule is gone.
+			fired := make(chan struct{}, 100)
+			sched := scheduler.New(d, func(int64) {})
+			sched.SetReplicationRunner(func(int64) { fired <- struct{}{} })
+			if err := sched.Start(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(sched.Stop)
+			srv.SetScheduleReloader(sched.Reload)
+			ts := httptest.NewServer(srv.router)
+			t.Cleanup(ts.Close)
+			wsServer := httptest.NewServer(http.HandlerFunc(srv.hub.HandleWS))
+			t.Cleanup(wsServer.Close)
+			go srv.hub.Run()
+			t.Cleanup(srv.hub.Stop)
+			conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(wsServer.URL, "http"), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = conn.CloseNow() })
+			select {
+			case <-fired:
+			case <-ctx.Done():
+				t.Fatal("premise: the schedule never fired")
+			}
+
+			if via == "REST" {
+				req, _ := http.NewRequestWithContext(ctx, http.MethodDelete, fmt.Sprintf("%s/api/v1/replication/%d", ts.URL, id), nil)
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusNoContent {
+					t.Fatalf("status = %d, want 204", resp.StatusCode)
+				}
+			} else {
+				session, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).
+					Connect(ctx, &mcp.StreamableClientTransport{Endpoint: ts.URL + "/api/v1/mcp"}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = session.Close() })
+				res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "delete_replication", Arguments: map[string]any{"id": id}})
+				if err != nil || res.IsError {
+					t.Fatalf("delete_replication = %+v (err %v)", res, err)
+				}
+			}
+
+			if got := flushes.Load(); got != 1 {
+				t.Errorf("configuration flushes = %d, want 1", got)
+			}
+			srv.runner.Broadcast(map[string]any{"type": "marker"})
+			var events []string
+			for {
+				_, data, err := conn.Read(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var event struct{ Type, Entity string }
+				if err := json.Unmarshal(data, &event); err != nil {
+					t.Fatal(err)
+				}
+				if event.Type == "marker" {
+					break
+				}
+				events = append(events, event.Type+":"+event.Entity)
+			}
+			if want := []string{"config_changed:replication", "anomaly.bulk_resolved:"}; !slices.Equal(events, want) {
+				t.Errorf("broadcasts = %v, want %v", events, want)
+			}
+			// A firing that was already due may still arrive; none may follow
+			// it for longer than the schedule's period.
+			for len(fired) > 0 {
+				<-fired
+			}
+			select {
+			case <-fired:
+				t.Error("the deleted source is still scheduled")
+			case <-time.After(1500 * time.Millisecond):
+			}
+		})
 	}
 }

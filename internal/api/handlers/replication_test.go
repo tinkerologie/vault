@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -39,7 +38,7 @@ func setupReplicationTest(t *testing.T) (*ReplicationHandler, *db.DB) {
 		t.Fatalf("create storage dest: %v", err)
 	}
 
-	h := NewReplicationHandler(database, nil, serverKey, nil, nil)
+	h := NewReplicationHandler(database, nil, serverKey, replication.NewSources(database, nil, nil, nil))
 	return h, database
 }
 
@@ -228,31 +227,6 @@ func TestReplicationHandlerCreateRejectsURLWithPath(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// SetConfigChangeHook
-// ---------------------------------------------------------------------------
-
-func TestReplicationHandlerSetConfigChangeHook(t *testing.T) {
-	t.Parallel()
-	h, _ := setupReplicationTest(t)
-
-	called := false
-	h.SetConfigChangeHook(func() { called = true })
-	h.notifyConfigChange()
-	if !called {
-		t.Error("config change hook was not called")
-	}
-}
-
-func TestReplicationHandlerSetConfigChangeHook_Nil(t *testing.T) {
-	t.Parallel()
-	h, _ := setupReplicationTest(t)
-
-	// nil hook must not panic
-	h.SetConfigChangeHook(nil)
-	h.notifyConfigChange() // should not panic
-}
-
-// ---------------------------------------------------------------------------
 // TestConnection via httptest stub
 // ---------------------------------------------------------------------------
 
@@ -355,7 +329,7 @@ func TestReplicationHandlerSyncNow_NoSyncer(t *testing.T) {
 	// Handler constructed with getSyncer returning nil.
 	h, database := setupReplicationTest(t)
 	// getSyncer is nil in setupReplicationTest; rebuild with explicit nil syncer provider.
-	h2 := NewReplicationHandler(database, func() *replication.Syncer { return nil }, make([]byte, 32), nil, nil)
+	h2 := NewReplicationHandler(database, func() *replication.Syncer { return nil }, make([]byte, 32), replication.NewSources(database, nil, nil, nil))
 
 	srcID, err := database.CreateReplicationSource(db.ReplicationSource{
 		Name:    "sync-target",
@@ -504,10 +478,6 @@ func TestReplicationHandlerListReplicatedJobs_InvalidID(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// broadcastConfigChange — exercises the Broadcast branch
-// ---------------------------------------------------------------------------
-
 // mockBroadcaster records calls to Broadcast.
 type mockBroadcaster struct {
 	messages []map[string]any
@@ -517,65 +487,33 @@ func (m *mockBroadcaster) Broadcast(msg map[string]any) {
 	m.messages = append(m.messages, msg)
 }
 
-func TestReplicationHandlerBroadcastConfigChange_WithBroadcaster(t *testing.T) {
+// The effects themselves are tested through replication.Sources. Each REST
+// change runs them once, and a refused one does not.
+func TestReplicationChangesRunEffects(t *testing.T) {
 	t.Parallel()
 	_, database := setupReplicationTest(t)
-
 	b := &mockBroadcaster{}
-	serverKey := make([]byte, 32)
-	h := NewReplicationHandler(database, nil, serverKey, nil, b)
-
-	h.broadcastConfigChange() // should call b.Broadcast(...)
-	if len(b.messages) != 1 {
-		t.Fatalf("expected 1 broadcast, got %d", len(b.messages))
+	h := NewReplicationHandler(database, nil, make([]byte, 32), replication.NewSources(database, b, nil, nil))
+	for _, tt := range []struct {
+		name   string
+		call   http.HandlerFunc
+		id     string
+		body   string
+		events int
+	}{
+		{"create", h.Create, "", `{"name":"peer","url":"http://fixture.invalid:24085"}`, 1},
+		{"refused create", h.Create, "", `{"name":""}`, 0},
+		{"update", h.Update, "1", `{"schedule":"0 4 * * *"}`, 1},
+		{"refused update", h.Update, "1", `{"url":"ftp://nope"}`, 0},
+		{"delete", h.Delete, "1", "", 2},
+	} {
+		b.messages = nil
+		w := httptest.NewRecorder()
+		tt.call(w, reqWithID(http.MethodPost, "/x", tt.id, []byte(tt.body)))
+		if len(b.messages) != tt.events {
+			t.Errorf("%s (status %d) sent %v, want %d events", tt.name, w.Code, b.messages, tt.events)
+		}
 	}
-	if b.messages[0]["type"] != "config_changed" {
-		t.Errorf("type = %v, want config_changed", b.messages[0]["type"])
-	}
-}
-
-// Deleting a source deletes its Jobs and resolves their open Anomalies, so
-// clients showing them must refetch (#989).
-func TestReplicationDeleteTellsClientsAnomaliesResolved(t *testing.T) {
-	t.Parallel()
-	_, database := setupReplicationTest(t)
-	id, err := database.CreateReplicationSource(db.ReplicationSource{Name: "going", Type: "vault", URL: "http://fixture.invalid", Config: "{}"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	b := &mockBroadcaster{}
-	h := NewReplicationHandler(database, nil, make([]byte, 32), nil, b)
-
-	idStr := strconv.FormatInt(id, 10)
-	w := httptest.NewRecorder()
-	h.Delete(w, reqWithID(http.MethodDelete, "/api/v1/replication/"+idStr, idStr, nil))
-	if w.Code != http.StatusNoContent {
-		t.Fatalf("status = %d, want 204; body: %s", w.Code, w.Body.String())
-	}
-	last := b.messages[len(b.messages)-1]
-	if data, _ := last["data"].(map[string]any); last["type"] != "anomaly.bulk_resolved" || data["replication_source_id"] != id {
-		t.Errorf("last broadcast = %v, want anomaly.bulk_resolved for source %d", last, id)
-	}
-}
-
-func TestReplicationHandlerBroadcastConfigChange_NilBroadcaster(t *testing.T) {
-	t.Parallel()
-	_, database := setupReplicationTest(t)
-	h := NewReplicationHandler(database, nil, make([]byte, 32), nil, nil)
-	h.broadcastConfigChange() // must not panic
-}
-
-// ---------------------------------------------------------------------------
-// reloadScheduler — exercises error log path
-// ---------------------------------------------------------------------------
-
-func TestReplicationHandlerReloadScheduler_Error(t *testing.T) {
-	t.Parallel()
-	_, database := setupReplicationTest(t)
-
-	errFn := func() error { return fmt.Errorf("reload failed") }
-	h := NewReplicationHandler(database, nil, make([]byte, 32), errFn, nil)
-	h.reloadScheduler() // should log warning, not panic
 }
 
 // ---------------------------------------------------------------------------

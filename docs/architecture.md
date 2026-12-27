@@ -18,7 +18,7 @@ CLI (Cobra) -> API Server (Chi + WebSocket Hub) -> Handlers -> DB / Storage / En
 | API                | `internal/api/`          | Chi router, REST handlers, WebSocket integration                                                 |
 | MCP                | `internal/mcp/`          | Model Context Protocol tools over streamable HTTP                                                |
 | Job Intake         | `internal/jobs/`         | Applies the same policy to REST and MCP job changes. Imports use a separate path                 |
-| Destination Intake | `internal/destinations/` | Applies the same policy when REST or MCP creates or updates a Destination                        |
+| Destination Intake | `internal/destinations/` | Applies one policy to Destination changes from REST, MCP and recovery path remap                 |
 | Database           | `internal/db/`           | SQLite (WAL, pure-Go driver) with hybrid snapshot + USB shadow                                   |
 | Storage            | `internal/storage/`      | Local, SFTP, SMB, NFS, WebDAV, and S3 adapters (factory-dispatched)                              |
 | Engine             | `internal/engine/`       | Per-type backup/restore handlers (container, VM, ZFS, folder, plugin)                            |
@@ -26,7 +26,7 @@ CLI (Cobra) -> API Server (Chi + WebSocket Hub) -> Handlers -> DB / Storage / En
 | Retention          | `internal/retention/`    | Decides which Restore Points a Retention Policy keeps. The Runner deletes the rest               |
 | Dedup              | `internal/dedup/`        | Keyed-FastCDC chunker, per-destination dedup repo, GC                                            |
 | Crypto             | `internal/crypto/`       | AES-256-GCM, server key, passphrase-derived data keys                                            |
-| Replication        | `internal/replication/`  | Pull-mode replication client + syncer                                                            |
+| Replication        | `internal/replication/`  | Pull-mode replication client + syncer; deletes sources for REST and MCP                          |
 | Scheduler          | `internal/scheduler/`    | Cron-based scheduling                                                                            |
 | WebSocket          | `internal/ws/`           | Real-time event hub for backup progress and config changes                                       |
 | Notify             | `internal/notify/`       | Event registry, channel providers (Unraid, Discord) and the concurrent dispatcher                |
