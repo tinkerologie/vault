@@ -1616,7 +1616,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 			// nothing to filter against, so the volume is captured in full
 			// rather than filtered on mtime alone — which is what dropped
 			// stale-mtime new files in the first place.
-			filterVolume := hasChangedSince && reuseListing && hasBaseline && srcInfo.IsDir()
+			filterVolume := hasChangedSince && filtersVolume(srcInfo, hasBaseline, reuseListing)
 
 			// The volume's SQLite databases, once snapshotted (#791).
 			// Released once the archive and its listing are written.
@@ -1822,6 +1822,25 @@ func unsupportedInode(info os.FileInfo) bool {
 	return info.Mode()&(os.ModeSocket|os.ModeNamedPipe|os.ModeDevice|os.ModeCharDevice|os.ModeIrregular) != 0
 }
 
+// filtersVolume is the rule for which volumes an incremental archives only the
+// changes of: a folder with a readable listing in the parent, of the same tree. All
+// others are archived in full, so the decision to stop the container uses it too.
+func filtersVolume(info os.FileInfo, hasBaseline, sameTree bool) bool {
+	return info.IsDir() && hasBaseline && sameTree
+}
+
+// fileMountListing is the only entry in the baseline of a single-file mount. Only a
+// Deduplicated Destination's parent gives one.
+func fileMountListing(size int64, modTime string) string {
+	return metadataListingEntry(".", size, "", modTime)
+}
+
+// holdsFileMount reports whether the baseline is of a single file as info has it.
+func holdsFileMount(prevPaths map[string]struct{}, info os.FileInfo) bool {
+	_, same := prevPaths[fileMountListing(info.Size(), info.ModTime().UTC().Format(time.RFC3339))]
+	return same && !info.IsDir()
+}
+
 // anyVolumeChangedSince reports whether at least one backupable, restorable,
 // non-skipped, non-excluded volume in mounts has been modified after
 // changedSince. It applies the same skip filters — in the same order — as
@@ -1832,9 +1851,10 @@ func unsupportedInode(info os.FileInfo) bool {
 // prevBySource maps a mount source host path to the paths recorded in the
 // parent restore point's per-volume effective listing; a file absent from that
 // listing is treated as NEW (and therefore changed) even when its mtime
-// predates changedSince (issue #320). A volume that is not in the map is archived
+// predates changedSince (issue #320). A volume that filtersVolume rejects is archived
 // in full, so it counts as changed (#1084), unless it is of a kind that the backup
-// loop skips. A nil map degrades to mtime-only.
+// loop skips, or a single file that the parent holds as it is. A nil map degrades
+// to mtime-only.
 //
 // links, which can be nil, notes the symbolic links of the unchanged volumes.
 //
@@ -1872,19 +1892,16 @@ func anyVolumeChangedSince(ctx context.Context, mounts []container.MountPoint, e
 			// Skipped by the backup loop; never walked (issue #742).
 			continue
 		}
-		prevPaths, hasBaseline := prevBySource[mnt.Source]
-		if prevBySource != nil && !hasBaseline {
-			info, err := os.Lstat(resolved)
-			if err != nil {
-				return nil, false, fmt.Errorf("stat volume %s: %w", mnt.Source, err)
-			}
-			if unsupportedInode(info) {
-				continue
-			}
+		info, err := os.Lstat(resolved)
+		if err != nil {
+			return nil, false, fmt.Errorf("stat volume %s: %w", mnt.Source, err)
 		}
-		changed := true
-		if (prevBySource == nil || hasBaseline) && reuseParentVolumeListing(mnt.Source, resolved, prevResolvedBySource) {
-			var err error
+		if unsupportedInode(info) {
+			continue
+		}
+		prevPaths, hasBaseline := prevBySource[mnt.Source]
+		changed := !holdsFileMount(prevPaths, info)
+		if prevBySource == nil || filtersVolume(info, hasBaseline, reuseParentVolumeListing(mnt.Source, resolved, prevResolvedBySource)) {
 			changed, err = links.pathChanged(ctx, mnt.Destination, resolved, changedSince, prevPaths)
 			if err != nil {
 				return nil, false, fmt.Errorf("checking volume %s changes: %w", mnt.Source, err)
@@ -1918,6 +1935,10 @@ func chunkedPrevBySource(parent *dedup.Manifest, mounts []container.MountPoint, 
 	out := make(map[string]map[string]struct{})
 	for _, mnt := range mounts {
 		if !backupableMount(string(mnt.Type)) || mnt.Source == "" || mnt.Destination == "" {
+			continue
+		}
+		if file, ok := parent.Files[containerVolFilePrefix+mnt.Destination]; ok {
+			out[mnt.Source] = map[string]struct{}{fileMountListing(file.Size, file.ModTime): {}}
 			continue
 		}
 		pe, ok := parent.Files[containerVolPrefix+mnt.Destination]

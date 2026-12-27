@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"slices"
 	"time"
 
 	"github.com/moby/moby/api/types/container"
@@ -211,7 +213,8 @@ type ContainerProbe struct {
 }
 
 // ProbeContainer inspects a container item read-only. The change check
-// compares modification times only (no parent listing); the container's own
+// compares modification times only (no parent listing), except that a single file
+// counts as changed when the backup archives it on every run (#1084); the container's own
 // backup still runs its complete check, so a false "unchanged" can only cost
 // group atomicity, never a live read of a changed volume.
 func (h *ContainerHandler) ProbeContainer(ctx context.Context, item BackupItem) (ContainerProbe, error) {
@@ -244,6 +247,14 @@ func (h *ContainerHandler) ProbeContainer(ctx context.Context, item BackupItem) 
 		_, changed, err := anyVolumeChangedSince(ctx, inspect.Mounts, exclusions, includedMounts, appdataOnly, prefixes, since, nil, nil, nil)
 		if err != nil {
 			return ContainerProbe{}, fmt.Errorf("checking %s for changes: %w", item.Name, err)
+		}
+		// Its own backup archives a single file in full and stops for it. Only a
+		// Deduplicated Destination's parent can show that the file is the same.
+		if streams, _ := item.Settings[SettingStreamedCapture].(bool); !streams {
+			changed = changed || slices.ContainsFunc(p.Sources, func(source string) bool {
+				info, err := os.Lstat(source)
+				return err == nil && !info.IsDir() && !unsupportedInode(info)
+			})
 		}
 		p.Changed = changed
 	}

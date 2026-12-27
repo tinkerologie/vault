@@ -161,6 +161,7 @@ func TestContainerRestoreWithoutAVolumeMap(t *testing.T) {
 		{"a full backup's list without its archive", []map[string]string{plus(without(full, "volumes.json", stableData), stableData+engine.IndexSuffix, list)}, nil, []string{stableData, "/data", "restore point 1"}, nil},
 		{"the same by position", []map[string]string{plus(map[string]string{"config.json": both, "image.tar": image, "volume_0.tar": base}, "volume_1.tar.gz"+engine.ListingSuffix, list)}, nil, []string{"volume_1.tar.gz", "/data", "restore point 1"}, nil},
 		{"the same, another volume picked", []map[string]string{plus(without(full, "volumes.json", stableData), stableData+engine.IndexSuffix, list)}, []string{"/config/base.txt"}, nil, []string{"base.txt"}},
+		{"archives by position, unchanged later, another volume picked", []map[string]string{{"config.json": both, "image.tar": image, "volume_0.tar": base, "volume_1.tar": library}, mapped}, []string{"/config/base.txt"}, nil, []string{"base.txt"}},
 		{"unchanged later, and nowhere", []map[string]string{without(full, "volumes.json", stableData), mapped}, nil, []string{"/data", "restore point 1"}, nil},
 		{"unchanged later, no config.json either", []map[string]string{without(full, "volumes.json", stableData, "config.json"), mapped}, nil, []string{"/data", "restore point 1"}, nil},
 

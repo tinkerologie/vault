@@ -772,6 +772,9 @@ func TestFanoutBuildProbeItemDedupVsClassic(t *testing.T) {
 	if biClassic.Settings["changed_since"] != tClassic.bt.ParentRP.CreatedAt.Format(time.RFC3339) {
 		t.Fatalf("expected changed_since from earliest classic target, got %v", biClassic.Settings["changed_since"])
 	}
+	if biClassic.Settings[engine.SettingStreamedCapture] != false {
+		t.Errorf("a classic capture is marked as streamed: %v", biClassic.Settings)
+	}
 }
 
 // The probe decides whether a Container Group stops, so it must expect a full
@@ -797,6 +800,9 @@ func TestFanoutProbeItemMatchesStreaming(t *testing.T) {
 		bi := buildFanoutProbeItem(tc.job, item, healthy, nil, nil, "/appdata", false)
 		if _, got := bi.Settings["changed_since"]; got != tc.want {
 			t.Errorf("%s: changed_since set = %v, want %v", name, got, tc.want)
+		}
+		if got, _ := bi.Settings[engine.SettingStreamedCapture].(bool); got != tc.want {
+			t.Errorf("%s: streamed = %v, want %v", name, got, tc.want)
 		}
 	}
 }

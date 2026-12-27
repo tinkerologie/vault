@@ -1580,6 +1580,7 @@ func buildFanoutProbeItem(
 	}
 	if earliest, needFull := selectFanoutEarliestParent(healthy, item); !needFull && earliest != nil && (!earliest.dest.DedupEnabled || streamingTarget(job, healthy) != nil) {
 		bi.Settings["changed_since"] = earliest.bt.ParentRP.CreatedAt.Format(time.RFC3339)
+		bi.Settings[engine.SettingStreamedCapture] = earliest.dest.DedupEnabled
 	}
 	return bi
 }

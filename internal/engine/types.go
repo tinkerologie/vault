@@ -44,6 +44,11 @@ type UnchangedVolume struct {
 // when a Deduplicated Destination is delivered from the capture.
 const SettingUnchangedVolumeLinks = "unchanged_volume_links"
 
+// SettingStreamedCapture is the BackupItem.Settings key that tells ProbeContainer
+// that the run writes straight into a Deduplicated Destination. A single file that
+// the parent holds as it is then needs no stop.
+const SettingStreamedCapture = "streamed_capture"
+
 // MetaUnchanged is the BackupResult.Meta key an engine sets when a
 // differential or incremental run captured no changed content for the item.
 // The backup still succeeded and the item stays restorable through the chain;
