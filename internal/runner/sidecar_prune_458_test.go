@@ -2,8 +2,6 @@ package runner
 
 import (
 	"encoding/json"
-	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -31,68 +29,6 @@ func c458Adapter(t *testing.T, dest db.StorageDestination) storage.Adapter {
 	}
 	t.Cleanup(func() { storage.CloseAdapter(a) })
 	return a
-}
-
-// c458ReadFailAdapter lists one sidecar candidate but fails to read it.
-type c458ReadFailAdapter struct {
-	storage.Adapter
-	entries []storage.FileInfo
-}
-
-func (a c458ReadFailAdapter) List(string) ([]storage.FileInfo, error) { return a.entries, nil }
-func (a c458ReadFailAdapter) Read(string) (io.ReadCloser, error) {
-	return nil, errors.New("read refused")
-}
-
-func TestReadItemSidecarBranchesC458(t *testing.T) {
-	r, d, storageDir := setupTestRunner(t)
-	dest := createLocalDest(t, d, storageDir)
-	a := c458Adapter(t, dest)
-	rp := db.RestorePoint{StoragePath: "job/run"}
-
-	// Unknown storage type.
-	if _, ok := r.ReadItemSidecar(db.StorageDestination{Type: "bogus"}, rp, "item", engine.ListingSuffix); ok {
-		t.Fatal("bogus dest should not yield a sidecar")
-	}
-	// Missing item directory: List fails.
-	if _, ok := r.ReadItemSidecar(dest, rp, "missing", engine.ListingSuffix); ok {
-		t.Fatal("missing dir should not yield a sidecar")
-	}
-
-	// A sub-directory and a non-sidecar file only: no candidate.
-	if err := os.MkdirAll(filepath.Join(storageDir, "job", "run", "item", "sub"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	writeStorageFiles(t, a, map[string]string{"job/run/item/readme.txt": "x"})
-	if _, ok := r.ReadItemSidecar(dest, rp, "item", engine.ListingSuffix); ok {
-		t.Fatal("no candidate should yield nothing")
-	}
-
-	// Malformed JSON sidecar.
-	writeStorageFiles(t, a, map[string]string{"job/run/bad/data.tar.listing.json": "{nope"})
-	if _, ok := r.ReadItemSidecar(dest, rp, "bad", engine.ListingSuffix); ok {
-		t.Fatal("malformed sidecar should not parse")
-	}
-
-	// Encrypted sidecar: no passphrase, wrong passphrase, right passphrase.
-	listing := c458IndexJSON(t, engine.TarIndexEntry{Path: "a.txt", Size: 1})
-	writeEncryptedStorageFile(t, a, "job/run/enc/data.tar.listing.json.age", listing, "right-pass")
-	if _, ok := r.readItemSidecar(a, rp, "enc", engine.ListingSuffix, ""); ok {
-		t.Fatal("encrypted sidecar without passphrase should fail")
-	}
-	if _, ok := r.readItemSidecar(a, rp, "enc", engine.ListingSuffix, "wrong-pass"); ok {
-		t.Fatal("wrong passphrase should fail")
-	}
-	idx, ok := r.readItemSidecar(a, rp, "enc", engine.ListingSuffix, "right-pass")
-	if !ok || len(idx.Files) != 1 || idx.Files[0].Path != "a.txt" {
-		t.Fatalf("decrypted sidecar = %+v, %v", idx, ok)
-	}
-
-	// Read failure on the chosen candidate.
-	fail := c458ReadFailAdapter{entries: []storage.FileInfo{{Path: "job/run/x/data.tar.listing.json"}}}
-	if _, ok := r.readItemSidecar(fail, rp, "x", engine.ListingSuffix, ""); ok {
-		t.Fatal("read failure should yield nothing")
-	}
 }
 
 func TestLoadParentListingPathsBranchesC458(t *testing.T) {

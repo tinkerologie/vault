@@ -151,7 +151,7 @@ jobs:
       - name: Lint Windows-only code paths
         # internal/cli is linted for Linux only: its daemon wiring calls
         # Linux-only engine stubs that staticcheck flags under GOOS=windows.
-        run: make lint GOOS=windows LINT_PKGS="./internal/recovery/... ./internal/fsstat/... ./internal/safepath/... ./internal/storage/..."
+        run: make lint GOOS=windows LINT_PKGS="./internal/recovery/... ./internal/contents/... ./internal/fsstat/... ./internal/safepath/... ./internal/storage/..."
 
       - name: Upload Windows binary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -336,7 +336,7 @@ jobs:
       - name: Test portable packages and recover the fixture
         run: |
           VAULT_RECOVERY_FIXTURE="$(cygpath -w "$RUNNER_TEMP/fixture")" \
-            go test ./internal/recovery/... ./internal/fsstat/... ./internal/dedup/... ./internal/crypto/... -count=1 -v
+            go test ./internal/recovery/... ./internal/contents/... ./internal/fsstat/... ./internal/dedup/... ./internal/crypto/... -count=1 -v
           # safepath's other tests describe the daemon's Unix behaviour;
           # JoinRemote is the part a Windows client relies on.
           go test ./internal/safepath/ -run 'JoinRemote' -count=1 -v

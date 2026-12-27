@@ -16,7 +16,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tinkerologie/vault/internal/bounded"
 	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/flash"
@@ -243,7 +242,7 @@ func (s *Session) extractItem(ctx context.Context, p Point, item Item, root stri
 		if err != nil {
 			return err
 		}
-		trees, err := s.treeArchives(p, item)
+		trees, _, err := s.treeArchives(p, item)
 		if err != nil {
 			return err
 		}
@@ -571,10 +570,11 @@ func (c *chunkReader) Read(p []byte) (int, error) {
 // Tree archives are streamed straight from storage into the item folder;
 // other files are copied as-is.
 func (s *Session) extractClassicStep(x *extractor, step Point, item Item, trees map[string]treeArchive, raw bool, rawDir string) error {
-	files, err := s.itemFiles(step, item.Name)
+	stored, err := s.storedItem(step, item.Name)
 	if err != nil {
 		return err
 	}
+	files := stored.Files()
 	if len(files) == 0 {
 		x.skip(item.Name, "no data stored for this item in "+step.StoragePath)
 		return nil
@@ -821,24 +821,21 @@ func (x *extractor) copyHardlink(display, linkTarget string, mode os.FileMode, m
 // the same rule a daemon restore applies. Without a listing every step is
 // written in full.
 func (s *Session) readNewestListing(x *extractor, newest Point, item Item, trees map[string]treeArchive) error {
-	files, err := s.itemFiles(newest, item.Name)
+	stored, err := s.storedItem(newest, item.Name)
 	if err != nil {
 		return err
 	}
 	x.listed, x.covered = map[string]listedKind{}, map[string]treeArchive{}
-	for _, f := range files {
-		if !isSidecar(f.Path) || !strings.HasSuffix(strings.TrimSuffix(f.Path, ".age"), engine.ListingSuffix) {
-			continue
-		}
-		tree, ok := trees[archiveKey(f.Path)]
+	for _, name := range stored.Sidecars(engine.ListingSuffix) {
+		tree, ok := trees[archiveKey(name)]
 		if !ok {
 			continue
 		}
-		var listing engine.TarIndex
-		if err := s.readJSON(f.Path, bounded.IndexBytes, &listing); err != nil {
-			return fmt.Errorf("read listing %s: %w", f.Path, err)
+		listing, err := stored.Index(name)
+		if err != nil {
+			return fmt.Errorf("read listing in %s: %w", newest.StoragePath, err)
 		}
-		x.covered[archiveKey(f.Path)] = tree
+		x.covered[archiveKey(name)] = tree
 		for _, e := range listing.Files {
 			if rel, err := cleanBackupPath(e.Path); err == nil {
 				if tree.isFile {

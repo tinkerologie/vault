@@ -24,6 +24,7 @@ CLI (Cobra) -> API Server (Chi + WebSocket Hub) -> Handlers -> DB / Storage / En
 | Runner      | `internal/runner/`      | Job orchestration, retention, verification, compression                                          |
 | Retention   | `internal/retention/`   | Decides which Restore Points a Retention Policy keeps. The Runner deletes the rest               |
 | Dedup       | `internal/dedup/`       | Keyed-FastCDC chunker, per-destination dedup repo, GC                                            |
+| Contents    | `internal/contents/`    | Reads the file lists and volume maps that a classic backup stores beside its archives            |
 | Crypto      | `internal/crypto/`      | AES-256-GCM, server key, passphrase-derived data keys                                            |
 | Replication | `internal/replication/` | Pull-mode replication client + syncer                                                            |
 | Scheduler   | `internal/scheduler/`   | Cron-based scheduling                                                                            |
@@ -112,6 +113,7 @@ Do not delete `.vault` or `.vault-stage` while Vault is running. Pool discovery 
 │   │   └── handlers/      # Job, Storage, Replication, Settings, Browse, …
 │   ├── cli/               # Cobra subcommands (daemon, replica, dedup, recover)
 │   ├── config/            # Enum constants and shared types
+│   ├── contents/          # File lists and volume maps of a classic backup
 │   ├── crypto/            # Server key, AES-256-GCM, passphrase derivation
 │   ├── db/                # SQLite, repos, hybrid snapshot manager
 │   ├── dedup/             # Keyed-FastCDC chunker, repo, index, GC

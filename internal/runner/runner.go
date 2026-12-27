@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/bounded"
+	"github.com/tinkerologie/vault/internal/contents"
 	"github.com/tinkerologie/vault/internal/crypto"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
@@ -4279,72 +4280,33 @@ func (r *Runner) ReadItemSidecar(dest db.StorageDestination, rp db.RestorePoint,
 	return r.readItemSidecar(adapter, rp, itemName, suffix, "")
 }
 
-// isSidecarBase reports whether base is a valid per-item sidecar name for the
-// given suffix: it must end in suffix (or suffix+".age") AND the part before
-// the suffix must itself be an archive base name — every engine archive
-// (data.tar[.gz|.zst], volume_N.tar[.gz|.zst], image.tar, config.tar) carries
-// ".tar". This rejects unrelated files that merely end in the suffix, which
-// the previous bare HasSuffix match would have accepted (issue #320 review
-// feedback).
-func isSidecarBase(base, suffix string) bool {
-	rest, ok := strings.CutSuffix(base, suffix+".age")
-	if !ok {
-		rest, ok = strings.CutSuffix(base, suffix)
-		if !ok {
-			return false
-		}
-	}
-	return strings.Contains(rest, ".tar")
-}
-
 // readItemSidecar reads a per-item JSON sidecar (tar index or effective
 // listing) for a restore point, decrypting .age variants with the supplied
 // passphrase (falling back to the configured one when empty).
 func (r *Runner) readItemSidecar(adapter storage.Adapter, rp db.RestorePoint, itemName, suffix, passphrase string) (engine.TarIndex, bool) {
-	itemPrefix := path.Join(rp.StoragePath, itemName)
-	entries, err := adapter.List(itemPrefix)
+	stored, err := r.openStoredItem(adapter, rp, itemName, passphrase)
 	if err != nil {
 		return engine.TarIndex{}, false
 	}
-	var candidate string
-	for _, e := range entries {
-		if e.IsDir {
-			continue
-		}
-		if isSidecarBase(path.Base(e.Path), suffix) {
-			candidate = e.Path
-			break
-		}
-	}
-	if candidate == "" {
+	names := stored.Sidecars(suffix)
+	if len(names) == 0 {
 		return engine.TarIndex{}, false
 	}
-	rc, err := adapter.Read(candidate)
+	idx, err := stored.Index(names[0])
 	if err != nil {
-		return engine.TarIndex{}, false
-	}
-	defer rc.Close()
-	var src io.Reader = rc
-	if strings.HasSuffix(candidate, ".age") {
-		pass := passphrase
-		if pass == "" {
-			pass = r.ResolvePassphrase()
-		}
-		if pass == "" {
-			return engine.TarIndex{}, false
-		}
-		dec, decErr := crypto.DecryptReader(pass, rc)
-		if decErr != nil {
-			return engine.TarIndex{}, false
-		}
-		defer dec.Close()
-		src = dec
-	}
-	idx, err := engine.ReadTarIndex(src)
-	if err != nil {
+		log.Printf("runner: restore point %d: file list: %v", rp.ID, err)
 		return engine.TarIndex{}, false
 	}
 	return idx, true
+}
+
+// openStoredItem lists what rp stores for an item, to be read with passphrase,
+// or with the configured one when that is empty.
+func (r *Runner) openStoredItem(adapter storage.Adapter, rp db.RestorePoint, itemName, passphrase string) (*contents.Item, error) {
+	if passphrase == "" {
+		passphrase = r.ResolvePassphrase()
+	}
+	return contents.OpenItem(adapter, path.Join(rp.StoragePath, itemName), passphrase)
 }
 
 // loadParentListingPaths returns the item-relative path set recorded in the
@@ -4365,18 +4327,6 @@ func (r *Runner) loadParentListingPaths(parentRP *db.RestorePoint, dest db.Stora
 		return nil
 	}
 	return engine.ListingPaths(listing)
-}
-
-// closeChainReader pairs a decoded reader with its underlying storage reader
-// so closing the returned ReadCloser releases both.
-type closeChainReader struct {
-	io.Reader
-	outer io.Closer
-	inner io.Closer
-}
-
-func (r closeChainReader) Close() error {
-	return errors.Join(r.outer.Close(), r.inner.Close())
 }
 
 // loadParentVolumeListingPaths reads the parent restore point's volumes.json
@@ -4432,82 +4382,14 @@ func (r *Runner) loadParentVolumeListingPathsWithAdapter(adapter storage.Adapter
 // must be accounted for. It also returns the volumes the point left out as
 // unchanged. A nil first result means a listing is missing or unreadable.
 func (r *Runner) readVolumeListingPaths(adapter storage.Adapter, parentRP *db.RestorePoint, itemName, passphrase string, wanted map[string]bool) (map[string][]string, map[string]string, map[string]bool) {
-	itemPrefix := path.Join(parentRP.StoragePath, itemName)
-	entries, err := adapter.List(itemPrefix)
+	stored, err := r.openStoredItem(adapter, *parentRP, itemName, passphrase)
 	if err != nil {
 		return nil, nil, nil
 	}
-
-	// Index files by base name so the manifest's archive names resolve to
-	// their listing sidecars (encrypted variants included).
-	byName := make(map[string]storage.FileInfo, len(entries))
-	for _, e := range entries {
-		if !e.IsDir {
-			byName[path.Base(e.Path)] = e
-		}
-	}
-
-	resolvePass := func() string {
-		if passphrase != "" {
-			return passphrase
-		}
-		return r.ResolvePassphrase()
-	}
-
-	// openSidecar locates a file by base name (or its .age variant), opens it,
-	// and decrypts it when needed. ok=false on any failure.
-	openSidecar := func(name string) (io.ReadCloser, bool) {
-		info, ok := byName[name]
-		if !ok {
-			info, ok = byName[name+".age"]
-			if !ok {
-				return nil, false
-			}
-		}
-		rc, err := adapter.Read(info.Path)
-		if err != nil {
-			return nil, false
-		}
-		if !strings.HasSuffix(info.Path, ".age") {
-			return rc, true
-		}
-		pass := resolvePass()
-		if pass == "" {
-			_ = rc.Close()
-			return nil, false
-		}
-		dec, decErr := crypto.DecryptReader(pass, rc)
-		if decErr != nil {
-			_ = rc.Close()
-			return nil, false
-		}
-		return closeChainReader{Reader: dec, outer: dec, inner: rc}, true
-	}
-
-	// volumes.json maps each backed-up volume's source host path to its
-	// archive base name (e.g. volume_0.tar.gz). The mount source is the stable
-	// correlation key — the volume_N index can shift when mounts are reordered.
-	manifestRC, ok := openSidecar("volumes.json")
-	if !ok {
-		return nil, nil, nil
-	}
-	var vols []struct {
-		Source string `json:"source"`
-		// ResolvedSource is the symlink-resolved path the listing's relative
-		// paths are keyed to (issue #353). Absent in backups taken before it
-		// was recorded; the engine then trusts the listing only for a source
-		// that resolves to itself.
-		ResolvedSource string `json:"resolved_source,omitempty"`
-		Archive        string `json:"archive,omitempty"`
-		IsFile         bool   `json:"is_file,omitempty"`
-		SkipReason     string `json:"skip_reason,omitempty"`
-		RootMode       uint32 `json:"root_mode,omitempty"`
-		RootUID        int    `json:"root_uid,omitempty"`
-		RootGID        int    `json:"root_gid,omitempty"`
-	}
-	decodeErr := bounded.DecodeJSON(manifestRC, bounded.ManifestBytes, &vols)
-	_ = manifestRC.Close()
-	if decodeErr != nil {
+	// The mount source is the stable correlation key: the volume_N index can
+	// shift when mounts are reordered.
+	vols, err := stored.Volumes()
+	if err != nil {
 		return nil, nil, nil
 	}
 
@@ -4530,18 +4412,13 @@ func (r *Runner) readVolumeListingPaths(adapter storage.Adapter, parentRP *db.Re
 		if wanted != nil && v.IsFile {
 			continue // a single file has no listing and needs none
 		}
-		listingRC, ok := openSidecar(v.Archive + engine.ListingSuffix)
-		if !ok {
+		idx, err := stored.Index(v.Archive + engine.ListingSuffix)
+		if err != nil {
 			// All-or-nothing (issue #320 review follow-up): a single
 			// missing listing would leave that volume on mtime-only
 			// filtering in the engine — silently dropping a NEW
 			// stale-mtime file. Returning nil makes the caller clear
 			// changed_since and degrade to a full archive instead.
-			return nil, nil, nil
-		}
-		idx, err := engine.ReadTarIndex(listingRC)
-		_ = listingRC.Close()
-		if err != nil {
 			return nil, nil, nil
 		}
 		paths := engine.ListingPaths(idx)

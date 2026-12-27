@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/tinkerologie/vault/internal/bounded"
+	"github.com/tinkerologie/vault/internal/contents"
 	"github.com/tinkerologie/vault/internal/drill"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/storage"
@@ -73,16 +73,7 @@ func classifyContainerDrillFile(base string) (drillFileKind, string) {
 	return drillFileBase, ""
 }
 
-// classicVolumeEntry mirrors the fields of a classic container's volumes.json
-// needed for drill listing and selective staging.
-type classicVolumeEntry struct {
-	Destination string `json:"destination"`
-	BackedUp    bool   `json:"backed_up"`
-	Archive     string `json:"archive,omitempty"`
-	IsFile      bool   `json:"is_file,omitempty"`
-}
-
-func mapVolumeDestinations(vols []classicVolumeEntry) (map[string]string, []string) {
+func mapVolumeDestinations(vols []contents.Volume) (map[string]string, []string) {
 	byArchive := make(map[string]string, len(vols))
 	allDests := make([]string, 0, len(vols))
 	for _, v := range vols {
@@ -95,27 +86,6 @@ func mapVolumeDestinations(vols []classicVolumeEntry) (map[string]string, []stri
 		}
 	}
 	return byArchive, allDests
-}
-
-func readClassicVolumesJSON(adapter storage.Adapter, byName map[string]string, pass string) ([]classicVolumeEntry, bool, error) {
-	p := byName["volumes.json"]
-	if p == "" {
-		p = byName["volumes.json.age"]
-	}
-	if p == "" {
-		return nil, false, nil
-	}
-	rc, err := openDrillSidecar(adapter, p, pass)
-	if err != nil {
-		return nil, true, fmt.Errorf("reading volumes.json: %w", err)
-	}
-	var volumes []classicVolumeEntry
-	err = bounded.DecodeJSON(rc, bounded.ManifestBytes, &volumes)
-	_ = rc.Close()
-	if err != nil {
-		return nil, true, fmt.Errorf("reading volumes.json: %w", err)
-	}
-	return volumes, true, nil
 }
 
 // isChainMergeSidecar reports whether base is one of the plain metadata
@@ -135,7 +105,7 @@ func isChainMergeSidecar(base string) bool {
 // buildContainerStepDownload computes the drill download breakdown for one
 // classic container chain step (#858), matching stageContainerDrillFilter's
 // exact selection rules so the staging budget reflects what will be fetched.
-func buildContainerStepDownload(entries []storage.FileInfo, expected map[string]string, vols []classicVolumeEntry) drill.StepDownload {
+func buildContainerStepDownload(entries []storage.FileInfo, expected map[string]string, vols []contents.Volume) drill.StepDownload {
 	restoreFiles, _, err := selectRestoreObjects(entries, expected)
 	if err != nil {
 		restoreFiles = make([]storage.FileInfo, 0, len(entries))
@@ -175,18 +145,13 @@ func buildContainerStepDownload(entries []storage.FileInfo, expected map[string]
 	return sd
 }
 
-func readStagedVolumesJSON(manifestPath string, limit int64) ([]classicVolumeEntry, error) {
+func readStagedVolumesJSON(manifestPath string) ([]contents.Volume, error) {
 	f, err := os.Open(manifestPath) // #nosec G304 -- manifestPath is vault-controlled staging
 	if err != nil {
 		return nil, fmt.Errorf("reading volumes.json: %w", err)
 	}
-	var vols []classicVolumeEntry
-	err = bounded.DecodeJSON(f, limit, &vols)
-	_ = f.Close()
-	if err != nil {
-		return nil, fmt.Errorf("reading volumes.json: %w", err)
-	}
-	return vols, nil
+	defer f.Close()
+	return contents.DecodeVolumes(f)
 }
 
 // stageContainerDrillFilter narrows restoreFiles for an isolated classic
@@ -224,7 +189,7 @@ func (r *Runner) stageContainerDrillFilter(
 			return nil, 0, err
 		}
 		alreadyDone = 1
-		vols, err := readStagedVolumesJSON(filepath.Join(tmpDir, "volumes.json"), bounded.ManifestBytes)
+		vols, err := readStagedVolumesJSON(filepath.Join(tmpDir, "volumes.json"))
 		if err != nil {
 			return nil, 0, err
 		}
