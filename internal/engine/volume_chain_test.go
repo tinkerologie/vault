@@ -115,6 +115,35 @@ func TestMergeLeavesOutAFileThatAFolderReplaced(t *testing.T) {
 	}
 }
 
+// A step that recorded a single file ends what the merge reads, also when the
+// archive of the file is gone: the folder before it is another one (#1088).
+func TestMergeStopsAtASingleFileWhoseArchiveIsGone(t *testing.T) {
+	entry := `[{"source":"/s/app","destination":"/app","backed_up":true,"archive":%q%s}]`
+	stable := volumeArchiveBase("/s/app")
+	for name, file := range map[string]string{"named": stable, "nameless": "", "by position": "volume_0.tar"} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			out := filepath.Join(root, "out")
+			if err := MergeContainerChainStaging(t.Context(), []string{
+				stageStep(t, filepath.Join(root, "a"), map[string]string{"volumes.json": fmt.Sprintf(entry, stable, ""), stable: "old.txt"}),
+				stageStep(t, filepath.Join(root, "b"), map[string]string{"volumes.json": fmt.Sprintf(entry, file, `,"is_file":true`)}),
+				stageStep(t, filepath.Join(root, "c"), map[string]string{"volumes.json": fmt.Sprintf(entry, stable, ""), stable: "new.txt"}),
+			}, out); err != nil {
+				t.Fatal(err)
+			}
+			dest := t.TempDir()
+			if err := untarDirectory(t.Context(), filepath.Join(out, stable), dest); err != nil {
+				t.Fatal(err)
+			}
+			for name, want := range map[string]bool{"old.txt": false, "new.txt": true} {
+				if _, err := os.Stat(filepath.Join(dest, name)); (err == nil) != want {
+					t.Errorf("%s: %v", name, err)
+				}
+			}
+		})
+	}
+}
+
 // Stop ends the check, also with a volumes.json of many entries, and those do not
 // take quadratic time.
 func TestMergeCheckOfManyVolumesStops(t *testing.T) {

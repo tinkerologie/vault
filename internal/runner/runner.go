@@ -4900,6 +4900,7 @@ func (r *Runner) stageRestorePointItemFrom(ctx context.Context, job db.Job, dest
 		r.runLog(reporter.RunID, runLogLevelWarn,
 			fmt.Sprintf("Ignored %d file(s) in the backup of %s that this backup never recorded: %s", len(unlisted), itemName, strings.Join(unlisted, ", ")), nil)
 	}
+	restoreFiles = storedFilesFrom(ctx).withoutUnpicked(restoreFiles, restorePoint.ID)
 	if requireImageRef {
 		foundImageRef := false
 		for _, fi := range restoreFiles {

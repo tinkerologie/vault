@@ -105,6 +105,52 @@ func (c *chain) lostVolumes(selection []string) ([]LostArchive, error) {
 	return lost, c.ctx.Err()
 }
 
+// UnpickedArchives returns, for each step of a container's chain, the names up to
+// ".tar" of the volume archives that a restore of selection takes nothing from. An
+// archive that no step can tell the volume of is not among them.
+func (r *Reader) UnpickedArchives(ctx context.Context, q Query, selection []string) ([]map[string]bool, error) {
+	if len(q.Chain) == 0 {
+		return nil, nil
+	}
+	c := newChain(ctx, r, q)
+	c.unmapped = true
+	last := c.step(len(q.Chain) - 1)
+	if last.err != nil {
+		return nil, last.err
+	}
+	newest := last.chainStep()
+	picked := engine.NewVolumeSelection(selection, newest.Destinations())
+	// A step without a volumes.json can call an archive by position, while the
+	// merge looks for the name that Vault makes from the source.
+	bySource := map[string][]string{}
+	for _, v := range newest.Volumes {
+		if v.Source != "" {
+			bySource[v.Source] = append(bySource[v.Source], v.Destination)
+		}
+	}
+	out := make([]map[string]bool, len(q.Chain))
+	for i, st := range q.Chain {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if st.Manifest != nil {
+			continue
+		}
+		out[i] = map[string]bool{}
+		for source, dests := range bySource {
+			if !picked.Any(dests) {
+				out[i][engine.VolumeArchiveCandidates("", source, -1)[0]] = true
+			}
+		}
+		for archive, dests := range c.step(i).chainStep().Readers(newest) {
+			if !picked.Any(dests) {
+				out[i][archive] = true
+			}
+		}
+	}
+	return out, ctx.Err()
+}
+
 func (c *chain) lostTrees(selection []string) ([]LostArchive, error) {
 	base := "data.tar"
 	if c.q.Type == "plugin" {

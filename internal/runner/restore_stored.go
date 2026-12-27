@@ -28,6 +28,10 @@ type storedFiles struct {
 	// unneeded names, by Restore Point, what is gone and what the restore can do
 	// without: an archive by its name up to ".tar", or volumes.json.
 	unneeded map[int64][]string
+	// unpicked holds, by Restore Point, the volume archives of a container that a
+	// partial restore takes nothing from, by their names up to ".tar". It does not
+	// download them, so a fault in one does not matter either (#1088).
+	unpicked map[int64]map[string]bool
 	// newest is the last step of a container's chain, when its volumes.json can
 	// be read. A drill picks the archives of the other steps by its volumes.
 	newest *engine.VolumeStep
@@ -40,12 +44,24 @@ func storedFilesFrom(ctx context.Context) storedFiles {
 	return found
 }
 
-// unneededIn gives the merge and the restore the unneeded files of a step that is
-// staged in dir.
+// unneededIn gives the merge and the restore the files that a step staged in dir
+// can lack.
 func (s storedFiles) unneededIn(dir string, point int64, into map[string]bool) {
 	for _, base := range s.unneeded[point] {
 		into[filepath.Join(dir, base)] = true
 	}
+	for base := range s.unpicked[point] {
+		into[filepath.Join(dir, base)] = true
+	}
+}
+
+// withoutUnpicked drops the archives, and their lists, that the restore takes
+// nothing from.
+func (s storedFiles) withoutUnpicked(files []storage.FileInfo, point int64) []storage.FileInfo {
+	unpicked := s.unpicked[point]
+	return slices.DeleteFunc(files, func(f storage.FileInfo) bool {
+		return unpicked[engine.TarBaseName(filepath.Base(f.Path))]
+	})
 }
 
 // storedStep is what one step of a Backup Chain recorded and stores of an item.
@@ -97,13 +113,11 @@ func (r *Runner) checkStoredFiles(ctx context.Context, chain []db.RestorePoint, 
 			return storedFiles{}, err
 		}
 		item, err := rd.Open(q.Chain[i].Dir)
-		if err != nil && !storage.IsNotExist(err) {
+		if err != nil {
 			return storedFiles{}, fmt.Errorf("listing restore files: %w", err)
 		}
-		if err == nil {
-			for _, f := range item.Files() {
-				s.stored = append(s.stored, path.Base(f.Path))
-			}
+		for _, f := range item.Files() {
+			s.stored = append(s.stored, path.Base(f.Path))
 		}
 		for name := range rp.ItemChecksums(itemName) {
 			s.recorded = append(s.recorded, name)
@@ -112,7 +126,10 @@ func (r *Runner) checkStoredFiles(ctx context.Context, chain []db.RestorePoint, 
 			}
 		}
 		slices.Sort(s.missing)
-		if len(s.stored) == 0 {
+		switch {
+		case len(s.stored) == 0 && (itemType == "folder" || itemType == "plugin" && s.recorded != nil):
+			// The step stays in the chain, so that lostArchives reports its archive.
+		case len(s.stored) == 0:
 			q.Chain[i].Absent = true
 			// An old Restore Point does not record its items. If it stores
 			// nothing of this one, the item was added to the Job later (#355).
@@ -122,14 +139,14 @@ func (r *Runner) checkStoredFiles(ctx context.Context, chain []db.RestorePoint, 
 			if s.recorded == nil && (recorded || i == len(chain)-1 || !usesMergedRestoreChain(itemType)) {
 				gone = append(gone, fmt.Sprintf("restore point %d no longer holds any file of it", rp.ID))
 			}
-		} else if s.recorded == nil {
+		case s.recorded == nil:
 			for _, file := range alwaysStored(itemType, s.stored, i == len(chain)-1) {
 				gone = append(gone, fmt.Sprintf("restore point %d no longer holds %s", rp.ID, file))
 			}
 		}
 	}
 
-	if n := len(steps); n == 0 || len(steps[n-1].stored) == 0 {
+	if n := len(steps); n == 0 || q.Chain[n-1].Absent {
 		// Nothing of the last step is left to compare with, and what it
 		// recorded is reported below.
 		q.Chain = nil
@@ -143,6 +160,11 @@ func (r *Runner) checkStoredFiles(ctx context.Context, chain []db.RestorePoint, 
 		if last, err := rd.Open(q.Chain[len(q.Chain)-1].Dir); err == nil {
 			if volumes, err := last.Volumes(); err == nil {
 				found.newest = volumeStep(volumes)
+			}
+		}
+		if len(filePaths) > 0 && !engine.IsIsolatedDrill(ctx) {
+			if found.unpicked, err = unpickedArchives(ctx, rd, q, steps, filePaths); err != nil {
+				return storedFiles{}, err
 			}
 		}
 	}
@@ -261,6 +283,20 @@ func lostArchives(ctx context.Context, rd *contents.Reader, q contents.Query, st
 		}
 	}
 	return lost, mapped, nil
+}
+
+// unpickedArchives fills in storedFiles.unpicked. Without a list of the volumes it
+// names nothing, and the restore downloads everything.
+func unpickedArchives(ctx context.Context, rd *contents.Reader, q contents.Query, steps []storedStep, filePaths []string) (map[int64]map[string]bool, error) {
+	byStep, err := rd.UnpickedArchives(ctx, q, filePaths)
+	if err != nil {
+		return nil, ctx.Err()
+	}
+	out := map[int64]map[string]bool{}
+	for i, archives := range byStep {
+		out[steps[i].point.ID] = archives
+	}
+	return out, nil
 }
 
 // recordedLosses corrects what was worked out for the steps without a volumes.json
@@ -416,6 +452,9 @@ func (f *recordedFiles) close() {
 func (f *recordedFiles) List(dir string) ([]storage.FileInfo, error) {
 	p := f.points[dir]
 	files, err := storage.ListContext(f.ctx, p.adapter, dir)
+	if storage.IsNotExist(err) {
+		return nil, nil // object storage lists a step that lost everything as empty
+	}
 	if err != nil {
 		return nil, err
 	}

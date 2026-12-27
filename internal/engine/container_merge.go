@@ -172,21 +172,23 @@ func MergeContainerChainStagingSelected(ctx context.Context, stepDirs []string, 
 		var newest string
 		first := 0 // the oldest step that counts
 		for i, dir := range slices.Backward(stepDirs) {
-			stepBase, ok := perStep[i][base]
-			if !ok {
-				continue
+			archive := ""
+			if stepBase, ok := perStep[i][base]; ok {
+				archive = mergeSource(ctx, dir, stepBase)
 			}
-			archive := mergeSource(ctx, dir, stepBase)
-			if archive == "" {
-				continue
-			}
-			file := steps[i].holdsSingleFile(stepBase)
-			if newest == "" {
-				newest = archive
-			} else if file {
+			// The step's own record counts, also when the archive is gone.
+			file := steps[i].holdsSingleFile(base, perStep[i][base])
+			if file && newest != "" {
 				break
 			}
-			if first = i; file {
+			if archive != "" {
+				first = i
+				if newest == "" {
+					newest = archive
+				}
+			}
+			if file {
+				first = i
 				break
 			}
 		}
@@ -377,10 +379,12 @@ func checkMergeArchives(ctx context.Context, stepDirs []string, steps []*VolumeS
 	return nil
 }
 
-// holdsSingleFile reports whether the archive holds a single-file mount.
-func (s *VolumeStep) holdsSingleFile(archiveBase string) bool {
+// holdsSingleFile reports whether the step stored a single-file mount in the
+// archive that has this canonical name, or this name in the step.
+func (s *VolumeStep) holdsSingleFile(canonical, stepBase string) bool {
 	return slices.ContainsFunc(s.Volumes, func(v VolumeManifestEntry) bool {
-		return v.IsFile && v.BackedUp && slices.Contains(v.archiveBases(), archiveBase)
+		return v.IsFile && v.BackedUp && (v.Source != "" && volumeArchiveBase(v.Source) == canonical ||
+			stepBase != "" && slices.Contains(v.archiveBases(), stepBase))
 	})
 }
 
