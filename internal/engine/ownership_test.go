@@ -294,7 +294,7 @@ func TestApplyVolumeRootMeta(t *testing.T) {
 // A backup taken before root metadata existed decodes as zeroes, and the
 // restore must read that as "not recorded" rather than as mode 0.
 func TestVolumeManifestEntryRootDefaults(t *testing.T) {
-	var entry volumeManifestEntry
+	var entry VolumeManifestEntry
 	if err := json.Unmarshal([]byte(`{"index":0,"source":"/mnt/appdata/x","destination":"/config","backed_up":true}`), &entry); err != nil {
 		t.Fatal(err)
 	}

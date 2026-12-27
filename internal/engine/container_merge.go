@@ -219,7 +219,7 @@ func stepVolumeDestinations(stepDir string) (map[string]string, []string) {
 	if err != nil {
 		return out, nil
 	}
-	var manifest []volumeManifestEntry
+	var manifest []VolumeManifestEntry
 	if json.Unmarshal(data, &manifest) != nil {
 		return out, nil
 	}
@@ -252,7 +252,7 @@ func canonicalVolumeArchives(stepDir string) (map[string]string, error) {
 		// A manifest that exists but will not parse must stop the merge.
 		// Falling back to filename-only grouping here is what silently drops
 		// a base full's data when the chain spans the #352 naming change.
-		var manifest []volumeManifestEntry
+		var manifest []VolumeManifestEntry
 		if err := json.Unmarshal(data, &manifest); err != nil {
 			return nil, fmt.Errorf("parsing volumes.json in chain step %s: %w", stepDir, err)
 		}
@@ -322,7 +322,7 @@ func mergeVolumeRoots(stepDirs []string, outDir string) error {
 // comes back as it is. A reviewed restore compares a digest of the result, so the
 // review and the merge both call this.
 func completeVolumeRoots(volumes []byte, steps [][]byte) ([]byte, error) {
-	var manifest []volumeManifestEntry
+	var manifest []VolumeManifestEntry
 	if err := json.Unmarshal(volumes, &manifest); err != nil {
 		return nil, fmt.Errorf("parsing volumes.json: %w", err)
 	}
@@ -333,11 +333,11 @@ func completeVolumeRoots(volumes []byte, steps [][]byte) ([]byte, error) {
 			continue
 		}
 		for _, data := range slices.Backward(steps) {
-			var step []volumeManifestEntry
+			var step []VolumeManifestEntry
 			if err := json.Unmarshal(data, &step); err != nil {
 				return nil, fmt.Errorf("parsing volumes.json of an earlier chain step: %w", err)
 			}
-			stored := slices.IndexFunc(step, func(e volumeManifestEntry) bool { return e.BackedUp && e.Source == entry.Source })
+			stored := slices.IndexFunc(step, func(e VolumeManifestEntry) bool { return e.BackedUp && e.Source == entry.Source })
 			if stored >= 0 {
 				entry.RootMode, entry.RootUID, entry.RootGID = step[stored].RootMode, step[stored].RootUID, step[stored].RootGID
 				entry.IsFile = step[stored].IsFile

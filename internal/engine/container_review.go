@@ -336,8 +336,8 @@ func (h *ContainerHandler) reviewContainerRestore(ctx context.Context, item Back
 	return result, trustErr
 }
 
-func decodeContainerVolumes(body []byte) ([]volumeManifestEntry, error) {
-	var manifest []volumeManifestEntry
+func decodeContainerVolumes(body []byte) ([]VolumeManifestEntry, error) {
+	var manifest []VolumeManifestEntry
 	if body != nil {
 		if err := json.Unmarshal(body, &manifest); err != nil {
 			return nil, err

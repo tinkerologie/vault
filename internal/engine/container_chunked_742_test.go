@@ -167,7 +167,7 @@ func TestContainerBackupSkipsSystemPathMounts742(t *testing.T) {
 			if err != nil || !present {
 				t.Fatalf("readVolumeManifest error = %v, present = %v", err, present)
 			}
-			byDest := map[string]volumeManifestEntry{}
+			byDest := map[string]VolumeManifestEntry{}
 			for _, e := range entries {
 				byDest[e.Destination] = e
 			}

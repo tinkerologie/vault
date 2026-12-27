@@ -97,7 +97,7 @@ func volumeListing(t *testing.T, dir, source string) (map[string][]string, map[s
 	if err != nil {
 		t.Fatal(err)
 	}
-	var vols []volumeManifestEntry
+	var vols []VolumeManifestEntry
 	if err := json.Unmarshal(raw, &vols); err != nil {
 		t.Fatal(err)
 	}

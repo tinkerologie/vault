@@ -1658,7 +1658,7 @@ func TestBackup_AppdataOnly_MixedMounts(t *testing.T) {
 		t.Fatalf("expected 3 entries in volumes.json, got %d", len(manifestEntries))
 	}
 
-	byDest := make(map[string]volumeManifestEntry)
+	byDest := make(map[string]VolumeManifestEntry)
 	for _, e := range manifestEntries {
 		byDest[e.Destination] = e
 	}

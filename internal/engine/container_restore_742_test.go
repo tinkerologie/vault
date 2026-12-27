@@ -31,7 +31,7 @@ func TestContainerRestoreHonoursDeliberateSkips742(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var entries []volumeManifestEntry
+			var entries []VolumeManifestEntry
 			if err := json.Unmarshal(raw, &entries); err != nil {
 				t.Fatal(err)
 			}
@@ -81,7 +81,7 @@ func TestReviewClassicChainDeliberateSkipIsConfigurationOnly742(t *testing.T) {
 	config := ctrcovConfig(t, "/app", "nginx:1", false, nil, ctrcovMount{Type: "bind", Source: dir, Destination: "/config"})
 	base := ContainerBackupMetadata{
 		Inspect: config,
-		Volumes: ctrcovJSON(t, []volumeManifestEntry{{Index: 0, Source: dir, Destination: "/config", BackedUp: true, Archive: "volume_0.tar"}}),
+		Volumes: ctrcovJSON(t, []VolumeManifestEntry{{Index: 0, Source: dir, Destination: "/config", BackedUp: true, Archive: "volume_0.tar"}}),
 		Files:   []string{"image.tar", "volume_0.tar"},
 	}
 	for _, tc := range []struct {
@@ -93,7 +93,7 @@ func TestReviewClassicChainDeliberateSkipIsConfigurationOnly742(t *testing.T) {
 	} {
 		t.Run(tc.reason, func(t *testing.T) {
 			diff := ContainerBackupMetadata{
-				Volumes: ctrcovJSON(t, []volumeManifestEntry{{Index: 0, Source: dir, Destination: "/config", BackedUp: false, SkipReason: tc.reason}}),
+				Volumes: ctrcovJSON(t, []VolumeManifestEntry{{Index: 0, Source: dir, Destination: "/config", BackedUp: false, SkipReason: tc.reason}}),
 			}
 			h := &ContainerHandler{cli: &fakeDocker458{}}
 			review, err := h.ReviewClassicRestore(trustedCtrcovContext(t), BackupItem{Name: "app"}, []ContainerBackupMetadata{base, diff}, "", false)
@@ -112,7 +112,7 @@ func TestReviewClassicChainDeliberateSkipIsConfigurationOnly742(t *testing.T) {
 // (issue #742 review).
 func TestDeliberatelySkippedMatchesDestination742(t *testing.T) {
 	t.Parallel()
-	manifest := []volumeManifestEntry{
+	manifest := []VolumeManifestEntry{
 		{Index: 0, Source: "/mnt/cache/appdata/app", Destination: "/cache", BackedUp: false, SkipReason: "matches exclusion pattern"},
 		{Index: 1, Source: "/mnt/cache/appdata/app", Destination: "/config", BackedUp: true, Archive: "volume_x.tar"},
 		{Index: 2, Source: "/mnt/user/data", Destination: "/data", BackedUp: false, SkipReason: SkipReasonUnchanged},
@@ -143,13 +143,13 @@ func TestContainerRestoreSharedSourceOneExcluded742(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var entries []volumeManifestEntry
+	var entries []VolumeManifestEntry
 	if err := json.Unmarshal(raw, &entries); err != nil {
 		t.Fatal(err)
 	}
 	// Prepend an excluded entry for the same source at another destination,
 	// so a source-only lookup finds it first.
-	entries = append([]volumeManifestEntry{{Index: 9, Source: fx.volDir, Destination: "/cache", BackedUp: false, SkipReason: "matches exclusion pattern"}}, entries...)
+	entries = append([]VolumeManifestEntry{{Index: 9, Source: fx.volDir, Destination: "/cache", BackedUp: false, SkipReason: "matches exclusion pattern"}}, entries...)
 	data, err := json.Marshal(entries)
 	if err != nil {
 		t.Fatal(err)

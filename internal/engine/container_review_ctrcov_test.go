@@ -70,7 +70,7 @@ func TestCtrcovReviewClassicRestoreDescribesEachVolumeEffect(t *testing.T) {
 		ctrcovMount{Type: "bind", Source: skipped, Destination: "/cache"},
 		ctrcovMount{Type: "tmpfs", Destination: "/tmp"},
 	)
-	volumes := ctrcovJSON(t, []volumeManifestEntry{
+	volumes := ctrcovJSON(t, []VolumeManifestEntry{
 		{Index: 0, Source: deep, BackedUp: true, Archive: volumeArchiveBase(deep) + ".zst"},
 		{Index: 1, Source: file, BackedUp: true, IsFile: true, Archive: volumeArchiveBase(file)},
 		{Index: 2, Source: skipped, SkipReason: "excluded by label"},
@@ -127,11 +127,11 @@ func TestCtrcovReviewClassicChainMapsArchivesBySource(t *testing.T) {
 	// chain merge re-keys it by source so the differential still pairs up.
 	base := ContainerBackupMetadata{
 		Inspect: config,
-		Volumes: ctrcovJSON(t, []volumeManifestEntry{{Index: 0, Source: dir, BackedUp: true, Archive: "volume_0.tar"}}),
+		Volumes: ctrcovJSON(t, []VolumeManifestEntry{{Index: 0, Source: dir, BackedUp: true, Archive: "volume_0.tar"}}),
 		Files:   []string{"image.tar", "volume_0.tar"},
 	}
 	diff := ContainerBackupMetadata{
-		Volumes: ctrcovJSON(t, []volumeManifestEntry{{Index: 0, Source: dir, BackedUp: true, Archive: "volume_0.tar"}}),
+		Volumes: ctrcovJSON(t, []VolumeManifestEntry{{Index: 0, Source: dir, BackedUp: true, Archive: "volume_0.tar"}}),
 		Files:   []string{"volume_0.tar.gz"},
 	}
 	h := &ContainerHandler{cli: &fakeDocker458{}}
@@ -152,7 +152,7 @@ func TestCtrcovReviewClassicChainMapsArchivesBySource(t *testing.T) {
 func TestCtrcovReviewClassicChainReportsTheNewestStepsDump(t *testing.T) {
 	dir := t.TempDir()
 	config := ctrcovConfig(t, "/app", "nginx:1", true, nil, ctrcovMount{Type: "bind", Source: dir, Destination: "/data"})
-	entries := ctrcovJSON(t, []volumeManifestEntry{{Index: 0, Source: dir, BackedUp: true, Archive: "volume_0.tar"}})
+	entries := ctrcovJSON(t, []VolumeManifestEntry{{Index: 0, Source: dir, BackedUp: true, Archive: "volume_0.tar"}})
 	base := ContainerBackupMetadata{Inspect: config, Volumes: entries,
 		Files: []string{"image.tar", "volume_0.tar", RedisDumpFile, DatabaseReplayMarker}}
 	h := &ContainerHandler{cli: &fakeDocker458{}}
@@ -195,7 +195,7 @@ func TestCtrcovReviewClassicRestoreRefusals(t *testing.T) {
 		{name: "no image", steps: []ContainerBackupMetadata{{Inspect: plain(), Files: []string{"config.json"}}}, want: "no container image archive"},
 		{name: "recorded archive missing", steps: []ContainerBackupMetadata{{
 			Inspect: plain(), Files: []string{"image.tar"},
-			Volumes: ctrcovJSON(t, []volumeManifestEntry{{Source: dir, BackedUp: true, Archive: volumeArchiveBase(dir)}}),
+			Volumes: ctrcovJSON(t, []VolumeManifestEntry{{Source: dir, BackedUp: true, Archive: volumeArchiveBase(dir)}}),
 		}}, want: "recorded container volume archive is missing"},
 		{name: "required archive missing", steps: []ContainerBackupMetadata{{
 			Inspect: plain(ctrcovMount{Type: "bind", Source: dir, Destination: "/config"}), Files: []string{"image.tar"},
@@ -257,7 +257,7 @@ func TestCtrcovReviewClassicRestoreToDestinationRewritesTargets(t *testing.T) {
 	h := &ContainerHandler{cli: &fakeDocker458{}}
 	review, err := h.ReviewClassicRestore(trustedCtrcovContext(t), BackupItem{Name: "app"},
 		[]ContainerBackupMetadata{{Inspect: config, Files: []string{"image.tar", volumeArchiveBase("/mnt/user/appdata/app")},
-			Volumes: ctrcovJSON(t, []volumeManifestEntry{
+			Volumes: ctrcovJSON(t, []VolumeManifestEntry{
 				{Index: 0, Source: "/mnt/user/appdata/app", BackedUp: true, Archive: volumeArchiveBase("/mnt/user/appdata/app")},
 				{Index: 1, Source: "/var/lib/docker/volumes/named/_data", SkipReason: "excluded by label"},
 			})}}, dest, false)
