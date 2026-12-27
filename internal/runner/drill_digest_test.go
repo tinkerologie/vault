@@ -611,7 +611,7 @@ func TestSQLiteRestoreDrillOfClassicDigestOnlyContainer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(parseItemChecksums(rp.Metadata, "plex")) != 0 {
+		if len(rp.ItemChecksums("plex")) != 0 {
 			t.Fatalf("expected no checksums when verify_backup=false, got metadata=%s", rp.Metadata)
 		}
 		if err := os.Remove(filepath.Join(storageRoot, rp.StoragePath, "plex", engine.ContainerImageRefFile)); err != nil {

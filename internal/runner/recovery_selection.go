@@ -1,7 +1,6 @@
 package runner
 
 import (
-	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -63,50 +62,26 @@ func IdentifyPoint(p db.RestorePoint) PointIdentity {
 // Membership derives existence only from the Restore Point's recorded items.
 // An explicitly recorded different type never counts as a match.
 func Membership(point db.RestorePoint, item ItemSelection) Status {
-	names, known := point.BackedUpItems()
-	if !known {
+	names, complete := point.BackedUpItems()
+	_, found := names[item.ItemName]
+	switch {
+	case !found && !complete:
 		return Unknown
-	}
-	if _, found := names[item.ItemName]; !found || recordedItemType(point, item) == Missing {
+	case !found || recordedItemType(point, item) == Missing:
 		return Missing
 	}
 	return Confirmed
 }
 
 func recordedItemType(point db.RestorePoint, item ItemSelection) Status {
-	var meta struct {
-		ItemTypes     map[string]string `json:"item_types"`
-		VMCheckpoints map[string]string `json:"vm_checkpoints"`
-		ManifestItems []struct {
-			Name string `json:"name"`
-			Type string `json:"type"`
-		} `json:"manifest_items"`
-	}
-	if json.Unmarshal([]byte(point.Metadata), &meta) != nil {
+	matches, known := point.RecordsItemType(item.ItemName, item.ItemType)
+	switch {
+	case !known:
 		return Unknown
+	case matches:
+		return Confirmed
 	}
-	if kind := meta.ItemTypes[item.ItemName]; kind != "" {
-		if kind == item.ItemType {
-			return Confirmed
-		}
-		return Missing
-	}
-	if meta.VMCheckpoints[item.ItemName] != "" {
-		if item.ItemType == "vm" {
-			return Confirmed
-		}
-		return Missing
-	}
-	result := Unknown
-	for _, entry := range meta.ManifestItems {
-		if entry.Name == item.ItemName && entry.Type != "" {
-			if entry.Type == item.ItemType {
-				return Confirmed
-			}
-			result = Missing
-		}
-	}
-	return result
+	return Missing
 }
 
 // Some older folder records use the source path as the item name. Labels

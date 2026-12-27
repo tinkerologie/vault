@@ -1,7 +1,6 @@
 package runner
 
 import (
-	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -56,10 +55,7 @@ func localRestoreName(name string) string {
 // itself. Imported rows take their metadata, checksums included, from the backup's
 // own manifest, and replicas from a peer, so neither can vouch for anything.
 func (r *Runner) restorePointProvenanceLocal(rp db.RestorePoint) bool {
-	var meta struct {
-		Imported bool `json:"imported"`
-	}
-	if err := json.Unmarshal([]byte(rp.Metadata), &meta); err != nil || meta.Imported || rp.SourceID != 0 {
+	if imported, known := rp.Imported(); imported || !known || rp.SourceID != 0 {
 		return false
 	}
 	job, err := r.db.GetJob(rp.JobID)
@@ -92,7 +88,7 @@ func (r *Runner) chainSidecarsVouched(chain []db.RestorePoint, itemName string) 
 		if !rpContainsItem(rp, itemName) {
 			continue
 		}
-		if !r.restorePointProvenanceLocal(rp) || len(parseItemChecksums(rp.Metadata, itemName)) == 0 {
+		if !r.restorePointProvenanceLocal(rp) || len(rp.ItemChecksums(itemName)) == 0 {
 			return false
 		}
 	}

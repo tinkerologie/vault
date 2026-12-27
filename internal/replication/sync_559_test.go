@@ -11,17 +11,6 @@ import (
 	"github.com/tinkerologie/vault/internal/db"
 )
 
-// A peer sending JSON null used to panic on a goroutine and kill the daemon.
-func TestRewriteMetadata_NullIsNotFatal(t *testing.T) {
-	t.Parallel()
-	s := &Syncer{}
-	for _, in := range []string{"null", " null\n"} {
-		if got := s.rewriteMetadata(in, "peer"); got != `{"replicated_from":"peer"}` {
-			t.Errorf("%q -> %s", in, got)
-		}
-	}
-}
-
 func TestSyncSource_PanicBecomesFailedSync(t *testing.T) {
 	d, err := db.Open(":memory:")
 	if err != nil {

@@ -202,18 +202,20 @@ func TestWriteManifestFailuresC458(t *testing.T) {
 
 	// Invalid raw settings JSON: marshalling fails before any I/O.
 	r.writeManifest(ctx, createLocalDest(t, d, storageDir), "m1", job,
-		[]db.JobItem{{ItemName: "x", ItemType: "folder", Settings: "{not json"}}, 1, "full", 1, 0, 1, nil, nil, "ts", "")
+		[]db.JobItem{{ItemName: "x", ItemType: "folder", Settings: "{not json"}}, 1, db.RestorePointRecord{BackupType: "full", ItemsDone: 1, SizeBytes: 1}, "ts", "")
 	if _, err := os.Stat(filepath.Join(storageDir, "m1", "manifest.json")); !os.IsNotExist(err) {
 		t.Fatalf("manifest should not be written: %v", err)
 	}
 
 	// Unknown storage type.
-	r.writeManifest(ctx, db.StorageDestination{Type: "bogus"}, "m2", job, nil, 1, "full", 1, 0, 1, nil, nil, "ts", "")
+	r.writeManifest(ctx, db.StorageDestination{Type: "bogus"}, "m2", job, nil, 1, db.RestorePointRecord{BackupType: "full", ItemsDone: 1, SizeBytes: 1}, "ts", "")
 
 	// Age-encrypted manifest written successfully.
 	local := createNamedLocalDest(t, d, "c458-local-2", storageDir)
-	r.writeManifest(ctx, local, "m3", job, nil, 1, "full", 1, 0, 1,
-		map[string]map[string]string{"x": {"a": "b"}}, map[string]string{"x": "00"}, "ts", "pw")
+	r.writeManifest(ctx, local, "m3", job, nil, 1, db.RestorePointRecord{
+		BackupType: "full", ItemsDone: 1, SizeBytes: 1,
+		Checksums: map[string]map[string]string{"x": {"a": "b"}}, ItemManifests: map[string]string{"x": "00"},
+	}, "ts", "pw")
 	b, err := os.ReadFile(filepath.Join(storageDir, "m3", "manifest.json"))
 	if err != nil || !strings.Contains(string(b), "age") {
 		t.Fatalf("age manifest: %q %v", b, err)
@@ -221,7 +223,7 @@ func TestWriteManifestFailuresC458(t *testing.T) {
 
 	// Write failure beneath a regular file.
 	blocked := c458BlockedLocalDest(t, d)
-	r.writeManifest(ctx, blocked, "blocker/m4", job, nil, 1, "full", 1, 0, 1, nil, nil, "ts", "")
+	r.writeManifest(ctx, blocked, "blocker/m4", job, nil, 1, db.RestorePointRecord{BackupType: "full", ItemsDone: 1, SizeBytes: 1}, "ts", "")
 
 	// Dedup destination with a corrupt repo header.
 	dedupDir := t.TempDir()
@@ -232,7 +234,7 @@ func TestWriteManifestFailuresC458(t *testing.T) {
 		t.Fatal(err)
 	}
 	dd := makeDedupDest(t, d, dedupDir)
-	r.writeManifest(ctx, dd, "m5", job, nil, 1, "full", 1, 0, 1, nil, nil, "ts", "")
+	r.writeManifest(ctx, dd, "m5", job, nil, 1, db.RestorePointRecord{BackupType: "full", ItemsDone: 1, SizeBytes: 1}, "ts", "")
 	if _, err := os.Stat(filepath.Join(dedupDir, "m5", "manifest.json")); !os.IsNotExist(err) {
 		t.Fatalf("dedup manifest should not be written with a corrupt repo: %v", err)
 	}

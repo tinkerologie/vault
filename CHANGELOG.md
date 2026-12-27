@@ -106,6 +106,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ### Fixed
 
 - Fail Verification, and name the Backup Item, when a deduplicated Restore Point has an invalid manifest ID or its metadata cannot be read. Verification skipped such an item before and could still pass. A mounted Restore Point now records a warning that names each item it cannot show, the restore pre-flight reports the fault, and `vault recover` names the item instead of treating it as a classic one ([#1075](https://github.com/tinkerologie/vault/issues/1075)).
+- Keep what a backup recorded about each item when you import it: sizes, types, Flash Drive scope, VM checkpoints and ZFS snapshots are now also in the `manifest.json` beside the backup. Earlier manifests still import, and earlier releases can still import the new ones. For a mixed Restore Point imported from an earlier release, Vault no longer says that an item is not in the backup when it cannot tell ([#1076](https://github.com/tinkerologie/vault/issues/1076)).
+- Do not delete a libvirt checkpoint of this server when you delete a replicated Restore Point that names one with the same name ([#1076](https://github.com/tinkerologie/vault/issues/1076)).
+- Keep an invalid manifest ID when you import a deduplicated backup, so that Garbage Collection and Restore stop on it, as they did before the import. The import dropped the ID, and Garbage Collection could then remove the item's data ([#1076](https://github.com/tinkerologie/vault/issues/1076)).
 - Dashboard run tiles, calendar, size trend and forecast now cover every Job and say when data could not be loaded. ([#1027](https://github.com/tinkerologie/vault/issues/1027))
 - Anomalies update live, and State "All" lists every state. ([#1028](https://github.com/tinkerologie/vault/issues/1028))
 - Logs says when run logs could not be loaded and that it covers 90 days. ([#1029](https://github.com/tinkerologie/vault/issues/1029))

@@ -56,10 +56,7 @@ func (d *DB) ResolveItemTypesContext(ctx context.Context, points []RestorePoint,
 		for name, kind := range recorded {
 			addEvidence(name, kind)
 		}
-		members, known := point.BackedUpItems()
-		if !known {
-			continue
-		}
+		members, _ := point.BackedUpItems()
 		for name := range members {
 			if _, typed := recorded[name]; typed || (resolvable != nil && !resolvable(name)) {
 				continue
@@ -106,10 +103,10 @@ func (d *DB) ResolvePointItemTypesContext(ctx context.Context, point RestorePoin
 		wanted[name] = true
 	}
 	recorded := point.RecordedItemTypes()
-	members, known := point.BackedUpItems()
+	members, _ := point.BackedUpItems()
 	pending := false
 	for name := range wanted {
-		if _, member := members[name]; known && member && recorded[name] == "" {
+		if _, member := members[name]; member && recorded[name] == "" {
 			pending = true
 			break
 		}

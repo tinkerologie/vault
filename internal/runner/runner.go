@@ -3494,15 +3494,7 @@ func isUnrepairedAppdataRestorePoint(rp db.RestorePoint) bool {
 	if isAppdataArchivePath(rp.StoragePath) {
 		return true
 	}
-	if rp.Metadata != "" {
-		var meta map[string]any
-		if err := json.Unmarshal([]byte(rp.Metadata), &meta); err == nil {
-			if src, _ := meta["source"].(string); strings.EqualFold(strings.TrimSpace(src), "appdata.backup") {
-				return true
-			}
-		}
-	}
-	return false
+	return rp.FromAppdataBackup()
 }
 
 // acquireUntrackedRestore gives an untracked restore the same exclusion as a
@@ -4994,7 +4986,7 @@ func (r *Runner) stageRestorePointItemFrom(ctx context.Context, job db.Job, dest
 	itemStoragePath := filepath.Join(restorePoint.StoragePath, itemName)
 
 	// Parse checksums from restore point metadata for verification.
-	expectedChecksums := parseItemChecksums(restorePoint.Metadata, itemName)
+	expectedChecksums := restorePoint.ItemChecksums(itemName)
 	requireImageRef := restorePoint.ItemImageFormats()[itemName] == db.ImageFormatDigest
 
 	if files == nil {
@@ -5607,78 +5599,9 @@ func (r *Runner) ResolvePassphrase() string {
 // enabled, the manifest body is encrypted before writing and wrapped in an
 // envelope (issue #325).
 //
-// itemManifests carries per-item dedup manifest IDs (hex-encoded) when the
-// destination has dedup enabled; pass nil/empty for non-dedup jobs. Without
-// it, restoring an imported dedup backup on another instance can't resolve
-// chunks because the manifest-ID linkage lives only in the local DB.
-func (r *Runner) writeManifest(ctx context.Context, dest db.StorageDestination, basePath string, job db.Job, items []db.JobItem, runID int64, backupType string, itemsDone, itemsFailed int, totalSize int64, itemChecksums map[string]map[string]string, itemManifests map[string]string, timestamp string, encryptPassphrase string, extra ...manifestImageMeta) {
-	// Serialize items so a future import can recreate JobItems with the
-	// correct type, name, and per-item settings (e.g. folder path,
-	// container exclude_paths, ZFS dataset). Without this, importing a
-	// backup from a different Vault installation produces an empty job
-	// with no restorable items.
-	manifestItems := make([]map[string]any, 0, len(items))
-	for _, it := range items {
-		entry := map[string]any{
-			"name": it.ItemName,
-			"type": it.ItemType,
-			"id":   it.ItemID,
-		}
-		if it.Settings != "" {
-			entry["settings"] = json.RawMessage(it.Settings)
-		}
-		manifestItems = append(manifestItems, entry)
-	}
-
-	var imageMeta manifestImageMeta
-	if len(extra) > 0 {
-		imageMeta = extra[0]
-	}
-	manifestVersion := manifestVersionForRun(dest.DedupEnabled, imageMeta.formats)
-
-	manifest := map[string]any{
-		"version":                     manifestVersion,
-		"job_name":                    job.Name,
-		"job_id":                      job.ID,
-		"run_id":                      runID,
-		"backup_type":                 backupType,
-		"backup_type_chain":           job.BackupTypeChain,
-		"encryption":                  job.Encryption,
-		"compression":                 job.Compression,
-		"retention_count":             job.RetentionCount,
-		"retention_days":              job.RetentionDays,
-		"container_mode":              job.ContainerMode,
-		"container_image_digest_only": job.ContainerImageDigestOnly,
-		"vm_mode":                     job.VMMode,
-		"notify_on":                   job.NotifyOn,
-		"verify_backup":               job.VerifyBackup,
-		"items":                       manifestItems,
-		"items_done":                  itemsDone,
-		"items_failed":                itemsFailed,
-		"size_bytes":                  totalSize,
-		"verified":                    job.VerifyBackup,
-		"timestamp":                   timestamp,
-		"created_at":                  time.Now().UTC().Format(time.RFC3339),
-	}
-	if len(itemChecksums) > 0 {
-		manifest["checksums"] = itemChecksums
-	}
-	if len(itemManifests) > 0 {
-		manifest["item_manifests"] = itemManifests
-	}
-	if !dest.DedupEnabled {
-		if len(imageMeta.formats) > 0 {
-			manifest["item_image_formats"] = imageMeta.formats
-		}
-		if len(imageMeta.digests) > 0 {
-			manifest["item_image_digests"] = imageMeta.digests
-		}
-	}
-	if backupType != "full" && imageMeta.parentStoragePath != "" && (!dest.DedupEnabled || manifestHasClassicItems(items, itemManifests)) {
-		manifest["parent_storage_path"] = imageMeta.parentStoragePath
-	}
-
-	data, err := json.MarshalIndent(manifest, "", "  ")
+// items are the Job Items that the manifest lists.
+func (r *Runner) writeManifest(ctx context.Context, dest db.StorageDestination, basePath string, job db.Job, items []db.JobItem, runID int64, record db.RestorePointRecord, timestamp, encryptPassphrase string) {
+	data, err := record.Manifest(job, items, runID, timestamp)
 	if err != nil {
 		log.Printf("runner: failed to marshal manifest: %v", err)
 		return
@@ -5843,15 +5766,8 @@ func (r *Runner) deleteRestorePointsHeld(ctx context.Context, dest db.StorageDes
 // given restore point's metadata. It is safe to call for non-VM restore
 // points and on systems without libvirt — both result in no-ops.
 func (r *Runner) deleteVMCheckpointsForRP(rp db.RestorePoint) {
-	if rp.Metadata == "" {
-		return
-	}
-	var meta map[string]any
-	if err := json.Unmarshal([]byte(rp.Metadata), &meta); err != nil {
-		return
-	}
-	raw, ok := meta["vm_checkpoints"].(map[string]any)
-	if !ok || len(raw) == 0 {
+	checkpoints := rp.LocalVMCheckpoints()
+	if len(checkpoints) == 0 {
 		return
 	}
 	handler, err := engine.NewVMHandler()
@@ -5860,11 +5776,7 @@ func (r *Runner) deleteVMCheckpointsForRP(rp db.RestorePoint) {
 		return
 	}
 	defer handler.Close()
-	for domainName, v := range raw {
-		cp, _ := v.(string)
-		if cp == "" {
-			continue
-		}
+	for domainName, cp := range checkpoints {
 		if err := handler.DeleteCheckpoint(domainName, cp); err != nil {
 			log.Printf("runner: failed to delete checkpoint %s for VM %s (RP %d): %v", cp, domainName, rp.ID, err)
 		}
@@ -6395,26 +6307,6 @@ func (r *Runner) CleanupStorageDestinationHeld(dest db.StorageDestination) error
 	return nil
 }
 
-// Manifest schema versions written by writeManifest and supported on import.
-// Archive-only and deduplicated Backup Runs stay on manifestVersionArchive (2)
-// for downgrade compatibility; classic runs containing at least one
-// Digest-Only Container Backup write manifestVersionDigestOnly (3) (#665, #876).
-// Manifests with a higher version (written by a newer Vault) are skipped with
-// an actionable upgrade warning instead of being silently mis-parsed as legacy.
-const (
-	manifestVersionArchive    = 2
-	manifestVersionDigestOnly = 3
-	manifestVersionCurrent    = manifestVersionDigestOnly
-)
-
-// manifestVersionTooNew reports whether a discovered manifest declares a
-// schema version newer than this daemon supports. A missing or non-numeric
-// version means a legacy (v1) manifest and is always accepted.
-func manifestVersionTooNew(m map[string]any) (int, bool) {
-	v, ok := m["version"].(float64)
-	return int(v), ok && int(v) > manifestVersionCurrent
-}
-
 // ScanStorageManifests scans a storage destination for backup manifests
 // and returns metadata about each discovered backup run. Optional passphrase
 // allows decrypting age-encrypted manifests during discovery (issue #325).
@@ -6607,8 +6499,8 @@ func ScanManifestsContext(ctx context.Context, adapter storage.Adapter, d *db.DB
 				scan.skip(runDir.Path, jobName, errManifestUnsupported)
 				continue
 			}
-			if v, tooNew := manifestVersionTooNew(manifest); tooNew {
-				log.Printf("runner: scan: skipping %s: manifest version %d is newer than this daemon supports (max %d) — upgrade Vault to import this backup", manifestPath, v, manifestVersionCurrent)
+			if v, tooNew := db.ManifestVersionTooNew(manifest); tooNew {
+				log.Printf("runner: scan: skipping %s: manifest version %d is newer than this daemon supports (max %d) — upgrade Vault to import this backup", manifestPath, v, db.ManifestVersionCurrent)
 				scan.skip(runDir.Path, jobName, errManifestUnsupported)
 				continue
 			}
@@ -6816,8 +6708,8 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			outcome.failManifest(errManifestInvalid, false)
 			continue
 		}
-		if v, tooNew := manifestVersionTooNew(b); tooNew {
-			log.Printf("runner: import: skipping %q (%s): manifest version %d is newer than this daemon supports (max %d) — upgrade Vault to import this backup", jobName, storagePath, v, manifestVersionCurrent)
+		if v, tooNew := db.ManifestVersionTooNew(b); tooNew {
+			log.Printf("runner: import: skipping %q (%s): manifest version %d is newer than this daemon supports (max %d) — upgrade Vault to import this backup", jobName, storagePath, v, db.ManifestVersionCurrent)
 			outcome.failUnsupported()
 			continue
 		}
@@ -7026,9 +6918,9 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 				log.Printf("runner: import: skipping %q: list restore points of job %q: %v", storagePath, jobName, listErr)
 				continue
 			}
-			var earlier []importedPoint
+			var earlier []db.ImportNote
 			for _, erp := range existingRPs {
-				if p := importedPointFrom(erp); p.Imported {
+				if p := erp.ImportNote(); p.Imported {
 					earlier = append(earlier, p)
 					importedPoints[erp.ID] = true
 					parentPath := p.ParentPath
@@ -7061,7 +6953,7 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		}
 		if existing, duplicate := pathToRP[importRPKey{jobID: job.ID, storagePath: storagePath}]; duplicate {
 			// An import by an earlier release did not note the parent.
-			if importedPoints[existing] && parentByRPID[existing] == 0 && cand.parentStoragePath != "" && importedManifestHasClassicItems(b, db.SidecarItemManifests(b)) {
+			if importedPoints[existing] && parentByRPID[existing] == 0 && cand.parentStoragePath != "" && db.ManifestHasClassicItems(b) {
 				pendingLinks = append(pendingLinks, pendingImportParent{rpID: existing, jobID: job.ID, parentStoragePath: cand.parentStoragePath})
 			}
 			cand.outcome.succeed(ImportStatusAlreadyImported)
@@ -7110,20 +7002,13 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			continue
 		}
 
-		// For dedup backups the manifest carries item_manifests: a map of
-		// item name -> hex-encoded dedup manifest ID. Propagate it so the
-		// restore path's ItemManifest lookup succeeds for imported
-		// dedup restore points. Without this, the row would appear in the
-		// UI but restore would fail (chunks unreachable, IDs lost).
-		itemManifests := db.SidecarItemManifests(b)
-
 		// Reconnect parent links when this manifest contains at least one
 		// classic (non-dedup) item (for example classic containers, folders,
 		// or VMs on a deduplicated Destination). Purely deduplicated snapshots
 		// carry complete per-item manifests for every item and stay parentless
 		// on import so arbitrarily long imported dedup histories never hit
 		// ancestor chain limits (#665).
-		hasClassicItems := importedManifestHasClassicItems(b, itemManifests)
+		hasClassicItems := db.ManifestHasClassicItems(b)
 		var parentID int64
 		if hasClassicItems && cand.parentStoragePath != "" {
 			if pid, ok := pathToRP[importRPKey{jobID: job.ID, storagePath: cand.parentStoragePath}]; ok && pid > 0 {
@@ -7131,71 +7016,20 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			}
 		}
 
-		// Build metadata JSON from manifest. The native runner stores
-		// `items` as a count (int) on restore points, but Vault
-		// manifests carry `items` as an array of {name,type,id,...}
-		// objects. Normalize to the runner's restore-point shape so
-		// the restore wizard's `meta.items` rendering doesn't end up
-		// stringifying an array of objects.
-		rpMeta := map[string]any{
-			"items":       itemsTotal,
-			"job_name":    jobName,
-			"backup_type": backupType,
-			"imported":    true,
+		imported := db.ImportedRun{
+			JobName:     jobName,
+			BackupType:  backupType,
+			SizeBytes:   runSizeBytes,
+			ItemsTotal:  itemsTotal,
+			ItemsFailed: itemsFailed,
+			ParentID:    parentID,
 		}
-		if itemsFailed > 0 {
-			rpMeta["items_failed"] = itemsFailed
+		if hasClassicItems {
+			imported.ParentStoragePath = cand.parentStoragePath
 		}
-		if parentID > 0 {
-			rpMeta["parent_restore_point_id"] = parentID
-		}
-		if hasClassicItems && cand.parentStoragePath != "" {
-			rpMeta[importMetaParentPath] = cand.parentStoragePath
-		}
-		if _, ok := knownItems[job.ID]; ok {
-			rpMeta[importMetaCreatedJob] = true
-		}
-		if v, ok := b["encryption"].(string); ok && v != "" {
-			rpMeta["encryption"] = v
-		}
-		if v, ok := b["item_sizes"].(map[string]any); ok && len(v) > 0 {
-			rpMeta["item_sizes"] = v
-		}
-		if v, ok := b["checksums"].(map[string]any); ok && len(v) > 0 {
-			rpMeta["checksums"] = v
-		}
-		if v, ok := b["verified"].(bool); ok {
-			rpMeta["verified"] = v
-		}
-		if rawItems, ok := b["items"].([]any); ok {
-			// Keep the original manifest items under a non-conflicting
-			// key for diagnostics / future use without breaking the UI.
-			rpMeta["manifest_items"] = rawItems
-		}
-		if len(itemManifests) > 0 {
-			rpMeta["item_manifests"] = itemManifests
-		}
-		if itemFormats := extractManifestStringMap(b, "item_image_formats"); len(itemFormats) > 0 {
-			rpMeta["item_image_formats"] = itemFormats
-		}
-		if itemDigests := extractManifestStringMap(b, "item_image_digests"); len(itemDigests) > 0 {
-			rpMeta["item_image_digests"] = itemDigests
-		}
-		metaBytes, _ := json.Marshal(rpMeta)
-
-		rp := db.RestorePoint{
-			JobRunID:             runID,
-			JobID:                job.ID,
-			StorageDestID:        storageDestID,
-			BackupType:           backupType,
-			StoragePath:          storagePath,
-			Metadata:             string(metaBytes),
-			SizeBytes:            int64(sizeBytes),
-			ParentRestorePointID: parentID,
-			ManifestID:           db.RowManifestID(itemManifests),
-		}
-		// Mirror a single dedup ID onto the row for legacy readers. The
-		// item map stays authoritative for item-specific restore dispatch.
+		_, imported.CreatedJob = knownItems[job.ID]
+		rp := db.ImportedRestorePoint(b, imported)
+		rp.JobRunID, rp.JobID, rp.StorageDestID, rp.StoragePath = runID, job.ID, storageDestID, storagePath
 		rpID, err := r.db.CreateRestorePoint(rp)
 		if err != nil {
 			log.Printf("runner: import: failed to create restore point for %q: %v", jobName, err)
@@ -7373,46 +7207,6 @@ func captureZFSResult(settings map[string]any, result *engine.BackupResult, item
 	}
 }
 
-// zfsSnapshotFromRPMeta returns the ZFS snapshot name recorded for the given
-// item in a restore point's metadata JSON (the zfs_snapshots map written on
-// successful ZFS backups). Returns "" when the metadata does not include a
-// snapshot for that item — e.g. restore points created before issue #180 was
-// fixed — in which case the engine downgrades the run to a full backup.
-func zfsSnapshotFromRPMeta(metadata, itemName string) string {
-	if metadata == "" || itemName == "" {
-		return ""
-	}
-	var meta map[string]any
-	if err := json.Unmarshal([]byte(metadata), &meta); err != nil {
-		return ""
-	}
-	raw, ok := meta["zfs_snapshots"].(map[string]any)
-	if !ok {
-		return ""
-	}
-	snap, _ := raw[itemName].(string)
-	return snap
-}
-
-// vmCheckpointFromRPMeta returns the libvirt checkpoint name recorded for the
-// given VM item in a restore point's metadata JSON. Returns "" when the
-// metadata does not include a checkpoint for that item.
-func vmCheckpointFromRPMeta(metadata, itemName string) string {
-	if metadata == "" || itemName == "" {
-		return ""
-	}
-	var meta map[string]any
-	if err := json.Unmarshal([]byte(metadata), &meta); err != nil {
-		return ""
-	}
-	raw, ok := meta["vm_checkpoints"].(map[string]any)
-	if !ok {
-		return ""
-	}
-	cp, _ := raw[itemName].(string)
-	return cp
-}
-
 // rpContainsItem reports whether rp captured itemName. If membership cannot be
 // determined (e.g. legacy restore points without per-item metadata), it fails
 // open (returns true) so existing restore chains continue without disruption.
@@ -7434,41 +7228,10 @@ func itemCapturedInParentRP(parentRP *db.RestorePoint, itemName string) bool {
 	return rpContainsItem(*parentRP, itemName)
 }
 
-// parseItemChecksums extracts the SHA-256 checksums for a specific item from
-// restore point metadata JSON. Returns filename→hash map, or empty if unavailable.
+// parseItemChecksums is RestorePoint.ItemChecksums for callers that have only
+// the metadata.
 func parseItemChecksums(metadata, itemName string) map[string]string {
-	var meta map[string]any
-	if err := json.Unmarshal([]byte(metadata), &meta); err != nil {
-		return nil
-	}
-
-	checksums, ok := meta["checksums"]
-	if !ok {
-		return nil
-	}
-
-	allChecksums, ok := checksums.(map[string]any)
-	if !ok {
-		return nil
-	}
-
-	itemChecksums, ok := allChecksums[itemName]
-	if !ok {
-		return nil
-	}
-
-	fileChecksums, ok := itemChecksums.(map[string]any)
-	if !ok {
-		return nil
-	}
-
-	result := make(map[string]string, len(fileChecksums))
-	for fileName, hash := range fileChecksums {
-		if h, ok := hash.(string); ok {
-			result[fileName] = h
-		}
-	}
-	return result
+	return db.RestorePoint{Metadata: metadata}.ItemChecksums(itemName)
 }
 
 // structuredDetails marshals data to a JSON string for activity log details.

@@ -193,7 +193,8 @@ func TestReplicatedRunCounts585(t *testing.T) {
 		{`{"items":[1,2]}`, "success", 0, 0, 0},
 		{`not json`, "success", 0, 0, 0},
 	} {
-		run := replicatedRun(7, "peer", rrp, tc.meta, 9, nil)
+		rrp.Metadata = tc.meta
+		run := replicatedRun(7, "peer", rrp, 9, nil)
 		if run.Status != tc.status || run.ItemsTotal != tc.total || run.ItemsDone != tc.done || run.ItemsFailed != tc.failedItems ||
 			run.JobID != 7 || run.BackupType != "incremental" || run.SizeBytes != 9 || !strings.Contains(run.Log, "peer") {
 			t.Errorf("%s: run = %+v", tc.meta, run)
@@ -372,12 +373,12 @@ func TestSyncSourcePeerRunOutcome585(t *testing.T) {
 	}
 
 	for status, wantStatus := range map[string]string{"completed": "success", "success": "success", "partial": "partial", "cancelled": "partial"} {
-		run := replicatedRun(1, "p", RemoteRestorePoint{}, "{}", 0, &RemoteRun{Status: status})
+		run := replicatedRun(1, "p", RemoteRestorePoint{}, 0, &RemoteRun{Status: status})
 		if run.Status != wantStatus {
 			t.Errorf("peer %s -> %s, want %s", status, run.Status, wantStatus)
 		}
 	}
-	if run := replicatedRun(1, "p", RemoteRestorePoint{}, "{}", 0, &RemoteRun{Status: "completed", ItemsFailed: 1}); run.Status != "partial" {
+	if run := replicatedRun(1, "p", RemoteRestorePoint{}, 0, &RemoteRun{Status: "completed", ItemsFailed: 1}); run.Status != "partial" {
 		t.Errorf("completed with failed items -> %s, want partial", run.Status)
 	}
 }

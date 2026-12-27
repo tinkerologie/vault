@@ -53,6 +53,18 @@ describe('restore-plan module', () => {
       expect(mem.known).toBe(false)
       expect(mem.itemNames.size).toBe(0)
     })
+
+    it('does not report an item as missing when an imported point cannot tell (#1076)', () => {
+      const manifest_items = [{ name: 'docs', type: 'folder' }, { name: 'win11', type: 'vm' }]
+      const mixed = { metadata: { item_manifests: { docs: 'ab' }, manifest_items } }
+      expect(getPointMembership(mixed).known).toBe(false)
+
+      const allDeduplicated = { metadata: { item_manifests: { docs: 'ab', win11: 'cd' }, manifest_items } }
+      expect(getPointMembership(allDeduplicated).known).toBe(true)
+
+      const recorded = { metadata: { item_sizes: { docs: 1 }, item_manifests: { docs: 'ab' }, manifest_items } }
+      expect(getPointMembership(recorded).known).toBe(true)
+    })
   })
 
   describe('getPointCoverage', () => {

@@ -33,13 +33,13 @@ func TestFanoutFlashScopeChangedOnSecondaryForcesFullCapture(t *testing.T) {
 	// Primary (earliest) has matching "config" scope; Secondary (newer) has "full" scope.
 	primMeta, _ := json.Marshal(map[string]any{
 		"item_types": map[string]string{"Unraid Flash": "folder"},
-		flash.MetadataKey: map[string]flash.Options{
+		"flash_items": map[string]flash.Options{
 			"Unraid Flash": {Scope: flash.ScopeConfig},
 		},
 	})
 	secMeta, _ := json.Marshal(map[string]any{
 		"item_types": map[string]string{"Unraid Flash": "folder"},
-		flash.MetadataKey: map[string]flash.Options{
+		"flash_items": map[string]flash.Options{
 			"Unraid Flash": {Scope: flash.ScopeFull},
 		},
 	})
@@ -245,7 +245,7 @@ func TestFanoutVMAndZFSDivergedAndSharedChains(t *testing.T) {
 		t.Fatalf("ZFS missing snapshot must force full, got %+v", biZFSDiv.Settings)
 	}
 	// Direct sharedFanoutParentToken nil ParentRP guard.
-	if _, ok := sharedFanoutParentToken([]*fanoutTarget{{bt: backupTypeResult{ParentRP: nil}}}, func(string) string { return "x" }); ok {
+	if _, ok := sharedFanoutParentToken([]*fanoutTarget{{bt: backupTypeResult{ParentRP: nil}}}, func(db.RestorePoint) string { return "x" }); ok {
 		t.Fatalf("expected false when ParentRP is nil")
 	}
 
@@ -316,13 +316,13 @@ func TestFanoutVMAndZFSDivergedAndSharedChains(t *testing.T) {
 	if rp.BackupType != "full" || rp.ParentRestorePointID != 0 {
 		t.Fatalf("forced full capture RP = type=%q parent=%d, want full and parent=0", rp.BackupType, rp.ParentRestorePointID)
 	}
-	if vmCheckpointFromRPMeta(rp.Metadata, "win11") != "cp-new" {
+	if rp.LocalVMCheckpoints()["win11"] != "cp-new" {
 		t.Fatalf("expected vm_checkpoint=cp-new in metadata, got %s", rp.Metadata)
 	}
-	if zfsSnapshotFromRPMeta(rp.Metadata, "tank/data") != "tank/data@vault-2" {
+	if rp.LocalZFSSnapshots()["tank/data"] != "tank/data@vault-2" {
 		t.Fatalf("expected zfs_snapshot=tank/data@vault-2 in metadata, got %s", rp.Metadata)
 	}
-	if !strings.Contains(rp.Metadata, flash.MetadataKey) {
+	if !strings.Contains(rp.Metadata, "flash_items") {
 		t.Fatalf("expected flash metadata in RP metadata, got %s", rp.Metadata)
 	}
 }

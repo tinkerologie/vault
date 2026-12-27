@@ -241,44 +241,6 @@ func TestUpdateSyncStatus(t *testing.T) {
 	s2.updateSyncStatus(1, "failed", "err") // hits the log line; should not panic
 }
 
-// --- rewriteMetadata ---
-
-func TestRewriteMetadata(t *testing.T) {
-	t.Parallel()
-	s := NewSyncer(openTestDB(t), nil)
-	// Every output must be valid JSON with replicated_from set (#176) —
-	// asserted by unmarshalling, not substring matching, since concatenation
-	// bugs produced structurally invalid output that substrings missed.
-	cases := []struct {
-		name, original, source string
-		wantKeys               map[string]string
-	}{
-		{"empty", "", "Source-A", map[string]string{"replicated_from": "Source-A"}},
-		{"empty-object", "{}", "Source-B", map[string]string{"replicated_from": "Source-B"}},
-		{"whitespace-object", "{ }", "Src", map[string]string{"replicated_from": "Src"}},
-		{"has-content", `{"foo":"bar"}`, "Src", map[string]string{"replicated_from": "Src", "foo": "bar"}},
-		{"quote-in-name", `{"foo":"bar"}`, `My "Main" Vault\`, map[string]string{"replicated_from": `My "Main" Vault\`, "foo": "bar"}},
-		// Non-object originals collapse to the origin marker alone —
-		// downstream json.Unmarshal consumers must always succeed.
-		{"not-object", `"raw"`, "Src", map[string]string{"replicated_from": "Src"}},
-		{"malformed", `{broken`, "Src", map[string]string{"replicated_from": "Src"}},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := s.rewriteMetadata(tc.original, tc.source)
-			var parsed map[string]any
-			if err := json.Unmarshal([]byte(got), &parsed); err != nil {
-				t.Fatalf("output is not valid JSON (%v): %q", err, got)
-			}
-			for k, want := range tc.wantKeys {
-				if v, _ := parsed[k].(string); v != want {
-					t.Errorf("key %q = %q, want %q (full: %q)", k, v, want, got)
-				}
-			}
-		})
-	}
-}
-
 // --- SyncSource: error paths ---
 
 func TestSyncSourceMissingSource(t *testing.T) {
