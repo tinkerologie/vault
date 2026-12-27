@@ -16,7 +16,6 @@ import (
 	"net/http"
 	"net/url"
 	"path"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -113,12 +112,9 @@ func NewGDriveAdapter(cfg GDriveConfig) (*GDriveAdapter, error) {
 	if cfg.RefreshToken == "" {
 		return nil, errors.New("google drive: connect to Google first (refresh_token is required)")
 	}
-	base, err := gdriveSegments(cfg.BasePath)
+	base, err := gdriveBase(cfg.BasePath)
 	if err != nil {
 		return nil, err
-	}
-	if len(base) == 0 {
-		base = []string{DefaultGDriveFolder}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &GDriveAdapter{
@@ -138,23 +134,43 @@ func (g *GDriveAdapter) Close() error {
 	return nil
 }
 
+// gdriveSegments cleans p and splits it. The rules are the same on every
+// system, because the names are Drive's: a folder made on Unraid must open in
+// `vault recover` on Windows, which the rules for local paths would prevent.
 func gdriveSegments(p string) ([]string, error) {
 	p = strings.Trim(strings.TrimSpace(p), "/")
 	if p == "" {
 		return nil, nil
 	}
-	if !utf8.ValidString(p) {
-		return nil, fmt.Errorf("google drive: the path %q is not valid UTF-8", p)
+	if !utf8.ValidString(p) || strings.ContainsRune(p, 0) {
+		return nil, fmt.Errorf("google drive: the path %q is not valid text", p)
 	}
-	clean, err := safepath.NormalizeRelative(p, true)
+	clean, err := safepath.JoinRemote(".", p, true)
 	if err != nil {
 		return nil, fmt.Errorf("google drive: invalid path %q: %w", p, err)
 	}
-	clean = filepath.ToSlash(clean)
 	if clean == "." {
 		return nil, nil
 	}
 	return strings.Split(clean, "/"), nil
+}
+
+func gdriveBase(basePath string) ([]string, error) {
+	base, err := gdriveSegments(basePath)
+	if err == nil && len(base) == 0 {
+		base = []string{DefaultGDriveFolder}
+	}
+	return base, err
+}
+
+// GDriveFolder returns the folder in My Drive that the base_path of a
+// Destination means, so that two spellings of one folder compare as equal.
+func GDriveFolder(basePath string) string {
+	base, err := gdriveBase(basePath)
+	if err != nil {
+		return basePath // no adapter opens it
+	}
+	return strings.Join(base, "/")
 }
 
 // split returns the folder and the name of p, base included. p must not be the

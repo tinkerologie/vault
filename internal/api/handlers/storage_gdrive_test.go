@@ -69,7 +69,7 @@ func TestGDriveSignInHandlers(t *testing.T) {
 		if w := post(handler, `{"device_code":"dev",`+config+`}`); w.Code != 502 {
 			t.Errorf("%s refused by Google = %d %s", name, w.Code, w.Body)
 		}
-		for _, body := range []string{`{`, `{"type":"s3","config":"{}"}`, `{"type":"gdrive","config":"[]"}`} {
+		for _, body := range []string{`{`, `{"type":"s3","config":"{}"}`, `{"type":"gdrive","config":"[]"}`, `{"type":"gdrive","config":"{}"}`} {
 			if w := post(handler, body); w.Code != 400 {
 				t.Errorf("%s(%s) = %d %s", name, body, w.Code, w.Body)
 			}

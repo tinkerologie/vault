@@ -38,6 +38,10 @@ func (h *StorageHandler) decodeGDriveConfig(w http.ResponseWriter, r *http.Reque
 		badRequest("invalid config")
 		return cfg, "", false
 	}
+	if err := cfg.CheckClient(); err != nil {
+		badRequest(err.Error())
+		return cfg, "", false
+	}
 	return cfg, form.DeviceCode, true
 }
 

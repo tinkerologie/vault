@@ -75,6 +75,7 @@
         if (mine !== attempt) return
         if (res.status === 'connected') {
           config.refresh_token = res.refresh_token
+          error = ''
           stop()
           return
         }
@@ -169,7 +170,7 @@
       </div>
       <div>
         <label for="gd_secret" class="block text-sm font-medium text-text-muted mb-1.5">Client secret</label>
-        <PasswordInput id="gd_secret" bind:value={config.client_secret}
+        <PasswordInput id="gd_secret" bind:value={config.client_secret} oninput={stop}
           placeholder={savedSecrets.has('client_secret') && !config.client_secret ? 'Saved' : ''}
           aria-describedby={savedSecrets.has('client_secret') ? 'gd_secret-saved' : undefined}
           toggleLabel="Show client secret" class="{inputClass} font-mono" />

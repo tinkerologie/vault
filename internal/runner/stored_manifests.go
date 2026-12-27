@@ -185,8 +185,9 @@ func locationOf(destType, config string) (string, bool) {
 		if key == "base_path" && value == "" {
 			value = text("path")
 		}
-		if key == "base_path" && value == "" && destType == "gdrive" {
-			value = storage.DefaultGDriveFolder
+		if key == "base_path" && destType == "gdrive" {
+			folder, _ := cfg[key].(string)
+			value = storage.GDriveFolder(folder)
 		}
 		if key == "host" || key == "share" || key == "url" || key == "endpoint" {
 			value = strings.ToLower(value)

@@ -331,7 +331,7 @@ func TestGDriveRoundTrip(t *testing.T) {
 	if _, err := g.Read("job"); err == nil || IsNotExist(err) {
 		t.Errorf("Read of a folder = %v", err)
 	}
-	for _, p := range []string{"", "../x", "a/../../x", "a\xff"} {
+	for _, p := range []string{"", "../x", "a/../../x", "a\xff", "a\x00"} {
 		if err := g.Write(p, strings.NewReader("x")); err == nil {
 			t.Errorf("Write(%q) was accepted", p)
 		}
@@ -872,6 +872,12 @@ func TestGDriveConfig(t *testing.T) {
 	}
 	if g.config.ClientID != "vault-id" || g.config.ClientSecret != "vault-secret" || strings.Join(g.base, "/") != "a/b" {
 		t.Errorf("config = %+v, base %v", g.config, g.base)
+	}
+	// Names that Windows refuses for its own files, and `vault recover` must open.
+	for folder, want := range map[string]string{"": "Vault", ".": "Vault", " /a/./b/ ": "a/b", "Vault:home/CON": "Vault:home/CON", "../x": "../x"} {
+		if got := GDriveFolder(folder); got != want {
+			t.Errorf("GDriveFolder(%q) = %q, want %q", folder, got, want)
+		}
 	}
 	if d := g.backoff(1); d < 2*time.Second || g.backoff(5) < 32*time.Second {
 		t.Errorf("the first wait is %v", d)

@@ -58,6 +58,13 @@ func (c GDriveConfig) client() (id, secret string, err error) {
 	return gdriveClientID, gdriveClientSecret, nil
 }
 
+// CheckClient reports why the config names no usable OAuth client, without
+// asking Google.
+func (c GDriveConfig) CheckClient() error {
+	_, _, err := c.client()
+	return err
+}
+
 // gdriveHTTPClient is shared so that adapters reuse connections. It has no
 // total timeout, because a download can take hours.
 var gdriveHTTPClient = sync.OnceValue(func() *http.Client {

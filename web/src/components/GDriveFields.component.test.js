@@ -6,6 +6,7 @@ const api = vi.hoisted(() => ({
   gdriveStatus: vi.fn(),
   gdriveConnect: vi.fn(),
   gdrivePoll: vi.fn(),
+  createStorage: vi.fn(),
 }))
 vi.mock('../lib/api.js', () => ({ api: new Proxy(api, { get: (t, k) => t[k] ?? (async () => []) }) }))
 vi.mock('../lib/clipboard.js', () => ({ copyText: vi.fn(async () => true) }))
@@ -27,10 +28,9 @@ beforeEach(() => {
 afterEach(() => vi.useRealTimers())
 
 async function open(initial = drive({})) {
-  const onsave = vi.fn()
-  const view = render(StorageForm, { props: { initial, onsave } })
+  const view = render(StorageForm, { props: { initial } })
   await tick(0)
-  return { onsave, ...view }
+  return view
 }
 
 describe('Google Drive sign-in', () => {
@@ -86,6 +86,27 @@ describe('Google Drive sign-in', () => {
     expect(screen.queryByText('ABCD-EFGH')).toBeNull()
   })
 
+  it('clears the error of a lost request once connected', async () => {
+    await open()
+    api.gdrivePoll.mockRejectedValueOnce(httpError(502, 'no route'))
+    await fireEvent.click(button('Connect Google Drive'))
+    await tick(5000)
+    api.gdrivePoll.mockResolvedValueOnce({ status: 'connected', refresh_token: 'tok' })
+    await tick(5000)
+    expect(screen.getByText('Connected to Google Drive.')).toBeTruthy()
+    expect(screen.queryByText('no route')).toBeNull()
+  })
+
+  it('ends a sign-in when the client secret changes', async () => {
+    await open(drive({ client_id: 'mine', client_secret: 'old' }))
+    await fireEvent.click(button('Connect Google Drive'))
+    await tick(0)
+    await fireEvent.input(document.getElementById('gd_secret'), { target: { value: 'new' } })
+    await tick(20000)
+    expect(api.gdrivePoll).not.toHaveBeenCalled()
+    expect(button('Connect Google Drive')).toBeTruthy()
+  })
+
   it('gives up when the code runs out', async () => {
     await open()
     await fireEvent.click(button('Connect Google Drive'))
@@ -116,11 +137,11 @@ describe('Google Drive sign-in', () => {
   })
 
   it('does not save without a sign-in', async () => {
-    const { onsave, container } = await open()
+    const { container } = await open()
     await fireEvent.submit(container.querySelector('form'))
     await tick(0)
     expect(screen.getByText('Connect Google Drive first.')).toBeTruthy()
-    expect(onsave).not.toHaveBeenCalled()
+    expect(api.createStorage).not.toHaveBeenCalled()
   })
 
   it('keeps a saved sign-in until the client changes', async () => {
