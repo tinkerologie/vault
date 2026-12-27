@@ -130,6 +130,12 @@ describe('Google Drive sign-in', () => {
     await fireEvent.input(document.getElementById('gd_client'), { target: { value: 'other' } })
     expect(screen.queryByText('Connected to Google Drive.')).toBeNull()
     expect(button('Connect Google Drive')).toBeTruthy()
+
+    // Back to Vault's client: the stored secret must not be sent along.
+    await fireEvent.input(document.getElementById('gd_client'), { target: { value: '' } })
+    await fireEvent.click(button('Connect Google Drive'))
+    await tick(0)
+    expect(JSON.parse(api.gdriveConnect.mock.calls[0][0].config)).toMatchObject({ client_id: '', client_secret: '', refresh_token: '' })
   })
 
   it('asks for a client when the build has none', async () => {

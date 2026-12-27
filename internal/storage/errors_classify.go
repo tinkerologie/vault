@@ -72,3 +72,6 @@ func classify(err error) bool {
 	}
 	return false
 }
+
+// IsTransient reports whether err can pass, so that trying again makes sense.
+func IsTransient(err error) bool { return err != nil && classify(err) }

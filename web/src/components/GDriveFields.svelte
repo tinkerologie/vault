@@ -101,9 +101,10 @@
     copied = await copyText(signIn.user_code).then((ok) => ok !== false, () => false)
   }
 
-  // A sign-in belongs to the client it was made with.
+  // A sign-in and a saved secret belong to the client they were made with.
   function clientChanged() {
     stop()
+    savedSecrets.delete('client_secret')
     savedSecrets.delete('refresh_token')
     config.refresh_token = ''
   }

@@ -943,3 +943,63 @@ func TestGDriveSignIn(t *testing.T) {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// Nothing above retries Write, because its reader can be read only once.
+func TestGDriveWriteWaitsOutFailures(t *testing.T) {
+	d := newFakeDrive(t)
+	failures := 0
+	d.hook = func(w http.ResponseWriter, r *http.Request) bool {
+		if isPut(r) || failures == 0 {
+			return false
+		}
+		failures--
+		driveError(w, 503, "backendError")
+		return true
+	}
+	g := d.adapter(GDriveConfig{})
+	failures = 3
+	gdriveWrite(t, g, "job/manifest.json", "content")
+	if got := gdriveRead(t, g, "job/manifest.json"); got != "content" {
+		t.Errorf("read %q", got)
+	}
+	failures = 1000
+	if err := g.Write("f", strings.NewReader("x")); !classify(err) || failures != 1000-gdrivePrepareAttempts {
+		t.Errorf("err = %v after %d requests", err, 1000-failures)
+	}
+}
+
+// brokenStream fails the way a reset HTTP/2 stream does, which is no net.Error.
+type brokenStream struct{ sent bool }
+
+var errStreamReset = errors.New("stream error: stream ID 7; INTERNAL_ERROR; received from peer")
+
+func (b *brokenStream) Read(p []byte) (int, error) {
+	if b.sent {
+		return 0, errStreamReset
+	}
+	b.sent = true
+	return copy(p, "half"), nil
+}
+
+func TestGDriveBrokenConnectionsAreRetryable(t *testing.T) {
+	d := newFakeDrive(t)
+	g := d.adapter(GDriveConfig{})
+	gdriveWrite(t, g, "f", "half and half")
+	g.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Query().Get("alt") == "media" {
+			return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(&brokenStream{})}, nil
+		}
+		return nil, errStreamReset
+	})}
+	if _, err := g.List(""); !IsTransient(err) || !errors.Is(err, errStreamReset) {
+		t.Errorf("List = %v", err)
+	}
+	rc, err := g.Read("f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	if got, err := io.ReadAll(rc); string(got) != "half" || !IsTransient(err) {
+		t.Errorf("read %q, %v", got, err)
+	}
+}

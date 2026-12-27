@@ -24,6 +24,9 @@ func (g *googleAnswers) RoundTrip(*http.Request) (*http.Response, error) {
 	}
 	body := g.answers[0]
 	g.answers = g.answers[1:]
+	if body == "down" {
+		return nil, io.ErrUnexpectedEOF
+	}
 	code := 200
 	if strings.Contains(body, `"error"`) {
 		code = 400
@@ -52,12 +55,12 @@ func TestRecoverSignsInToGDrive(t *testing.T) {
 		return out, err
 	}
 
-	out, err := signIn(config, start, `{"error":"authorization_pending"}`, `{"error":"slow_down"}`, connected)
+	out, err := signIn(config, start, `down`, `{"error":"authorization_pending"}`, `{"error":"slow_down"}`, connected)
 	var cfg storage.GDriveConfig
 	if err != nil || json.Unmarshal([]byte(out), &cfg) != nil || cfg.RefreshToken != "r" || cfg.ClientSecret != "s" || cfg.BasePath != "Vault" {
 		t.Fatalf("sign-in = %s, %v", out, err)
 	}
-	if len(waits) != 3 || waits[2] != 10 {
+	if len(waits) != 4 || waits[3] != 10 {
 		t.Errorf("waits = %v", waits)
 	}
 	if out, err := signIn(`{"refresh_token":"r"}`); err != nil || out != `{"refresh_token":"r"}` {

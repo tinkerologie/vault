@@ -41,6 +41,9 @@ func signInToGDrive(config string) (string, error) {
 	for time.Now().Before(deadline) {
 		time.Sleep(recoverGDriveInterval(interval))
 		state, token, err := storage.PollGDriveAuth(ctx, recoverGDriveClient, cfg, auth.DeviceCode)
+		if storage.IsTransient(err) {
+			continue // one lost request does not end the sign-in
+		}
 		if err != nil {
 			return "", err
 		}

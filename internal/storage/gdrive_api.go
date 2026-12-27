@@ -132,12 +132,39 @@ func gdriveTransportError(err error) error {
 	return fmt.Errorf("google drive: %w", err)
 }
 
+// gdriveNetError is gdriveTransportError, marked as retryable unless ctx has
+// ended. Every way a connection can break counts, such as an HTTP/2 stream that
+// Google resets, which classify does not know.
+func gdriveNetError(ctx context.Context, err error) error {
+	err = gdriveTransportError(err)
+	if ctx.Err() != nil {
+		return err
+	}
+	return &retryableError{err}
+}
+
+// gdriveBody marks a download that breaks off as retryable, so that the reader
+// above it resumes.
+type gdriveBody struct {
+	io.ReadCloser
+	ctx context.Context
+}
+
+func (b gdriveBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && err != io.EOF {
+		err = gdriveNetError(b.ctx, err)
+	}
+	return n, err
+}
+
 // gdriveOAuthPost sends form to a Google sign-in endpoint and decodes the
 // answer. code is Google's error code, "" on success.
 func gdriveOAuthPost(ctx context.Context, client *http.Client, endpoint string, form url.Values, out any) (code string, err error) {
 	if client == nil {
 		client = gdriveHTTPClient()
 	}
+	parent := ctx // a timeout of this request alone can be retried
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
@@ -147,12 +174,12 @@ func gdriveOAuthPost(ctx context.Context, client *http.Client, endpoint string, 
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", gdriveTransportError(err)
+		return "", gdriveNetError(parent, err)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if err != nil {
-		return "", gdriveTransportError(err)
+		return "", gdriveNetError(parent, err)
 	}
 	if resp.StatusCode == http.StatusOK {
 		if err := json.Unmarshal(body, out); err != nil {
@@ -307,7 +334,7 @@ func (g *GDriveAdapter) do(ctx context.Context, method, target string, header ht
 		req.Header.Set("Authorization", "Bearer "+token)
 		resp, err := g.client.Do(req)
 		if err != nil {
-			return nil, gdriveTransportError(err)
+			return nil, gdriveNetError(ctx, err)
 		}
 		if resp.StatusCode/100 == 2 {
 			return resp, nil
@@ -362,7 +389,7 @@ func (g *GDriveAdapter) call(ctx context.Context, method, target string, in, out
 		return nil
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, gdriveMaxJSON)).Decode(out); err != nil {
-		return fmt.Errorf("google drive: read answer: %w", err)
+		return gdriveNetError(ctx, fmt.Errorf("read answer: %w", err))
 	}
 	return nil
 }

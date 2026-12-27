@@ -41,6 +41,8 @@ const (
 	// gdriveChunkTimeout ends one chunk on a connection that has stalled.
 	gdriveChunkTimeout = 30 * time.Minute
 	gdriveCacheLimit   = 10000
+	// gdrivePrepareAttempts is how often Write tries to open an upload.
+	gdrivePrepareAttempts = 4
 )
 
 // GDriveConfig holds the configuration of a Google Drive storage adapter.
@@ -358,18 +360,28 @@ func (g *GDriveAdapter) Write(p string, reader io.Reader) error {
 	var existing []gdriveFile
 	var session string
 	// reader can be read only once, so a remembered folder that is gone has to
-	// show up before that.
-	err = g.fresh(func() error {
-		if folders, err = g.folder(g.ctx, dir, true); err != nil {
+	// show up before that. For the same reason the retry middleware leaves Write
+	// alone, so this waits out a transient failure itself.
+	for attempt := 1; ; attempt++ {
+		err = g.fresh(func() error {
+			if folders, err = g.folder(g.ctx, dir, true); err != nil {
+				return err
+			}
+			if existing, err = g.children(g.ctx, folders, name, 0); err != nil {
+				return err
+			}
+			existing = gdriveFilesOnly(existing)
+			session, err = g.startUpload(g.ctx, folders[0], name, existing)
 			return err
+		})
+		if err == nil || !classify(err) || attempt >= gdrivePrepareAttempts {
+			break
 		}
-		if existing, err = g.children(g.ctx, folders, name, 0); err != nil {
-			return err
+		if waitErr := g.wait(g.ctx, attempt); waitErr != nil {
+			err = waitErr
+			break
 		}
-		existing = gdriveFilesOnly(existing)
-		session, err = g.startUpload(g.ctx, folders[0], name, existing)
-		return err
-	})
+	}
 	if err != nil {
 		return fmt.Errorf("upload %s: %w", p, err)
 	}
@@ -654,7 +666,7 @@ func (g *GDriveAdapter) download(ctx context.Context, p, byteRange string) (io.R
 		stop()
 		return nil, fmt.Errorf("read %s: Google Drive ignored the byte range", p)
 	}
-	return &cancelOnCloseReader{ReadCloser: resp.Body, cancel: stop}, nil
+	return &cancelOnCloseReader{ReadCloser: gdriveBody{resp.Body, ctx}, cancel: stop}, nil
 }
 
 func (g *GDriveAdapter) deleteID(ctx context.Context, id string) error {
