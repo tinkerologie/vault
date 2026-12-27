@@ -224,7 +224,7 @@ func DecodeVolumes(r io.Reader) ([]Volume, error) {
 func decodeVolumes(r io.Reader, limit int64) ([]Volume, error) {
 	var volumes []Volume
 	if err := bounded.DecodeJSON(r, limit, &volumes); err != nil {
-		return nil, fmt.Errorf("decoding %s: %w", volumesFile, err)
+		return nil, fmt.Errorf("reading %s: %w", volumesFile, err)
 	}
 	return volumes, nil
 }
