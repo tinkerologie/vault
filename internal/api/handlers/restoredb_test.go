@@ -50,7 +50,7 @@ func newFileBackedStorageHandler(t *testing.T) (*StorageHandler, int64, string) 
 	go hub.Run()
 	r := runner.New(d, hub, serverKey)
 
-	return NewStorageHandler(d, r, serverKey), destID, storageDir
+	return newTestStorageHandler(d, r, serverKey), destID, storageDir
 }
 
 func TestRestoreDB_InvalidID(t *testing.T) {

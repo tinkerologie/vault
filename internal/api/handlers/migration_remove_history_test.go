@@ -31,7 +31,7 @@ func newTestRemoveImportedHistoryRouter(t *testing.T, opts ...migration.Option) 
 	run := runner.New(database, nil, nil)
 	intake := jobintake.New(database, run, nil, nil, nil)
 	jobH := NewJobHandler(database, run, nil, intake)
-	storageH := NewStorageHandler(database, run, nil)
+	storageH := newTestStorageHandler(database, run, nil)
 
 	svc := migration.NewService(database, opts...)
 	migHandler := NewMigrationHandler(svc)

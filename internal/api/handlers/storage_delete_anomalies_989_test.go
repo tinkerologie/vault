@@ -30,7 +30,7 @@ func TestStorageDeleteTellsClientsItsAnomaliesResolved(t *testing.T) {
 	hub := ws.NewHub()
 	go hub.Run()
 	t.Cleanup(hub.Stop)
-	h := NewStorageHandler(d, runner.New(d, hub, nil), nil)
+	h := newTestStorageHandler(d, runner.New(d, hub, nil), nil)
 
 	srv := httptest.NewServer(http.HandlerFunc(hub.HandleWS))
 	t.Cleanup(srv.Close)

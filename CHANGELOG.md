@@ -105,6 +105,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- MCP `create_storage` and `update_storage` now follow the same rules as the web UI: they refuse a blank name, a changed type and any edit of a read-only legacy Destination. Their changes are saved to the flash drive promptly and appear on open pages. ([#1072](https://github.com/tinkerologie/vault/issues/1072))
 - Fail Verification, and name the Backup Item, when a deduplicated Restore Point has an invalid manifest ID or its metadata cannot be read. Verification skipped such an item before and could still pass. A mounted Restore Point now records a warning that names each item it cannot show, the restore pre-flight reports the fault, and `vault recover` names the item instead of treating it as a classic one ([#1075](https://github.com/tinkerologie/vault/issues/1075)).
 - Keep what a backup recorded about each item when you import it: sizes, types, Flash Drive scope, VM checkpoints and ZFS snapshots are now also in the `manifest.json` beside the backup. Earlier manifests still import, and earlier releases can still import the new ones. For a mixed Restore Point imported from an earlier release, Vault no longer says that an item is not in the backup when it cannot tell ([#1076](https://github.com/tinkerologie/vault/issues/1076)).
 - Do not delete a libvirt checkpoint of this server when you delete a replicated Restore Point that names one with the same name ([#1076](https://github.com/tinkerologie/vault/issues/1076)).

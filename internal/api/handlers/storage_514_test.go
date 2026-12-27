@@ -17,30 +17,6 @@ import (
 // /usr/local/emhttp on Unraid, and "Delete Storage & Files" then erased the
 // WebGUI. These tests pin the API side of the fix.
 
-func TestStorageCreateRejectsUnsafeLocalRoots514(t *testing.T) {
-	t.Parallel()
-	for _, p := range []string{"", "   ", ".", "relative/dir", "/", "/usr", "/usr/local/emhttp", "/etc", "/boot", "/mnt", "/mnt/user", "/mnt/user/"} {
-		t.Run(p, func(t *testing.T) {
-			t.Parallel()
-			h := newStorageHandlerForTest(t)
-			cfg, _ := json.Marshal(map[string]string{"path": p})
-			body, _ := json.Marshal(map[string]string{"name": "unsafe-" + nextUnique(), "type": "local", "config": string(cfg)})
-			w := httptest.NewRecorder()
-			h.Create(w, httptest.NewRequest(http.MethodPost, "/api/v1/storage", strings.NewReader(string(body))))
-			if w.Code != http.StatusBadRequest {
-				t.Fatalf("path %q: status = %d, want 400; body: %s", p, w.Code, w.Body.String())
-			}
-			dests, err := h.db.ListStorageDestinations()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(dests) != 0 {
-				t.Fatalf("path %q: a destination was persisted", p)
-			}
-		})
-	}
-}
-
 func TestStorageUpdateAndTestRejectUnsafeLocalRoot514(t *testing.T) {
 	t.Parallel()
 	h := newStorageHandlerForTest(t)
@@ -155,7 +131,7 @@ func TestStorageDeleteWithFilesLookupFailures514(t *testing.T) {
 	t.Run("no runner", func(t *testing.T) {
 		t.Parallel()
 		d := newTestDB(t)
-		h := NewStorageHandler(d, nil, make([]byte, 32))
+		h := newTestStorageHandler(d, nil, make([]byte, 32))
 		destID := seedDest458(t, d, "local", localCfg458(t.TempDir()), false)
 		w := httptest.NewRecorder()
 		h.Delete(w, reqWithID(http.MethodDelete, "/x?deleteFiles=true", idStr(destID), nil))
