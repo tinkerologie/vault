@@ -693,21 +693,14 @@ func peerRunFor(client *Client, rj RemoteJob, runID int64, page map[int64]Remote
 var errDedupUnsupported = errors.New("replication of deduplicated backups isn't supported yet: their data is in the peer's _vault/packs, which replication doesn't copy")
 
 // dedupUnsupported returns errDedupUnsupported for a restore point whose
-// data is in the dedup chunk store: one whose metadata maps an item to a dedup
-// manifest ID, or whose row carries a manifest ID, the same signals restore
-// uses to choose the dedup reader. A dedup destination alone says nothing:
-// VM and ZFS backups are written the classic way there and replicate fine.
+// data is in the dedup chunk store: one that records a manifest ID, valid or
+// not. A dedup destination alone says nothing: VM and ZFS backups are written
+// the classic way there and replicate fine. Metadata that cannot be read at
+// all does not refuse the point; rewriteMetadata replaces it.
 func dedupUnsupported(rrp RemoteRestorePoint) error {
-	var meta struct {
-		ItemManifests map[string]any `json:"item_manifests"`
-	}
-	_ = json.Unmarshal([]byte(rrp.Metadata), &meta)
-	for _, id := range meta.ItemManifests {
-		if hexID, ok := id.(string); ok && hexID != "" {
-			return errDedupUnsupported
-		}
-	}
-	if len(rrp.ManifestID) > 0 {
+	ids, err := db.RestorePoint{Metadata: rrp.Metadata, ManifestID: rrp.ManifestID}.ManifestIDs()
+	var fault *db.ManifestIDsError
+	if len(ids.All()) > 0 || (errors.As(err, &fault) && !fault.Unreadable) {
 		return errDedupUnsupported
 	}
 	return nil

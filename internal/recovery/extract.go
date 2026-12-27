@@ -222,7 +222,11 @@ func (s *Session) extractItem(ctx context.Context, p Point, item Item, root stri
 	}
 	defer func() { rep.Renamed = x.names.renames }()
 
-	if id, ok := p.manifestID(item.Name); ok {
+	id, deduplicated, err := p.manifestID(item.Name)
+	if err != nil {
+		return err
+	}
+	if deduplicated {
 		if opts.Raw {
 			return errors.New("--raw applies to classic backups only; dedup backups have no archives to copy")
 		}

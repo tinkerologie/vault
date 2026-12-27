@@ -127,7 +127,7 @@ func TestSingleDedupJobStreamsWithoutStaging(t *testing.T) {
 				t.Fatalf("GetLastRestorePoint: %v", err)
 			}
 			for _, name := range []string{charContainerA, charContainerB} {
-				if _, ok := resolveManifestID(rp, name); !ok {
+				if _, ok, _ := rp.ItemManifest(name); !ok {
 					t.Errorf("restore point has no manifest for %s", name)
 				}
 			}
@@ -208,10 +208,10 @@ func TestSingleDedupJobStreamFailureIsPartial(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetLastRestorePoint: %v", err)
 	}
-	if _, ok := resolveManifestID(rp, charContainerA); !ok {
+	if _, ok, _ := rp.ItemManifest(charContainerA); !ok {
 		t.Errorf("restore point has no manifest for %s", charContainerA)
 	}
-	if _, ok := resolveManifestID(rp, charContainerB); ok {
+	if _, ok, _ := rp.ItemManifest(charContainerB); ok {
 		t.Errorf("restore point has a manifest for the failed %s", charContainerB)
 	}
 	if len(run.Destinations) != 1 || run.Destinations[0].Status != "partial" {

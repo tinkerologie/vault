@@ -171,8 +171,13 @@ func (r *Runner) runVerifyLoop(ctx context.Context, verifyID int64, rp db.Restor
 	// manifest_id shortcut OR per-item IDs in metadata.item_manifests
 	// (multi-item jobs). The classic per-file path below has neither and
 	// relies on metadata.checksums instead.
-	if len(restorePointTopManifestIDs(rp)) > 0 {
-		r.runVerifyLoopDedup(ctx, verifyID, rp, mode, dest, explicitPassphrase)
+	ids, err := rp.ManifestIDs()
+	if err != nil {
+		r.finishVerify(verifyID, "failed", r.unreadableManifestIDs(rp, err))
+		return
+	}
+	if tops := ids.All(); len(tops) > 0 {
+		r.runVerifyLoopDedup(ctx, verifyID, rp, tops, mode, dest, explicitPassphrase)
 		return
 	}
 	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
@@ -327,7 +332,7 @@ func (r *Runner) runVerifyLoop(ctx context.Context, verifyID int64, rp db.Restor
 // as the classic loop so the WebSocket UI consumer needs no branching.
 // `files_checked` reflects packs verified in quick mode and chunks verified
 // in deep mode (chunk granularity is the natural unit for dedup stats).
-func (r *Runner) runVerifyLoopDedup(ctx context.Context, verifyID int64, rp db.RestorePoint, mode VerifyMode, dest db.StorageDestination, explicitPassphrase string) {
+func (r *Runner) runVerifyLoopDedup(ctx context.Context, verifyID int64, rp db.RestorePoint, tops []db.ManifestID, mode VerifyMode, dest db.StorageDestination, explicitPassphrase string) {
 	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
 	if err != nil {
 		r.finishVerify(verifyID, "failed", fmt.Sprintf("storage adapter: %v", err))
@@ -350,12 +355,11 @@ func (r *Runner) runVerifyLoopDedup(ctx context.Context, verifyID int64, rp db.R
 	// sub-manifests so deep verify re-hashes the actual file data — not just
 	// the manifest pointers. allChunks therefore covers manifest chunks AND
 	// leaf data chunks, exactly what a restore would read.
-	tops := restorePointTopManifestIDs(rp)
-	if len(tops) == 0 {
-		r.finishVerify(verifyID, "failed", "dedup restore point has no manifest IDs")
-		return
+	manifests := make([]dedup.ID, len(tops))
+	for i, id := range tops {
+		manifests[i] = id
 	}
-	manifestChunks, dataChunks, err := engine.WalkManifestClosure(repo, tops)
+	manifestChunks, dataChunks, err := engine.WalkManifestClosure(repo, manifests)
 	if err != nil {
 		r.finishVerify(verifyID, "failed", fmt.Sprintf("walking manifest closure: %v", err))
 		return
@@ -723,45 +727,26 @@ func (r *Runner) finishVerifyWithWarnings(verifyID int64, status, errorSummary, 
 	}
 }
 
-// restorePointTopManifestIDs returns every top-level dedup manifest ID for a
-// restore point: the single-item shortcut (restore_points.manifest_id) plus
-// each per-item hex ID under metadata.item_manifests (multi-item jobs). Used
-// both to detect a dedup restore point and to seed the verify closure walk.
-// Returns nil for a classic (non-dedup) restore point.
-func restorePointTopManifestIDs(rp db.RestorePoint) []dedup.ID {
-	var (
-		out  []dedup.ID
-		seen = map[dedup.ID]struct{}{}
-	)
-	add := func(id dedup.ID) {
-		if _, ok := seen[id]; ok {
-			return
-		}
-		seen[id] = struct{}{}
-		out = append(out, id)
+// unreadableManifestIDs is the summary of a Verification that stops because a
+// manifest ID cannot be read. A pass must mean that every item was checked.
+// When the fault is not in one item's entry, it names the items of the Job.
+func (r *Runner) unreadableManifestIDs(rp db.RestorePoint, err error) string {
+	var fault *db.ManifestIDsError
+	if errors.As(err, &fault) && len(fault.Items) > 0 {
+		return fmt.Sprintf("cannot check every item: %v", err)
 	}
-	if len(rp.ManifestID) == 32 {
-		var id dedup.ID
-		copy(id[:], rp.ManifestID)
-		add(id)
+	items, itemsErr := r.db.GetJobItems(rp.JobID)
+	if itemsErr != nil {
+		log.Printf("runner: list items of job %d: %v", rp.JobID, itemsErr)
 	}
-	if rp.Metadata != "" {
-		var meta struct {
-			ItemManifests map[string]string `json:"item_manifests"`
-		}
-		if err := json.Unmarshal([]byte(rp.Metadata), &meta); err == nil {
-			for _, hexID := range meta.ItemManifests {
-				raw, derr := hex.DecodeString(hexID)
-				if derr != nil || len(raw) != 32 {
-					continue
-				}
-				var id dedup.ID
-				copy(id[:], raw)
-				add(id)
-			}
-		}
+	names := make([]string, len(items))
+	for i, item := range items {
+		names[i] = item.ItemName
 	}
-	return out
+	if len(names) == 0 {
+		return fmt.Sprintf("cannot check the items of this restore point: %v", err)
+	}
+	return fmt.Sprintf("cannot check %s: %v", db.QuoteItemNames(names), err)
 }
 
 // recordedChecksum holds what we know about a file from the restore point's

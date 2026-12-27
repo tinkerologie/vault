@@ -105,6 +105,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- Fail Verification, and name the Backup Item, when a deduplicated Restore Point has an invalid manifest ID or its metadata cannot be read. Verification skipped such an item before and could still pass. A mounted Restore Point now records a warning that names each item it cannot show, the restore pre-flight reports the fault, and `vault recover` names the item instead of treating it as a classic one ([#1075](https://github.com/tinkerologie/vault/issues/1075)).
 - Dashboard run tiles, calendar, size trend and forecast now cover every Job and say when data could not be loaded. ([#1027](https://github.com/tinkerologie/vault/issues/1027))
 - Anomalies update live, and State "All" lists every state. ([#1028](https://github.com/tinkerologie/vault/issues/1028))
 - Logs says when run logs could not be loaded and that it covers 90 days. ([#1029](https://github.com/tinkerologie/vault/issues/1029))

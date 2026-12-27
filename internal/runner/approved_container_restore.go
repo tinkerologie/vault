@@ -66,7 +66,7 @@ func (r *Runner) reviewContainerRestore(ctx context.Context, plan ApprovedRestor
 	}
 	ctx = engine.WithRestoreTrust(ctx, engine.RestoreTrust{ArtifactTrusted: work.Trusted})
 	item := work.backupItem(plan.Item.ItemName)
-	id, chunked, err := lookupItemManifest(plan.Point, plan.Item.ItemName)
+	id, chunked, err := plan.Point.ItemManifest(plan.Item.ItemName)
 	if err != nil {
 		return ContainerRestoreWork{}, fmt.Errorf("reading container item manifest: %w", err)
 	}
@@ -214,7 +214,7 @@ func (work ContainerRestoreWork) restore(ctx context.Context, r *Runner, approve
 		}
 	}
 
-	id, chunked, err := lookupItemManifest(plan.Point, plan.Item.ItemName)
+	id, chunked, err := plan.Point.ItemManifest(plan.Item.ItemName)
 	if err != nil {
 		return changedApprovedRestore(err)
 	}

@@ -94,7 +94,7 @@ func previewPassphrases(ctx context.Context, database *db.DB, execution *runner.
 	if err != nil {
 		return []string{supplied} // the capture reports it
 	}
-	if _, deduplicated := runner.ResolveItemManifestID(point, in.ItemName); !deduplicated {
+	if _, deduplicated, _ := point.ItemManifest(in.ItemName); !deduplicated {
 		return []string{supplied}
 	}
 	saved := execution.ResolvePassphrase()

@@ -1467,7 +1467,7 @@ func selectFanoutEarliestParent(healthy []*fanoutTarget, item db.JobItem) (*fano
 			return nil, true
 		}
 		if t.dest.DedupEnabled && engine.SupportsStagedChunking(item.ItemType) {
-			if _, ok := resolveManifestID(*t.bt.ParentRP, item.ItemName); !ok || t.missingParents[item.ItemName] {
+			if _, ok, _ := t.bt.ParentRP.ItemManifest(item.ItemName); !ok || t.missingParents[item.ItemName] {
 				return nil, true
 			}
 		}
@@ -1494,7 +1494,7 @@ func (r *Runner) markMissingDedupParents(ctx context.Context, runID int64, healt
 			if !engine.SupportsStagedChunking(item.ItemType) {
 				continue
 			}
-			if id, ok := resolveManifestID(*t.bt.ParentRP, item.ItemName); ok {
+			if id, ok, _ := t.bt.ParentRP.ItemManifest(item.ItemName); ok {
 				ids[item.ItemName] = id
 			}
 		}
@@ -2139,13 +2139,7 @@ func (p *fanoutRun) finishDelivery(ctx context.Context, t *fanoutTarget, timesta
 			Metadata:             string(metadata),
 			SizeBytes:            t.sizeBytes,
 			ParentRestorePointID: parentID,
-		}
-		if len(d.itemManifests) == 1 {
-			for _, hexID := range d.itemManifests {
-				if decoded, err := hex.DecodeString(hexID); err == nil && len(decoded) == 32 {
-					rp.ManifestID = decoded
-				}
-			}
+			ManifestID:           db.RowManifestID(d.itemManifests),
 		}
 		rpID, rpErr := r.db.CreateRestorePoint(rp)
 		if rpErr != nil {
@@ -2263,7 +2257,7 @@ func (r *Runner) deliverStagedItemDedup(
 	isIncremental := changedSince != ""
 	var parent *dedup.Manifest
 	if t.bt.ParentRP != nil {
-		if pid, ok := resolveManifestID(*t.bt.ParentRP, c.dbItem.ItemName); ok {
+		if pid, ok, _ := t.bt.ParentRP.ItemManifest(c.dbItem.ItemName); ok {
 			pm, gErr := repo.GetManifest(pid)
 			if gErr != nil {
 				if isIncremental {

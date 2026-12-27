@@ -176,7 +176,7 @@ func (r *Runner) savedContainerNeeds(ctx context.Context, adapter storage.Adapte
 	if err := ctx.Err(); err != nil {
 		return engine.ContainerNetworkNeeds{}, err
 	}
-	id, chunked, err := lookupItemManifest(rp, name)
+	id, chunked, err := rp.ItemManifest(name)
 	if err != nil {
 		return engine.ContainerNetworkNeeds{}, err
 	}

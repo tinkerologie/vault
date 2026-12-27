@@ -91,13 +91,15 @@ func TestRunVerifyLoopClassicFailuresC458(t *testing.T) {
 		t.Fatalf("bogus adapter: %+v", run)
 	}
 
-	// Malformed metadata: checksum parse fails.
-	id = c458VerifyRow(t, d, rp.ID)
-	bad := rp
-	bad.Metadata = "{not json"
-	r.runVerifyLoop(context.Background(), id, bad, VerifyModeQuick, dest, "")
-	if run := c458VerifyResult(t, d, id); run.Status != "failed" || !strings.Contains(run.ErrorSummary, "parsing recorded checksums") {
-		t.Fatalf("bad metadata: %+v", run)
+	// Malformed metadata or checksums.
+	for metadata, want := range map[string]string{"{not json": "unreadable metadata", `{"checksums":5}`: "parsing recorded checksums"} {
+		id = c458VerifyRow(t, d, rp.ID)
+		bad := rp
+		bad.Metadata = metadata
+		r.runVerifyLoop(context.Background(), id, bad, VerifyModeQuick, dest, "")
+		if run := c458VerifyResult(t, d, id); run.Status != "failed" || !strings.Contains(run.ErrorSummary, want) {
+			t.Fatalf("bad metadata %s: %+v", metadata, run)
+		}
 	}
 
 	// Many recorded files, all missing on storage: every one fails and the
@@ -131,19 +133,9 @@ func TestRunVerifyLoopDedupFailuresC458(t *testing.T) {
 
 	// Unknown mode is rejected after the closure walk.
 	id = c458VerifyRow(t, d, rp.ID)
-	r.runVerifyLoopDedup(context.Background(), id, rp, VerifyMode("sideways"), dest, "")
+	r.runVerifyLoop(context.Background(), id, rp, VerifyMode("sideways"), dest, "")
 	if run := c458VerifyResult(t, d, id); !strings.Contains(run.ErrorSummary, "unknown verify mode") {
 		t.Fatalf("unknown mode: %+v", run)
-	}
-
-	// No manifest IDs at all.
-	id = c458VerifyRow(t, d, rp.ID)
-	none := rp
-	none.ManifestID = nil
-	none.Metadata = `{"item_manifests":{"x":"zz-not-hex","y":"abcd"}}`
-	r.runVerifyLoopDedup(context.Background(), id, none, VerifyModeQuick, dest, "")
-	if run := c458VerifyResult(t, d, id); !strings.Contains(run.ErrorSummary, "no manifest IDs") {
-		t.Fatalf("no manifests: %+v", run)
 	}
 
 	// A manifest ID that is not in the repo fails the closure walk.
@@ -151,7 +143,7 @@ func TestRunVerifyLoopDedupFailuresC458(t *testing.T) {
 	ghost := rp
 	ghost.ManifestID = make([]byte, 32)
 	ghost.Metadata = ""
-	r.runVerifyLoopDedup(context.Background(), id, ghost, VerifyModeQuick, dest, "")
+	r.runVerifyLoop(context.Background(), id, ghost, VerifyModeQuick, dest, "")
 	if run := c458VerifyResult(t, d, id); !strings.Contains(run.ErrorSummary, "walking manifest closure") {
 		t.Fatalf("ghost manifest: %+v", run)
 	}
@@ -166,7 +158,7 @@ func TestRunVerifyLoopDedupFailuresC458(t *testing.T) {
 		t.Fatal(err)
 	}
 	id = c458VerifyRow(t, d, rp.ID)
-	r.runVerifyLoopDedup(context.Background(), id, rp, VerifyModeQuick, dest, "")
+	r.runVerifyLoop(context.Background(), id, rp, VerifyModeQuick, dest, "")
 	// The manifest itself lives in a pack, so the closure walk fails first;
 	// either way the run must fail.
 	if run := c458VerifyResult(t, d, id); run.Status != "failed" {
@@ -179,7 +171,7 @@ func TestRunVerifyLoopDedupFailuresC458(t *testing.T) {
 		t.Fatal(err)
 	}
 	id = c458VerifyRow(t, d, rp.ID)
-	r.runVerifyLoopDedup(context.Background(), id, rp, VerifyModeQuick, dest, "")
+	r.runVerifyLoop(context.Background(), id, rp, VerifyModeQuick, dest, "")
 	if run := c458VerifyResult(t, d, id); !strings.Contains(run.ErrorSummary, "open dedup repo") {
 		t.Fatalf("missing repo: %+v", run)
 	}
