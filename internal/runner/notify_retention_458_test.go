@@ -150,15 +150,15 @@ func TestWriteManifestFailuresB458(t *testing.T) {
 	ctx := context.Background()
 
 	// Adapter construction failure.
-	r.writeManifest(ctx, db.StorageDestination{Type: "bogus-type"}, "wm/r0", job, nil, 1, "full", 0, 0, 0, nil, nil, "ts", "")
+	r.writeManifest(ctx, db.StorageDestination{Type: "bogus-type"}, "wm/r0", job, nil, 1, db.RestorePointRecord{BackupType: "full"}, "ts", "")
 	// Write failure: path escapes the destination root.
-	r.writeManifest(ctx, dest, "../escape", job, nil, 1, "full", 0, 0, 0, nil, nil, "ts", "pw")
+	r.writeManifest(ctx, dest, "../escape", job, nil, 1, db.RestorePointRecord{BackupType: "full"}, "ts", "pw")
 	if _, err := os.Stat(filepath.Join(filepath.Dir(storageDir), "escape")); !os.IsNotExist(err) {
 		t.Fatalf("manifest must not be written outside the root: %v", err)
 	}
 	// Age-encrypted manifest with checksums and item manifests.
 	r.writeManifest(ctx, dest, "wm/r1", job, []db.JobItem{{ItemName: "a", ItemType: "folder", Settings: `{"path":"/x"}`}},
-		1, "full", 1, 0, 10, map[string]map[string]string{"a": {"f": "h"}}, map[string]string{"a": strings.Repeat("00", 32)}, "ts", "pw")
+		1, db.RestorePointRecord{BackupType: "full", ItemsDone: 1, SizeBytes: 10, Checksums: map[string]map[string]string{"a": {"f": "h"}}, ItemManifests: map[string]string{"a": strings.Repeat("00", 32)}}, "ts", "pw")
 	raw, err := os.ReadFile(filepath.Join(storageDir, "wm", "r1", "manifest.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -172,7 +172,7 @@ func TestWriteManifestFailuresB458(t *testing.T) {
 	dedupDir := t.TempDir()
 	dd := makeDedupDest(t, d, dedupDir)
 	b458WriteFile(t, filepath.Join(dedupDir, "_vault", "repo.json"), "garbage")
-	r.writeManifest(ctx, dd, "wm/r2", job, nil, 1, "full", 0, 0, 0, nil, nil, "ts", "")
+	r.writeManifest(ctx, dd, "wm/r2", job, nil, 1, db.RestorePointRecord{BackupType: "full"}, "ts", "")
 	if _, err := os.Stat(filepath.Join(dedupDir, "wm", "r2", "manifest.json")); !os.IsNotExist(err) {
 		t.Fatalf("manifest should not be written when dedup repo cannot open: %v", err)
 	}

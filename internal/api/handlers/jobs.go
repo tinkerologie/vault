@@ -231,9 +231,10 @@ func (h *JobHandler) List(w http.ResponseWriter, r *http.Request) {
 			listed[i] = listedJobItem{JobItem: item, HasIcon: hasIcon(icons, item.ItemType, item.ItemName)}
 			key := health.ItemKey(item.ItemType, item.ItemName)
 			if rp, ok := newest[key]; ok {
+				verified := rp.VerifiedDuringBackup()
 				listed[i].LatestRestorePoint = &latestRestorePoint{
 					CreatedAt: rp.CreatedAt.UTC().Format(time.RFC3339),
-					Verified:  restorePointVerified(rp),
+					Verified:  verified != nil && *verified,
 					OutOfDate: classes.IsOutOfDate(key),
 				}
 			}
@@ -249,15 +250,6 @@ func (h *JobHandler) List(w http.ResponseWriter, r *http.Request) {
 		result = append(result, entry)
 	}
 	respondJSON(w, http.StatusOK, result)
-}
-
-// restorePointVerified reports whether the backup that made rp passed
-// Verification, as recorded in its metadata.
-func restorePointVerified(rp db.RestorePoint) bool {
-	var meta struct {
-		Verified bool `json:"verified"`
-	}
-	return json.Unmarshal([]byte(rp.Metadata), &meta) == nil && meta.Verified
 }
 
 // historicalItem is a Backup Item that a job's retained Restore Points hold
@@ -306,10 +298,7 @@ func historicalItems(jobItems []db.JobItem, points []db.RestorePoint, types map[
 	byKey := map[historicalItemKey]*historicalItem{}
 	var order []historicalItemKey
 	for _, point := range points {
-		members, known := point.BackedUpItems()
-		if !known {
-			continue
-		}
+		members, _ := point.BackedUpItems()
 		for name, kind := range types[point.ID] {
 			if kind == "" {
 				continue

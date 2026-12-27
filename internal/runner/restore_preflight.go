@@ -340,8 +340,8 @@ func (r *Runner) checkDecryptable(ctx context.Context, adapter storage.Adapter, 
 // classicItemNames lists the items of step that a restore of names reads from
 // classic archives.
 func (r *Runner) classicItemNames(step db.RestorePoint, names []string) []string {
-	members, _ := step.BackedUpItems()
-	if len(names) == 0 {
+	members, complete := step.BackedUpItems()
+	if len(names) == 0 && complete {
 		for name := range members {
 			names = append(names, name)
 		}
@@ -392,7 +392,7 @@ func (r *Runner) probePassphrase(ctx context.Context, adapter storage.Adapter, s
 		if err != nil {
 			return fmt.Errorf("listing %s: %w", name, err)
 		}
-		files, _, err = selectRestoreObjects(files, parseItemChecksums(step.Metadata, name))
+		files, _, err = selectRestoreObjects(files, step.ItemChecksums(name))
 		if err != nil {
 			return err
 		}

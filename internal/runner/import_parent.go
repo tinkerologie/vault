@@ -59,7 +59,7 @@ func newChainStep(storagePath string, m map[string]any) chainStep {
 		s.createdAt, _ = time.Parse(time.RFC3339, v)
 	}
 	_, named := m["parent_storage_path"]
-	s.needsGuess = !named && s.backupType != "full" && importedManifestHasClassicItems(m, db.SidecarItemManifests(m))
+	s.needsGuess = !named && s.backupType != "full" && db.ManifestHasClassicItems(m)
 	return s
 }
 

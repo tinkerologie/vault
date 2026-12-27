@@ -126,7 +126,7 @@ func (r *Runner) addDrillDownload(ctx context.Context, dest db.StorageDestinatio
 			return fmt.Errorf("listing step %d files: %w", step.ID, err)
 		}
 		vols, _ := stored.Volumes() // without them every archive counts
-		sd := buildContainerStepDownload(stored.Files(), parseItemChecksums(step.Metadata, itemName), vols)
+		sd := buildContainerStepDownload(stored.Files(), step.ItemChecksums(itemName), vols)
 		listing.DownloadSteps = append(listing.DownloadSteps, sd)
 		listing.DownloadBytes += sd.TotalBytes()
 	}

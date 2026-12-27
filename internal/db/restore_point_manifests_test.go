@@ -107,14 +107,13 @@ func TestSidecarManifestIDs(t *testing.T) {
 		manifest string
 		ids      []ManifestID
 		wantErr  bool
-		text     map[string]string
 		row      []byte
 	}{
 		"classic run":  {manifest: `{"items":[]}`},
 		"null":         {manifest: `{"item_manifests":null}`},
-		"valid":        {manifest: `{"item_manifests":{"a":"` + hexA + `","vm":""}}`, ids: []ManifestID{idA}, text: map[string]string{"a": hexA}, row: idA[:]},
-		"malformed":    {manifest: `{"item_manifests":{"a":"` + hexA + `","b":"zz"}}`, ids: []ManifestID{idA}, wantErr: true, text: map[string]string{"a": hexA, "b": "zz"}},
-		"only invalid": {manifest: `{"item_manifests":{"b":"zz"}}`, wantErr: true, text: map[string]string{"b": "zz"}},
+		"valid":        {manifest: `{"item_manifests":{"a":"` + hexA + `","vm":""}}`, ids: []ManifestID{idA}, row: idA[:]},
+		"malformed":    {manifest: `{"item_manifests":{"a":"` + hexA + `","b":"zz"}}`, ids: []ManifestID{idA}, wantErr: true},
+		"only invalid": {manifest: `{"item_manifests":{"b":"zz"}}`, wantErr: true},
 		"not text":     {manifest: `{"item_manifests":{"b":5}}`, wantErr: true},
 		"not a map":    {manifest: `{"item_manifests":["b"]}`, wantErr: true},
 	} {
@@ -132,12 +131,14 @@ func TestSidecarManifestIDs(t *testing.T) {
 			if got := ids.All(); len(got)+len(tc.ids) > 0 && !reflect.DeepEqual(got, tc.ids) {
 				t.Errorf("ids = %x, want %x", got, tc.ids)
 			}
-			text := SidecarItemManifests(m)
-			if len(text)+len(tc.text) > 0 && !reflect.DeepEqual(text, tc.text) {
-				t.Errorf("text = %v, want %v", text, tc.text)
+			// An imported point is accepted and refused as its manifest is.
+			imported := ImportedRestorePoint(m, ImportedRun{})
+			again, err := imported.ManifestIDs()
+			if (err != nil) != tc.wantErr || !reflect.DeepEqual(again.All(), ids.All()) {
+				t.Errorf("after the import: ids = %x, err = %v", again.All(), err)
 			}
-			if row := RowManifestID(text); !bytes.Equal(row, tc.row) {
-				t.Errorf("row = %x, want %x", row, tc.row)
+			if !bytes.Equal(imported.ManifestID, tc.row) {
+				t.Errorf("row = %x, want %x", imported.ManifestID, tc.row)
 			}
 		})
 	}

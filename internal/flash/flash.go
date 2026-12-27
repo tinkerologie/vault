@@ -34,20 +34,13 @@ const (
 	SettingScope       = "flash_scope"
 	SettingIncludeLogs = "include_logs"
 
-	// MetadataKey is the Restore Point metadata key that records, per item
-	// name, the scope a Flash Drive Backup was taken with.
-	MetadataKey = "flash_items"
-
 	configDir = "config"
 	logsDir   = "logs"
 	vaultDir  = "config/plugins/vault"
 )
 
 // Options is a Flash Drive item's resolved backup scope.
-type Options struct {
-	Scope       string `json:"flash_scope"`
-	IncludeLogs bool   `json:"include_logs"`
-}
+type Options db.FlashItem
 
 // SafetyRule is one entry of the non-removable exclusion floor, with the
 // reason shown next to it in the Job Editor.
@@ -199,24 +192,20 @@ func (o Options) rebase(pattern string) (string, bool) {
 }
 
 // FromRestorePoint reports whether itemName in rp is a Flash Drive Backup and
-// with which scope. Restore Points written since flash scopes exist record it
-// under MetadataKey. Older ones are recognised from the Job's item (jobItems):
+// with which scope. Restore Points written since flash scopes exist record it.
+// Older ones are recognised from the Job's item (jobItems):
 // the flash preset (always full-drive backups that included the logs
 // folder), or a plain folder item whose path is /boot or /boot/config.
 func FromRestorePoint(rp db.RestorePoint, itemName string, jobItems []db.JobItem) (Options, bool) {
-	if rp.Metadata != "" {
-		var meta struct {
-			Items map[string]Options `json:"flash_items"`
+	item, recorded, err := rp.FlashItem(itemName)
+	if err != nil {
+		return Options{}, false
+	}
+	if recorded {
+		if item.Scope != ScopeConfig {
+			item.Scope = ScopeFull
 		}
-		if json.Unmarshal([]byte(rp.Metadata), &meta) != nil {
-			return Options{}, false
-		}
-		if o, ok := meta.Items[itemName]; ok {
-			if o.Scope != ScopeConfig {
-				o.Scope = ScopeFull
-			}
-			return o, true
-		}
+		return Options(item), true
 	}
 	for _, it := range jobItems {
 		if it.ItemName != itemName || it.ItemType != "folder" {

@@ -142,23 +142,9 @@ func (rp RestorePoint) ItemManifest(itemName string) (id ManifestID, found bool,
 	return ManifestID(rp.ManifestID), true, nil
 }
 
-// SidecarItemManifests returns the item_manifests of a decoded manifest.json as
-// text, unchecked, to be stored in the metadata of an imported Restore Point.
-// Empty placeholders and values that are not text are left out.
-func SidecarItemManifests(manifest map[string]any) map[string]string {
-	out := map[string]string{}
-	entries, _ := manifest["item_manifests"].(map[string]any)
-	for name, value := range entries {
-		if text, ok := value.(string); ok && text != "" {
-			out[name] = text
-		}
-	}
-	return out
-}
-
-// RowManifestID returns the ID to store on the row of a Restore Point with
+// rowManifestID returns the ID to store on the row of a Restore Point with
 // these item_manifests: that of its only item, or nil.
-func RowManifestID(itemManifests map[string]string) []byte {
+func rowManifestID(itemManifests map[string]string) []byte {
 	if len(itemManifests) != 1 {
 		return nil
 	}
