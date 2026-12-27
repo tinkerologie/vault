@@ -307,3 +307,32 @@ func TestRecoverContentsNamesAMissingArchive(t *testing.T) {
 		})
 	}
 }
+
+// The zeros at the end of a file, as in a database or a disk image, are not
+// those that end an archive: "b" was cut off.
+func TestUntarFindsACutAfterAFileOfZeros(t *testing.T) {
+	t.Parallel()
+	whole := buildTar(t, []tarEntry{{name: "a", body: strings.Repeat("\x00", 2048), typ: tar.TypeReg}, {name: "b", body: "b", typ: tar.TypeReg}})
+	const cut = 512 + 2048
+	for name, tt := range map[string]struct {
+		size    int
+		include []string
+		lost    bool
+	}{
+		"whole":               {size: len(whole)},
+		"cut":                 {size: cut, lost: true},
+		"cut, a is not taken": {size: cut, include: []string{"b"}, lost: true},
+		"cut, b is not taken": {size: cut, include: []string{"a"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newOneArchive(t, "folder")
+			c.run(runA, "full", "a b", "a b", "")
+			c.must(os.WriteFile(c.file(runA, ""), []byte(whole[:tt.size]), 0o600))
+			s := openPlain(t, c.root, nil)
+			_, ir := extracted(t, s, latest(t, s), ExtractOptions{Include: tt.include})
+			if lost := strings.Contains(ir.Error, "cut off"); lost != tt.lost || !lost && ir.Error != "" {
+				t.Errorf("error = %q, want lost %v", ir.Error, tt.lost)
+			}
+		})
+	}
+}

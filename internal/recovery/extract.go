@@ -1051,6 +1051,9 @@ func (x *extractor) untar(r io.Reader, trees ...treeArchive) error {
 		if err := x.ctx.Err(); err != nil {
 			return err
 		}
+		// Zeros that end the last file are not the trailer. Next repeats an error.
+		_, _ = io.Copy(io.Discard, tr)
+		end.zeros = 0
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
 			if end.zeros < tarTrailer {
