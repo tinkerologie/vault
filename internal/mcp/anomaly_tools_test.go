@@ -10,6 +10,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/tinkerologie/vault/internal/db"
+	destintake "github.com/tinkerologie/vault/internal/destinations"
 	jobintake "github.com/tinkerologie/vault/internal/jobs"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/testutil"
@@ -30,7 +31,7 @@ func setupReadOnlyTest(t *testing.T) (*mcp.ClientSession, *db.DB) {
 	go hub.Run()
 
 	r := runner.New(database, hub, nil)
-	srv := New(database, r, jobintake.New(database, r, nil, nil, nil), Config{Version: "test-readonly", ReadOnly: true})
+	srv := New(database, r, jobintake.New(database, r, nil, nil, nil), destintake.New(database, r, nil), Config{Version: "test-readonly", ReadOnly: true})
 
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
 
