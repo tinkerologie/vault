@@ -259,6 +259,15 @@ func (it *Item) Volumes() ([]Volume, error) {
 	return it.volumes.volumes, it.volumes.err
 }
 
+// PluginMeta reads the details of a classic plugin backup.
+func (it *Item) PluginMeta() (engine.PluginMeta, error) {
+	var meta engine.PluginMeta
+	err := it.read(engine.PluginMetaFile, func(r io.Reader) error {
+		return bounded.DecodeJSON(r, bounded.ManifestBytes, &meta)
+	})
+	return meta, err
+}
+
 // volumeArchive returns the name of the archive that holds the volume, without
 // the encryption suffix, by the rule of a restore, and whether it is stored. The
 // name is empty when the backup recorded none and there is none.

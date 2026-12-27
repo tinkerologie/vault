@@ -3813,9 +3813,11 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 		return nil
 	}
 	if !chunked {
-		if _, err := r.checkStoredFiles(ctx, []db.RestorePoint{restorePoint}, itemName, itemType, passphrase, filePaths); err != nil {
+		unneeded, err := r.checkStoredFiles(ctx, []db.RestorePoint{restorePoint}, itemName, itemType, passphrase, filePaths)
+		if err != nil {
 			return err
 		}
+		ctx = context.WithValue(ctx, unneededArchivesKey{}, unneeded)
 	}
 	settleApprovalsIfNoneApply(ctx, itemType)
 	return r.restoreSinglePoint(ctx, restorePoint, itemName, itemType, destination, passphrase, filePaths, cleanDestination, reporter)
@@ -4729,6 +4731,13 @@ func (r *Runner) restoreSinglePoint(ctx context.Context, restorePoint db.Restore
 
 	engine.ReportDetail(ctx, itemName, engine.ProgressDetail{Phase: engine.PhaseProcessing})
 	extract := r.beginPhase(reporter.RunID, itemName, "extract")
+	if unneeded, _ := ctx.Value(unneededArchivesKey{}).(unneededArchives); len(unneeded[restorePoint.ID]) > 0 {
+		missing := map[string]bool{}
+		for _, base := range unneeded[restorePoint.ID] {
+			missing[filepath.Join(tmpDir, base)] = true
+		}
+		ctx = engine.WithUnneededArchives(ctx, missing)
+	}
 	digestOnly := itemType == "container" && restorePoint.ItemImageFormats()[itemName] == db.ImageFormatDigest
 	err = r.restoreStagedItem(ctx, restorePoint.JobID, itemName, itemType, destination, tmpDir, filePaths, cleanDestination, digestOnly, reporter, 40, 100)
 	tally := engine.RestoreTallyFrom(ctx)

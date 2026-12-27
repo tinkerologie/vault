@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -99,11 +100,14 @@ func validateStagedVolumeArchive(ctx context.Context, name, dest string) error {
 		return err
 	}
 	defer closeBody() //nolint:errcheck
-	return validateStagedFolderTar(ctx, body, dest)
+	if err := validateStagedFolderTar(ctx, body, dest); err != nil {
+		return fmt.Errorf("checking %s: %w", filepath.Base(name), err)
+	}
+	return nil
 }
 
 func validateStagedFolderTar(ctx context.Context, body io.Reader, dest string) error {
-	reader := tar.NewReader(body)
+	reader := NewTarReader(body)
 	for {
 		if err := ctx.Err(); err != nil {
 			return err

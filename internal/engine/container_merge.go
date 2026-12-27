@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -123,6 +124,9 @@ func MergeContainerChainStagingSelected(ctx context.Context, stepDirs []string, 
 	// full held — the issue #320 data-loss class, reintroduced across an
 	// upgrade. Each step's volumes.json maps its archive names to mount
 	// sources, which is the identity both naming schemes share.
+	// When any step has such a map, the others have to agree with it.
+	_, err := os.Stat(filepath.Join(outDir, "volumes.json"))
+	chainMapped := err == nil
 	perStep := make([]map[string]string, len(stepDirs))   // canonical base -> archive base in that step
 	stepDests := make([]map[string]string, len(stepDirs)) // archive base -> mount destination
 	stepAllDests := make([][]string, len(stepDirs))
@@ -131,9 +135,9 @@ func MergeContainerChainStagingSelected(ctx context.Context, stepDirs []string, 
 		if selection != nil {
 			stepDests[i], stepAllDests[i] = stepVolumeDestinations(dir)
 		}
-		byCanonical, err := canonicalVolumeArchives(dir)
+		byCanonical, err := canonicalVolumeArchives(dir, chainMapped)
 		if err != nil {
-			return err
+			return fmt.Errorf("step %d of the backup chain: %w", i+1, err)
 		}
 		perStep[i] = byCanonical
 		for base := range byCanonical {
@@ -341,8 +345,14 @@ func stepVolumeDestinations(stepDir string) (map[string]string, []string) {
 // which preserves the previous filename-only behaviour for that archive. An
 // unreadable step yields no archives, matching the merge's long-standing
 // skip-the-step contract.
-func canonicalVolumeArchives(stepDir string) (map[string]string, error) {
+//
+// chainMapped says that another step has a manifest. An archive that is named by
+// position in a step without one is then identified by the step's config.json, or
+// the merge fails: its files and those of the other steps would end up in two
+// archives, of which a restore reads one (#1086).
+func canonicalVolumeArchives(stepDir string, chainMapped bool) (map[string]string, error) {
 	sourceByArchive := map[string]string{}
+	unmapped := false
 	if data, err := os.ReadFile(filepath.Join(stepDir, "volumes.json")); err == nil { // #nosec G304 — stepDir is a vault-controlled staging directory
 		// A manifest that exists but will not parse must stop the merge.
 		// Falling back to filename-only grouping here is what silently drops
@@ -357,6 +367,9 @@ func canonicalVolumeArchives(stepDir string) (map[string]string, error) {
 			}
 			sourceByArchive[TarBaseName(me.Archive)] = me.Source
 		}
+	} else if chainMapped && os.IsNotExist(err) {
+		unmapped = true
+		sourceByArchive = positionalVolumeSources(stepDir)
 	}
 
 	entries, err := os.ReadDir(stepDir)
@@ -376,10 +389,42 @@ func canonicalVolumeArchives(stepDir string) (map[string]string, error) {
 		canonicalBase := base
 		if source, ok := sourceByArchive[base]; ok {
 			canonicalBase = volumeArchiveBase(source)
+		} else if unmapped && positionalArchive.MatchString(base) {
+			return nil, fmt.Errorf("%w: %s, because the step has no volumes.json and its config.json does not say either", ErrVolumeUnknown, e.Name())
 		}
 		out[canonicalBase] = base
 	}
 	return out, nil
+}
+
+// ErrVolumeUnknown reports a volume archive that cannot be matched to a volume.
+var ErrVolumeUnknown = errors.New("the backup does not say which volume an archive holds")
+
+// positionalArchive matches the name an archive had before #352.
+var positionalArchive = regexp.MustCompile(`^volume_[0-9]{1,9}\.tar$`)
+
+// positionalVolumeSources maps the archive names that a step without volumes.json
+// can have to their volumes' sources. The position in a name is that of the mount
+// in the config.json of the same backup: every release that used such names wrote
+// both from one inspection of the container.
+func positionalVolumeSources(stepDir string) map[string]string {
+	out := map[string]string{}
+	data, err := os.ReadFile(filepath.Join(stepDir, "config.json")) // #nosec G304 — stepDir is a vault-controlled staging directory
+	if err != nil {
+		return out
+	}
+	var inspect struct {
+		Mounts []struct{ Source string }
+	}
+	if json.Unmarshal(data, &inspect) != nil {
+		return out
+	}
+	for i, mount := range inspect.Mounts {
+		if mount.Source != "" {
+			out[fmt.Sprintf("volume_%d.tar", i)] = mount.Source
+		}
+	}
+	return out
 }
 
 // mergeVolumeRoots completes the merged volumes.json from the chain's steps.

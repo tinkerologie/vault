@@ -177,10 +177,15 @@ func lostArchives(ctx context.Context, rd *contents.Reader, q contents.Query, st
 	for i, s := range steps {
 		mapped[i] = q.Type != "container" || !errors.Is(err, contents.ErrMissing) && hasLocal(s.stored, "volumes.json")
 	}
-	lost = slices.DeleteFunc(lost, func(l contents.LostArchive) bool {
-		// Only a plugin's checksums say that it had a configuration (#1025).
-		return q.Type == "plugin" && !hasArchive(steps[l.Step].recorded, l.Name)
-	})
+	if q.Type == "plugin" {
+		had := make([]bool, len(steps))
+		for _, l := range lost {
+			if had[l.Step], err = hadPluginConfig(rd, q.Chain[l.Step].Dir, steps[l.Step]); err != nil {
+				return nil, nil, fmt.Errorf("reading what the backup of %s holds: %w", q.Name, err)
+			}
+		}
+		lost = slices.DeleteFunc(lost, func(l contents.LostArchive) bool { return !had[l.Step] })
+	}
 	for i, l := range lost {
 		at := slices.IndexFunc(steps[l.Step].recorded, func(name string) bool { return isArchive(name, l.Name) })
 		if at >= 0 {
@@ -188,6 +193,27 @@ func lostArchives(ctx context.Context, rd *contents.Reader, q contents.Query, st
 		}
 	}
 	return lost, mapped, nil
+}
+
+// hadPluginConfig reports whether a step of a plugin stored a configuration, which
+// a plugin can be without (#1025). Its checksums say so, and otherwise a list
+// beside the archive or its details do (#1086).
+func hadPluginConfig(rd *contents.Reader, dir string, s storedStep) (bool, error) {
+	if slices.ContainsFunc(s.had(), func(name string) bool { return strings.HasPrefix(name, "config.tar") }) {
+		return true, nil
+	}
+	if s.recorded != nil {
+		return false, nil
+	}
+	item, err := rd.Open(dir)
+	if err != nil {
+		return false, err
+	}
+	meta, err := item.PluginMeta()
+	if errors.Is(err, contents.ErrMissing) || errors.Is(err, contents.ErrNoPassphrase) || errors.Is(err, contents.ErrWrongPassphrase) || errors.Is(err, contents.ErrCorrupt) {
+		return false, nil // the restore does without them, or fails on the passphrase
+	}
+	return meta.HasConfig, err
 }
 
 // neededFile reports whether the restore needs a file that step i recorded and

@@ -4052,7 +4052,7 @@ func untarFile(ctx context.Context, srcPath, destPath string) error {
 	}
 	defer func() { _ = closeDecompress() }()
 
-	tr := tar.NewReader(dr)
+	tr := NewTarReader(dr)
 	for {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
@@ -4063,7 +4063,7 @@ func untarFile(ctx context.Context, srcPath, destPath string) error {
 			return fmt.Errorf("no regular file found in archive")
 		}
 		if err != nil {
-			return fmt.Errorf("reading tar entry: %w", err)
+			return fmt.Errorf("reading tar entry of %s: %w", filepath.Base(srcPath), err)
 		}
 		if header.Typeflag != tar.TypeReg {
 			continue
@@ -4090,6 +4090,10 @@ func untarFile(ctx context.Context, srcPath, destPath string) error {
 		}
 		if err := f.Close(); err != nil {
 			return fmt.Errorf("closing file %s: %w", destPath, err)
+		}
+		// Only the file is wanted, whatever comes after it.
+		if _, err := tr.Next(); errors.Is(err, ErrArchiveCutOff) {
+			return fmt.Errorf("reading tar entry of %s: %w", filepath.Base(srcPath), err)
 		}
 		// A file bind mount restored over an existing file keeps that file's
 		// mode and owner unless they are set explicitly — and a container
@@ -4568,7 +4572,7 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 
 	var dirs []dirRestoreMeta
 	sqliteGuard := newSQLiteRestoreGuard()
-	tr := tar.NewReader(dr)
+	tr := NewTarReader(dr)
 	for {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
@@ -4579,7 +4583,7 @@ func untarDirectoryFiltered(ctx context.Context, srcPath, destDir string, includ
 			break
 		}
 		if err != nil {
-			return fmt.Errorf("reading tar entry: %w", err)
+			return fmt.Errorf("reading tar entry of %s: %w", filepath.Base(srcPath), err)
 		}
 
 		// Directories on the way to a selected entry are restored too so

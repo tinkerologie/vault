@@ -167,7 +167,7 @@ func approvedRestoreOperatorDiagnostic(err error) string {
 		return "A restore file could not be accessed because of its permissions."
 	case errors.Is(err, fs.ErrNotExist):
 		return "A required restore file is missing."
-	case errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, tar.ErrHeader):
+	case errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, tar.ErrHeader), errors.Is(err, engine.ErrArchiveCutOff):
 		return "A required restore archive is incomplete or invalid."
 	case errors.Is(err, engine.ErrRestoreNeedsApproval):
 		return "The container needs host-level access or another image, which a Restore Request cannot grant. Its volumes may already be restored. Use the Restore wizard to review and allow it."

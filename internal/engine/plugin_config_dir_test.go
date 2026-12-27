@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -134,5 +135,39 @@ func TestPluginInstallerOnly(t *testing.T) {
 	}
 	if has, err := pluginHasConfig(filepath.Join(base, "file", "below")); err == nil || has {
 		t.Errorf("pluginHasConfig below a file = %v, %v; want an error", has, err)
+	}
+}
+
+// A backup records whether there was a configuration, and a restore that finds the
+// archive gone fails before it writes the installer (#1086).
+func TestPluginRestoreNeedsTheRecordedConfiguration(t *testing.T) {
+	noop := func(string, int, string) {}
+	for _, configDir := range []string{"p", ""} {
+		base := installPlugin(t, "p", configDir)
+		h, item, staged := &PluginHandler{}, BackupItem{Name: "p", Type: "plugin", Settings: map[string]any{}}, t.TempDir()
+		if _, err := h.Backup(t.Context(), item, staged, noop); err != nil {
+			t.Fatal(err)
+		}
+		if got := readPluginMeta(staged); got.HasConfig != (configDir != "") || got.Name != "p" || got.PlgFile != "p.plg" {
+			t.Errorf("details = %+v", got)
+		}
+		archives, _ := filepath.Glob(filepath.Join(staged, "config.tar*"))
+		for _, name := range archives {
+			if err := os.Remove(name); err != nil {
+				t.Fatal(err)
+			}
+		}
+		installer := filepath.Join(base, "p.plg")
+		if err := os.Remove(installer); err != nil {
+			t.Fatal(err)
+		}
+		err := h.Restore(t.Context(), item, staged, noop)
+		_, statErr := os.Stat(installer)
+		if configDir == "" && (err != nil || statErr != nil) {
+			t.Errorf("a plugin with only an installer: %v, %v", err, statErr)
+		}
+		if configDir != "" && (!errors.Is(err, ErrPluginConfigMissing) || !os.IsNotExist(statErr)) {
+			t.Errorf("a lost configuration: %v, installer: %v", err, statErr)
+		}
 	}
 }
