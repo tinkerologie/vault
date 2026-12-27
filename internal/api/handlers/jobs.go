@@ -75,7 +75,7 @@ func respondIntakeError(w http.ResponseWriter, err error, entity string) {
 	switch {
 	case errors.Is(err, jobintake.ErrJobNotFound):
 		respondError(w, http.StatusNotFound, "not found")
-	case errors.Is(err, jobintake.ErrRestoreInProgress), errors.Is(err, jobintake.ErrScheduleLocked), errors.Is(err, jobintake.ErrLegacyHistoryProtected), errors.Is(err, jobintake.ErrJobChanged):
+	case errors.Is(err, jobintake.ErrRestoreInProgress), errors.Is(err, jobintake.ErrScheduleLocked), errors.Is(err, jobintake.ErrLegacyHistoryProtected), errors.Is(err, jobintake.ErrJobChanged), errors.Is(err, jobintake.ErrDestinationEmptying):
 		respondError(w, http.StatusConflict, err.Error())
 	default:
 		if ve, ok := jobintake.IsValidation(err); ok {

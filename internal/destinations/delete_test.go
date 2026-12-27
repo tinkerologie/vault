@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/jobs"
 	"github.com/tinkerologie/vault/internal/maintlock"
 	"github.com/tinkerologie/vault/internal/runner"
 )
@@ -259,14 +260,13 @@ func TestForcedDelete(t *testing.T) {
 	}
 }
 
-// A failed delete runs no effects, except that Jobs it had already disabled
-// leave the scheduler.
+// A failed delete changes nothing, and so runs no effects.
 func TestFailedDelete(t *testing.T) {
-	for table, want := range map[string][]string{"UPDATE ON jobs": nil, "DELETE ON storage_destinations": {"reload"}} {
+	for _, table := range []string{"UPDATE ON jobs", "DELETE ON storage_destinations"} {
 		t.Run(table, func(t *testing.T) {
 			i, d, e := newIntake(t)
 			dest := create(t, i, local(t, "nas"))
-			addJob(t, d, "daily", dest.ID)
+			job := addJob(t, d, "daily", dest.ID)
 			e.take()
 			if _, err := d.Exec(`CREATE TRIGGER fail_delete BEFORE ` + table + ` BEGIN SELECT RAISE(ABORT, 'disk fault'); END`); err != nil {
 				t.Fatal(err)
@@ -277,8 +277,11 @@ func TestFailedDelete(t *testing.T) {
 			if _, err := d.GetStorageDestination(dest.ID); err != nil {
 				t.Errorf("failed delete removed the record: %v", err)
 			}
-			if got := e.take(); !slices.Equal(got, want) {
-				t.Errorf("failed delete ran %v, want %v", got, want)
+			if got, err := d.GetJob(job); err != nil || !got.Enabled || got.StorageDestID != dest.ID {
+				t.Errorf("Job = enabled %v on %d (err %v), want it untouched", got.Enabled, got.StorageDestID, err)
+			}
+			if got := e.take(); len(got) != 0 {
+				t.Errorf("failed delete ran %v", got)
 			}
 		})
 	}
@@ -318,6 +321,114 @@ func TestChangesDuringAFileCleanup(t *testing.T) {
 	if err := i.Remap(other.ID, root); err != nil {
 		t.Errorf("Remap after the delete = %v, want the location free again", err)
 	}
+}
+
+// A Job that another path, such as replication, saves during the cleanup is
+// disabled with the delete, and the scheduler drops it (#1071).
+func TestForcedDeleteDisablesAJobSavedMeanwhile(t *testing.T) {
+	i, d, e := newIntake(t)
+	dest := create(t, i, local(t, "nas"))
+	e.take()
+	var late int64
+	e.cleaning = func() { late = addJob(t, d, "late", dest.ID) }
+	out, err := i.Delete(dest.ID, DeleteOptions{Force: true, Files: true})
+	if err != nil || out.DisabledJobs != 1 {
+		t.Errorf("Delete = %+v, %v, want one disabled Job", out, err)
+	}
+	if got, err := d.GetJob(late); err != nil || got.Enabled || got.StorageDestID != 0 {
+		t.Errorf("late Job = enabled %v on %d (err %v), want it disabled without a Destination", got.Enabled, got.StorageDestID, err)
+	}
+	if got, want := e.take(), append([]string{"reload"}, deleteEffects...); !slices.Equal(got, want) {
+		t.Errorf("effects = %v, want %v", got, want)
+	}
+}
+
+// newJobIntake returns a Job Intake that asks i which Destinations it is
+// emptying, as the server wires it.
+func newJobIntake(i *Intake, d *db.DB) *jobs.Intake {
+	intake := jobs.New(d, nil, nil, nil, nil)
+	intake.SetEmptyingCheck(i.EmptyingFiles)
+	return intake
+}
+
+// While its files are deleted, no Job can name the Destination, so the delete
+// cannot be refused after the files are gone. Other Jobs can be saved.
+func TestJobsDuringAFileCleanup(t *testing.T) {
+	for _, force := range []bool{false, true} {
+		t.Run(fmt.Sprintf("force %v", force), func(t *testing.T) {
+			i, d, e := newIntake(t)
+			intake := newJobIntake(i, d)
+			going, other := create(t, i, local(t, "going")), create(t, i, local(t, "other"))
+			job := func(name string, primary int64, secondaries ...db.JobDestination) db.Job {
+				return db.Job{Name: name, Enabled: true, BackupTypeChain: "full", StorageDestID: primary, SecondaryDestinations: secondaries}
+			}
+			saved, _, err := intake.Create(job("saved", other.ID), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.cleaning = func() {
+				for name, j := range map[string]db.Job{
+					"Primary":   job("a", going.ID),
+					"Secondary": job("b", other.ID, db.JobDestination{StorageDestID: going.ID, InheritRetention: true}),
+				} {
+					if _, _, err := intake.Create(j, nil); !errors.Is(err, jobs.ErrDestinationEmptying) {
+						t.Errorf("Create with it as %s = %v, want ErrDestinationEmptying", name, err)
+					}
+					j.Name = saved.Name
+					if _, _, err := intake.Update(saved.ID, j, nil); !errors.Is(err, jobs.ErrDestinationEmptying) {
+						t.Errorf("Update with it as %s = %v, want ErrDestinationEmptying", name, err)
+					}
+				}
+				if _, _, err := intake.Create(job("unrelated", other.ID), nil); err != nil {
+					t.Errorf("an unrelated Job = %v", err)
+				}
+			}
+			if out, err := i.Delete(going.ID, DeleteOptions{Force: force, Files: true}); err != nil || out != (Deleted{}) {
+				t.Errorf("Delete = %+v, %v", out, err)
+			}
+			if i.EmptyingFiles(going.ID) {
+				t.Error("the Destination is still marked after its delete")
+			}
+		})
+	}
+}
+
+// Whichever of a delete and a Job save comes first, a refused delete has removed
+// no files.
+func TestRefusedDeleteAgainstAJobSaveRemovesNothing(t *testing.T) {
+	i, d, _ := newIntake(t)
+	i.onChange, i.runner = nil, runner.New(d, nil, make([]byte, 32))
+	i.reload = nil
+	intake := newJobIntake(i, d)
+	var refused, deleted int
+	for round := range 40 {
+		root := t.TempDir()
+		dest := create(t, i, db.StorageDestination{Name: fmt.Sprintf("nas-%d", round), Type: "local", Config: localConfig(root)})
+		backup := writeBackup(t, root)
+		start, saved := make(chan struct{}), make(chan error, 1)
+		go func() {
+			<-start
+			_, _, err := intake.Create(db.Job{Name: fmt.Sprintf("job-%d", round), BackupTypeChain: "full", StorageDestID: dest.ID}, nil)
+			saved <- err
+		}()
+		close(start)
+		_, err := i.Delete(dest.ID, DeleteOptions{Files: true})
+		saveErr := <-saved
+		if _, inUse := errors.AsType[*InUseError](err); inUse {
+			refused++
+			if !exists(t, backup) || saveErr != nil {
+				t.Fatalf("round %d: the refused delete left the files: %v; the Job save: %v", round, exists(t, backup), saveErr)
+			}
+		} else if err != nil {
+			t.Fatal(err)
+		} else {
+			deleted++
+			if saveErr == nil {
+				t.Fatalf("round %d: the Job was saved on a Destination that was deleted", round)
+			}
+		}
+	}
+	t.Logf("%d deletes refused, %d made", refused, deleted)
 }
 
 func TestRemap(t *testing.T) {

@@ -16,7 +16,7 @@ func TestRepoMidTransactionErrors_458(t *testing.T) {
 		dedup bool
 		call  func(d *DB) error
 	}{
-		{name: "DeleteStorageDestination/replication", drop: "replication_sources", call: func(d *DB) error { return d.DeleteStorageDestination(1) }},
+		{name: "DeleteStorageDestination/replication", drop: "replication_sources", call: func(d *DB) error { _, err := d.DeleteStorageDestination(1); return err }},
 		{name: "DeleteDedupState/chunks", drop: "dedup_chunks", dedup: true, call: func(d *DB) error { return d.DeleteDedupState(1) }},
 		{name: "DeleteDedupState/packs", drop: "dedup_packs", dedup: true, call: func(d *DB) error { return d.DeleteDedupState(1) }},
 		{name: "DeleteDedupState/gc", drop: "dedup_gc_runs", call: func(d *DB) error { return d.DeleteDedupState(1) }},

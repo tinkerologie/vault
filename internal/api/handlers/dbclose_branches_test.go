@@ -11,7 +11,7 @@ import (
 	"github.com/tinkerologie/vault/internal/db"
 )
 
-// TestStorageDelete_DBClosed forces the CountJobsByStorageDestID branch
+// TestStorageDelete_DBClosed forces the use-count branch
 // to fail.
 func TestStorageDelete_DBClosed(t *testing.T) {
 	t.Parallel()

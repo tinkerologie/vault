@@ -191,7 +191,7 @@ func TestStaleDestinationRetentionSkipsUnusableDestination(t *testing.T) {
 		{
 			name: "deleted",
 			spoil: func(t *testing.T, f *staleDestFixture) {
-				if err := f.d.DeleteStorageDestination(f.destA.ID); err != nil {
+				if _, err := f.d.DeleteStorageDestination(f.destA.ID); err != nil {
 					t.Fatalf("DeleteStorageDestination: %v", err)
 				}
 			},
@@ -424,7 +424,7 @@ func TestStaleDestinationRetentionRechecksUnderLock(t *testing.T) {
 		{
 			name: "deleted keeping its files",
 			change: func(t *testing.T, f *staleDestFixture) {
-				if err := f.d.DeleteStorageDestination(f.destA.ID); err != nil {
+				if _, err := f.d.DeleteStorageDestination(f.destA.ID); err != nil {
 					t.Fatalf("DeleteStorageDestination: %v", err)
 				}
 			},

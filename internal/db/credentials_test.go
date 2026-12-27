@@ -82,7 +82,7 @@ func TestSealSecretsAtRestMigratesAndScrubsFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := d.DeleteStorageDestination(goneID); err != nil {
+	if _, err := d.DeleteStorageDestination(goneID); err != nil {
 		t.Fatal(err)
 	}
 	if !fileHasSecret(t, d.Path()) {

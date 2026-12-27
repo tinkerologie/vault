@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -316,5 +317,76 @@ func TestForcedDestinationDeleteUnschedulesItsJobs(t *testing.T) {
 	}
 	if _, ok := sched.NextRun(jobs[1]); !ok {
 		t.Error("the Job on another Destination is no longer scheduled")
+	}
+}
+
+// While REST deletes a Destination with its backup files, neither REST nor MCP
+// lets a Job start to use it, so the delete cannot be refused after the files
+// are gone (#1071).
+func TestJobsAreRefusedOnADestinationBeingEmptied(t *testing.T) {
+	d := testDB(t)
+	srv := NewServer(d, ServerConfig{Addr: ":0", ServerKey: make([]byte, 32)})
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	ts := httptest.NewServer(srv.router)
+	t.Cleanup(ts.Close)
+
+	// The cleanup lists the storage first, and waits here for an answer.
+	cleaning, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	dav := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		once.Do(func() { close(cleaning) })
+		<-release
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(dav.Close)
+	id, err := d.CreateStorageDestination(db.StorageDestination{Name: "going", Type: "webdav", Config: fmt.Sprintf(`{"url":%q}`, dav.URL)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	send := func(method, path, body string) (int, string) {
+		req, _ := http.NewRequestWithContext(ctx, method, ts.URL+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return 0, err.Error()
+		}
+		defer resp.Body.Close()
+		out, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(out)
+	}
+	deleted := make(chan string, 1)
+	go func() {
+		status, body := send(http.MethodDelete, fmt.Sprintf("/api/v1/storage/%d?deleteFiles=true", id), "")
+		deleted <- fmt.Sprintf("%d %s", status, body)
+	}()
+	select {
+	case <-cleaning:
+	case got := <-deleted:
+		t.Fatalf("premise: the delete finished without looking at the storage: %s", got)
+	case <-ctx.Done():
+		t.Fatal("premise: the cleanup never started")
+	}
+
+	const reason = "is being deleted together with its backup files"
+	if status, body := send(http.MethodPost, "/api/v1/jobs", fmt.Sprintf(`{"name":"rest","backup_type_chain":"full","storage_dest_id":%d}`, id)); status != http.StatusConflict || !strings.Contains(body, reason) {
+		t.Errorf("REST = %d %s, want 409 with the reason", status, body)
+	}
+	session, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).
+		Connect(ctx, &mcp.StreamableClientTransport{Endpoint: ts.URL + "/api/v1/mcp"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "create_job", Arguments: map[string]any{"name": "mcp", "schedule": "", "items": []any{}, "storage_dest_id": id}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text, _ := json.Marshal(res.Content); !res.IsError || !strings.Contains(string(text), reason) {
+		t.Errorf("MCP create_job = %s (error %v), want a refusal with the reason", text, res.IsError)
+	}
+	close(release)
+	if got := <-deleted; !strings.HasPrefix(got, "2") {
+		t.Errorf("delete = %s, want it done", got)
 	}
 }

@@ -49,18 +49,26 @@ func (i *Intake) Delete(id int64, opts DeleteOptions) (Deleted, error) {
 		return Deleted{}, ErrReadOnlyLegacyDelete
 	}
 
-	// Count under the claim: a Backup Run that ended just before it may have
-	// recorded a Restore Point, whose files the cleanup would delete.
 	release, claimed := maintlock.TryExclusiveDestination(i.db, id)
 	if claimed {
 		defer release()
 	}
-	use, err := i.use(id)
+	if claimed && opts.Files {
+		// Before the count, so that no Job can start to use it after that.
+		if dest, err = i.beginCleanup(id); err != nil {
+			return Deleted{}, err
+		}
+		defer i.endCleanup(id)
+	}
+	// Count under the claim: a Backup Run that ended just before it may have
+	// recorded a Restore Point, whose files the cleanup would delete.
+	counted, err := i.db.CountStorageDestinationUse(id)
 	if err != nil {
 		return Deleted{}, err
 	}
+	use := InUseError(counted)
 	if opts.Files && !opts.Force && (use.PrimaryJobs > 0 || use.RestorePoints > 0) {
-		return Deleted{}, use
+		return Deleted{}, &use
 	}
 	if !claimed {
 		return Deleted{}, ErrBusy
@@ -68,11 +76,6 @@ func (i *Intake) Delete(id int64, opts DeleteOptions) (Deleted, error) {
 
 	out := Deleted{DetachedJobs: use.SecondaryJobs, OrphanedRestorePoints: use.RestorePoints}
 	if opts.Files {
-		dest, err := i.beginCleanup(id)
-		if err != nil {
-			return Deleted{}, err
-		}
-		defer i.endCleanup(id)
 		if i.runner == nil {
 			return Deleted{}, ErrNoRunner
 		}
@@ -83,15 +86,17 @@ func (i *Intake) Delete(id int64, opts DeleteOptions) (Deleted, error) {
 			log.Printf("Warning: failed to clean up files for storage %d: %v", id, out.CleanupErr)
 		}
 	}
-	err = i.locked(func() error { return i.deleteRecord(id, opts.Force, use, &out) })
-	if out.DisabledJobs > 0 && i.reload != nil {
-		// Also when the delete then failed, because the Jobs stay disabled.
-		if reloadErr := i.reload(); reloadErr != nil {
-			log.Printf("Warning: scheduler reload failed: %v", reloadErr)
-		}
-	}
+	err = i.locked(func(*probes) error {
+		out.DisabledJobs, err = i.deleteRecord(id, opts.Force, use.SecondaryJobs)
+		return err
+	})
 	if err != nil {
 		return Deleted{}, err
+	}
+	if out.DisabledJobs > 0 && i.reload != nil {
+		if err := i.reload(); err != nil {
+			log.Printf("Warning: scheduler reload failed: %v", err)
+		}
 	}
 	if out.DisabledJobs > 0 || out.DetachedJobs > 0 {
 		log.Printf("storage: deleted destination %d, disabled %d dependent job(s) and detached %d secondary job reference(s)", id, out.DisabledJobs, out.DetachedJobs)
@@ -103,52 +108,38 @@ func (i *Intake) Delete(id int64, opts DeleteOptions) (Deleted, error) {
 	return out, nil
 }
 
-// use counts what still depends on the Destination.
-func (i *Intake) use(id int64) (*InUseError, error) {
-	var use InUseError
-	for _, c := range []struct {
-		into  *int
-		count func(int64) (int, error)
-	}{
-		{&use.PrimaryJobs, i.db.CountJobsByStorageDestID},
-		{&use.SecondaryJobs, i.db.CountSecondaryJobsByStorageDestID},
-		{&use.RestorePoints, i.db.CountRestorePointsByStorageDestID},
-	} {
-		n, err := c.count(id)
-		if err != nil {
-			return nil, fmt.Errorf("count what uses storage destination %d: %w", id, err)
-		}
-		*c.into = n
+// deleteRecord deletes the record, detaches the Jobs that name it and returns
+// how many it disabled. That happens in one transaction, so it also covers a Job
+// that was saved after the count.
+func (i *Intake) deleteRecord(id int64, force bool, secondaryJobs int) (disabledJobs int, err error) {
+	if force {
+		return i.db.DeleteStorageDestination(id)
 	}
-	return &use, nil
+	// This counts again inside the delete's own transaction.
+	err = i.db.DeleteStorageDestinationUnlessInUse(id)
+	if inUse, ok := errors.AsType[*db.StorageDestinationInUseError](err); ok {
+		return 0, &InUseError{PrimaryJobs: inUse.PrimaryJobs, SecondaryJobs: secondaryJobs, RestorePoints: inUse.RestorePoints}
+	}
+	return 0, err
 }
 
-// deleteRecord deletes the record and detaches the Jobs that name it.
-func (i *Intake) deleteRecord(id int64, force bool, use *InUseError, out *Deleted) error {
-	if !force {
-		// This counts again inside the delete's own transaction.
-		err := i.db.DeleteStorageDestinationUnlessInUse(id)
-		if inUse, ok := errors.AsType[*db.StorageDestinationInUseError](err); ok {
-			return &InUseError{PrimaryJobs: inUse.PrimaryJobs, SecondaryJobs: use.SecondaryJobs, RestorePoints: inUse.RestorePoints}
-		}
-		return err
-	}
-	// A Job left enabled would keep starting runs that have nowhere to write.
-	if use.PrimaryJobs > 0 {
-		var err error
-		if out.DisabledJobs, err = i.db.DisableJobsByStorageDestID(id); err != nil {
-			return err
-		}
-	}
-	return i.db.DeleteStorageDestination(id)
+// EmptyingFiles reports whether the backup files of a Destination are being
+// deleted together with it. Job Intake then refuses to use it. It never waits
+// for the database, so it can be asked from inside a transaction.
+func (i *Intake) EmptyingFiles(destID int64) bool {
+	i.emptyingMu.Lock()
+	defer i.emptyingMu.Unlock()
+	_, emptying := i.emptying[destID]
+	return emptying
 }
 
-// beginCleanup marks the Destination's location as being emptied and returns
-// the Destination. The cleanup itself refuses a location another Destination
-// uses; until endCleanup, checkLocation keeps new ones out, because the cleanup
-// would delete their backups too. This needs no lock while files are deleted.
+// beginCleanup marks the Destination and its location as being emptied and
+// returns the Destination. The cleanup itself refuses a location another
+// Destination uses; until endCleanup, checkLocation keeps new ones out, because
+// the cleanup would delete their backups too, and Job Intake keeps Jobs out.
+// This needs no lock while files are deleted.
 func (i *Intake) beginCleanup(id int64) (dest db.StorageDestination, err error) {
-	err = i.locked(func() error {
+	err = i.locked(func(p *probes) error {
 		dest, err = i.db.GetStorageDestination(id)
 		if errors.Is(err, db.ErrNotFound) {
 			return ErrNotFound
@@ -156,7 +147,13 @@ func (i *Intake) beginCleanup(id int64) (dest db.StorageDestination, err error) 
 		if err != nil {
 			return fmt.Errorf("read storage destination %d: %w", id, err)
 		}
-		i.emptying[id] = dest
+		at := p.location(dest)
+		if p.waiting() {
+			return errProbe
+		}
+		i.emptyingMu.Lock()
+		defer i.emptyingMu.Unlock()
+		i.emptying[id] = at
 		return nil
 	})
 	return dest, err
@@ -165,5 +162,7 @@ func (i *Intake) beginCleanup(id int64) (dest db.StorageDestination, err error) 
 func (i *Intake) endCleanup(id int64) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	i.emptyingMu.Lock()
+	defer i.emptyingMu.Unlock()
 	delete(i.emptying, id)
 }
