@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"slices"
 
 	"github.com/tinkerologie/vault/internal/contents"
 	"github.com/tinkerologie/vault/internal/db"
@@ -81,11 +82,11 @@ func (d *itemReader) close() {
 func (r *Runner) ItemContents(ctx context.Context, dest db.StorageDestination, chain []db.RestorePoint, q contents.Query) (contents.Listing, error) {
 	d := r.newItemReader(ctx, dest)
 	defer d.close()
-	return d.list(ctx, chain, q)
+	return d.list(ctx, itemSteps(chain, q))
 }
 
-func (d *itemReader) list(ctx context.Context, chain []db.RestorePoint, q contents.Query) (contents.Listing, error) {
-	classic := false
+// itemSteps fills in q.Chain.
+func itemSteps(chain []db.RestorePoint, q contents.Query) contents.Query {
 	q.Chain = make([]contents.Step, 0, len(chain))
 	for _, rp := range chain {
 		step := contents.Step{Dir: path.Join(rp.StoragePath, q.Name), Absent: !rpContainsItem(rp, q.Name)}
@@ -96,7 +97,6 @@ func (d *itemReader) list(ctx context.Context, chain []db.RestorePoint, q conten
 				manifest := dedup.ID(id)
 				step.Manifest = &manifest
 			}
-			classic = classic || err == nil && !deduplicated
 		}
 		q.Chain = append(q.Chain, step)
 	}
@@ -108,7 +108,11 @@ func (d *itemReader) list(ctx context.Context, chain []db.RestorePoint, q conten
 			q.Chain[i].Unused = q.Chain[i].Manifest != nil
 		}
 	}
-	if classic {
+	return q
+}
+
+func (d *itemReader) list(ctx context.Context, q contents.Query) (contents.Listing, error) {
+	if slices.ContainsFunc(q.Chain, func(s contents.Step) bool { return !s.Absent && s.Err == nil && s.Manifest == nil }) {
 		if err := d.connect(); err != nil {
 			return contents.Listing{}, err
 		}

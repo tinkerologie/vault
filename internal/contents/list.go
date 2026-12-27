@@ -168,7 +168,9 @@ func (r *Reader) List(ctx context.Context, q Query) (Listing, error) {
 // chain reads. ErrMissing means that the last step has no volumes.json.
 //
 // An earlier step whose volumes.json cannot be read is a gap. Its archives with
-// a name that Vault makes from the volume's source are still found.
+// a name that Vault makes from the volume's source are still found. A volume
+// whose archive is not stored is a gap too; Archives still has the name that the
+// step recorded.
 func (r *Reader) Volumes(ctx context.Context, q Query) (ChainVolumes, error) {
 	c := newChain(ctx, r, q)
 	last := len(q.Chain) - 1
@@ -204,6 +206,7 @@ func (r *Reader) Volumes(ctx context.Context, q Query) (ChainVolumes, error) {
 		}
 		cv := ChainVolume{Destination: v.Destination, Archives: make([]string, len(q.Chain))}
 		stored := false
+		var gaps []Gap
 		for i, st := range q.Chain {
 			if st.Manifest != nil {
 				stored = true // in its manifest
@@ -213,13 +216,19 @@ func (r *Reader) Volumes(ctx context.Context, q Query) (ChainVolumes, error) {
 			if !ok {
 				continue
 			}
+			if held.IsFile {
+				gaps = nil // only the last archive of a single file counts
+			}
+			if !held.stored {
+				gaps = append(gaps, Gap{Step: i, Volume: v.Destination, Err: errNoArchive})
+			}
 			if held.Archive == "" {
-				out.Gaps = append(out.Gaps, Gap{Step: i, Volume: v.Destination, Err: errNoArchive})
 				continue
 			}
 			cv.Archives[i], cv.IsFile = held.Archive, held.IsFile
 			stored = true
 		}
+		out.Gaps = append(out.Gaps, gaps...)
 		if !stored && lost == 0 && v.SkipReason == engine.SkipReasonUnchanged {
 			out.Gaps = append(out.Gaps, Gap{Step: last, Volume: v.Destination, Err: errNotHeld})
 		}
@@ -294,6 +303,7 @@ type volumeIndex struct {
 
 type stepVolume struct {
 	Volume
+	stored bool // its archive is there
 	// read returns the list of one kind, relative to the volume.
 	read func(kind string) (engine.TarIndex, error)
 }
@@ -419,7 +429,7 @@ func archivedVolumes(it *Item, volumes []Volume) []stepVolume {
 	users := make(map[string]int, len(volumes))
 	for i, v := range volumes {
 		if v.BackedUp {
-			v.Archive = it.volumeArchive(v)
+			v.Archive, out[i].stored = it.volumeArchive(v)
 			users[v.Archive]++
 		}
 		out[i].Volume = v

@@ -143,7 +143,7 @@ func TestExtractedEntriesSettleSkippedLinks(t *testing.T) {
 func TestRestoreWarningsForgetALinkRestoredLater(t *testing.T) {
 	base := t.TempDir()
 	w := &RestoreWarnings{}
-	w.add("first")
+	w.Add("first")
 	ctx := WithRestoreWarnings(t.Context(), w)
 	target := filepath.Join(base, "link")
 	if created, err := restoreSymlink(ctx, base, target, "link", "../out", -1, -1); err != nil || created {

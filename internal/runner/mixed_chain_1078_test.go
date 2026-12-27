@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/tinkerologie/vault/internal/contents"
@@ -69,7 +70,14 @@ func TestContainerChainAfterADeduplicatedRun(t *testing.T) {
 	restored := func() string {
 		t.Helper()
 		out := t.TempDir()
-		if err := r.restoreItemChain(engine.WithIsolatedDrill(context.Background()), rp, "plex", "container", out, "", nil, false, restoreProgressReporter{}); err != nil {
+		warnings := &engine.RestoreWarnings{}
+		ctx := engine.WithRestoreWarnings(engine.WithIsolatedDrill(context.Background()), warnings)
+		defer func() {
+			if list := warnings.List(); len(list) != 1 || !strings.Contains(list[0], "is deduplicated, and nothing was restored from it") {
+				t.Errorf("warnings = %q, want one about the deduplicated step", list)
+			}
+		}()
+		if err := r.restoreItemChain(ctx, rp, "plex", "container", out, "", nil, false, restoreProgressReporter{}); err != nil {
 			t.Logf("restore: %v", err)
 		}
 		names := ""

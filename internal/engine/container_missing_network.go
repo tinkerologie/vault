@@ -179,10 +179,10 @@ func (h *ContainerHandler) warnMissingNetworks(ctx context.Context, name string,
 	found, err := h.ReadDockerNetworks(ctx)
 	if err != nil {
 		log.Printf("engine: restore: could not check the networks of %s: %v", name, err)
-		RestoreWarningsFrom(ctx).add(fmt.Sprintf("Vault could not ask Docker whether the networks that %s needs exist.", name))
+		RestoreWarningsFrom(ctx).Add(fmt.Sprintf("Vault could not ask Docker whether the networks that %s needs exist.", name))
 		return
 	}
 	for _, w := range found.Missing(needs).Warnings(name) {
-		RestoreWarningsFrom(ctx).add(w)
+		RestoreWarningsFrom(ctx).Add(w)
 	}
 }
