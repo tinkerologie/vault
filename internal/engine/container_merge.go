@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -54,6 +55,10 @@ func MergeContainerChainStagingSelected(ctx context.Context, stepDirs []string, 
 		}
 	}
 	if err := mergeVolumeRoots(stepDirs, outDir); err != nil {
+		return err
+	}
+
+	if err := checkMergeArchives(ctx, stepDirs, outDir, selection); err != nil {
 		return err
 	}
 
@@ -155,8 +160,8 @@ func MergeContainerChainStagingSelected(ctx context.Context, stepDirs []string, 
 		var singleFile bool
 		for i, dir := range slices.Backward(stepDirs) {
 			if stepBase, ok := perStep[i][base]; ok {
-				if archive, err := findArchive(dir, stepBase); err == nil {
-					newest, singleFile = archive, holdsSingleFile(dir, stepBase)
+				if newest = mergeSource(ctx, dir, stepBase); newest != "" {
+					singleFile = holdsSingleFile(dir, stepBase)
 					break
 				}
 			}
@@ -197,6 +202,83 @@ func MergeContainerChainStagingSelected(ctx context.Context, stepDirs []string, 
 		}
 		if err := os.RemoveAll(work); err != nil {
 			return fmt.Errorf("removing work dir for %s: %w", base, err)
+		}
+	}
+	return nil
+}
+
+// ErrVolumeArchiveMissing reports a chain step whose volumes.json names an archive
+// that is not there.
+var ErrVolumeArchiveMissing = errors.New("a recorded volume archive is missing")
+
+type unneededArchivesKey struct{}
+
+// WithUnneededArchives names volume archives, by step directory and name up to
+// ".tar", that a chain merge may find missing because the restore takes nothing
+// from them.
+func WithUnneededArchives(ctx context.Context, archives map[string]bool) context.Context {
+	return context.WithValue(ctx, unneededArchivesKey{}, archives)
+}
+
+func unneededArchive(ctx context.Context, stepDir, base string) bool {
+	archives, _ := ctx.Value(unneededArchivesKey{}).(map[string]bool)
+	return archives[filepath.Join(stepDir, base)]
+}
+
+// mergeSource returns the path of a step's volume archive, or "" when the step
+// has none. An unneeded archive that is gone still counts when its listing is
+// there, because the listing says which files the volume held last.
+func mergeSource(ctx context.Context, stepDir, base string) string {
+	archive, err := findArchive(stepDir, base)
+	if err == nil {
+		return archive
+	}
+	if unneededArchive(ctx, stepDir, base) {
+		for _, ext := range []string{"", ".gz", ".zst"} {
+			archive := filepath.Join(stepDir, base+ext)
+			if _, err := os.Stat(archive + ListingSuffix); err == nil {
+				return archive
+			}
+		}
+	}
+	return ""
+}
+
+// checkMergeArchives fails when a step's volumes.json says that the step stored a
+// volume whose archive is not there, unless the restore takes nothing from it.
+// Merging without it would leave files out, or at an older version (#1085).
+// volumes.json in outDir is the newest step's.
+func checkMergeArchives(ctx context.Context, stepDirs []string, outDir string, selection []string) error {
+	newest, mapped, err := readVolumeManifest(outDir)
+	if err != nil || !mapped {
+		return err
+	}
+	_, dests := stepVolumeDestinations(outDir)
+	wanted := func(source string) bool {
+		return slices.ContainsFunc(newest, func(e VolumeManifestEntry) bool {
+			if e.Source != source || e.LeftOut() {
+				return false
+			}
+			_, selected := containerVolumeIncludes(selection, e.Destination, dests)
+			return selected
+		})
+	}
+	// Of a single file only the newest archive counts, and what takes the place of
+	// one is stored in full (#1084).
+	stored, replaced := map[string]bool{}, map[string]bool{}
+	for i, dir := range slices.Backward(stepDirs) {
+		manifest, _, err := readVolumeManifest(dir)
+		if err != nil {
+			return fmt.Errorf("chain step %s: %w", dir, err)
+		}
+		for _, e := range manifest {
+			if !e.BackedUp || e.Archive == "" || e.Source == "" || replaced[e.Source] || e.IsFile && stored[e.Source] || !wanted(e.Source) {
+				continue
+			}
+			if _, err := resolveVolumeArchive(dir, e.Archive, e.Source, e.Index); err != nil && !unneededArchive(ctx, dir, TarBaseName(e.Archive)) {
+				return fmt.Errorf("%w: %s of volume %s, in step %d of the backup chain", ErrVolumeArchiveMissing, filepath.Base(e.Archive), e.Destination, i+1)
+			}
+			stored[e.Source], replaced[e.Source] = true, e.IsFile
 		}
 	}
 	return nil

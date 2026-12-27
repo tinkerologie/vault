@@ -3754,6 +3754,11 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 		// to be this server's own, not just the one selected.
 		trust.ArtifactTrusted = trust.ArtifactTrusted && r.chainProvenanceLocal(chain, itemName)
 		ctx = engine.WithRestoreTrust(ctx, trust)
+		unneeded, err := r.checkStoredFiles(ctx, chain, itemName, itemType, passphrase, filePaths)
+		if err != nil {
+			return err
+		}
+		ctx = context.WithValue(ctx, unneededArchivesKey{}, unneeded)
 		settleApprovalsIfNoneApply(ctx, itemType)
 		if usesMergedRestoreChain(itemType) {
 			return r.restoreMergedChain(ctx, chain, itemName, itemType, destination, passphrase, filePaths, cleanDestination, reporter)
@@ -3774,6 +3779,10 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 			// Skip steps that conclusively did not capture this item (e.g. the
 			// item was added to the job after this step's backup ran).
 			if !rpContainsItem(rp, itemName) {
+				continue
+			}
+			// Its archive is gone, and the restore takes nothing from it (#1085).
+			if itemType == "folder" && len(unneeded[rp.ID]) > 0 {
 				continue
 			}
 			r.runLog(reporter.RunID, runLogLevelInfo,
@@ -3802,6 +3811,11 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 			r.pruneChainResurrected(ctx, chain, itemName, destination, passphrase, writes)
 		}
 		return nil
+	}
+	if !chunked {
+		if _, err := r.checkStoredFiles(ctx, []db.RestorePoint{restorePoint}, itemName, itemType, passphrase, filePaths); err != nil {
+			return err
+		}
 	}
 	settleApprovalsIfNoneApply(ctx, itemType)
 	return r.restoreSinglePoint(ctx, restorePoint, itemName, itemType, destination, passphrase, filePaths, cleanDestination, reporter)
@@ -4616,6 +4630,8 @@ func (r *Runner) stageContainerChainMerged(ctx context.Context, chain []db.Resto
 		ctx = withDrillContainer(ctx)
 	}
 	stepDirs := make([]string, 0, len(chain))
+	unneeded, _ := ctx.Value(unneededArchivesKey{}).(unneededArchives)
+	missing := map[string]bool{} // what the merge may find missing
 	for i, rp := range chain {
 		if !rpContainsItem(rp, itemName) {
 			continue
@@ -4625,6 +4641,9 @@ func (r *Runner) stageContainerChainMerged(ctx context.Context, chain []db.Resto
 			map[string]any{"step": i + 1, "steps": len(chain), "backup_type": rp.BackupType, "restore_point_id": rp.ID})
 		log.Printf("runner: staging chain step %d/%d (type=%s, id=%d)", i+1, len(chain), rp.BackupType, rp.ID)
 		stepDir := filepath.Join(tmpDir, fmt.Sprintf("step_%d", i))
+		for _, base := range unneeded[rp.ID] {
+			missing[filepath.Join(stepDir, base)] = true
+		}
 		if err := os.MkdirAll(stepDir, 0o755); err != nil {
 			return "", nil, fmt.Errorf("creating chain step dir: %w", err)
 		}
@@ -4661,7 +4680,7 @@ func (r *Runner) stageContainerChainMerged(ctx context.Context, chain []db.Resto
 	if engine.IsIsolatedDrill(ctx) {
 		selection = engine.RestoreSelection(ctx)
 	}
-	if err := engine.MergeContainerChainStagingSelected(ctx, stepDirs, mergedDir, selection); err != nil {
+	if err := engine.MergeContainerChainStagingSelected(engine.WithUnneededArchives(ctx, missing), stepDirs, mergedDir, selection); err != nil {
 		return "", nil, fmt.Errorf("merging container chain: %w", err)
 	}
 	// The step directories stay in place for the caller's prune; they live

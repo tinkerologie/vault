@@ -86,6 +86,11 @@ func containerVolumeIncludes(selection []string, destination string, allDests []
 	return rels, true
 }
 
+// ContainerVolumeSelection is containerVolumeIncludes for a reader of a backup.
+func ContainerVolumeSelection(selection []string, destination string, allDests []string) (paths []string, wanted bool) {
+	return containerVolumeIncludes(selection, destination, allDests)
+}
+
 // ContainerMounts answers which mount of a container owns a path. It gives the
 // same answer as containerVolumeIncludes, for many volumes and paths.
 type ContainerMounts struct {

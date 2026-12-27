@@ -562,8 +562,12 @@ func TestDigestOnlyChainRestore_RefusesMissingLatestImageRef(t *testing.T) {
 			fake.mu.Unlock()
 
 			err = r.RestoreItem(incRP, "app", "container", "", "")
-			if err == nil || !strings.Contains(err.Error(), engine.ContainerImageRefFile) {
-				t.Fatalf("RestoreItem(missing latest image_ref.json) err = %v, want missing %s error", err, engine.ContainerImageRefFile)
+			want := engine.ContainerImageRefFile
+			if _, statErr := os.Stat(filepath.Join(storageRoot, incRP.StoragePath, "app")); statErr != nil {
+				want = "no longer holds any file of it" // the whole step is gone (#1085)
+			}
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("RestoreItem(missing latest image_ref.json) err = %v, want missing %s error", err, want)
 			}
 			fake.mu.Lock()
 			created := append([]string(nil), fake.createdImages["app"]...)

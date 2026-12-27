@@ -172,7 +172,11 @@ func (r *Reader) List(ctx context.Context, q Query) (Listing, error) {
 // whose archive is not stored is a gap too; Archives still has the name that the
 // step recorded.
 func (r *Reader) Volumes(ctx context.Context, q Query) (ChainVolumes, error) {
-	c := newChain(ctx, r, q)
+	return newChain(ctx, r, q).chainVolumes()
+}
+
+func (c *chain) chainVolumes() (ChainVolumes, error) {
+	ctx, q := c.ctx, c.q
 	last := len(q.Chain) - 1
 	newest := c.step(last)
 	if newest.err != nil {

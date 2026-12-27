@@ -44,6 +44,12 @@ func newIncludeSet(paths []string) tarIncludeSet {
 	return set
 }
 
+// SelectedEntries returns the rule by which a partial restore picks the entries
+// of an archive. Without paths every entry is picked.
+func SelectedEntries(paths []string) func(name string) bool {
+	return newIncludeSet(paths).matches
+}
+
 // matches reports whether a tar entry's Name should be extracted. The empty
 // set always matches (legacy whole-archive extract).
 func (s tarIncludeSet) matches(name string) bool {
