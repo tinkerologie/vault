@@ -122,7 +122,8 @@ func (r *Runner) checkStoredFiles(ctx context.Context, chain []db.RestorePoint, 
 			}
 			continue
 		}
-		if !l.Needed {
+		// The last step of a folder also restores the folder's own details.
+		if !l.Needed && (itemType != "folder" || l.Step < len(steps)-1 || len(filePaths) > 0) {
 			unneeded[s.point.ID] = append(unneeded[s.point.ID], engine.TarBaseName(l.Name))
 			continue
 		}

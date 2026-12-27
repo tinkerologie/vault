@@ -690,3 +690,54 @@ func TestLostDatabaseDump(t *testing.T) {
 		t.Errorf("a partial restore: %v", err)
 	}
 }
+
+// Of a single-file mount only the newest archive is used (#1084), so an older one
+// that is gone does not matter. The folder beside it is an incremental in the same
+// step, and still needs its full archive.
+func TestContainerRestoreOfASingleFileMount(t *testing.T) {
+	root := t.TempDir()
+	config, link := filepath.Join(root, "config"), filepath.Join(root, "app.conf")
+	writeOld(t, filepath.Join(config, "base.txt"), "base")
+	writeOld(t, link, "one")
+	docker := &restoreDocker{created: time.Now().Add(-72 * time.Hour), mounts: map[string]string{"/config": config, "/etc/app.conf": link}}
+	srv := httptest.NewServer(docker)
+	t.Cleanup(srv.Close)
+	t.Setenv("DOCKER_HOST", "tcp://"+strings.TrimPrefix(srv.URL, "http://"))
+	c := &containerChain{docker: docker}
+	c.incompleteFixture = newIncompleteFixture(t, incompleteFormat{true, "none", "none"}, "app", "container", map[string]any{"no_stop": true, "appdata_only": false})
+	full := c.backup("full")
+	if err := os.WriteFile(link, []byte("two"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	inc := c.backup("incremental")
+	docker.taken()
+
+	putBack := c.lose(full, volumePrefix(link))
+	dest, err := c.restore(inc, "")
+	if err != nil {
+		t.Fatalf("an older archive of a single file refused the restore: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dest, "app.conf")); err != nil || string(got) != "two" || !hasFile(dest, "base.txt") {
+		t.Errorf("restored %q, %v", got, err)
+	}
+	docker.taken()
+	c.refusedUntouched(full, nil, "/etc/app.conf", fmt.Sprintf("restore point %d", full.ID))
+	putBack()
+
+	putBack = c.lose(inc, volumePrefix(link))
+	c.refusedUntouched(inc, nil, "/etc/app.conf", fmt.Sprintf("restore point %d", inc.ID))
+	putBack()
+	c.lose(full, volumePrefix(config))
+	c.refusedUntouched(inc, nil, "/config", fmt.Sprintf("restore point %d", full.ID))
+}
+
+// The last step also restores the folder's own details, so a whole restore needs
+// its archive even when that held no files.
+func TestFolderRestoreNeedsTheLastArchive(t *testing.T) {
+	x := newIncompleteFixture(t, incompleteFormat{false, "none", "none"}, "docs", "folder", nil)
+	files := map[string]string{"data.tar": "", "data.tar.index.json": `{"version":1,"files":[]}`, "folder_meta.json": "{}"}
+	full := x.store("full", 0, false, files)
+	x.lose(full, "data.tar")
+	dest, err := x.restore(full, "")
+	x.refused(dest, err, "docs", fmt.Sprintf("restore point %d", full.ID), "data.tar")
+}

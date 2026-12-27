@@ -22,7 +22,8 @@ import (
 // supplies the image source without pairing a digest-only step with an older
 // archive. Each volume_*.tar is the overlay of every step's archive, oldest
 // first, so unchanged files from the base full backup survive a later partial
-// differential/incremental archive (issue #320). stepDirs MUST be ordered
+// differential/incremental archive (issue #320). Of a single-file mount only the
+// newest archive is used (#1084). stepDirs MUST be ordered
 // oldest first.
 func MergeContainerChainStaging(ctx context.Context, stepDirs []string, outDir string) error {
 	return MergeContainerChainStagingSelected(ctx, stepDirs, outDir, nil)
@@ -153,10 +154,14 @@ func MergeContainerChainStagingSelected(ctx context.Context, stepDirs []string, 
 		}
 		// Overlay each step's archive, oldest first. A step that did not
 		// archive this volume (unchanged) simply has no matching archive.
+		// Of a single file only the newest archive counts. An older one can hold
+		// a folder that was at the same source, or a file with another name.
 		var newest string
+		var singleFile bool
 		for i, dir := range slices.Backward(stepDirs) {
 			if stepBase, ok := perStep[i][base]; ok {
 				if newest = mergeSource(ctx, dir, stepBase); newest != "" {
+					singleFile = holdsSingleFile(dir, stepBase)
 					break
 				}
 			}
@@ -172,7 +177,7 @@ func MergeContainerChainStagingSelected(ctx context.Context, stepDirs []string, 
 				continue
 			}
 			archive, err := findArchive(dir, stepBase)
-			if err != nil {
+			if err != nil || singleFile && archive != newest {
 				continue
 			}
 			var include []string
@@ -277,6 +282,15 @@ func checkMergeArchives(ctx context.Context, stepDirs []string, outDir string, s
 		}
 	}
 	return nil
+}
+
+// holdsSingleFile reports whether a chain step's volumes.json says that the
+// archive holds a single-file mount.
+func holdsSingleFile(stepDir, archiveBase string) bool {
+	manifest, _, err := readVolumeManifest(stepDir)
+	return err == nil && slices.ContainsFunc(manifest, func(me VolumeManifestEntry) bool {
+		return me.IsFile && me.Archive != "" && TarBaseName(me.Archive) == archiveBase
+	})
 }
 
 // readStagedListing reads the effective listing next to a staged archive. ok is false

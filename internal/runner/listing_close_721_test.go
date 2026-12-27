@@ -125,15 +125,15 @@ func TestLoadParentVolumeListingPaths_ClosesEncryptedReaders(t *testing.T) {
 		t.Errorf("peak concurrent open readers = %d, want <= 1", tracked.peak)
 	}
 
-	// Missing last volume listing triggers the all-or-nothing nil return and must
-	// still close every reader opened up to that point.
+	// A missing listing leaves that volume out, and every reader is still closed.
 	if err := os.Remove(fmt.Sprintf("%s/%s/volume_%d.tar.listing.json.age", storageRoot, itemPrefix, volCount-1)); err != nil {
 		t.Fatalf("os.Remove: %v", err)
 	}
 	trackedErr := &trackingReadAdapter{Adapter: baseAdapter}
 	gotErr, _ := r.loadParentVolumeListingPathsWithAdapter(trackedErr, &parentRP, "multi-vol", passphrase)
-	if gotErr != nil {
-		t.Fatalf("expected nil when a volume listing is missing, got %#v", gotErr)
+	delete(want, fmt.Sprintf("/mnt/cache/appdata/vol%d", volCount-1))
+	if !reflect.DeepEqual(gotErr, want) {
+		t.Fatalf("without the last listing got %#v, want %#v", gotErr, want)
 	}
 	if trackedErr.open != 0 || trackedErr.closed != trackedErr.opened {
 		t.Errorf("error path leaked readers: open=%d opened=%d closed=%d", trackedErr.open, trackedErr.opened, trackedErr.closed)
