@@ -23,6 +23,7 @@ CLI (Cobra) -> API Server (Chi + WebSocket Hub) -> Handlers -> DB / Storage / En
 | Storage            | `internal/storage/`      | Local, SFTP, SMB, NFS, WebDAV, and S3 adapters (factory-dispatched)                              |
 | Engine             | `internal/engine/`       | Per-type backup/restore handlers (container, VM, ZFS, folder, plugin)                            |
 | Runner             | `internal/runner/`       | Job orchestration, retention, verification, compression                                          |
+| Retention          | `internal/retention/`    | Decides which Restore Points a Retention Policy keeps. The Runner deletes the rest               |
 | Dedup              | `internal/dedup/`        | Keyed-FastCDC chunker, per-destination dedup repo, GC                                            |
 | Crypto             | `internal/crypto/`       | AES-256-GCM, server key, passphrase-derived data keys                                            |
 | Replication        | `internal/replication/`  | Pull-mode replication client + syncer                                                            |
@@ -128,6 +129,7 @@ Do not delete `.vault` or `.vault-stage` while Vault is running. Pool discovery 
 │   ├── outbound/          # Two-tier SSRF-safe HTTP transport
 │   ├── recovery/          # Server-less, read-only backup recovery (vault recover)
 │   ├── replication/       # Pull-mode client + syncer
+│   ├── retention/         # Which Restore Points a Retention Policy keeps (pure)
 │   ├── runner/            # Job orchestration, compression, retention, verify
 │   ├── scheduler/         # Cron scheduler
 │   ├── storage/           # Adapter interface + factory

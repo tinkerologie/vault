@@ -9,6 +9,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/maintlock"
+	"github.com/tinkerologie/vault/internal/retention"
 )
 
 // probeStaleDestination checks that a stale Destination is reachable before
@@ -59,22 +60,13 @@ func (r *Runner) enforceStaleDestinationRetention(ctx context.Context, jobID, ru
 // StaleRetentionApplies reports whether the Job has a retention policy that
 // stale-Destination retention may enforce.
 func StaleRetentionApplies(job db.Job) bool {
-	return !job.IsLegacyHistory() &&
-		(ltrPolicyFromJob(job).IsActive() || job.RetentionCount > 0 || job.RetentionDays > 0)
+	return !job.IsLegacyHistory() && retention.ForJob(job).Active()
 }
 
 // isCurrentDestination reports whether destID is one of the run's targets or
 // one of the Job's Destinations.
 func isCurrentDestination(job db.Job, currentDestIDs []int64, destID int64) bool {
-	if destID == job.StorageDestID || slices.Contains(currentDestIDs, destID) {
-		return true
-	}
-	for _, sd := range job.SecondaryDestinations {
-		if sd.StorageDestID == destID {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(currentDestIDs, destID) || job.UsesStorageDestination(destID)
 }
 
 // pruneStaleDestination prunes one stale Destination's points for the Job.
@@ -196,35 +188,13 @@ func (r *Runner) pruneStaleDestination(ctx context.Context, jobID, runID, destID
 
 // staleExpiredRestorePoints returns the Job's points on destID that its
 // retention policy expires. Counting per Destination must never delete the
-// only copy of a point the Job still needs, so points the policy keeps
-// across all of the Job's Restore Points, and the Job's newest point, are
-// kept wherever they are.
+// only copy of a point the Job still needs, so those are protected.
 func (r *Runner) staleExpiredRestorePoints(ctx context.Context, job db.Job, destID int64) ([]db.RestorePoint, error) {
-	ltr := ltrPolicyFromJob(job)
-	protect := func(points []db.RestorePoint) map[int64]struct{} {
-		if ltr.IsActive() {
-			return ltrProtectedRestorePointIDs(points, ltr, time.Local)
-		}
-		return protectedRestorePointIDs(points, job.RetentionCount, job.RetentionDays, time.Now())
-	}
-
 	all, err := r.db.ListRestorePointsContext(ctx, job.ID)
 	if err != nil {
 		return nil, fmt.Errorf("list restore points: %w", err)
 	}
-	all = sortRestorePointsNewest(all)
-	jobKeeps := protect(all)
-	if len(all) > 0 {
-		jobKeeps[all[0].ID] = struct{}{}
-	}
-
-	points, err := r.db.ListRestorePointsForDest(ctx, job.ID, destID)
-	if err != nil {
-		return nil, fmt.Errorf("list restore points on destination: %w", err)
-	}
-	protected := protect(points)
-	for id := range jobKeeps {
-		protected[id] = struct{}{}
-	}
-	return expiredRestorePoints(points, protected), nil
+	return retention.Evaluate(retention.Input{
+		Job: job, Points: all, ProtectNeededCopies: true, Now: time.Now(),
+	}).Expired(destID), nil
 }

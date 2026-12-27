@@ -12,6 +12,7 @@ import (
 	"github.com/tinkerologie/vault/internal/crypto"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/retention"
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
@@ -180,7 +181,7 @@ func TestEnforceRetentionRefusesUnmanagedPath514(t *testing.T) {
 	if _, err := d.Exec(`UPDATE restore_points SET created_at = '2020-01-01 00:00:00' WHERE storage_path IN ('usr', 'ret/2026-01-01_000000')`); err != nil {
 		t.Fatal(err)
 	}
-	r.enforceRetention(t.Context(), dest, jobID, 1, 0)
+	enforcePolicy(t.Context(), r, dest, jobID, retention.Policy{Count: 1})
 
 	if !exists514(t, root, "usr/local/emhttp/index.php") {
 		t.Fatal("retention deleted an unmanaged recorded path")

@@ -89,8 +89,8 @@ describe('sectionSummaries (#886)', () => {
   })
 
   // Jobs.svelte saves the form as-is: an emptied Keep Last or Keep For goes to
-  // the daemon as 0, which the runner reads as "no limit" (runner.go
-  // protectedRestorePointIDs), and both at 0 skip retention entirely.
+  // the daemon as 0, which the runner reads as "no limit"
+  // (internal/retention), and both at 0 skip retention entirely.
   it.each([
     ['an emptied Keep Last', { retention_count: null }, 'No count limit · 30 days'],
     ['a Keep Last of 0', { retention_count: 0 }, 'No count limit · 30 days'],
