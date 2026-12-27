@@ -502,7 +502,7 @@ func (s *Service) ApplyPreviousImportRepair(ctx context.Context, req RepairApply
 			}
 
 			meta, setWarnings, validCount, warnCount := buildLegacyRestorePointMetadata(sessView.ID, ms, arts)
-			metaBytes, err := json.Marshal(meta)
+			metadata, err := meta.Metadata()
 			if err != nil {
 				return RepairApplyResult{}, fmt.Errorf("marshal repaired legacy metadata: %w", err)
 			}
@@ -535,7 +535,7 @@ func (s *Service) ApplyPreviousImportRepair(ctx context.Context, req RepairApply
 				ExistingCanonicalRPID: existingCanonicalID,
 				OldRestorePointIDs:    oldRPIDs,
 				TouchedOldJobIDs:      touchedJobs,
-				Metadata:              string(metaBytes),
+				Metadata:              metadata,
 				SizeBytes:             ms.SizeBytes,
 				Available:             ms.Available,
 				ItemsTotal:            len(arts),
@@ -916,13 +916,8 @@ func isOldAppdataRestorePoint(rp db.RestorePoint) bool {
 	if rp.IsLegacy() {
 		return false
 	}
-	if rp.Metadata != "" {
-		var meta map[string]any
-		if err := json.Unmarshal([]byte(rp.Metadata), &meta); err == nil {
-			if src, _ := meta["source"].(string); strings.EqualFold(strings.TrimSpace(src), SourceKindAppdataBackup) {
-				return true
-			}
-		}
+	if rp.FromAppdataBackup() {
+		return true
 	}
 	_, _, _, ok := parseOldAppdataStoragePath(rp.StoragePath)
 	return ok

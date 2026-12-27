@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -187,7 +186,7 @@ func (r *Runner) runVerifyLoop(ctx context.Context, verifyID int64, rp db.Restor
 	}
 	defer storage.CloseAdapter(adapter)
 
-	expected, err := parseRestorePointChecksums(rp.Metadata)
+	expected, err := expectedChecksums(rp)
 	if err != nil {
 		r.finishVerify(verifyID, "failed", fmt.Sprintf("parsing recorded checksums: %v", err))
 		return
@@ -756,32 +755,18 @@ type recordedChecksum struct {
 	Size   int64
 }
 
-// parseRestorePointChecksums extracts the per-file SHA-256 checksums from a
-// restore point's metadata.checksums map (written by runner.writeManifest).
-// Returns a map keyed by the storage-relative path (e.g.
-// "ItemName/data.tar.zst").
-//
-// The actual restore-point metadata shape (see writeManifest in runner.go)
-// records `items` as a *count* and `item_sizes` as the per-item total size;
-// per-file sizes are not currently persisted, so verify quick-mode can only
-// rely on the SHA-256 list. Size mismatches are still surfaced when the
-// adapter's Stat() differs from a recorded size > 0; today's restore points
-// always carry Size = 0 and the check is skipped.
-func parseRestorePointChecksums(metadata string) (map[string]recordedChecksum, error) {
-	if metadata == "" {
-		return nil, nil
-	}
-	var meta struct {
-		Checksums map[string]map[string]string `json:"checksums"`
-	}
-	if err := json.Unmarshal([]byte(metadata), &meta); err != nil {
+// expectedChecksums returns the recorded checksum of every stored file, keyed
+// by the path below the Restore Point (e.g. "ItemName/data.tar.zst"). No release
+// has recorded file sizes, so Size is 0 and the size check is skipped.
+func expectedChecksums(rp db.RestorePoint) (map[string]recordedChecksum, error) {
+	checksums, err := rp.Checksums()
+	if err != nil {
 		return nil, err
 	}
 	out := make(map[string]recordedChecksum)
-	for itemName, files := range meta.Checksums {
+	for itemName, files := range checksums {
 		for fileName, hexHash := range files {
-			key := path.Join(itemName, fileName)
-			out[key] = recordedChecksum{SHA256: hexHash}
+			out[path.Join(itemName, fileName)] = recordedChecksum{SHA256: hexHash}
 		}
 	}
 	return out, nil

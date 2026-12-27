@@ -237,7 +237,7 @@ func readRunManifest(adapter storage.Adapter, dir string, unseal manifestUnseale
 		return nil, sealed, fmt.Errorf("%w: job_name does not match the directory", errManifestInvalid)
 	}
 	if !isVaultManifest(m) {
-		if v, tooNew := manifestVersionTooNew(m); tooNew {
+		if v, tooNew := db.ManifestVersionTooNew(m); tooNew {
 			return nil, sealed, fmt.Errorf("%w: manifest version %d", errManifestUnsupported, v)
 		}
 		return nil, sealed, fmt.Errorf("%w: required fields are missing", errManifestInvalid)

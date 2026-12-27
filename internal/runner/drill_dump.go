@@ -260,7 +260,7 @@ func loadClassicDrillImageRefMeta(adapter storage.Adapter, rp db.RestorePoint, i
 		return nil, fmt.Errorf("%s exceeds %d-byte limit", storedName, maxEncryptedImageRefBytes)
 	}
 
-	if expected := parseItemChecksums(rp.Metadata, itemName); len(expected) > 0 {
+	if expected := rp.ItemChecksums(itemName); len(expected) > 0 {
 		wantHash, ok := expected[storedName]
 		if !ok {
 			return nil, fmt.Errorf("missing recorded checksum for %s", storedName)

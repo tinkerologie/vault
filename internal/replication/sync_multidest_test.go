@@ -427,7 +427,7 @@ func TestSyncJobUpgradeFromBarePathsNoRedownload(t *testing.T) {
 			JobID:       localJobID,
 			BackupType:  "full",
 			StoragePath: "Docs/2026-12-10_010000",
-			Metadata:    s.rewriteMetadata(fullMeta, src.Name),
+			Metadata:    replicaMetadata(t, fullMeta, src.Name),
 			SourceID:    src.ID,
 		},
 		preCreated,
@@ -639,7 +639,7 @@ func TestSyncJobBarePathFallbackRejectsUnverifiedCopies(t *testing.T) {
 					JobID:       localJobID,
 					BackupType:  "full",
 					StoragePath: "Docs/2026-12-10_010000",
-					Metadata:    s.rewriteMetadata(tc.localMeta, src.Name),
+					Metadata:    replicaMetadata(t, tc.localMeta, src.Name),
 					SourceID:    src.ID,
 				},
 				oldCreated,
@@ -675,4 +675,13 @@ func TestSyncJobBarePathFallbackRejectsUnverifiedCopies(t *testing.T) {
 			}
 		})
 	}
+}
+
+func replicaMetadata(t *testing.T, original, sourceName string) string {
+	t.Helper()
+	metadata, err := db.ReplicaMetadata(original, sourceName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return metadata
 }
