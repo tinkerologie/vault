@@ -31,14 +31,19 @@ import (
 // classic restore downloads. A backup with no list at all is
 // drill.ErrNoListing.
 func (r *Runner) ListForDrill(ctx context.Context, rp db.RestorePoint, itemName, itemType string) (drill.Listing, error) {
-	listing, err := r.listFilesForDrill(ctx, rp, itemName, itemType)
+	d, ctx, err := r.openForDrill(ctx, rp)
+	if err != nil {
+		return drill.Listing{}, err
+	}
+	defer d.close()
+	listing, err := d.listFilesForDrill(ctx, rp, itemName, itemType)
 	if itemType != "container" || (err != nil && !errors.Is(err, drill.ErrNoListing)) {
 		return listing, err
 	}
 	// A container's Database Dump artefact is not one of its files: it is
 	// read from the point's own records (#794), so a backup made before
 	// file lists can still have its dump drilled.
-	dump, derr := r.drillDumpRecord(ctx, rp, itemName)
+	dump, derr := d.drillDumpRecord(ctx, rp, itemName)
 	if derr != nil {
 		return drill.Listing{}, derr
 	}
@@ -52,27 +57,34 @@ func (r *Runner) ListForDrill(ctx context.Context, rp db.RestorePoint, itemName,
 	return listing, nil
 }
 
-func (r *Runner) listFilesForDrill(ctx context.Context, rp db.RestorePoint, itemName, itemType string) (drill.Listing, error) {
+// openForDrill returns a reader of the Destination that holds rp, and a context
+// under which nothing writes to it.
+func (r *Runner) openForDrill(ctx context.Context, rp db.RestorePoint) (*itemReader, context.Context, error) {
 	job, err := r.db.GetJob(rp.JobID)
 	if err != nil {
-		return drill.Listing{}, fmt.Errorf("getting job: %w", err)
+		return nil, nil, fmt.Errorf("getting job: %w", err)
 	}
 	dest, err := r.db.GetStorageDestination(db.EffectiveStorageDestID(rp, job))
 	if err != nil {
-		return drill.Listing{}, fmt.Errorf("getting destination: %w", err)
+		return nil, nil, fmt.Errorf("getting destination: %w", err)
 	}
+	ctx = withReadOnlyDestination(ctx)
+	return r.newItemReader(ctx, dest), ctx, nil
+}
+
+func (d *itemReader) listFilesForDrill(ctx context.Context, rp db.RestorePoint, itemName, itemType string) (drill.Listing, error) {
 	_, isDedup, err := rp.ItemManifest(itemName)
 	if err != nil {
 		return drill.Listing{}, err
 	}
 	chain := []db.RestorePoint{rp}
 	if !isDedup && (rp.BackupType == "incremental" || rp.BackupType == "differential") {
-		chain, err = r.BuildRestoreChain(rp)
+		chain, err = d.r.BuildRestoreChain(rp)
 		if err != nil || len(chain) < 2 {
 			return drill.Listing{}, fmt.Errorf("the restore chain is incomplete: %w", errors.Join(err, contents.ErrIncomplete))
 		}
 	}
-	listed, err := r.ItemContents(withReadOnlyDestination(ctx), dest, chain, contents.Query{Name: itemName, Type: itemType})
+	listed, err := d.list(ctx, chain, contents.Query{Name: itemName, Type: itemType})
 	if errors.Is(err, contents.ErrNoListing) {
 		return drill.Listing{}, drill.ErrNoListing
 	}
@@ -87,12 +99,12 @@ func (r *Runner) listFilesForDrill(ctx context.Context, rp db.RestorePoint, item
 	if isDedup {
 		return listing, nil
 	}
-	return listing, r.addDrillDownload(ctx, dest, chain, itemName, itemType, &listing)
+	return listing, d.addDrillDownload(ctx, chain, itemName, itemType, &listing)
 }
 
 // addDrillDownload records what a classic restore of the item downloads from
 // each step of the chain that holds it.
-func (r *Runner) addDrillDownload(ctx context.Context, dest db.StorageDestination, chain []db.RestorePoint, itemName, itemType string, listing *drill.Listing) error {
+func (d *itemReader) addDrillDownload(ctx context.Context, chain []db.RestorePoint, itemName, itemType string, listing *drill.Listing) error {
 	var steps []db.RestorePoint
 	for _, step := range chain {
 		if !rpContainsItem(step, itemName) {
@@ -108,17 +120,11 @@ func (r *Runner) addDrillDownload(ctx context.Context, dest db.StorageDestinatio
 	if itemType != "container" {
 		return nil
 	}
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
-	if err != nil {
-		return fmt.Errorf("adapter: %w", err)
-	}
-	defer storage.CloseAdapter(adapter)
-	pass := r.ResolvePassphrase()
 	for _, step := range steps {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		stored, err := contents.OpenItem(adapter, path.Join(step.StoragePath, itemName), pass)
+		stored, err := d.Open(path.Join(step.StoragePath, itemName))
 		if storage.IsNotExist(err) {
 			continue
 		}

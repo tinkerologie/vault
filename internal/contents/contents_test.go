@@ -30,6 +30,8 @@ type store struct {
 	storage.Adapter
 	t            *testing.T
 	open, opened int
+	listed       int
+	onRead       func(name string) // called before a file is opened
 	drop, refuse string
 	dropAfter    int64
 }
@@ -39,7 +41,15 @@ func newStore(t *testing.T) *store {
 	return &store{Adapter: storage.NewLocalAdapter(t.TempDir()), t: t}
 }
 
+func (s *store) List(p string) ([]storage.FileInfo, error) {
+	s.listed++
+	return s.Adapter.List(p)
+}
+
 func (s *store) Read(p string) (io.ReadCloser, error) {
+	if s.onRead != nil {
+		s.onRead(p)
+	}
 	if s.refuse != "" && strings.HasSuffix(p, s.refuse) {
 		return nil, errDropped
 	}

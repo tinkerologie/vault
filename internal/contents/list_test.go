@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tinkerologie/vault/internal/contents"
 	"github.com/tinkerologie/vault/internal/dedup"
@@ -67,7 +69,7 @@ func (s *store) chain(itemType string, steps ...stepFiles) contents.Query {
 }
 
 func (s *store) list(q contents.Query) (contents.Listing, error) {
-	return contents.Reader{Adapter: s, Passphrase: passphrase}.List(context.Background(), q)
+	return (&contents.Reader{Adapter: s, Passphrase: passphrase}).List(context.Background(), q)
 }
 
 func gaps(l contents.Listing) string {
@@ -77,6 +79,10 @@ func gaps(l contents.Listing) string {
 	}
 	return strings.Join(out, ",")
 }
+
+// dataArchive is the name that Vault gives the archive of the volume with the
+// source /src/data.
+const dataArchive = "volume_611bcbc9c3d929c0.tar"
 
 func TestListChains(t *testing.T) {
 	const idx, eff = engine.IndexSuffix, engine.ListingSuffix
@@ -166,6 +172,29 @@ func TestListChains(t *testing.T) {
 		{"ambiguous recorded listing", "folder", []stepFiles{
 			{"data.tar" + idx: tree("a"), "data.tar" + eff: tree("a"), "other.tar" + eff: tree("b")},
 		}, "a", "=", "0:"},
+		{"mounts inside a mount own what is below them", "container", []stepFiles{
+			{"volumes.json": volumesJSON(stored("/config", "a.tar"), stored("/config/cache", "b.tar"), with(stored("/config/app.conf", "f.tar"), "is_file", true)),
+				"a.tar" + idx: tree("a", "app.conf", "cache/only", "cache/x.db", "cached"), "a.tar" + eff: tree("a", "app.conf", "cache/only", "cache/x.db", "cached"),
+				"b.tar" + idx: tree("x.db"), "b.tar" + eff: tree("x.db"), "f.tar" + idx: tree("app.conf")},
+		}, "/config/a,/config/app.conf,/config/cache/x.db,/config/cached", "=", ""},
+		{"mounts inside a mount in a chain", "container", []stepFiles{
+			{"volumes.json": volumesJSON(stored("/config", "a.tar"), stored("/config/cache", "b.tar")),
+				"a.tar" + idx: tree("a", "cache/x.db"), "a.tar" + eff: tree("a", "cache/x.db"), "b.tar" + idx: tree("x.db"), "b.tar" + eff: tree("x.db")},
+			{"volumes.json": volumesJSON(stored("/config", "a.tar"), unchanged("/config/cache")),
+				"a.tar" + idx: tree("cache/x.db"), "a.tar" + eff: tree("a", "cache/x.db")},
+		}, "/config/a,/config/cache/x.db", "=", ""},
+		{"stored volume without an archive", "container", []stepFiles{
+			{"volumes.json": volumesJSON(stored("/config", "a.tar"), stored("/data", "")), "a.tar" + idx: tree("c"), "a.tar" + eff: tree("c")},
+		}, "/config/c", "=", "0:/data"},
+		{"stored volume without an archive, and an older one", "container", []stepFiles{
+			{"volumes.json": volumesJSON(stored("/data", "b.tar")), "b.tar" + idx: tree("old"), "b.tar" + eff: tree("old")},
+			{"volumes.json": volumesJSON(stored("/data", ""))},
+		}, "/data/old", "=", "1:/data"},
+		{"archive under the name a restore falls back to", "container", []stepFiles{
+			{"volumes.json": volumesJSON(stored("/data", ""), with(stored("/old", ""), "index", 7)),
+				dataArchive + ".zst": []byte("x"), dataArchive + ".zst" + idx: tree("d"), dataArchive + ".zst" + eff: tree("d"),
+				"volume_7.tar": []byte("x"), "volume_7.tar" + idx: tree("o"), "volume_7.tar" + eff: tree("o")},
+		}, "/data/d,/old/o", "=", ""},
 		{"path that leaves the folder", "folder", []stepFiles{
 			{"data.tar" + idx: tree("a", "../../etc/shadow"), "data.tar" + eff: tree("a", "../../etc/shadow")},
 		}, "a", "=", "0:"},
@@ -322,13 +351,13 @@ func TestListEncrypted(t *testing.T) {
 		t.Errorf("listing = %+v, %v", l, err)
 	}
 	for pass, want := range map[string]error{"": contents.ErrNoPassphrase, "wrong": contents.ErrUnopened} {
-		l, err := contents.Reader{Adapter: s, Passphrase: pass}.List(context.Background(), q)
+		l, err := (&contents.Reader{Adapter: s, Passphrase: pass}).List(context.Background(), q)
 		if err != nil || !errors.Is(l.Incomplete(), want) {
 			t.Errorf("passphrase %q = %+v, %v; want %v", pass, l, err, want)
 		}
 	}
 	q = s.chain("container", stepFiles{"volumes.json.age": s.seal(volumesJSON())})
-	if l, err := (contents.Reader{Adapter: s}).List(context.Background(), q); err != nil || !errors.Is(l.Incomplete(), contents.ErrNoPassphrase) {
+	if l, err := (&contents.Reader{Adapter: s}).List(context.Background(), q); err != nil || !errors.Is(l.Incomplete(), contents.ErrNoPassphrase) {
 		t.Errorf("volume map without a passphrase = %+v, %v", l, err)
 	}
 }
@@ -337,9 +366,85 @@ func TestListStopsWhenCancelled(t *testing.T) {
 	s := newStore(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err := contents.Reader{Adapter: s}.List(ctx, s.chain("folder", stepFiles{"data.tar" + index: tree("a")}))
+	_, err := (&contents.Reader{Adapter: s}).List(ctx, s.chain("folder", stepFiles{"data.tar" + index: tree("a")}))
 	if !errors.Is(err, context.Canceled) || s.opened != 0 {
 		t.Errorf("List = %v after opening %d files", err, s.opened)
+	}
+}
+
+// Cancelling takes effect between two lists, not only before the first.
+func TestListStopsBetweenVolumes(t *testing.T) {
+	for _, fromArchives := range []bool{true, false} {
+		s := newStore(t)
+		q := s.chain("container", stepFiles{
+			"volumes.json":  volumesJSON(stored("/a", "a.tar"), stored("/b", "b.tar"), stored("/c", "c.tar")),
+			"a.tar" + index: tree("a"), "b.tar" + index: tree("b"), "c.tar" + index: tree("c"),
+		})
+		q.FromArchives = fromArchives
+		ctx, cancel := context.WithCancel(context.Background())
+		s.onRead = func(p string) {
+			if strings.HasSuffix(p, "a.tar"+index) {
+				cancel()
+			}
+		}
+		r := contents.Reader{Adapter: s}
+		if _, err := r.List(ctx, q); !errors.Is(err, context.Canceled) || s.opened != 2 {
+			t.Errorf("from archives %v: List = %v after opening %d files, want 2", fromArchives, err, s.opened)
+		}
+	}
+}
+
+// One Reader reads no file and lists no directory twice, whatever it is asked.
+func TestReaderReadsNothingTwice(t *testing.T) {
+	s := newStore(t)
+	steps := []stepFiles{{
+		"volumes.json":  volumesJSON(stored("/a", "a.tar"), stored("/b", "b.tar")),
+		"a.tar" + index: tree("a"), "a.tar" + listing: tree("a"), "b.tar" + index: tree("b"), "b.tar" + listing: tree("b"),
+	}}
+	for range 9 {
+		steps = append(steps, stepFiles{
+			"volumes.json": volumesJSON(stored("/a", "a.tar"), unchanged("/b")), "a.tar" + index: tree("a"), "a.tar" + listing: tree("a"),
+		})
+	}
+	q := s.chain("container", steps...)
+	r := contents.Reader{Adapter: s}
+	if l, err := r.List(t.Context(), q); err != nil || paths(l.Files) != "/a/a,/b/b" {
+		t.Fatalf("List = %+v, %v", l, err)
+	}
+	if _, err := r.Volumes(t.Context(), q); err != nil {
+		t.Fatal(err)
+	}
+	// Ten volume maps and one listing for each volume.
+	if s.opened != 12 || s.listed != 10 {
+		t.Errorf("%d files read and %d directories listed, want 12 and 10", s.opened, s.listed)
+	}
+}
+
+// A volume map that anyone can put on the storage must not take seconds.
+func TestListManyVolumes(t *testing.T) {
+	for name, source := range map[string]func(i int) string{
+		"different sources": func(i int) string { return fmt.Sprintf("/s/%d", i) },
+		"one source":        func(int) string { return "/s" },
+		"no source":         func(int) string { return "" },
+	} {
+		s := newStore(t)
+		var first, last []map[string]any
+		for i := range 20_000 {
+			v := map[string]any{"source": source(i), "destination": fmt.Sprintf("/d/%d", i)}
+			first = append(first, with(with(v, "backed_up", true), "archive", fmt.Sprintf("%d.tar", i)))
+			last = append(last, with(v, "skip_reason", engine.SkipReasonUnchanged))
+		}
+		q := s.chain("container", stepFiles{"volumes.json": volumesJSON(first...)}, stepFiles{"volumes.json": volumesJSON(last...)})
+		start := time.Now()
+		l, err := s.list(q)
+		took := time.Since(start)
+		if err != nil || len(l.Gaps) != 20_000 {
+			t.Fatalf("%s: %d gaps, %v", name, len(l.Gaps), err)
+		}
+		t.Logf("%s: %v", name, took)
+		if took > time.Second { // about 50 ms; seconds when it is quadratic
+			t.Errorf("%s: 20,000 volumes took %v", name, took)
+		}
 	}
 }
 
@@ -377,7 +482,7 @@ func containerRepo() repo {
 }
 
 func deduplicated(r repo, itemType string, steps ...contents.Step) (contents.Listing, error) {
-	return contents.Reader{Manifests: r.open}.List(context.Background(), contents.Query{Name: "plex", Type: itemType, Chain: steps})
+	return (&contents.Reader{Manifests: r.open}).List(context.Background(), contents.Query{Name: "plex", Type: itemType, Chain: steps})
 }
 
 func TestListDeduplicated(t *testing.T) {
@@ -425,7 +530,7 @@ func TestListRefusesADamagedManifest(t *testing.T) {
 		"none":   nil,
 		"locked": func() (contents.Manifests, error) { return nil, errDropped },
 	} {
-		l, err := contents.Reader{Manifests: open}.List(context.Background(), contents.Query{Type: "folder", Chain: []contents.Step{{Manifest: &top}}})
+		l, err := (&contents.Reader{Manifests: open}).List(context.Background(), contents.Query{Type: "folder", Chain: []contents.Step{{Manifest: &top}}})
 		if err != nil || l.Incomplete() == nil {
 			t.Errorf("repository %s = %+v, %v", name, l, err)
 		}
@@ -441,7 +546,7 @@ func TestListMixedChain(t *testing.T) {
 	})
 	q.Chain[0] = contents.Step{Manifest: &top}
 	for _, q.FromArchives = range []bool{true, false} {
-		l, err := contents.Reader{Adapter: s, Manifests: containerRepo().open}.List(context.Background(), q)
+		l, err := (&contents.Reader{Adapter: s, Manifests: containerRepo().open}).List(context.Background(), q)
 		if err != nil || l.Incomplete() != nil || !strings.HasPrefix(paths(l.Files), "/config/a.db,/config/cache/new,/config/fake.db") {
 			t.Errorf("from archives %v = %s, %v, %v", q.FromArchives, paths(l.Files), l.Incomplete(), err)
 		}
@@ -454,9 +559,10 @@ func TestChainVolumes(t *testing.T) {
 	q := s.chain("container",
 		stepFiles{"volumes.json": volumesJSON(stored("/c", "a.tar"), with(stored("/f", "f.tar"), "is_file", true), stored("/x", "x.tar"))},
 		stepFiles{"volumes.json": volumesJSON(unchanged("/f"), stored("/c", "b.tar"), skipped("/x", "excluded"))})
-	got, err := r.Volumes(context.Background(), q)
-	if err != nil || len(got) != 2 {
-		t.Fatalf("volumes = %+v, %v", got, err)
+	all, err := r.Volumes(t.Context(), q)
+	got := all.Volumes
+	if err != nil || len(got) != 2 || len(all.Gaps) != 0 || !slices.Equal(all.Mounts, []string{"/f", "/c", "/x"}) {
+		t.Fatalf("volumes = %+v, %v", all, err)
 	}
 	if v := got[0]; v.Destination != "/f" || !v.IsFile || !slices.Equal(v.Archives, []string{"f.tar", ""}) {
 		t.Errorf("unchanged file = %+v", v)
@@ -465,19 +571,92 @@ func TestChainVolumes(t *testing.T) {
 		t.Errorf("volume = %+v", v)
 	}
 	s.put("volumes.json", []byte("{"))
-	for name, tt := range map[string]struct {
-		steps []contents.Step
-		want  error
-	}{
-		"damaged map":       {[]contents.Step{{Dir: dir}}, contents.ErrCorrupt},
-		"damaged map older": {[]contents.Step{{Dir: dir}, q.Chain[1]}, contents.ErrCorrupt},
-	} {
-		if _, err := r.Volumes(context.Background(), contents.Query{Type: "container", Chain: tt.steps}); !errors.Is(err, tt.want) {
-			t.Errorf("%s = %v, want %v", name, err, tt.want)
-		}
+	if _, err := r.Volumes(t.Context(), contents.Query{Type: "container", Chain: []contents.Step{{Dir: dir}}}); !errors.Is(err, contents.ErrCorrupt) {
+		t.Errorf("damaged map = %v, want ErrCorrupt", err)
 	}
 	none := newStore(t)
-	if _, err := (contents.Reader{Adapter: none}).Volumes(context.Background(), none.chain("container", stepFiles{"b.tar": []byte("x")})); !errors.Is(err, contents.ErrMissing) {
+	if _, err := (&contents.Reader{Adapter: none}).Volumes(t.Context(), none.chain("container", stepFiles{"b.tar": []byte("x")})); !errors.Is(err, contents.ErrMissing) {
 		t.Errorf("no volume map = %v, want ErrMissing", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := r.Volumes(ctx, q); !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled = %v", err)
+	}
+}
+
+// A step with a damaged volume map is a gap. Archives that carry the name Vault
+// makes from the source are found all the same; an older name proves nothing.
+func TestVolumesOfAStepWithADamagedMap(t *testing.T) {
+	const confArchive = "volume_971b115c93950b04.tar"
+	for name, damaged := range map[string][]byte{"damaged": []byte("{"), "lost": nil} {
+		s := newStore(t)
+		full := stepFiles{
+			dataArchive + ".gz": []byte("x"), dataArchive + ".gz" + index: tree("a.db", "d"), dataArchive + ".gz" + listing: tree("a.db", "d"),
+			confArchive: []byte("x"), confArchive + index: tree("app.conf"), "volume_0.tar": []byte("x"), "volume_0.tar" + index: tree("c"),
+		}
+		if damaged != nil {
+			full["volumes.json"] = damaged
+		}
+		q := s.chain("container", full, stepFiles{"volumes.json": volumesJSON(unchanged("/data"), unchanged("/etc/app.conf"), unchanged("/config"))})
+		r := contents.Reader{Adapter: s}
+		got, err := r.Volumes(t.Context(), q)
+		if err != nil || len(got.Volumes) != 3 || len(got.Gaps) != 1 || got.Gaps[0].Step != 0 || got.Gaps[0].Volume != "" {
+			t.Fatalf("%s: volumes = %+v, %v", name, got, err)
+		}
+		if v := got.Volumes[0]; v.Archives[0] != dataArchive+".gz" || v.IsFile {
+			t.Errorf("%s: /data = %+v", name, v)
+		}
+		if v := got.Volumes[1]; v.Archives[0] != confArchive || !v.IsFile {
+			t.Errorf("%s: /etc/app.conf = %+v", name, v)
+		}
+		if v := got.Volumes[2]; v.Archives[0] != "" {
+			t.Errorf("%s: /config = %+v, but volume_0 may be another volume", name, v)
+		}
+		l, err := r.List(t.Context(), q)
+		if err != nil || paths(l.Files) != "/data/a.db,/data/d,/etc/app.conf" || gaps(l) != "0:/data,0:/etc/app.conf,0:/config" {
+			t.Errorf("%s: list = %s, gaps %s, %v", name, paths(l.Files), gaps(l), err)
+		}
+	}
+}
+
+// A restore of a container's classic chain takes nothing from a deduplicated
+// step. Files that a later step recorded but no other step holds are a gap.
+func TestListUnusedStep(t *testing.T) {
+	for name, tt := range map[string]struct {
+		archived []byte
+		listed   []byte
+		want     string
+		gaps     string
+	}{
+		"everything stored again": {tree("a", "b"), tree("a", "b"), "/c/a,/c/b", ""},
+		"only what changed":       {tree("b"), tree("a", "b"), "/c/b", "1:/c"},
+		"no listing to tell":      {tree("b"), nil, "/c/b", "1:/c"},
+	} {
+		s := newStore(t)
+		last := stepFiles{"volumes.json": volumesJSON(stored("/c", "a.tar")), "a.tar" + index: tt.archived}
+		if tt.listed != nil {
+			last["a.tar"+listing] = tt.listed
+		}
+		q := s.chain("container", stepFiles{}, last)
+		top := id(1)
+		q.Chain[0] = contents.Step{Manifest: &top, Unused: true}
+		for _, q.FromArchives = range []bool{true, false} {
+			if l, err := s.list(q); err != nil || paths(l.Files) != tt.want || gaps(l) != tt.gaps {
+				t.Errorf("%s, from archives %v: %s, gaps %q, %v; want %s, gaps %q", name, q.FromArchives, paths(l.Files), gaps(l), err, tt.want, tt.gaps)
+			}
+		}
+	}
+}
+
+// Later steps win, whatever order the lists have.
+func TestListMergesUnsortedSteps(t *testing.T) {
+	s := newStore(t)
+	q := s.chain("folder",
+		stepFiles{"data.tar" + index: tree("z", "b", "a")}, stepFiles{"data.tar" + index: tree("y", "c", "b")},
+		stepFiles{"data.tar" + index: tree("d", "c", "a", "x")})
+	q.FromArchives = true
+	if l, err := s.list(q); err != nil || paths(l.Files) != "a,b,c,d,x,y,z" {
+		t.Errorf("files = %s, %v", paths(l.Files), err)
 	}
 }

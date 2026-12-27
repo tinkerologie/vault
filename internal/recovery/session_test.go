@@ -149,12 +149,12 @@ func TestContentsClassicVariants(t *testing.T) {
 	s := openPlain(t, root, nil)
 	for ref, want := range map[string]string{"P/latest": "settings.cfg", "C/latest": "etc/app.conf"} {
 		p, _ := s.FindPoint(ref)
-		entries, err := s.Contents(p, p.Items[0].Name)
+		entries, err := s.Contents(t.Context(), p, p.Items[0].Name)
 		if err != nil {
 			t.Fatalf("%s: %v", ref, err)
 		}
 		found := false
-		for _, e := range entries {
+		for _, e := range entries.Entries {
 			found = found || e.Path == want
 		}
 		if !found {
@@ -162,10 +162,10 @@ func TestContentsClassicVariants(t *testing.T) {
 		}
 	}
 	p, _ := s.FindPoint("F/latest")
-	if _, err := s.Contents(p, "f"); err == nil || !strings.Contains(err.Error(), "no file index") {
+	if _, err := s.Contents(t.Context(), p, "f"); err == nil || !strings.Contains(err.Error(), "no file index") {
 		t.Fatalf("no index: %v", err)
 	}
-	if _, err := s.Contents(p, "nope"); err == nil {
+	if _, err := s.Contents(t.Context(), p, "nope"); err == nil {
 		t.Fatal("unknown item listed")
 	}
 }

@@ -199,11 +199,11 @@ func TestRestorePointContents_DedupUnreadableManifest(t *testing.T) {
 	}
 }
 
-// TestRestorePointContents_ChainStepUsesDedupManifest covers the dedup branch
-// of itemIndexForPoint: a classic increment whose parent step was written to a
-// dedup repo. The merged listing must combine the parent's expanded volume
-// files with the increment's own sidecar entries.
-func TestRestorePointContents_ChainStepUsesDedupManifest(t *testing.T) {
+// TestRestorePointContents_ChainStepOnDedupManifest covers a classic container
+// increment whose parent step was written to a dedup repo. A restore takes
+// nothing from the parent, and no listing says what is missing for that reason,
+// so the picker refuses and the wizard falls back to the whole item (#1078).
+func TestRestorePointContents_ChainStepOnDedupManifest(t *testing.T) {
 	t.Parallel()
 	h, d := newJobHandlerDB(t)
 
@@ -258,32 +258,8 @@ func TestRestorePointContents_ChainStepUsesDedupManifest(t *testing.T) {
 		{Path: "/config/new.log", Size: 7, Mode: "0644"},
 	})
 
-	w := browseContents(t, h, jobID, incID, "plex")
-	if w.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200; body: %s", w.Code, w.Body.String())
-	}
-	var idx engine.TarIndex
-	if err := json.Unmarshal(w.Body.Bytes(), &idx); err != nil {
-		t.Fatalf("decode body: %v (%s)", err, w.Body.String())
-	}
-	got := make(map[string]int64, len(idx.Files))
-	for _, f := range idx.Files {
-		got[f.Path] = f.Size
-	}
-	// Parent-only files survive; the increment wins where both carry a path.
-	want := map[string]int64{
-		"/config/settings.yml":  200,
-		"/config/new.log":       7,
-		"/config/logs/plex.log": 4096,
-		"/config/Library":       0,
-	}
-	if len(got) != len(want) {
-		t.Fatalf("files = %v, want %v", got, want)
-	}
-	for p, size := range want {
-		if got[p] != size {
-			t.Errorf("%s = %d, want %d", p, got[p], size)
-		}
+	if w := browseContents(t, h, jobID, incID, "plex"); w.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404; body: %s", w.Code, w.Body.String())
 	}
 }
 

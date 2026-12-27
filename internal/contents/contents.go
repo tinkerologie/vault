@@ -10,6 +10,7 @@
 package contents
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -42,6 +43,16 @@ type Item struct {
 	passphrase string
 	files      []storage.FileInfo
 	byName     map[string]string // base name to stored path
+	byTar      map[string]string // kind and name up to ".tar", to name; see named
+	// volumes.json is kept as it is stored, because it is read for the volumes
+	// and copied out as a file.
+	volumesJSON []byte
+	volumes     *volumesResult
+}
+
+type volumesResult struct {
+	volumes []Volume
+	err     error
 }
 
 // OpenItem lists the item's directory. An error is the adapter's own, so
@@ -79,6 +90,26 @@ func (it *Item) Open(name string) (io.ReadCloser, error) {
 	return rc, nil
 }
 
+// OpenStored opens one of Files as it is stored, without decrypting it.
+func (it *Item) OpenStored(f storage.FileInfo) (io.ReadCloser, error) {
+	if strings.TrimSuffix(path.Base(f.Path), encryptedSuffix) != volumesFile {
+		return it.adapter.Read(f.Path)
+	}
+	if it.volumesJSON == nil {
+		rc, err := it.adapter.Read(f.Path)
+		if err != nil {
+			return nil, err
+		}
+		defer rc.Close() //nolint:errcheck // read-only
+		// Encryption adds less than a thousandth.
+		if it.volumesJSON, err = bounded.ReadAll(rc, bounded.ManifestBytes+bounded.ManifestBytes>>9); err != nil {
+			it.volumesJSON = nil
+			return nil, err
+		}
+	}
+	return io.NopCloser(bytes.NewReader(it.volumesJSON)), nil
+}
+
 func (it *Item) open(name string) (*plainReader, string, error) {
 	stored, ok := it.byName[name]
 	if !ok {
@@ -91,7 +122,10 @@ func (it *Item) open(name string) (*plainReader, string, error) {
 	if encrypted && it.passphrase == "" {
 		return nil, "", fmt.Errorf("%s: %w", base, ErrNoPassphrase)
 	}
-	rc, err := it.adapter.Read(stored)
+	rc, err := it.OpenStored(storage.FileInfo{Path: stored})
+	if errors.Is(err, bounded.ErrTooLarge) {
+		return nil, "", fmt.Errorf("%s: %w: %w", base, ErrCorrupt, err)
+	}
 	if err != nil {
 		return nil, "", fmt.Errorf("reading %s: %w", base, err)
 	}
@@ -203,6 +237,8 @@ type Volume struct {
 	// volume's listing describes. Empty in older backups (#353).
 	ResolvedSource string `json:"resolved_source,omitempty"`
 	Destination    string `json:"destination"`
+	// Index is the mount's position, which names the archive in older backups.
+	Index int `json:"index"`
 	// BackedUp is false for a mount left out on purpose, and in an incremental
 	// or differential backup for one that had not changed
 	// (engine.SkipReasonUnchanged). The data of the latter is in an earlier
@@ -233,12 +269,29 @@ func decodeVolumes(r io.Reader, limit int64) ([]Volume, error) {
 // Volumes reads the container's volumes.json. ErrMissing means that the backup
 // was made before Vault wrote one, so nothing says which volume an archive is.
 func (it *Item) Volumes() ([]Volume, error) {
-	var volumes []Volume
-	err := it.read(volumesFile, func(r io.Reader) (err error) {
-		volumes, err = DecodeVolumes(r)
-		return err
-	})
-	return volumes, err
+	if it.volumes == nil {
+		it.volumes = &volumesResult{}
+		it.volumes.err = it.read(volumesFile, func(r io.Reader) (err error) {
+			it.volumes.volumes, err = DecodeVolumes(r)
+			return err
+		})
+	}
+	return it.volumes.volumes, it.volumes.err
+}
+
+// volumeArchive returns the name of the archive that holds the volume, without
+// the encryption suffix, by the rule of a restore. It is empty when there is
+// none.
+func (it *Item) volumeArchive(v Volume) string {
+	if v.Archive != "" {
+		return v.Archive
+	}
+	for _, base := range engine.VolumeArchiveCandidates("", v.Source, v.Index) {
+		if name := it.named("", base); name != "" {
+			return strings.TrimSuffix(name, encryptedSuffix)
+		}
+	}
+	return ""
 }
 
 // volumeSidecar names the sidecar of a volume archive. volumes may come from
@@ -249,10 +302,32 @@ func (it *Item) volumeSidecar(archive, kind string) string {
 	if it.byName[name] != "" || it.byName[name+encryptedSuffix] != "" {
 		return name
 	}
-	for _, other := range it.Sidecars(kind) {
-		if engine.TarBaseName(other) == engine.TarBaseName(archive) {
-			return other
-		}
+	if other := it.named(kind, engine.TarBaseName(archive)); other != "" {
+		return other
 	}
 	return name
+}
+
+// named returns the stored name of the archive, or of its sidecar of one kind,
+// whose name up to ".tar" is base. The first in order wins.
+func (it *Item) named(kind, base string) string {
+	if it.byTar == nil {
+		it.byTar = make(map[string]string, len(it.byName))
+		for name := range it.byName {
+			of := ""
+			for _, k := range []string{engine.IndexSuffix, engine.ListingSuffix} {
+				if IsSidecar(name, k) {
+					of = k
+				}
+			}
+			if of == "" && !strings.Contains(name, ".tar") {
+				continue
+			}
+			key := of + "/" + engine.TarBaseName(name)
+			if first, ok := it.byTar[key]; !ok || name < first {
+				it.byTar[key] = name
+			}
+		}
+	}
+	return it.byTar[kind+"/"+base]
 }

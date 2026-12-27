@@ -77,6 +77,19 @@ func Trees(itemType string, m dedup.Manifest, get Manifests) (iter.Seq[Tree], er
 	}, nil
 }
 
+// TreeMounts returns the destinations of the volumes in a container's manifest.
+func TreeMounts(m dedup.Manifest) []string {
+	var out []string
+	for key, e := range m.Files {
+		if dest, ok := engine.ContainerVolumeFileDest(key); ok {
+			out = append(out, dest)
+		} else if dest, ok := engine.ContainerVolumeDest(key); ok && !engine.IsSkippedVolumeEntry(e) {
+			out = append(out, dest)
+		}
+	}
+	return out
+}
+
 func volumeTree(dest string, root dedup.ManifestEntry, get Manifests) Tree {
 	tree := Tree{Destination: dest, Root: root}
 	sub, err := get(root.Chunks[0])
