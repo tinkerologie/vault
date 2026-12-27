@@ -1247,7 +1247,13 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 	// Previous backup's per-volume effective listings (mount source host path ->
 	// volume-relative path set), used to detect NEW files with stale mtimes in
 	// differential/incremental runs (issue #320).
+	//
+	// A volume that is not in it has no baseline and is archived in full, never
+	// filtered by modification time alone (#1084).
 	prevBySource := prevVolumeListingSet(item.Settings)
+	if prevBySource == nil {
+		prevBySource = map[string]map[string]struct{}{}
+	}
 
 	// The symlink resolution each of those listings was keyed to, so a mount
 	// whose symlink was repointed since the parent backup is captured in full
@@ -1582,11 +1588,18 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				log.Printf("engine: volume %s resolves to %s, which is not what the parent backup recorded — capturing it in full",
 					mount.Source, resolvedSource)
 			}
-			// A parent listing that cannot be trusted leaves nothing to
-			// filter against, so the volume is captured in full rather than
-			// filtered on mtime alone — which is what dropped stale-mtime
-			// new files in the first place.
-			filterVolume := hasChangedSince && reuseListing
+			prevPaths, hasBaseline := prevBySource[mount.Source]
+			// Only a folder has a listing. A file that took the place of one
+			// is new, whatever its modification time says.
+			srcInfo, err := os.Lstat(readSource)
+			if err != nil {
+				return fmt.Errorf("stat volume %s: %w", mount.Source, err)
+			}
+			// A parent listing that is missing or cannot be trusted leaves
+			// nothing to filter against, so the volume is captured in full
+			// rather than filtered on mtime alone — which is what dropped
+			// stale-mtime new files in the first place.
+			filterVolume := hasChangedSince && reuseListing && hasBaseline && srcInfo.IsDir()
 
 			// The volume's SQLite databases, once snapshotted (#791).
 			// Released once the archive and its listing are written.
@@ -1600,14 +1613,14 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				if filterVolume {
 					volCS = sqliteReference(item.Settings)
 				}
-				volCtx, releaseSQLite = sq.prepareMount(ctx, item.Name, mount, readSource, mapExclusionsToVolume(exclusions, mount.Destination), volCS, parentInListing(prevBySource[mount.Source]), q.readsSnapshot())
+				volCtx, releaseSQLite = sq.prepareMount(ctx, item.Name, mount, readSource, mapExclusionsToVolume(exclusions, mount.Destination), volCS, parentInListing(prevPaths), q.readsSnapshot())
 			}
 
 			if filterVolume {
 				changed, cached := volChanges[mount.Source]
 				if !cached {
 					var err error
-					changed, err = volLinks.pathChanged(ctx, mount.Destination, readSource, changedSince, prevBySource[mount.Source])
+					changed, err = volLinks.pathChanged(ctx, mount.Destination, readSource, changedSince, prevPaths)
 					if err != nil {
 						return fmt.Errorf("checking volume %s changes: %w", mount.Source, err)
 					}
@@ -1617,12 +1630,10 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				// sqlite_changed_since, so the SQLite check runs before the
 				// volume is skipped as unchanged.
 				if !changed && sq != nil {
-					if info, lErr := os.Lstat(readSource); lErr == nil && info.IsDir() {
-						prepareSQLite()
-						changed = sqliteVolumeSetFrom(volCtx).snapshotted()
-						if !changed {
-							releaseSQLite()
-						}
+					prepareSQLite()
+					changed = sqliteVolumeSetFrom(volCtx).snapshotted()
+					if !changed {
+						releaseSQLite()
 					}
 				}
 				if !changed {
@@ -1632,12 +1643,6 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 					volLinks.record(result, mount.Destination)
 					continue
 				}
-			}
-
-			// Detect file-based bind mounts (e.g. Tailscale hook files).
-			srcInfo, err := os.Lstat(readSource)
-			if err != nil {
-				return fmt.Errorf("stat volume %s: %w", mount.Source, err)
 			}
 
 			// Auto-downgrade compression for media-heavy volumes (single-file
@@ -1663,7 +1668,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				var volSkipped []string
 				var archiveErr error
 				if filterVolume {
-					volSkipped, archiveErr = tarDirectoryFilteredReporting(volCtx, readSource, volDest, changedSince, volExclusions, effectiveCompression, prevBySource[mount.Source])
+					volSkipped, archiveErr = tarDirectoryFilteredReporting(volCtx, readSource, volDest, changedSince, volExclusions, effectiveCompression, prevPaths)
 				} else {
 					volSkipped, archiveErr = tarDirectoryReporting(volCtx, readSource, volDest, volExclusions, effectiveCompression)
 				}
@@ -1691,7 +1696,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 					result.Files = append(result.Files, backupFileInfo(volDest+ListingSuffix))
 				}
 				releaseSQLite()
-			} else {
+			} else { // a file-based bind mount (e.g. Tailscale hook files)
 				// Auto-skip non-regular inodes (sockets, named pipes, devices,
 				// irregular). archive/tar refuses to write headers for these
 				// types and would fail the entire backup with errors like
@@ -1699,7 +1704,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				// to runtime sockets such as /var/run/docker.sock are never
 				// useful to back up — skip them with a clear reason rather
 				// than aborting the whole job (issue #70).
-				if srcInfo.Mode()&(os.ModeSocket|os.ModeNamedPipe|os.ModeDevice|os.ModeCharDevice|os.ModeIrregular) != 0 {
+				if unsupportedInode(srcInfo) {
 					reason := fmt.Sprintf("unsupported inode type (%s)", srcInfo.Mode().Type().String())
 					log.Printf("engine: skipping volume %s for %s: %s", mount.Source, item.Name, reason)
 					entry.BackedUp = false
@@ -1794,6 +1799,12 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 	return result, nil
 }
 
+// unsupportedInode reports whether info is a socket, named pipe, device or other
+// kind of file that archive/tar refuses to store.
+func unsupportedInode(info os.FileInfo) bool {
+	return info.Mode()&(os.ModeSocket|os.ModeNamedPipe|os.ModeDevice|os.ModeCharDevice|os.ModeIrregular) != 0
+}
+
 // anyVolumeChangedSince reports whether at least one backupable, restorable,
 // non-skipped, non-excluded volume in mounts has been modified after
 // changedSince. It applies the same skip filters — in the same order — as
@@ -1804,7 +1815,9 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 // prevBySource maps a mount source host path to the paths recorded in the
 // parent restore point's per-volume effective listing; a file absent from that
 // listing is treated as NEW (and therefore changed) even when its mtime
-// predates changedSince (issue #320). A nil map degrades to mtime-only.
+// predates changedSince (issue #320). A volume that is not in the map is archived
+// in full, so it counts as changed (#1084), unless it is of a kind that the backup
+// loop skips. A nil map degrades to mtime-only.
 //
 // links, which can be nil, notes the symbolic links of the unchanged volumes.
 //
@@ -1842,10 +1855,20 @@ func anyVolumeChangedSince(ctx context.Context, mounts []container.MountPoint, e
 			// Skipped by the backup loop; never walked (issue #742).
 			continue
 		}
+		prevPaths, hasBaseline := prevBySource[mnt.Source]
+		if prevBySource != nil && !hasBaseline {
+			info, err := os.Lstat(resolved)
+			if err != nil {
+				return nil, false, fmt.Errorf("stat volume %s: %w", mnt.Source, err)
+			}
+			if unsupportedInode(info) {
+				continue
+			}
+		}
 		changed := true
-		if reuseParentVolumeListing(mnt.Source, resolved, prevResolvedBySource) {
+		if (prevBySource == nil || hasBaseline) && reuseParentVolumeListing(mnt.Source, resolved, prevResolvedBySource) {
 			var err error
-			changed, err = links.pathChanged(ctx, mnt.Destination, resolved, changedSince, prevBySource[mnt.Source])
+			changed, err = links.pathChanged(ctx, mnt.Destination, resolved, changedSince, prevPaths)
 			if err != nil {
 				return nil, false, fmt.Errorf("checking volume %s changes: %w", mnt.Source, err)
 			}
