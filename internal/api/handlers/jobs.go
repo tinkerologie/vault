@@ -25,6 +25,7 @@ import (
 	"github.com/tinkerologie/vault/internal/health"
 	jobintake "github.com/tinkerologie/vault/internal/jobs"
 	"github.com/tinkerologie/vault/internal/restorerequest"
+	"github.com/tinkerologie/vault/internal/retention"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/storage"
 )
@@ -1312,7 +1313,9 @@ func resolveIndexCandidates(adapter storage.Adapter, itemPrefix, archiveName str
 // RetentionPreview returns the impact of a hypothetical Long-Term Retention
 // (LTR) policy against the job's current restore points without actually
 // applying it. Used by the Jobs wizard to show "would keep X of Y" as the
-// user tunes the keep_* fields.
+// user tunes the keep_* fields. The lists cover every Destination that holds
+// the Job's points: a Secondary with its own retention keeps it, and points
+// that retention never deletes count as kept directly.
 //
 //	GET /api/v1/jobs/{id}/retention-preview?keep_latest=3&keep_daily=7&keep_weekly=4&keep_monthly=12&keep_yearly=5
 //
@@ -1365,16 +1368,14 @@ func (h *JobHandler) RetentionPreview(w http.ResponseWriter, r *http.Request) {
 		}
 		return 0
 	}
-	policy := runner.LTRPolicy{
-		KeepLatest:  parseN("keep_latest"),
-		KeepDaily:   parseN("keep_daily"),
-		KeepWeekly:  parseN("keep_weekly"),
-		KeepMonthly: parseN("keep_monthly"),
-		KeepYearly:  parseN("keep_yearly"),
+	draft := retention.Policy{
+		Latest:  parseN("keep_latest"),
+		Daily:   parseN("keep_daily"),
+		Weekly:  parseN("keep_weekly"),
+		Monthly: parseN("keep_monthly"),
+		Yearly:  parseN("keep_yearly"),
 	}
-	sorted := sortRestorePointsNewestFirst(rps)
-
-	if !policy.IsActive() {
+	if !draft.Active() {
 		respondJSON(w, http.StatusOK, map[string]any{
 			"total_restore_points": len(rps),
 			"kept_directly":        []int64{},
@@ -1385,21 +1386,26 @@ func (h *JobHandler) RetentionPreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	direct := runner.LTRDirectlyKept(sorted, policy, time.Local)
-	protected := runner.LTRProtectedRestorePointIDs(sorted, policy, time.Local)
-	directIDs := make([]int64, 0, len(direct))
-	for k := range direct {
-		directIDs = append(directIDs, k)
+	untouched, err := h.untouchedByRetention(job, rps)
+	if err != nil {
+		respondInternalError(w, err)
+		return
 	}
-	protectedIDs := make([]int64, 0, len(protected))
-	for k := range protected {
-		protectedIDs = append(protectedIDs, k)
-	}
+	plan := retention.Preview(retention.Input{
+		Job: job, Points: rps, Draft: &draft, Untouched: untouched, Now: time.Now(),
+	})
+	directIDs := make([]int64, 0, len(rps))
+	protectedIDs := make([]int64, 0, len(rps))
 	deleteIDs := make([]int64, 0, len(rps))
 	for _, rp := range rps {
-		if _, ok := protected[rp.ID]; !ok {
+		switch plan.Of(rp.ID).Outcome {
+		case retention.Expired:
 			deleteIDs = append(deleteIDs, rp.ID)
+			continue
+		case retention.KeptDirectly, retention.Exempt:
+			directIDs = append(directIDs, rp.ID)
 		}
+		protectedIDs = append(protectedIDs, rp.ID)
 	}
 	respondJSON(w, http.StatusOK, map[string]any{
 		"total_restore_points": len(rps),
@@ -1410,20 +1416,22 @@ func (h *JobHandler) RetentionPreview(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// sortRestorePointsNewestFirst is a local copy of the chain_health helper
-// so the API handler can pre-sort without importing internal sorting.
-func sortRestorePointsNewestFirst(points []db.RestorePoint) []db.RestorePoint {
-	out := make([]db.RestorePoint, len(points))
-	copy(out, points)
-	for i := 0; i < len(out)-1; i++ {
-		for j := i + 1; j < len(out); j++ {
-			if out[j].CreatedAt.After(out[i].CreatedAt) ||
-				(out[j].CreatedAt.Equal(out[i].CreatedAt) && out[j].ID > out[i].ID) {
-				out[i], out[j] = out[j], out[i]
-			}
+// untouchedByRetention returns the Destinations among points that no sweep
+// deletes from: read-only ones, and those Vault no longer has.
+func (h *JobHandler) untouchedByRetention(job db.Job, points []db.RestorePoint) (map[int64]bool, error) {
+	untouched := make(map[int64]bool)
+	for _, rp := range points {
+		destID := db.EffectiveStorageDestID(rp, job)
+		if _, checked := untouched[destID]; checked {
+			continue
 		}
+		dest, err := h.db.GetStorageDestination(destID)
+		if err != nil && !errors.Is(err, db.ErrNotFound) {
+			return nil, err
+		}
+		untouched[destID] = err != nil || dest.IsReadOnlyLegacy()
 	}
-	return out
+	return untouched, nil
 }
 
 // VerifyRestorePoint kicks off a verification of a restore point.

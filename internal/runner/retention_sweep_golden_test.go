@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/retention"
 )
 
 // sweepScenario is one Job with Restore Points on its Primary, an inheriting
@@ -130,7 +131,8 @@ func seedSweepScenario(t *testing.T, d *db.DB, dests [4]db.StorageDestination, n
 // TestRetentionSweepDeletesTheSameRestorePoints pins which Restore Points a
 // whole sweep deletes, and which ones the Restore Point list marks as kept for
 // others. The golden file was written by the code before retention evaluation
-// became one module (#1074), so a difference here is a changed deletion rule.
+// became one module (#1074), so a difference here is a changed deletion rule. The
+// preview must foretell every deletion.
 func TestRetentionSweepDeletesTheSameRestorePoints(t *testing.T) {
 	const scenarios = 80
 	r, d, root := setupTestRunner(t)
@@ -156,7 +158,21 @@ func TestRetentionSweepDeletesTheSameRestorePoints(t *testing.T) {
 			}
 		}
 
-		sweepAllDestinations(t, r, s, dests)
+		input := retention.Input{Job: s.job, Points: before, Now: time.Now()}
+		preview := retention.Preview(input)
+		// A preview of the Job's saved policy as a draft is the same preview.
+		draft := retention.ForJob(s.job)
+		input.Job.RetentionCount, input.Job.KeepLatest, input.Draft = 99, 99, &draft
+		fromDraft := retention.Preview(input)
+
+		var current []int64
+		for _, dest := range dests[:3] {
+			current = append(current, dest.ID)
+			if retention.ForDestination(s.job, dest.ID).Active() {
+				r.enforceRetention(t.Context(), dest, s.job)
+			}
+		}
+		r.enforceStaleDestinationRetention(t.Context(), s.job.ID, 0, current)
 
 		after, err := d.ListRestorePoints(s.job.ID)
 		if err != nil {
@@ -164,8 +180,14 @@ func TestRetentionSweepDeletesTheSameRestorePoints(t *testing.T) {
 		}
 		deleted := []int{}
 		for i, p := range s.points {
-			if !slices.ContainsFunc(after, func(left db.RestorePoint) bool { return left.ID == p.ID }) {
+			gone := !slices.ContainsFunc(after, func(left db.RestorePoint) bool { return left.ID == p.ID })
+			if gone {
 				deleted = append(deleted, i)
+			}
+			for name, plan := range map[string]retention.Plan{"preview": preview, "draft preview": fromDraft} {
+				if expired := plan.Of(p.ID).Outcome == retention.Expired; expired != gone {
+					t.Errorf("scenario %d (%s): %s says point %d expires: %v; the sweep deleted it: %v", n, s.desc, name, i, expired, gone)
+				}
 			}
 		}
 		fmt.Fprintf(&got, "%d: %s, %d points: deleted %v, kept for others %v\n", n, s.desc, len(s.points), deleted, preserved)
@@ -185,22 +207,4 @@ func TestRetentionSweepDeletesTheSameRestorePoints(t *testing.T) {
 			t.Errorf("sweep changed\n got %s\nwant %s", gotLines[i], wantLines[i])
 		}
 	}
-}
-
-// sweepAllDestinations applies retention as a completed Backup Run does.
-func sweepAllDestinations(t *testing.T, r *Runner, s sweepScenario, dests [4]db.StorageDestination) {
-	t.Helper()
-	overrides := map[int64]db.JobDestination{}
-	for _, sd := range s.job.SecondaryDestinations {
-		overrides[sd.StorageDestID] = sd
-	}
-	for _, dest := range dests[:3] {
-		ltr, count, days := effectiveRetentionForDest(s.job, dest.ID, overrides)
-		if ltr.IsActive() {
-			r.enforceRetentionLTR(t.Context(), dest, s.job.ID, ltr)
-		} else if count > 0 || days > 0 {
-			r.enforceRetention(t.Context(), dest, s.job.ID, count, days)
-		}
-	}
-	r.enforceStaleDestinationRetention(t.Context(), s.job.ID, 0, []int64{dests[0].ID, dests[1].ID, dests[2].ID})
 }

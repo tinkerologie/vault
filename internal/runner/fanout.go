@@ -24,6 +24,7 @@ import (
 	"github.com/tinkerologie/vault/internal/flash"
 	"github.com/tinkerologie/vault/internal/format"
 	"github.com/tinkerologie/vault/internal/maintlock"
+	"github.com/tinkerologie/vault/internal/retention"
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
@@ -799,22 +800,11 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 		}
 	}
 	sort.Slice(succeededTargets, func(i, j int) bool { return succeededTargets[i].dest.ID < succeededTargets[j].dest.ID })
-	overrideByDest := make(map[int64]db.JobDestination, len(job.SecondaryDestinations))
-	for _, sd := range job.SecondaryDestinations {
-		overrideByDest[sd.StorageDestID] = sd
-	}
 	for _, t := range succeededTargets {
 		localDest := t.dest
-		ltr, keepCount, keepDays := effectiveRetentionForDest(job, localDest.ID, overrideByDest)
-		if ltr.IsActive() {
-			localLTR := ltr
-			r.runFinalizationStep(fmt.Sprintf("retention-ltr-dest-%d", localDest.ID), jobID, runID, finalizeRetentionTimeout, func(stepCtx context.Context) {
-				r.enforceRetentionLTR(stepCtx, localDest, jobID, localLTR)
-			})
-		} else if keepCount > 0 || keepDays > 0 {
-			kc, kd := keepCount, keepDays
+		if retention.ForDestination(job, localDest.ID).Active() {
 			r.runFinalizationStep(fmt.Sprintf("retention-dest-%d", localDest.ID), jobID, runID, finalizeRetentionTimeout, func(stepCtx context.Context) {
-				r.enforceRetention(stepCtx, localDest, jobID, kc, kd)
+				r.enforceRetention(stepCtx, localDest, job)
 			})
 		}
 	}

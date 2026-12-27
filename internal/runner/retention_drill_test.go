@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/retention"
 )
 
 func seedRetentionStorageRP(t *testing.T, database *db.DB, storageDir string, jobID int64, relPath string, ago time.Duration) db.RestorePoint {
@@ -51,8 +52,8 @@ func TestEnforceRetentionDefersWhileDrillHoldsDestination(t *testing.T) {
 	}
 
 	// Both count-based (keep 1) and day-based (keep 7d) retention must defer.
-	r.enforceRetention(t.Context(), dest, jobID, 1, 0)
-	r.enforceRetention(t.Context(), dest, jobID, 0, 7)
+	enforcePolicy(t.Context(), r, dest, jobID, retention.Policy{Count: 1})
+	enforcePolicy(t.Context(), r, dest, jobID, retention.Policy{Days: 7})
 
 	if _, err := database.GetRestorePoint(rp1.ID); err != nil {
 		t.Fatalf("drilled Restore Point %d was deleted from DB while held: %v", rp1.ID, err)
@@ -64,7 +65,7 @@ func TestEnforceRetentionDefersWhileDrillHoldsDestination(t *testing.T) {
 	release()
 
 	// Next sweep deletes the deferred Restore Point cleanly from DB and storage.
-	r.enforceRetention(t.Context(), dest, jobID, 1, 0)
+	enforcePolicy(t.Context(), r, dest, jobID, retention.Policy{Count: 1})
 	remaining, err := database.ListRestorePoints(jobID)
 	if err != nil {
 		t.Fatalf("ListRestorePoints: %v", err)
@@ -100,7 +101,7 @@ func TestEnforceRetentionLTRDefersWhileDrillHoldsDestination(t *testing.T) {
 		t.Fatalf("HoldDestinationForDrill: %v", err)
 	}
 
-	r.enforceRetentionLTR(t.Context(), dest, jobID, LTRPolicy{KeepLatest: 1})
+	enforcePolicy(t.Context(), r, dest, jobID, retention.Policy{Latest: 1})
 
 	if _, err := database.GetRestorePoint(rp1.ID); err != nil {
 		t.Fatalf("drilled Restore Point %d was deleted by LTR while held: %v", rp1.ID, err)
@@ -111,7 +112,7 @@ func TestEnforceRetentionLTRDefersWhileDrillHoldsDestination(t *testing.T) {
 
 	release()
 
-	r.enforceRetentionLTR(t.Context(), dest, jobID, LTRPolicy{KeepLatest: 1})
+	enforcePolicy(t.Context(), r, dest, jobID, retention.Policy{Latest: 1})
 	remaining, err := database.ListRestorePoints(jobID)
 	if err != nil {
 		t.Fatalf("ListRestorePoints: %v", err)
@@ -170,8 +171,8 @@ func TestEnforceRetentionConcurrentWithExtractForDrill(t *testing.T) {
 
 	<-inExtract
 	// Concurrent retention sweeps (both count and LTR) run while the drill is mid-extraction.
-	r.enforceRetention(t.Context(), dest, jobID, 1, 0)
-	r.enforceRetentionLTR(t.Context(), dest, jobID, LTRPolicy{KeepLatest: 1})
+	enforcePolicy(t.Context(), r, dest, jobID, retention.Policy{Count: 1})
+	enforcePolicy(t.Context(), r, dest, jobID, retention.Policy{Latest: 1})
 	close(retentionDone)
 
 	if err := <-extractErr; err != nil {
@@ -179,7 +180,7 @@ func TestEnforceRetentionConcurrentWithExtractForDrill(t *testing.T) {
 	}
 
 	// Now that the drill released the Destination, the next sweep removes rp1.
-	r.enforceRetention(t.Context(), dest, jobID, 1, 0)
+	enforcePolicy(t.Context(), r, dest, jobID, retention.Policy{Count: 1})
 	remaining, err := database.ListRestorePoints(jobID)
 	if err != nil {
 		t.Fatalf("ListRestorePoints: %v", err)

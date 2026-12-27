@@ -487,28 +487,6 @@ func tarEntryNames(t *testing.T, path string) map[string]bool {
 	return names
 }
 
-func TestProtectedRestorePointIDsKeepsAncestors(t *testing.T) {
-	t.Parallel()
-
-	now := time.Now()
-	points := []db.RestorePoint{
-		{ID: 3, BackupType: "incremental", ParentRestorePointID: 2, CreatedAt: now},
-		{ID: 2, BackupType: "full", CreatedAt: now.Add(-24 * time.Hour)},
-		{ID: 1, BackupType: "full", CreatedAt: now.Add(-48 * time.Hour)},
-	}
-
-	protected := protectedRestorePointIDs(points, 1, 1, now)
-	if _, ok := protected[3]; !ok {
-		t.Fatal("expected latest restore point to be protected")
-	}
-	if _, ok := protected[2]; !ok {
-		t.Fatal("expected parent restore point to be protected")
-	}
-	if _, ok := protected[1]; ok {
-		t.Fatal("expected unrelated old restore point to be deletable")
-	}
-}
-
 func writeStorageFiles(t *testing.T, adapter storage.Adapter, files map[string]string) map[string]string {
 	t.Helper()
 

@@ -59,62 +59,6 @@ func TestRestorePointChainStateLoop(t *testing.T) {
 	}
 }
 
-// TestDirectlyKeptRestorePointIDsKeepDaysOnly drives the keepDays branch
-// (no keepCount filter, so all points within the cutoff are kept).
-func TestDirectlyKeptRestorePointIDsKeepDaysOnly(t *testing.T) {
-	t.Parallel()
-	now := time.Date(2026, 5, 26, 12, 0, 0, 0, time.UTC)
-	points := []db.RestorePoint{
-		{ID: 1, CreatedAt: now.Add(-72 * time.Hour)},  // 3 days ago — kept (within 7 days)
-		{ID: 2, CreatedAt: now.Add(-24 * time.Hour)},  // yesterday — kept
-		{ID: 3, CreatedAt: now.Add(-240 * time.Hour)}, // 10 days ago — dropped
-	}
-	got := directlyKeptRestorePointIDs(points, 0, 7, now)
-	if _, ok := got[1]; !ok {
-		t.Errorf("ID 1 should be kept (3 days < 7)")
-	}
-	if _, ok := got[2]; !ok {
-		t.Errorf("ID 2 should be kept (1 day < 7)")
-	}
-	if _, ok := got[3]; ok {
-		t.Errorf("ID 3 should be dropped (10 days > 7)")
-	}
-}
-
-// TestRetainedDependencyCountsNoDirectKeeps verifies that with an empty
-// directKeep set, no dependency counts are recorded.
-func TestRetainedDependencyCountsNoDirectKeeps(t *testing.T) {
-	t.Parallel()
-	now := time.Now()
-	points := []db.RestorePoint{
-		{ID: 1, CreatedAt: now.Add(-2 * time.Hour)},
-		{ID: 2, ParentRestorePointID: 1, CreatedAt: now.Add(-time.Hour)},
-	}
-	counts := retainedDependencyCounts(points, map[int64]struct{}{})
-	if len(counts) != 0 {
-		t.Errorf("got %d counts, want 0", len(counts))
-	}
-}
-
-// TestSortRestorePointsNewestStableOrderingByID verifies the equal-time
-// tiebreaker prefers the higher ID first.
-func TestSortRestorePointsNewestStableOrderingByID(t *testing.T) {
-	t.Parallel()
-	now := time.Now()
-	points := []db.RestorePoint{
-		{ID: 1, CreatedAt: now},
-		{ID: 3, CreatedAt: now},
-		{ID: 2, CreatedAt: now},
-	}
-	sorted := sortRestorePointsNewest(points)
-	want := []int64{3, 2, 1}
-	for i, w := range want {
-		if sorted[i].ID != w {
-			t.Errorf("sorted[%d].ID = %d, want %d", i, sorted[i].ID, w)
-		}
-	}
-}
-
 // TestAnnotateRestorePointsLTRPath exercises the LTR-active branch of
 // annotateRestorePoints.
 func TestAnnotateRestorePointsLTRPath(t *testing.T) {
