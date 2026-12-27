@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -740,4 +741,36 @@ func TestFolderRestoreNeedsTheLastArchive(t *testing.T) {
 	x.lose(full, "data.tar")
 	dest, err := x.restore(full, "")
 	x.refused(dest, err, "docs", fmt.Sprintf("restore point %d", full.ID), "data.tar")
+}
+
+// A step with nothing stored and nothing recorded: a merged chain takes the item
+// as added to the Job later, and a replayed one stops before its first write.
+func TestRestoreOfAChainWithAnEmptyStep(t *testing.T) {
+	for itemType, refused := range map[string]bool{"container": false, "vm": false, "folder": true, "plugin": true, "zfs": true} {
+		x := newIncompleteFixture(t, incompleteFormat{false, "none", "none"}, "x", itemType, nil)
+		files := map[string]string{"data.tar": "", "config.json": "{}"}
+		full := x.store("full", 0, false, files)
+		empty := x.store("incremental", full.ID, false, nil)
+		empty.Metadata = `{"items":1}`
+		last := x.store("incremental", empty.ID, false, files)
+		_, err := x.r.checkStoredFiles(t.Context(), []db.RestorePoint{full, empty, last}, "x", itemType, "", nil)
+		if refused != errors.Is(err, errIncompleteBackup) || !refused && err != nil {
+			t.Errorf("%s: %v", itemType, err)
+		}
+	}
+}
+
+// The message names a few files, and counts the others.
+func TestIncompleteBackupMessageStaysShort(t *testing.T) {
+	x := newIncompleteFixture(t, incompleteFormat{true, "none", "none"}, "x", "zfs", nil)
+	files := map[string]string{}
+	for i := range 8 {
+		files[fmt.Sprintf("stream%d.zfs", i)] = "s"
+	}
+	full := x.store("full", 0, true, files)
+	for i := range 7 {
+		x.lose(full, fmt.Sprintf("stream%d.zfs", i))
+	}
+	dest, err := x.restore(full, "")
+	x.refused(dest, err, "stream0.zfs", "stream4.zfs", "and 2 more")
 }

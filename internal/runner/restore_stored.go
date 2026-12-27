@@ -95,9 +95,11 @@ func (r *Runner) checkStoredFiles(ctx context.Context, chain []db.RestorePoint, 
 		if len(s.stored) == 0 {
 			q.Chain[i].Absent = true
 			// An old Restore Point does not record its items. If it stores
-			// nothing of this one, the item was added to the Job later.
+			// nothing of this one, the item was added to the Job later (#355).
+			// Only a merged chain can go without the step.
 			sizes, _ := rp.ItemSizes()
-			if _, recorded := sizes[itemName]; s.recorded == nil && (recorded || i == len(chain)-1) {
+			_, recorded := sizes[itemName]
+			if s.recorded == nil && (recorded || i == len(chain)-1 || !usesMergedRestoreChain(itemType)) {
 				gone = append(gone, fmt.Sprintf("restore point %d no longer holds any file of it", rp.ID))
 			}
 		}
