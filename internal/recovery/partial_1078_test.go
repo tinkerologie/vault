@@ -16,6 +16,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/storage"
 )
@@ -410,4 +412,70 @@ func TestRecoverContentsStopsWhenCancelled(t *testing.T) {
 	if len(a.reads) != 1 {
 		t.Errorf("read %v after the cancellation", slices.Collect(maps.Keys(a.reads)))
 	}
+}
+
+// Files that cannot be opened, and what a deduplicated run lost, do not keep
+// back the rest either.
+func TestRecoverGoesOnPastUnreadableParts(t *testing.T) {
+	t.Parallel()
+	t.Run("encrypted files", func(t *testing.T) {
+		root := t.TempDir()
+		folder := Item{Name: "app", Type: "folder"}
+		good := buildTar(t, []tarEntry{{name: "a", body: "2026-10-02:a", typ: tar.TypeReg}})
+		writeClassicRun(t, root, "C", "2026-10-01", "full", "2026-10-01T02:00:00Z", folder, map[string]string{
+			"data.tar.age": "not encrypted", "one.xml.age": "x", "two.xml.age": "x", "three.xml.age": "x",
+		})
+		writeClassicRun(t, root, "C", "2026-10-02", "incremental", "2026-10-02T02:00:00Z", folder, map[string]string{"data.tar": good})
+		s := openPlain(t, root, nil)
+		s.passphrase = "fixture"
+		got, ir := extracted(t, s, latest(t, s), ExtractOptions{})
+		if got != "a=2026-10-02" || len(ir.Missing) != 4 || !strings.Contains(ir.Error, "may lack files") || !strings.HasSuffix(ir.Error, "and 1 more") {
+			t.Errorf("extracted %s, error %q, missing %q", got, ir.Error, ir.Missing)
+		}
+	})
+	t.Run("run of a VM", func(t *testing.T) {
+		root := t.TempDir()
+		vm := Item{Name: "app", Type: "vm"}
+		writeClassicRun(t, root, "C", "2026-10-01", "full", "2026-10-01T02:00:00Z", vm, nil)
+		writeClassicRun(t, root, "C", "2026-10-02", "incremental", "2026-10-02T02:00:00Z", vm, map[string]string{"vdisk1.img": "2026-10-02:"})
+		s := openPlain(t, root, nil)
+		got, ir := extracted(t, s, latest(t, s), ExtractOptions{})
+		if got != "2026-10-02/vdisk1.img=2026-10-02" || !strings.Contains(ir.Error, "C/2026-10-01: no data stored") {
+			t.Errorf("extracted %s, error %q", got, ir.Error)
+		}
+	})
+	t.Run("volume of a deduplicated run", func(t *testing.T) {
+		d := newDedupPoint(t)
+		files := map[string]dedup.ManifestEntry{
+			"__vol__/config": {IsDir: true, Mode: 0o755, Chunks: []dedup.ID{d.put("config", d.files(map[string]string{"a": "run:a"}), nil)}},
+			"__vol__/data":   {IsDir: true, Mode: 0o755, Chunks: []dedup.ID{{9}}},
+		}
+		d.addItem("app", "container", d.put("app", files, nil))
+		got, ir := extracted(t, d.session, d.point, ExtractOptions{})
+		if got != "config/a=run" || !strings.Contains(ir.Error, "/data") {
+			t.Errorf("extracted %s, error %q", got, ir.Error)
+		}
+	})
+	t.Run("deduplicated run without a key", func(t *testing.T) {
+		root := t.TempDir()
+		writeContainerRun(t, root, "2026-10-01", "full")
+		writeContainerRun(t, root, "2026-10-02", "incremental",
+			testVolume{source: "/src/config", dest: "/config", archive: "volume_0.tar", files: "b", listing: []string{"a", "b"}},
+			testVolume{source: "/src/data", dest: "/data", unchanged: true})
+		s := openPlain(t, root, nil)
+		p := latest(t, s)
+		points, err := s.Points()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range points {
+			if points[i].BackupType == "full" {
+				points[i].manifestIDs = db.ManifestIDs{Items: map[string]db.ManifestID{"app": {1}}}
+			}
+		}
+		got, ir := extracted(t, s, p, ExtractOptions{})
+		if got != "config/b=2026-10-02" || !strings.Contains(ir.Error, "nothing of /data") || !strings.Contains(ir.Error, "--key") {
+			t.Errorf("extracted %s, error %q", got, ir.Error)
+		}
+	})
 }

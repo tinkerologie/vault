@@ -329,7 +329,10 @@ func (s *Session) extractStep(x *extractor, rd *contents.Reader, chain []Point, 
 	if deduplicated {
 		repo, err := s.dedupRepo(x.ctx)
 		if err != nil {
-			return err
+			if x.ctx.Err() != nil {
+				return err
+			}
+			return x.lose(step, trees, err)
 		}
 		err = s.extractDedup(x, repo, id, item)
 		if damaged := (damagedError{}); x.older && errors.As(err, &damaged) {
