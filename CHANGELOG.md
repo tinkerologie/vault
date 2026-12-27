@@ -105,6 +105,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- Deleting a Destination that is still in use now stops the schedules of the Jobs it disables at once, instead of after the next Job change or restart. ([#1081](https://github.com/tinkerologie/vault/issues/1081))
+- Verification of a Restore Point that holds both deduplicated and classic items, such as a folder and a virtual machine on a Deduplicated Destination, now checks both. Before, it could pass while a virtual machine's files were missing or damaged. It fails when a classic item there has no recorded checksums, as it already did for a classic Restore Point without any. ([#1080](https://github.com/tinkerologie/vault/issues/1080))
+- Retention no longer deletes a backup that a kept Restore Point still depends on, when the two are on different Destinations or the kept one is the Job's newest on a Destination it no longer uses. The retention preview and the **Retained for chain** label show the same. ([#1079](https://github.com/tinkerologie/vault/issues/1079))
 - MCP `create_storage` and `update_storage` now follow the same rules as the web UI: they refuse a blank name, a changed type and any edit of a read-only legacy Destination. Their changes are saved to the flash drive promptly and appear on open pages. ([#1072](https://github.com/tinkerologie/vault/issues/1072))
 - MCP `delete_storage` now refuses to delete a read-only legacy Destination, and the change is saved to the flash drive promptly and appears on open pages. A Replication Source deleted through MCP `delete_replication` stops being scheduled at once instead of after the next restart. ([#1073](https://github.com/tinkerologie/vault/issues/1073))
 - Remapping paths after a recovery now refuses a folder that another Deduplicated Destination already uses. The other paths in the request are still applied. ([#1073](https://github.com/tinkerologie/vault/issues/1073))

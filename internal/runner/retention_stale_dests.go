@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"slices"
@@ -150,7 +151,7 @@ func (r *Runner) pruneStaleDestination(ctx context.Context, jobID, runID, destID
 	if !StaleRetentionApplies(job) {
 		return
 	}
-	expired, err := r.staleExpiredRestorePoints(ctx, job, destID)
+	expired, _, err := r.expiredRestorePoints(ctx, job, destID)
 	if err != nil {
 		log.Printf("runner: stale-destination retention for job %d dest %d: %v", jobID, destID, err)
 		return
@@ -186,15 +187,42 @@ func (r *Runner) pruneStaleDestination(ctx context.Context, jobID, runID, destID
 	}
 }
 
-// staleExpiredRestorePoints returns the Job's points on destID that its
-// retention policy expires. Counting per Destination must never delete the
-// only copy of a point the Job still needs, so those are protected.
-func (r *Runner) staleExpiredRestorePoints(ctx context.Context, job db.Job, destID int64) ([]db.RestorePoint, error) {
+// expiredRestorePoints returns the Job's points that retention deletes from
+// destID, and how many it holds there. It judges all of the Job's points,
+// because a chain on another Destination may need one of these (#1079).
+func (r *Runner) expiredRestorePoints(ctx context.Context, job db.Job, destID int64) (expired []db.RestorePoint, held int, err error) {
 	all, err := r.db.ListRestorePointsContext(ctx, job.ID)
 	if err != nil {
-		return nil, fmt.Errorf("list restore points: %w", err)
+		return nil, 0, fmt.Errorf("list restore points: %w", err)
+	}
+	untouched, err := UntouchedByRetention(r.db, job, all)
+	if err != nil {
+		return nil, 0, err
+	}
+	for _, rp := range all {
+		if db.EffectiveStorageDestID(rp, job) == destID {
+			held++
+		}
 	}
 	return retention.Evaluate(retention.Input{
-		Job: job, Points: all, ProtectNeededCopies: true, Now: time.Now(),
-	}).Expired(destID), nil
+		Job: job, Points: all, Untouched: untouched, ProtectNeededCopies: true, Now: time.Now(),
+	}).Expired(destID), held, nil
+}
+
+// UntouchedByRetention returns the Destinations among points that no sweep
+// deletes from: read-only ones, and those Vault no longer has.
+func UntouchedByRetention(database *db.DB, job db.Job, points []db.RestorePoint) (map[int64]bool, error) {
+	untouched := make(map[int64]bool)
+	for _, rp := range points {
+		destID := db.EffectiveStorageDestID(rp, job)
+		if _, checked := untouched[destID]; checked {
+			continue
+		}
+		dest, err := database.GetStorageDestination(destID)
+		if err != nil && !errors.Is(err, db.ErrNotFound) {
+			return nil, fmt.Errorf("read storage destination %d: %w", destID, err)
+		}
+		untouched[destID] = err != nil || dest.IsReadOnlyLegacy()
+	}
+	return untouched, nil
 }

@@ -164,6 +164,14 @@ func (s *Server) setupRoutes() *chi.Mux {
 			r.Get("/latest", releaseH.Latest)
 		})
 
+		// The reloader is late-bound because routes are built before the
+		// scheduler exists.
+		reloadScheduler := func() error {
+			if s.schedReload != nil {
+				return s.schedReload()
+			}
+			return nil
+		}
 		// One Destination Intake, shared by REST and MCP. The hook is
 		// late-bound: the daemon sets it after routes are built.
 		configChanged := func() {
@@ -171,16 +179,11 @@ func (s *Server) setupRoutes() *chi.Mux {
 				s.configChangeHook()
 			}
 		}
-		destinations := destintake.New(s.db, s.runner, configChanged)
+		destinations := destintake.New(s.db, s.runner, reloadScheduler, configChanged)
 		storageH := handlers.NewStorageHandler(s.db, s.runner, s.config.ServerKey, destinations)
 		s.storageHandler = storageH
 		settingsH.SetMaintenanceLock(storageH.MaintenanceLock())
-		storageH.SetScheduleReloadHook(func() error {
-			if s.schedReload != nil {
-				return s.schedReload()
-			}
-			return nil
-		})
+		storageH.SetScheduleReloadHook(reloadScheduler)
 		r.Route("/storage", func(r chi.Router) {
 			// Storage CRUD is allowed in replica mode — replicas need
 			// storage destinations configured for replication targets.
@@ -232,14 +235,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 		// One Job Intake module, shared by the REST handlers below and the
 		// MCP adapter further down. Sharing the instance is what makes "REST
 		// and MCP enforce the same policy" structural rather than a
-		// convention a later caller can quietly break. The reloader is
-		// late-bound because routes are built before the scheduler exists.
-		reloadScheduler := func() error {
-			if s.schedReload != nil {
-				return s.schedReload()
-			}
-			return nil
-		}
+		// convention a later caller can quietly break.
 		intake := jobintake.New(s.db, s.runner, reloadScheduler, s.configChangeHook, browseH.ValidatePath)
 		s.jobIntake = intake
 

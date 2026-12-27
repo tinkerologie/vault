@@ -1262,7 +1262,7 @@ func (h *JobHandler) RetentionPreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	untouched, err := h.untouchedByRetention(job, rps)
+	untouched, err := runner.UntouchedByRetention(h.db, job, rps)
 	if err != nil {
 		respondInternalError(w, err)
 		return
@@ -1290,24 +1290,6 @@ func (h *JobHandler) RetentionPreview(w http.ResponseWriter, r *http.Request) {
 		"would_delete":         deleteIDs,
 		"policy_active":        true,
 	})
-}
-
-// untouchedByRetention returns the Destinations among points that no sweep
-// deletes from: read-only ones, and those Vault no longer has.
-func (h *JobHandler) untouchedByRetention(job db.Job, points []db.RestorePoint) (map[int64]bool, error) {
-	untouched := make(map[int64]bool)
-	for _, rp := range points {
-		destID := db.EffectiveStorageDestID(rp, job)
-		if _, checked := untouched[destID]; checked {
-			continue
-		}
-		dest, err := h.db.GetStorageDestination(destID)
-		if err != nil && !errors.Is(err, db.ErrNotFound) {
-			return nil, err
-		}
-		untouched[destID] = err != nil || dest.IsReadOnlyLegacy()
-	}
-	return untouched, nil
 }
 
 // VerifyRestorePoint kicks off a verification of a restore point.

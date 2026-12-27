@@ -167,7 +167,7 @@ func TestEvaluatePolicies(t *testing.T) {
 
 		{name: "a former Destination by its own points", job: jobWith(Policy{Count: 1}),
 			points: []db.RestorePoint{point(1, "2026-05-01 03:00", former, 0), point(2, "2026-05-02 03:00", former, 0), point(3, "2026-05-03 03:00", primary, 1)},
-			want:   map[Outcome][]int64{KeptDirectly: {2, 3}, Expired: {1}}},
+			want:   map[Outcome][]int64{KeptDirectly: {2, 3}, KeptAsAncestor: {1}}},
 		{name: "a former Destination keeps the parent another Destination needs", job: jobWith(Policy{Count: 1}),
 			in:     Input{ProtectNeededCopies: true},
 			points: []db.RestorePoint{point(1, "2026-05-01 03:00", former, 0), point(2, "2026-05-02 03:00", former, 0), point(3, "2026-05-03 03:00", primary, 1)},
@@ -176,6 +176,27 @@ func TestEvaluatePolicies(t *testing.T) {
 			in:     Input{ProtectNeededCopies: true},
 			points: []db.RestorePoint{point(1, "2026-05-01 03:00", former, 0), point(2, "2026-05-02 03:00", former, 0), point(3, "2026-04-01 03:00", primary, 0)},
 			want:   map[Outcome][]int64{KeptDirectly: {2}, Expired: {1, 3}}},
+		{name: "the Job's newest point on a former Destination keeps its ancestors", job: jobWith(Policy{Days: 1}),
+			in: Input{ProtectNeededCopies: true},
+			points: []db.RestorePoint{
+				point(1, "2026-04-01 03:00", former, 0), point(2, "2026-05-01 03:00", former, 0), point(3, "2026-05-02 03:00", former, 2),
+				point(4, "2026-05-03 03:00", former, 3), point(5, "2026-04-01 03:00", primary, 0),
+			},
+			want: map[Outcome][]int64{KeptDirectly: {4}, KeptAsAncestor: {2, 3}, Expired: {1, 5}}},
+		{name: "a current Destination keeps the ancestors a chain on another one needs", job: jobWith(Policy{Count: 1},
+			db.JobDestination{StorageDestID: own, RetentionCount: 2}),
+			points: []db.RestorePoint{
+				point(1, "2026-05-01 03:00", primary, 0), point(2, "2026-05-02 03:00", primary, 0), point(3, "2026-05-03 03:00", primary, 2), point(4, "2026-05-09 03:00", primary, 0),
+				point(5, "2026-05-01 04:00", own, 1), point(6, "2026-05-04 03:00", own, 3), point(7, "2026-05-05 03:00", own, 0),
+			},
+			want: map[Outcome][]int64{KeptDirectly: {4, 6, 7}, KeptAsAncestor: {2, 3}, Expired: {1, 5}}},
+		{name: "an exempt point keeps its ancestors too", job: jobWith(Policy{Count: 1}),
+			in: Input{Untouched: map[int64]bool{former: true}},
+			points: []db.RestorePoint{
+				point(1, "2026-05-01 03:00", primary, 0), point(2, "2026-05-09 03:00", primary, 0),
+				point(3, "2026-05-02 03:00", former, 1), point(4, "2026-05-03 03:00", former, 0),
+			},
+			want: map[Outcome][]int64{KeptDirectly: {2, 4}, KeptAsAncestor: {1}, Exempt: {3}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -249,9 +270,50 @@ func TestPreviewFollowsTheSweepOrder(t *testing.T) {
 	assertOutcomes(t, Preview(in), points, map[Outcome][]int64{
 		KeptDirectly: {3, 5, 8}, KeptAsAncestor: {1}, Expired: {2, 4, 9},
 	})
+	// A sweep that starts now decides the same (#1079).
 	in.ProtectNeededCopies = true
-	if got := Evaluate(in).Of(1).Outcome; got != Expired {
-		t.Errorf("before the sweep point 1 is %v, want Expired: point 9 is still the Job's latest", got)
-	}
+	assertOutcomes(t, Evaluate(in), points, map[Outcome][]int64{
+		KeptDirectly: {3, 5, 8}, KeptAsAncestor: {1}, Expired: {2, 4, 9},
+	})
 	assertOutcomes(t, Preview(Input{Job: job, Now: now}), nil, nil)
+}
+
+// A former Destination's points can come to be needed only once the sweep has
+// pruned the current ones. The ancestors they need there must still exist.
+func TestSweepKeepsAncestorsThatFormerDestinationsWillNeed(t *testing.T) {
+	t.Parallel()
+	points := []db.RestorePoint{
+		point(1, "2026-04-01 03:00", primary, 0),
+		point(2, "2026-04-02 03:00", former, 1), // the Job's newest once 3 has expired
+		point(3, "2026-04-03 03:00", primary, 0),
+	}
+	in := Input{Job: jobWith(Policy{Days: 1}), Points: points, Now: now, Location: time.UTC, ProtectNeededCopies: true}
+	want := map[Outcome][]int64{KeptDirectly: {2}, KeptAsAncestor: {1}, Expired: {3}}
+	assertOutcomes(t, Preview(in), points, want)
+	assertOutcomes(t, Evaluate(in), points, want)
+	if got := Evaluate(in).Of(1).Dependents; got != 1 {
+		t.Errorf("point 1 has %d dependents, want 1", got)
+	}
+	// The next step of the same sweep decides the same about what is left.
+	in.Points = points[:2]
+	assertOutcomes(t, Evaluate(in), in.Points, map[Outcome][]int64{KeptDirectly: {2}, KeptAsAncestor: {1}})
+}
+
+// A Destination that did not answer still holds points its policy expires. What
+// they need on a former Destination stays until they are gone.
+func TestFormerDestinationKeepsWhatADeferredOneStillNeeds(t *testing.T) {
+	t.Parallel()
+	points := []db.RestorePoint{
+		point(1, "2026-04-01 03:00", former, 0),
+		point(2, "2026-04-02 03:00", former, 0),
+		point(3, "2026-04-03 03:00", own, 1), // expired there, not deleted yet
+		point(4, "2026-05-18 03:00", primary, 0),
+	}
+	in := Input{
+		Job:    jobWith(Policy{Latest: 1, Monthly: 2}, db.JobDestination{StorageDestID: own, RetentionDays: 1}),
+		Points: points, Now: now, Location: time.UTC, ProtectNeededCopies: true,
+	}
+	if got := Evaluate(in).Of(1).Outcome; got != KeptAsAncestor {
+		t.Errorf("point 1 is %v, want it kept as an ancestor", got)
+	}
 }

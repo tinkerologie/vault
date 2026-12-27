@@ -53,7 +53,7 @@ func TestRecoveryPathRemap458_SharedLockHeld(t *testing.T) {
 func TestRecoveryPathRemap458_RowErrors(t *testing.T) {
 	t.Parallel()
 	d := newTestDB(t)
-	h := NewRecoveryHandler(d, "v", destintake.New(d, nil, nil))
+	h := NewRecoveryHandler(d, "v", destintake.New(d, nil, nil, nil))
 	newDir := t.TempDir()
 
 	badCfg := seedDest458(t, d, "local", "{not json", false)
@@ -86,7 +86,7 @@ func TestRecoveryPathRemap458_RowErrors(t *testing.T) {
 func TestRecoveryPathRemap458_SaveFailures(t *testing.T) {
 	t.Parallel()
 	d := newTestDB(t)
-	h := NewRecoveryHandler(d, "v", destintake.New(d, nil, nil))
+	h := NewRecoveryHandler(d, "v", destintake.New(d, nil, nil, nil))
 	newDir := t.TempDir()
 	destID := seedDest458(t, d, "local", localCfg458("/mnt/gone"), false)
 	jobID := seedJob(t, d)
@@ -109,7 +109,7 @@ func TestRecoveryPathRemap458_SaveFailures(t *testing.T) {
 func TestRecoveryPathRemap458_JobItemsQueryError(t *testing.T) {
 	t.Parallel()
 	d := newTestDB(t)
-	h := NewRecoveryHandler(d, "v", destintake.New(d, nil, nil))
+	h := NewRecoveryHandler(d, "v", destintake.New(d, nil, nil, nil))
 	breakTable458(t, d, "job_items")
 	resp := doRemap458(t, h, remapBody458(
 		map[string]any{"kind": "job_item", "id": 1, "job_id": 1, "new_path": t.TempDir()},
@@ -125,7 +125,7 @@ func TestRecoveryPathAudit458(t *testing.T) {
 	t.Run("skips malformed and irrelevant rows", func(t *testing.T) {
 		t.Parallel()
 		d := newTestDB(t)
-		h := NewRecoveryHandler(d, "v", destintake.New(d, nil, nil))
+		h := NewRecoveryHandler(d, "v", destintake.New(d, nil, nil, nil))
 		seedDest458(t, d, "local", "{not json", false)
 		seedDest458(t, d, "local", `{"path":""}`, false)
 		jobID := seedJob(t, d)
@@ -152,7 +152,7 @@ func TestRecoveryPathAudit458(t *testing.T) {
 		t.Run(table+" error", func(t *testing.T) {
 			t.Parallel()
 			d := newTestDB(t)
-			h := NewRecoveryHandler(d, "v", destintake.New(d, nil, nil))
+			h := NewRecoveryHandler(d, "v", destintake.New(d, nil, nil, nil))
 			breakTable458(t, d, table)
 			w := httptest.NewRecorder()
 			h.PathAudit(w, httptest.NewRequest(http.MethodGet, "/x", nil))
@@ -163,7 +163,7 @@ func TestRecoveryPathAudit458(t *testing.T) {
 	t.Run("job items error skips job", func(t *testing.T) {
 		t.Parallel()
 		d := newTestDB(t)
-		h := NewRecoveryHandler(d, "v", destintake.New(d, nil, nil))
+		h := NewRecoveryHandler(d, "v", destintake.New(d, nil, nil, nil))
 		seedJob(t, d)
 		breakTable458(t, d, "job_items")
 		w := httptest.NewRecorder()
@@ -236,7 +236,7 @@ func TestRecoveryGetPlan458(t *testing.T) {
 func TestPathRemapRefusesASharedDedupLocation(t *testing.T) {
 	t.Parallel()
 	d := newTestDB(t)
-	h := NewRecoveryHandler(d, "v", destintake.New(d, nil, nil))
+	h := NewRecoveryHandler(d, "v", destintake.New(d, nil, nil, nil))
 	shared, free := t.TempDir(), t.TempDir()
 	seed := func(name, path string, dedup, legacy bool) int64 {
 		dest := db.StorageDestination{Name: name, Type: "local", Config: localCfg458(path), DedupEnabled: dedup, ReadOnly: legacy}

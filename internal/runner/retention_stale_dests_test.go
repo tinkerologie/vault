@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -551,4 +552,35 @@ func TestDeleteRestorePointsHeldStopsWhenProceedRefuses(t *testing.T) {
 		t.Fatalf("result = %+v, want stopped after 1 deleted", res)
 	}
 	assertPointIDs(t, "A after a stopped sweep", f.pointIDsOn(t, f.destA.ID), f.onA[1].ID)
+}
+
+// Points on a Destination no sweep deletes from stay, so the sweep of another
+// Destination leaves their ancestors, files included (#1079).
+func TestRetentionKeepsAncestorsOfPointsOnReadOnlyDestination(t *testing.T) {
+	f := newStaleDestFixture(t, db.Job{RetentionCount: 1}, 0)
+	dirB := t.TempDir()
+	full := f.seedPoint(t, f.destB.ID, dirB, 5*24*time.Hour)
+	expired := f.seedPoint(t, f.destB.ID, dirB, 4*24*time.Hour)
+	f.seedChainPoint(t, f.destA.ID, f.dirA, 3*24*time.Hour, full.ID)
+	f.seedPoint(t, f.destA.ID, f.dirA, 2*24*time.Hour)
+	newest := f.seedPoint(t, f.destB.ID, dirB, 24*time.Hour)
+	job, err := f.d.GetJob(f.jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []struct {
+		readOnly bool
+		left     []int64
+	}{
+		{true, []int64{newest.ID, full.ID}},
+		{false, []int64{newest.ID}},
+	} {
+		if _, err := f.d.Exec(`UPDATE storage_destinations SET read_only = ? WHERE id = ?`, want.readOnly, f.destA.ID); err != nil {
+			t.Fatal(err)
+		}
+		f.r.enforceRetention(t.Context(), f.destB, job)
+		if got := f.pointIDsOn(t, f.destB.ID); !slices.Equal(got, want.left) {
+			t.Errorf("points left = %v, want %v (full %d, expired %d)", got, want.left, full.ID, expired.ID)
+		}
+	}
 }

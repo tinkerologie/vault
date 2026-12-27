@@ -13,7 +13,7 @@ Destination Intake (`internal/destinations`) owns the policy for changing a Dest
 - It owns validation, the read-only legacy guard, the merging of masked secrets, the check that two Deduplicated Destinations do not share a location, and the effects.
 - A Destination's type and deduplication setting are fixed at creation. A caller may send the saved value back.
 - Where REST and MCP disagreed, the REST rule applies. REST status codes and bodies did not change.
-- After the change is saved, Intake schedules the configuration flush and then broadcasts `config_changed`, the order Job Intake uses ([ADR 0007](0007-atomic-job-aggregate-mutation.md)). A refused or failed change does neither.
+- After the change is saved, Intake schedules the configuration flush and then broadcasts `config_changed`, the order Job Intake uses ([ADR 0007](0007-atomic-job-aggregate-mutation.md)). A refused or failed change does neither. A delete that disabled Jobs first reloads the scheduler, so that their schedules stop.
 
 Create, update, delete and the path remap of a recovery go through Destination Intake.
 

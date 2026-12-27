@@ -81,6 +81,15 @@ func TestRetentionPreviewPerDestination(t *testing.T) {
 			wouldPrune: []int{2},
 		},
 		{
+			name:       "the Primary keeps the parent a Secondary needs",
+			secondary:  map[string]db.JobDestination{inheriting: {InheritRetention: true}},
+			points:     []point{{dest: primary, daysAgo: 5}, {dest: primary, daysAgo: 4}, {dest: primary, daysAgo: 3}, {dest: inheriting, daysAgo: 1, parent: 1}},
+			query:      "keep_latest=1",
+			direct:     []int{3, 4},
+			kept:       []int{1, 3, 4},
+			wouldPrune: []int{2},
+		},
+		{
 			name:   "Destinations the sweep skips and imported history stay",
 			points: []point{{dest: deleted, daysAgo: 6}, {dest: deleted, daysAgo: 5}, {dest: readOnly, daysAgo: 6}, {dest: readOnly, daysAgo: 5}, {dest: primary, daysAgo: 4, legacy: true}, {dest: primary, daysAgo: 1}},
 			query:  "keep_latest=1",

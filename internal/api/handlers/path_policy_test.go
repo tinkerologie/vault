@@ -79,7 +79,7 @@ func TestRecoveryRemapRejectsSystemFolderSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := NewRecoveryHandler(d, "v", destintake.New(d, nil, nil))
+	h := NewRecoveryHandler(d, "v", destintake.New(d, nil, nil, nil))
 	link := filepath.Join(t.TempDir(), "share")
 	if err := os.Symlink("/etc", link); err != nil {
 		t.Fatal(err)
