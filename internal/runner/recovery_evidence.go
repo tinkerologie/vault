@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -261,20 +260,12 @@ func standaloneImportedDedup(point db.RestorePoint, deduplicated bool) bool {
 	if !deduplicated {
 		return false
 	}
-	var meta struct {
-		Imported bool `json:"imported"`
-	}
-	return json.Unmarshal([]byte(point.Metadata), &meta) == nil && meta.Imported
+	imported, _ := point.Imported()
+	return imported
 }
 
 func recoveryVerification(ctx context.Context, database *db.DB, point db.RestorePoint) RecoveryVerification {
-	result := RecoveryVerification{Status: "none"}
-	var meta struct {
-		Verified *bool `json:"verified"`
-	}
-	if json.Unmarshal([]byte(point.Metadata), &meta) == nil {
-		result.VerifiedDuringBackup = meta.Verified
-	}
+	result := RecoveryVerification{Status: "none", VerifiedDuringBackup: point.VerifiedDuringBackup()}
 	runs, err := database.ListVerifyRunsForRestorePointContext(ctx, point.ID, 1)
 	if err != nil {
 		result.Status = "unknown"
@@ -501,7 +492,7 @@ func (p *evidenceProbe) classic(point db.RestorePoint, item ItemSelection) Statu
 		return Unknown
 	}
 	prefix := path.Join(base, name)
-	expected := parseItemChecksums(point.Metadata, item.ItemName)
+	expected := point.ItemChecksums(item.ItemName)
 	if len(expected) > maxEvidenceObjects {
 		return Unknown
 	}

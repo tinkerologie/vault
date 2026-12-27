@@ -40,6 +40,32 @@ func TestRestorePointBackedUpItems(t *testing.T) {
 			wantKnown: false,
 		},
 		{
+			// v2026.05.03 to v2026.12.00: the manifest does not say whether the
+			// classic VM was backed up.
+			name:      "import of a mixed point from an earlier release is incomplete",
+			metadata:  `{"imported":true,"item_manifests":{"docs":"ab"},"manifest_items":[{"name":"docs","type":"folder"},{"name":"win11","type":"vm"}]}`,
+			wantItems: []string{"docs"},
+			wantKnown: false,
+		},
+		{
+			name:      "import of a deduplicated point from an earlier release is complete",
+			metadata:  `{"imported":true,"item_manifests":{"docs":"ab"},"manifest_items":[{"name":"docs","type":"folder"},{"name":""}]}`,
+			wantItems: []string{"docs"},
+			wantKnown: true,
+		},
+		{
+			name:      "item_sizes of an import tell which items failed",
+			metadata:  `{"imported":true,"item_sizes":{"docs":1},"manifest_items":[{"name":"docs"},{"name":"failed"}]}`,
+			wantItems: []string{"docs"},
+			wantKnown: true,
+		},
+		{
+			name:      "unreadable manifest_items do not hide the others",
+			metadata:  `{"item_manifests":{"docs":"ab"},"manifest_items":7}`,
+			wantItems: []string{"docs"},
+			wantKnown: true,
+		},
+		{
 			name:      "empty metadata is unknown",
 			metadata:  ``,
 			wantItems: nil,

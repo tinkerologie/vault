@@ -70,7 +70,7 @@ func withFlashScope(t *testing.T, rp db.RestorePoint, scope string) db.RestorePo
 			t.Fatal(err)
 		}
 	}
-	meta[flash.MetadataKey] = map[string]any{"Flash Drive": map[string]any{"flash_scope": scope, "include_logs": false}}
+	meta["flash_items"] = map[string]any{"Flash Drive": map[string]any{"flash_scope": scope, "include_logs": false}}
 	b, _ := json.Marshal(meta)
 	rp.Metadata = string(b)
 	return rp

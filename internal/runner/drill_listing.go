@@ -313,7 +313,7 @@ func (r *Runner) populateContainerDownloadSteps(
 			vols, _ := stored.Volumes() // without them every archive counts
 			cat = stepCatalog{entries: stored.Files(), vols: vols}
 		}
-		sd := buildContainerStepDownload(cat.entries, parseItemChecksums(step.Metadata, itemName), cat.vols)
+		sd := buildContainerStepDownload(cat.entries, step.ItemChecksums(itemName), cat.vols)
 		listing.DownloadSteps = append(listing.DownloadSteps, sd)
 		listing.DownloadBytes += sd.TotalBytes()
 	}

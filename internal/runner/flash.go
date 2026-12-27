@@ -32,11 +32,11 @@ func flashScopeChanged(parent *db.RestorePoint, item db.JobItem, opts flash.Opti
 // flashItemsMeta returns the Flash Drive items of this run that were backed
 // up successfully. succeeded is the Restore Point's item_types map, which
 // holds only items that finished.
-func flashItemsMeta(runs map[string]flash.Options, succeeded map[string]string) map[string]flash.Options {
-	out := make(map[string]flash.Options, len(runs))
+func flashItemsMeta(runs map[string]flash.Options, succeeded map[string]string) map[string]db.FlashItem {
+	out := make(map[string]db.FlashItem, len(runs))
 	for name, opts := range runs {
 		if succeeded[name] == "folder" {
-			out[name] = opts
+			out[name] = db.FlashItem(opts)
 		}
 	}
 	return out

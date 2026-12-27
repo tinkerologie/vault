@@ -1584,13 +1584,13 @@ func buildFanoutProbeItem(
 	return bi
 }
 
-func sharedFanoutParentToken(healthy []*fanoutTarget, extract func(metadata string) string) (string, bool) {
+func sharedFanoutParentToken(healthy []*fanoutTarget, extract func(parent db.RestorePoint) string) (string, bool) {
 	var shared string
 	for _, t := range healthy {
 		if t.bt.ParentRP == nil {
 			return "", false
 		}
-		tok := extract(t.bt.ParentRP.Metadata)
+		tok := extract(*t.bt.ParentRP)
 		if tok == "" {
 			return "", false
 		}
@@ -1643,8 +1643,8 @@ func (p *fanoutRun) configureBackupItem(backupItem *engine.BackupItem, item db.J
 		backupItem.Settings["id"] = itemID
 		backupItem.Settings["backup_mode"] = job.VMMode
 		if !needFullCapture {
-			if cp, ok := sharedFanoutParentToken(healthy, func(meta string) string {
-				return vmCheckpointFromRPMeta(meta, item.ItemName)
+			if cp, ok := sharedFanoutParentToken(healthy, func(parent db.RestorePoint) string {
+				return parent.LocalVMCheckpoints()[item.ItemName]
 			}); ok {
 				backupItem.Settings["backup_type"] = earliestTarget.bt.BackupType
 				backupItem.Settings["parent_checkpoint"] = cp
@@ -1707,8 +1707,8 @@ func (p *fanoutRun) configureBackupItem(backupItem *engine.BackupItem, item db.J
 	if item.ItemType == "zfs" {
 		maps.Copy(backupItem.Settings, settings)
 		if !needFullCapture {
-			if ps, ok := sharedFanoutParentToken(healthy, func(meta string) string {
-				return zfsSnapshotFromRPMeta(meta, item.ItemName)
+			if ps, ok := sharedFanoutParentToken(healthy, func(parent db.RestorePoint) string {
+				return parent.LocalZFSSnapshots()[item.ItemName]
 			}); ok {
 				backupItem.Settings["backup_type"] = earliestTarget.bt.BackupType
 				backupItem.Settings["parent_snapshot"] = ps
@@ -2063,74 +2063,30 @@ func (p *fanoutRun) finishDelivery(ctx context.Context, t *fanoutTarget, timesta
 	// item landed on this Destination, also when the run was cancelled during
 	// delivery: the items delivered before the cancel stay restorable (#954).
 	if t.itemsDone > 0 {
-		effectiveBackupType := t.bt.BackupType
-		var parentID int64
-		if t.bt.ParentRP != nil {
-			parentID = t.bt.ParentRP.ID
+		record := db.RestorePointRecord{
+			BackupType:       t.bt.BackupType,
+			Encrypted:        encryptPassphrase != "",
+			Verified:         job.VerifyBackup && (len(d.itemChecksums) > 0 || d.dedupVerified),
+			SizeBytes:        t.sizeBytes,
+			ItemsDone:        t.itemsDone,
+			ItemsFailed:      t.itemsFailed + captureFailedCount,
+			ItemSizes:        d.itemSizes,
+			ItemTypes:        d.itemTypes,
+			FlashItems:       flashItemsMeta(flashRuns, d.itemTypes),
+			Checksums:        d.itemChecksums,
+			ItemManifests:    d.itemManifests,
+			ItemImageFormats: d.itemImageFormats,
+			ItemImageDigests: d.itemImageDigests,
+			VMCheckpoints:    d.vmCheckpoints,
+			ZFSSnapshots:     d.zfsSnapshots,
 		}
-		if d.allDeliveredFull && effectiveBackupType != "full" {
-			effectiveBackupType = "full"
-			parentID = 0
+		if d.allDeliveredFull {
+			record.BackupType = "full"
+		} else if t.bt.ParentRP != nil {
+			record.ParentID, record.ParentStoragePath = t.bt.ParentRP.ID, t.bt.ParentRP.StoragePath
 		}
-
-		rpMeta := map[string]any{
-			"items":        t.itemsDone,
-			"items_failed": t.itemsFailed + captureFailedCount,
-			"job_name":     job.Name,
-			"backup_type":  effectiveBackupType,
-			"encryption":   "none",
-		}
-		if encryptPassphrase != "" {
-			rpMeta["encryption"] = "age"
-		}
-		if len(d.itemSizes) > 0 {
-			rpMeta["item_sizes"] = d.itemSizes
-		}
-		if len(d.itemTypes) > 0 {
-			rpMeta["item_types"] = d.itemTypes
-		}
-		if fi := flashItemsMeta(flashRuns, d.itemTypes); len(fi) > 0 {
-			rpMeta[flash.MetadataKey] = fi
-		}
-		if job.VerifyBackup && len(d.itemChecksums) > 0 {
-			rpMeta["checksums"] = d.itemChecksums
-		}
-		if job.VerifyBackup && (len(d.itemChecksums) > 0 || d.dedupVerified) {
-			rpMeta["verified"] = true
-		}
-		if parentID > 0 {
-			rpMeta["parent_restore_point_id"] = parentID
-		}
-		if len(d.vmCheckpoints) > 0 {
-			rpMeta["vm_checkpoints"] = d.vmCheckpoints
-		}
-		if len(d.zfsSnapshots) > 0 {
-			rpMeta["zfs_snapshots"] = d.zfsSnapshots
-		}
-		if !t.dest.DedupEnabled {
-			if len(d.itemImageFormats) > 0 {
-				rpMeta["item_image_formats"] = d.itemImageFormats
-			}
-			if len(d.itemImageDigests) > 0 {
-				rpMeta["item_image_digests"] = d.itemImageDigests
-			}
-		}
-		if len(d.itemManifests) > 0 {
-			rpMeta["item_manifests"] = d.itemManifests
-		}
-		metadata, _ := json.Marshal(rpMeta)
-
-		rp := db.RestorePoint{
-			JobRunID:             runID,
-			JobID:                job.ID,
-			StorageDestID:        t.dest.ID,
-			BackupType:           effectiveBackupType,
-			StoragePath:          t.basePath,
-			Metadata:             string(metadata),
-			SizeBytes:            t.sizeBytes,
-			ParentRestorePointID: parentID,
-			ManifestID:           db.RowManifestID(d.itemManifests),
-		}
+		rp := record.RestorePoint(job.Name)
+		rp.JobRunID, rp.JobID, rp.StorageDestID, rp.StoragePath = runID, job.ID, t.dest.ID, t.basePath
 		rpID, rpErr := r.db.CreateRestorePoint(rp)
 		if rpErr != nil {
 			log.Printf("runner: failed to create restore point for run %d dest %d: %v", runID, t.dest.ID, rpErr)
@@ -2145,20 +2101,6 @@ func (p *fanoutRun) finishDelivery(ctx context.Context, t *fanoutTarget, timesta
 			}
 			localDest := t.dest
 			localBase := t.basePath
-			localBT := effectiveBackupType
-			localDone := t.itemsDone
-			localFailed := t.itemsFailed + captureFailedCount
-			localSize := t.sizeBytes
-			var manifestImg manifestImageMeta
-			if !localDest.DedupEnabled {
-				manifestImg = manifestImageMeta{
-					formats: d.itemImageFormats,
-					digests: d.itemImageDigests,
-				}
-			}
-			if localBT != "full" && parentID > 0 && t.bt.ParentRP != nil && t.bt.ParentRP.StoragePath != "" {
-				manifestImg.parentStoragePath = t.bt.ParentRP.StoragePath
-			}
 			manifestItems := allItems
 			if ctx.Err() != nil {
 				// A cancelled run's Restore Point holds only the items that
@@ -2167,7 +2109,7 @@ func (p *fanoutRun) finishDelivery(ctx context.Context, t *fanoutTarget, timesta
 				manifestItems = deliveredJobItems(allItems, t.deliveredItems)
 			}
 			r.runFinalizationStep(fmt.Sprintf("manifest-dest-%d", localDest.ID), job.ID, runID, finalizeManifestTimeout, func(stepCtx context.Context) {
-				r.writeManifest(stepCtx, localDest, localBase, job, manifestItems, runID, localBT, localDone, localFailed, localSize, d.itemChecksums, d.itemManifests, timestamp, encryptPassphrase, manifestImg)
+				r.writeManifest(stepCtx, localDest, localBase, job, manifestItems, runID, record, timestamp, encryptPassphrase)
 			})
 		}
 	}
