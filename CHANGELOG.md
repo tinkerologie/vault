@@ -105,6 +105,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- MCP `create_storage` and `update_storage` now follow the same rules as the web UI: they refuse a blank name, a changed type and any edit of a read-only legacy Destination. Their changes are saved to the flash drive promptly and appear on open pages. ([#1072](https://github.com/tinkerologie/vault/issues/1072))
 - Dashboard run tiles, calendar, size trend and forecast now cover every Job and say when data could not be loaded. ([#1027](https://github.com/tinkerologie/vault/issues/1027))
 - Anomalies update live, and State "All" lists every state. ([#1028](https://github.com/tinkerologie/vault/issues/1028))
 - Logs says when run logs could not be loaded and that it covers 90 days. ([#1029](https://github.com/tinkerologie/vault/issues/1029))

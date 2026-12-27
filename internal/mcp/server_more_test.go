@@ -49,19 +49,19 @@ func TestNewDefaultVersion(t *testing.T) {
 	defer database.Close()
 
 	// Empty Version → default "dev"
-	s := New(database, nil, nil, Config{Version: ""})
+	s := New(database, nil, nil, nil, Config{Version: ""})
 	if s.config.Version != "dev" {
 		t.Errorf("default Version = %q, want dev", s.config.Version)
 	}
 
 	// No configs at all
-	s2 := New(database, nil, nil)
+	s2 := New(database, nil, nil, nil)
 	if s2.config.Version != "dev" {
 		t.Errorf("no-config Version = %q, want dev", s2.config.Version)
 	}
 
 	// ReadOnly mode propagates to get_health "mode" field.
-	s3 := New(database, nil, nil, Config{Version: "v1", ReadOnly: true})
+	s3 := New(database, nil, nil, nil, Config{Version: "v1", ReadOnly: true})
 	if !s3.config.ReadOnly {
 		t.Errorf("ReadOnly was lost")
 	}
@@ -81,7 +81,7 @@ func TestHTTPHandler(t *testing.T) {
 	}
 	defer database.Close()
 
-	srv := New(database, nil, nil, Config{Version: "http-test"})
+	srv := New(database, nil, nil, nil, Config{Version: "http-test"})
 	handler := srv.HTTPHandler()
 	if handler == nil {
 		t.Fatal("HTTPHandler returned nil")
@@ -649,7 +649,7 @@ func TestGetHealthReadOnly(t *testing.T) {
 	}
 	t.Cleanup(func() { database.Close() })
 
-	srv := New(database, nil, nil, Config{Version: "ro-test", ReadOnly: true})
+	srv := New(database, nil, nil, nil, Config{Version: "ro-test", ReadOnly: true})
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)

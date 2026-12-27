@@ -17,6 +17,7 @@ import (
 	"github.com/go-chi/httprate"
 
 	"github.com/tinkerologie/vault/internal/api/handlers"
+	destintake "github.com/tinkerologie/vault/internal/destinations"
 	jobintake "github.com/tinkerologie/vault/internal/jobs"
 	"github.com/tinkerologie/vault/internal/logx"
 	mcpserver "github.com/tinkerologie/vault/internal/mcp"
@@ -162,7 +163,14 @@ func (s *Server) setupRoutes() *chi.Mux {
 			r.Get("/latest", releaseH.Latest)
 		})
 
-		storageH := handlers.NewStorageHandler(s.db, s.runner, s.config.ServerKey)
+		// One Destination Intake, shared by REST and MCP. The hook is
+		// late-bound: the daemon sets it after routes are built.
+		destinations := destintake.New(s.db, s.runner, func() {
+			if s.configChangeHook != nil {
+				s.configChangeHook()
+			}
+		})
+		storageH := handlers.NewStorageHandler(s.db, s.runner, s.config.ServerKey, destinations)
 		s.storageHandler = storageH
 		settingsH.SetMaintenanceLock(storageH.MaintenanceLock())
 		storageH.SetScheduleReloadHook(func() error {
@@ -573,7 +581,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 			r.With(LocalOnly, ExtendWriteDeadline(handlers.RestoreApprovalWriteTimeout)).Post(restoreRequestRoute+"/approve", requests.Approve)
 			r.With(LocalOnly, ExtendWriteDeadline(handlers.RestoreApprovalWriteTimeout)).Post(restoreRequestRoute+"/review", requests.ReviewMetadata)
 			r.With(LocalOnly).Post("/restore-runs/{runID}/stop", requests.StopRun)
-			s.mcp = mcpserver.New(s.db, s.runner, intake, mcpserver.Config{
+			s.mcp = mcpserver.New(s.db, s.runner, intake, destinations, mcpserver.Config{
 				Version: s.config.Version, ReadOnly: s.config.ReadOnly, RestoreRequests: s.restoreRequests,
 			})
 			assistantKeys.SetRevokeHook(s.mcp.CloseAssistant)
