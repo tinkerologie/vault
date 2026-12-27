@@ -12,9 +12,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tinkerologie/vault/internal/contents"
 	"github.com/tinkerologie/vault/internal/crypto"
 	"github.com/tinkerologie/vault/internal/db"
-	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/drill"
 	"github.com/tinkerologie/vault/internal/engine"
 )
@@ -177,7 +177,7 @@ func TestListForDrillContainerVolumes(t *testing.T) {
 	)
 	f.sidecar("c2", "plex", "volume_0.tar"+engine.ListingSuffix, engine.TarIndexEntry{Path: "app.db"})
 	f.sidecar("c2", "plex", "volume_1.tar"+engine.IndexSuffix, engine.TarIndexEntry{Path: "x.db"})
-	if _, err := f.r.ListForDrill(ctx, f.point("c2", "full", 0, ""), "plex", "container"); !errors.Is(err, errDrillListingIncomplete) {
+	if _, err := f.r.ListForDrill(ctx, f.point("c2", "full", 0, ""), "plex", "container"); !errors.Is(err, contents.ErrIncomplete) {
 		t.Fatalf("partial listing = %v", err)
 	}
 
@@ -194,7 +194,7 @@ func TestListForDrillContainerVolumes(t *testing.T) {
 	f.volumes("c4", "plex",
 		map[string]any{"destination": "/config", "backed_up": true, "archive": "volume_0.tar"},
 	)
-	if _, err := f.r.ListForDrill(ctx, f.point("c4", "full", 0, ""), "plex", "container"); !errors.Is(err, errDrillListingIncomplete) {
+	if _, err := f.r.ListForDrill(ctx, f.point("c4", "full", 0, ""), "plex", "container"); !errors.Is(err, contents.ErrIncomplete) {
 		t.Fatalf("volume with no list = %v", err)
 	}
 
@@ -204,7 +204,7 @@ func TestListForDrillContainerVolumes(t *testing.T) {
 	f.raw("c6", "plex", "volume_0.tar"+engine.ListingSuffix, []byte("{"))
 	f.raw("c7", "plex", "volumes.json.age", []byte("age-encrypted"))
 	for _, dir := range []string{"c5", "c6", "c7"} {
-		if _, err := f.r.ListForDrill(ctx, f.point(dir, "full", 0, ""), "plex", "container"); !errors.Is(err, errDrillListingIncomplete) {
+		if _, err := f.r.ListForDrill(ctx, f.point(dir, "full", 0, ""), "plex", "container"); !errors.Is(err, contents.ErrIncomplete) {
 			t.Errorf("%s = %v", dir, err)
 		}
 	}
@@ -229,7 +229,7 @@ func TestListForDrillChains(t *testing.T) {
 	f.sidecar("full", "plex", "volume_1.tar"+engine.IndexSuffix, engine.TarIndexEntry{Path: "x.db", Size: 1})
 	full := f.point("full", "full", 0, `{"item_sizes":{"plex":5255}}`)
 	f.volumes("inc", "plex",
-		map[string]any{"destination": "/config", "backed_up": true, "archive": "volume_0.tar"},
+		map[string]any{"destination": "/config", "backed_up": false, "skip_reason": engine.SkipReasonUnchanged},
 		map[string]any{"destination": "/data", "backed_up": true, "archive": "volume_1.tar"},
 	)
 	f.raw("inc", "plex", "config.json", make([]byte, 20))
@@ -257,7 +257,7 @@ func TestListForDrillChains(t *testing.T) {
 	f.sidecar("full2", "plex", "volume_9.tar"+engine.IndexSuffix, engine.TarIndexEntry{Path: "other"})
 	full2 := f.point("full2", "full", 0, "")
 	f.volumes("inc2", "plex", map[string]any{"destination": "/config", "backed_up": true, "archive": "volume_0.tar"})
-	if _, err := f.r.ListForDrill(ctx, f.point("inc2", "incremental", full2.ID, ""), "plex", "container"); !errors.Is(err, errDrillListingIncomplete) {
+	if _, err := f.r.ListForDrill(ctx, f.point("inc2", "incremental", full2.ID, ""), "plex", "container"); !errors.Is(err, contents.ErrIncomplete) {
 		t.Fatalf("unlisted volume = %v", err)
 	}
 
@@ -265,10 +265,10 @@ func TestListForDrillChains(t *testing.T) {
 	f.sidecar("ffull", "data", "data.tar"+engine.IndexSuffix, engine.TarIndexEntry{Path: "a.db"})
 	ffull := f.point("ffull", "full", 0, "")
 	f.raw("finc", "data", "data.tar", []byte("x"))
-	if _, err := f.r.ListForDrill(ctx, f.point("finc", "incremental", ffull.ID, ""), "data", "folder"); !errors.Is(err, errDrillListingIncomplete) {
+	if _, err := f.r.ListForDrill(ctx, f.point("finc", "incremental", ffull.ID, ""), "data", "folder"); !errors.Is(err, contents.ErrIncomplete) {
 		t.Fatalf("step without an index = %v", err)
 	}
-	if _, err := f.r.ListForDrill(ctx, f.point("orphan", "incremental", 0, ""), "data", "folder"); !errors.Is(err, errDrillListingIncomplete) {
+	if _, err := f.r.ListForDrill(ctx, f.point("orphan", "incremental", 0, ""), "data", "folder"); !errors.Is(err, contents.ErrIncomplete) {
 		t.Fatalf("broken chain = %v", err)
 	}
 }
@@ -288,41 +288,6 @@ func TestListForDrillLookupsAndDedup(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(f.root); len(entries) != 0 {
 		t.Fatalf("the drill wrote to the Destination: %v", entries)
-	}
-}
-
-func TestDrillManifestFiles(t *testing.T) {
-	sub := dedup.Manifest{Files: map[string]dedup.ManifestEntry{
-		"app.db": {Size: 4, SQLiteSnapshot: true},
-		"logs":   {IsDir: true},
-	}}
-	subID := dedup.ID{1}
-	get := func(id dedup.ID) (dedup.Manifest, error) {
-		if id == subID {
-			return sub, nil
-		}
-		return dedup.Manifest{}, errors.New("chunk missing")
-	}
-	m := dedup.Manifest{Files: map[string]dedup.ManifestEntry{
-		"__inspect":            {Size: 9, Chunks: []dedup.ID{{9}}},
-		"__vol__/config":       {Size: 1, Chunks: []dedup.ID{subID}},
-		"__vol__/media":        {Size: -1},
-		"__volfile__/etc/a.db": {Size: 3},
-	}}
-	files, err := drillManifestFiles("container", m, get)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := paths(drill.Listing{Files: files}); got != "/config/app.db*,/config/logs,/etc/a.db" {
-		t.Fatalf("container files = %s", got)
-	}
-	// A folder's keys pass through, synthetic-looking or not.
-	if files, _ := drillManifestFiles("folder", m, get); len(files) != 4 {
-		t.Fatalf("folder files = %+v", files)
-	}
-	m.Files["__vol__/data"] = dedup.ManifestEntry{Size: 1, Chunks: []dedup.ID{{2}}}
-	if _, err := drillManifestFiles("container", m, get); !errors.Is(err, errDrillListingIncomplete) {
-		t.Fatalf("unreadable sub-manifest = %v", err)
 	}
 }
 
@@ -352,7 +317,7 @@ func TestListForDrillEncryptedList(t *testing.T) {
 	if err := f.d.SetSetting("encryption_passphrase", "wrong"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.r.ListForDrill(ctx, f.point("e1", "full", 0, ""), "data", "folder"); !errors.Is(err, errDrillListingIncomplete) {
+	if _, err := f.r.ListForDrill(ctx, f.point("e1", "full", 0, ""), "data", "folder"); !errors.Is(err, contents.ErrIncomplete) {
 		t.Fatalf("wrong passphrase = %v", err)
 	}
 }

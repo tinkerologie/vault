@@ -4261,17 +4261,6 @@ func readLocalSidecar(stepDir, archive, suffix string) (engine.TarIndex, bool) {
 	return engine.TarIndex{}, false
 }
 
-// ReadItemSidecar exposes sidecar reading for API handlers (the restore
-// wizard's file picker filters merged chain contents by the listing).
-func (r *Runner) ReadItemSidecar(dest db.StorageDestination, rp db.RestorePoint, itemName, suffix string) (engine.TarIndex, bool) {
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
-	if err != nil {
-		return engine.TarIndex{}, false
-	}
-	defer storage.CloseAdapter(adapter)
-	return r.readItemSidecar(adapter, rp, itemName, suffix, "")
-}
-
 // readItemSidecar reads a per-item JSON sidecar (tar index or effective
 // listing) for a restore point, decrypting .age variants with the supplied
 // passphrase (falling back to the configured one when empty).

@@ -25,6 +25,8 @@ type fakeDockerForDrill struct {
 	drilling atomic.Bool
 	mu       sync.Mutex
 	seen     []string
+	// more are further bind mounts, by container path.
+	more map[string]string
 }
 
 func (f *fakeDockerForDrill) serve(name, source string) http.Handler {
@@ -39,6 +41,11 @@ func (f *fakeDockerForDrill) serve(name, source string) http.Handler {
 		"Mounts": []map[string]any{{"Type": "bind", "Source": source, "Destination": "/config", "RW": true}},
 		"State":  map[string]any{"Running": true, "Status": "running"},
 	}
+	mounts := inspect["Mounts"].([]map[string]any)
+	for dest, src := range f.more {
+		mounts = append(mounts, map[string]any{"Type": "bind", "Source": src, "Destination": dest, "RW": true})
+	}
+	inspect["Mounts"] = mounts
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.seen = append(f.seen, r.Method+" "+r.URL.Path)

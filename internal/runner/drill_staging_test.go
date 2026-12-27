@@ -429,14 +429,6 @@ func TestListForDrillContainerEffectiveListingMissingEarlierStep(t *testing.T) {
 	if l.DownloadBytes != want || l.DownloadBytesFor([]string{"/config/app.db"}) != want {
 		t.Fatalf("DownloadBytes=%d DownloadBytesFor=%d, want %d", l.DownloadBytes, l.DownloadBytesFor([]string{"/config/app.db"}), want)
 	}
-
-	// Cancelled context during populateContainerDownloadSteps returns context.Canceled.
-	cancelled, cancel := context.WithCancel(context.Background())
-	cancel()
-	var out drill.Listing
-	if err := f.r.populateContainerDownloadSteps(cancelled, storage.NewLocalAdapter(f.root), []db.RestorePoint{inc}, "plex", "", nil, &out); err != context.Canceled {
-		t.Fatalf("cancelled populateContainerDownloadSteps = %v, want context.Canceled", err)
-	}
 }
 
 func TestReadStagedVolumesJSON(t *testing.T) {

@@ -100,33 +100,28 @@ func TestEnforceRetentionAdapterErrorAndCancelB458(t *testing.T) {
 
 func TestReadItemSidecarBranchesB458(t *testing.T) {
 	r, d, storageDir := setupTestRunner(t)
-	dest := createLocalDest(t, d, storageDir)
 	adapter := b458LocalAdapter(t, storageDir)
 	idx := `{"version":1,"archive":"data.tar","files":[{"path":"a","size":1,"mode":"0644","modtime":"2026-01-01T00:00:00Z"}]}`
 
 	// Missing item directory: list error.
-	if _, ok := r.ReadItemSidecar(dest, db.RestorePoint{StoragePath: "nope"}, "item", engine.IndexSuffix); ok {
+	if _, ok := r.readItemSidecar(adapter, db.RestorePoint{StoragePath: "nope"}, "item", engine.IndexSuffix, ""); ok {
 		t.Fatal("missing directory should not yield a sidecar")
-	}
-	// Adapter construction failure.
-	if _, ok := r.ReadItemSidecar(db.StorageDestination{Type: "bogus-type"}, db.RestorePoint{}, "item", engine.IndexSuffix); ok {
-		t.Fatal("bogus adapter should not yield a sidecar")
 	}
 
 	// Plain sidecar next to a subdirectory.
 	b458WriteFile(t, filepath.Join(storageDir, "rp1", "item", "sub", "x"), "x")
 	b458WriteFile(t, filepath.Join(storageDir, "rp1", "item", "data.tar"+engine.IndexSuffix), idx)
-	if got, ok := r.ReadItemSidecar(dest, db.RestorePoint{StoragePath: "rp1"}, "item", engine.IndexSuffix); !ok || len(got.Files) != 1 {
+	if got, ok := r.readItemSidecar(adapter, db.RestorePoint{StoragePath: "rp1"}, "item", engine.IndexSuffix, ""); !ok || len(got.Files) != 1 {
 		t.Fatalf("plain sidecar: ok=%v idx=%+v", ok, got)
 	}
 	// No candidate for a different suffix.
-	if _, ok := r.ReadItemSidecar(dest, db.RestorePoint{StoragePath: "rp1"}, "item", engine.ListingSuffix); ok {
+	if _, ok := r.readItemSidecar(adapter, db.RestorePoint{StoragePath: "rp1"}, "item", engine.ListingSuffix, ""); ok {
 		t.Fatal("no listing sidecar expected")
 	}
 
 	// Corrupt sidecar fails to decode.
 	b458WriteFile(t, filepath.Join(storageDir, "rp2", "item", "data.tar"+engine.IndexSuffix), "{bad")
-	if _, ok := r.ReadItemSidecar(dest, db.RestorePoint{StoragePath: "rp2"}, "item", engine.IndexSuffix); ok {
+	if _, ok := r.readItemSidecar(adapter, db.RestorePoint{StoragePath: "rp2"}, "item", engine.IndexSuffix, ""); ok {
 		t.Fatal("corrupt sidecar should fail")
 	}
 

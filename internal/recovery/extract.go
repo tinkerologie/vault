@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tinkerologie/vault/internal/contents"
 	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/flash"
@@ -179,10 +181,11 @@ type extractor struct {
 	dirTimes map[string]dirMeta
 	checked  map[string]bool // local dirs verified to have no symlink in their path
 
-	// A chain only: the newest step's listing (display path -> is a
-	// directory), the trees it covers, and whether an earlier step is written.
+	// A chain only: what each tree held in the end (display path -> kind), the
+	// trees by prefix and whether a listing covers them, and whether an earlier
+	// step is written.
 	listed  map[string]listedKind
-	covered map[string]treeArchive
+	covered map[string]bool
 	older   bool
 }
 
@@ -242,15 +245,15 @@ func (s *Session) extractItem(ctx context.Context, p Point, item Item, root stri
 		if err != nil {
 			return err
 		}
-		trees, _, err := s.treeArchives(p, item)
+		trees, err := s.treeArchives(ctx, chain, item)
 		if err != nil {
 			return err
 		}
 		if opts.Raw {
 			trees = nil
 		}
-		if len(chain) > 1 && len(trees) > 0 {
-			if err := s.readNewestListing(x, chain[len(chain)-1], item, trees); err != nil {
+		if len(chain) > 1 && trees != nil {
+			if err := s.readListings(x, chain, item, trees); err != nil {
 				return err
 			}
 		}
@@ -269,14 +272,30 @@ func (s *Session) extractItem(ctx context.Context, p Point, item Item, root stri
 			// would replace the full backup's data.tar — or, for a VM, its
 			// disk image with the incremental delta.
 			rawDir := ""
-			if (opts.Raw || len(trees) == 0) && len(chain) > 1 {
+			if trees == nil && len(chain) > 1 {
 				rawDir = path.Base(step.StoragePath)
 			}
-			if err := s.extractClassicStep(x, step, item, trees, opts.Raw, rawDir); err != nil {
+			if id, deduplicated, err := step.manifestID(item.Name); err != nil {
+				return err
+			} else if deduplicated {
+				repo, err := s.dedupRepoContext(ctx)
+				if err != nil {
+					return err
+				}
+				if err := s.extractDedup(x, repo, id, item); err != nil {
+					return err
+				}
+				continue
+			}
+			var stepTrees map[string]treeArchive
+			if trees != nil {
+				stepTrees = trees.steps[i]
+			}
+			if err := s.extractClassicStep(x, step, item, stepTrees, opts.Raw, rawDir); err != nil {
 				return err
 			}
 		}
-		if len(chain) > 1 && len(trees) == 0 {
+		if len(chain) > 1 && trees == nil {
 			x.say("note: %s is %s; each run's files are in their own folder, oldest first, and must be combined with the original tools (for example qemu-img for VM disks)", item.Name, p.BackupType)
 		}
 	}
@@ -515,7 +534,7 @@ func (s *Session) extractDedup(x *extractor, repo *dedup.Repo, id dedup.ID, item
 		return fmt.Errorf("read dedup manifest: %w", err)
 	}
 	return walkDedup(repo, item.Type, m, func(display string, e dedup.ManifestEntry) error {
-		if display == "" || !x.wanted(display) {
+		if display == "" || !x.wanted(display) || x.stale(display, e.IsDir, false) {
 			return nil
 		}
 		// Same rule as the classic path: one name that cannot be mapped
@@ -536,7 +555,7 @@ func (s *Session) extractDedup(x *extractor, repo *dedup.Repo, id dedup.ID, item
 		}
 		return nil
 	}, func(display string, l dedup.ManifestLink) error {
-		if x.wanted(display) {
+		if x.wanted(display) && !x.stale(display, false, true) {
 			x.recreateLink(display, l.Target)
 		}
 		return x.ctx.Err()
@@ -617,7 +636,7 @@ func (s *Session) extractStoredFile(x *extractor, f storage.FileInfo, wantSum st
 		switch {
 		case rawDir != "":
 			display = path.Join(rawDir, localName)
-		case len(trees) > 0:
+		case trees != nil:
 			display = path.Join(metadataDir, localName)
 		}
 		if x.wanted(display) {
@@ -816,38 +835,56 @@ func (x *extractor) copyHardlink(display, linkTarget string, mode os.FileMode, m
 	return err
 }
 
-// readNewestListing reads the newest step's effective listing, so that earlier
-// steps do not write what was deleted, or became another type, before that step:
-// the same rule a daemon restore applies. Without a listing every step is
-// written in full.
-func (s *Session) readNewestListing(x *extractor, newest Point, item Item, trees map[string]treeArchive) error {
-	stored, err := s.storedItem(newest, item.Name)
-	if err != nil {
-		return err
+// readListings reads the effective listing of each tree from the last step that
+// holds it, so that earlier steps do not write what was deleted, or became
+// another type, before that step: the same rule a daemon restore applies. A tree
+// without a listing is written in full from every step.
+func (s *Session) readListings(x *extractor, chain []Point, item Item, trees *itemTrees) error {
+	x.listed, x.covered = map[string]listedKind{}, map[string]bool{}
+	for _, prefix := range trees.prefixes {
+		x.covered[prefix] = false
 	}
-	x.listed, x.covered = map[string]listedKind{}, map[string]treeArchive{}
-	for _, name := range stored.Sidecars(engine.ListingSuffix) {
-		tree, ok := trees[archiveKey(name)]
-		if !ok {
+	listed, held := false, map[string]bool{} // the trees that a later step holds
+	for i := len(chain) - 1; i >= 0; i-- {
+		if _, holds := chain[i].Item(item.Name); !holds {
 			continue
 		}
-		listing, err := stored.Index(name)
-		if err != nil {
-			return fmt.Errorf("read listing in %s: %w", newest.StoragePath, err)
+		if _, deduplicated, _ := chain[i].manifestID(item.Name); deduplicated {
+			continue // no lists beside its files
 		}
-		x.covered[archiveKey(name)] = tree
-		for _, e := range listing.Files {
-			if rel, err := cleanBackupPath(e.Path); err == nil {
-				if tree.isFile {
-					x.listed[tree.prefix] = listedKind{linkKnown: true}
-				} else {
-					x.listed[path.Join(tree.prefix, rel)] = listedKind{dir: e.IsDir, link: e.IsSymlink, linkKnown: e.IsSymlink || listing.LinksMarked}
+		stored, err := s.storedItem(chain[i], item.Name)
+		if err != nil {
+			return err
+		}
+		inStep := map[string]bool{}
+		for _, f := range stored.Files() {
+			tree, ok := trees.steps[i][archiveKey(f.Path)]
+			if !ok || held[tree.prefix] {
+				continue
+			}
+			inStep[tree.prefix] = true
+			if !contents.IsSidecar(f.Path, engine.ListingSuffix) {
+				continue
+			}
+			listing, err := stored.Index(path.Base(f.Path))
+			if err != nil {
+				return fmt.Errorf("read listing in %s: %w", chain[i].StoragePath, err)
+			}
+			listed, x.covered[tree.prefix] = true, true
+			for _, e := range listing.Files {
+				if rel, err := cleanBackupPath(e.Path); err == nil {
+					if tree.isFile {
+						x.listed[tree.prefix] = listedKind{linkKnown: true}
+					} else {
+						x.listed[path.Join(tree.prefix, rel)] = listedKind{dir: e.IsDir, link: e.IsSymlink, linkKnown: e.IsSymlink || listing.LinksMarked}
+					}
 				}
 			}
 		}
+		maps.Copy(held, inStep)
 	}
-	if len(x.covered) == 0 {
-		x.say("note: %s has no file listing, so files deleted between backups may reappear", newest.StoragePath)
+	if !listed {
+		x.say("note: %s has no file listing, so files deleted between backups may reappear", chain[len(chain)-1].StoragePath)
 	}
 	return nil
 }
@@ -858,20 +895,23 @@ type listedKind struct{ dir, link, linkKnown bool }
 
 // stale reports whether an entry of an earlier chain step must not be written.
 func (x *extractor) stale(display string, isDir, isLink bool) bool {
-	if !x.older || !underAnyTree(display, x.covered) {
+	if !x.older || !x.covered[deepestTree(display, x.covered)] {
 		return false
 	}
 	kind, listed := x.listed[display]
 	return !listed || kind.dir != isDir || kind.linkKnown && kind.link != isLink
 }
 
-func underAnyTree(display string, trees map[string]treeArchive) bool {
-	for _, t := range trees {
-		if t.prefix == "" || display == t.prefix || strings.HasPrefix(display, t.prefix+"/") {
-			return true
+// deepestTree returns the prefix of the tree that display belongs to. Volumes
+// nest, and only the listing of its own tree says whether a path is stale.
+func deepestTree(display string, trees map[string]bool) string {
+	best := ""
+	for prefix := range trees {
+		if len(prefix) > len(best) && (display == prefix || strings.HasPrefix(display, prefix+"/")) {
+			best = prefix
 		}
 	}
-	return false
+	return best
 }
 
 // checkBootDrive applies flash.CheckRestoreTarget to a recovery folder. An

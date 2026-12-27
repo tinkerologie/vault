@@ -314,12 +314,13 @@ func mergeVolumeRoots(stepDirs []string, outDir string) error {
 }
 
 // completeVolumeRoots returns volumes, the newest volumes.json of a chain, with
-// the owner and mode of each volume root it lacks. A step that skipped a volume
-// as unchanged did not record them, so they come from the step that last stored
-// it. Without them a restore into a missing folder leaves it 0750 and owned by
-// root. steps are oldest first. With nothing to add, volumes comes back as it
-// is. A reviewed restore compares a digest of the result, so the review and the
-// merge both call this.
+// the owner and mode of each volume root it lacks, and whether the volume is a
+// single file. A step that skipped a volume as unchanged did not record them, so
+// they come from the step that last stored it. Without them a restore into a
+// missing folder leaves it 0750 and owned by root, and a file is unpacked as if
+// it were a folder (#1082). steps are oldest first. With nothing to add, volumes
+// comes back as it is. A reviewed restore compares a digest of the result, so the
+// review and the merge both call this.
 func completeVolumeRoots(volumes []byte, steps [][]byte) ([]byte, error) {
 	var manifest []volumeManifestEntry
 	if err := json.Unmarshal(volumes, &manifest); err != nil {
@@ -339,7 +340,8 @@ func completeVolumeRoots(volumes []byte, steps [][]byte) ([]byte, error) {
 			stored := slices.IndexFunc(step, func(e volumeManifestEntry) bool { return e.BackedUp && e.Source == entry.Source })
 			if stored >= 0 {
 				entry.RootMode, entry.RootUID, entry.RootGID = step[stored].RootMode, step[stored].RootUID, step[stored].RootGID
-				completed = completed || entry.RootMode != 0
+				entry.IsFile = step[stored].IsFile
+				completed = completed || entry.RootMode != 0 || entry.IsFile
 				break
 			}
 		}
