@@ -28,7 +28,7 @@ func newTestMigrationImportRouter(t *testing.T, opts ...migration.Option) (*chi.
 	run := runner.New(database, nil, nil)
 	intake := jobintake.New(database, run, nil, nil, nil)
 	jobH := NewJobHandler(database, run, nil, intake)
-	recH := NewRecoveryHandler(database, "")
+	recH := NewRecoveryHandler(database, "", nil)
 
 	svc := migration.NewService(database, opts...)
 	migHandler := NewMigrationHandler(svc)

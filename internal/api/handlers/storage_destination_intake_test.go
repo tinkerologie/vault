@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/maintlock"
 )
 
 // The Destination policy is tested through internal/destinations. This pins the
@@ -72,5 +73,88 @@ func TestStorageRefusalStatusesAndBodies(t *testing.T) {
 		if w.Code != tt.status || len(got) != 1 || got["error"] != tt.message {
 			t.Errorf("%s: %d %v, want %d %q", tt.name, w.Code, got, tt.status, tt.message)
 		}
+	}
+}
+
+// The delete statuses and bodies clients rely on (#1073).
+func TestStorageDeleteStatusesAndBodies(t *testing.T) {
+	t.Parallel()
+	const (
+		busy      = `{"error":"storage destination is in use by a backup, import or maintenance task; try again when it finishes"}`
+		inUse     = `{"error":"storage destination has dependent jobs","job_count":1,"primary_job_count":1,"restore_point_count":1,"secondary_job_count":1}`
+		holds     = `{"error":"storage destination holds restore points","job_count":0,"primary_job_count":0,"restore_point_count":1,"secondary_job_count":0}`
+		removed   = `"deleted":true,"detached_jobs":1,"detached_notice":"secondary destination was detached from affected jobs without disabling them","disabled_jobs":1,"disabled_notice":"dependent jobs were disabled and must be re-pointed at a storage destination","orphaned_restore_points":1}`
+		noCleanup = `{"error":"cannot delete backup files: destination cleanup could not run: destination \"twin\" stores its backups in the same place. Nothing was deleted; delete the destination with \"Keep backup files\" instead"}`
+	)
+	for _, tt := range []struct {
+		name, state, query string
+		status             int
+		body               string
+	}{
+		{"unused", "", "", 204, ""},
+		{"unused, with files", "", "?deleteFiles=true", 204, ""},
+		{"missing", "missing", "", 204, ""},
+		{"missing, with files", "missing", "?deleteFiles=true", 404, `{"error":"not found"}`},
+		{"legacy", "legacy", "?force=true", 409, `{"error":"read-only legacy storage destinations cannot be deleted"}`},
+		{"in use", "used", "", 409, inUse},
+		{"in use, with files", "used", "?deleteFiles=true", 409, inUse},
+		{"holds restore points", "points", "", 409, holds},
+		{"busy", "used busy", "", 409, busy},
+		{"busy, forced with files", "used busy", "?force=true&deleteFiles=true", 409, busy},
+		{"busy and in use, with files", "used busy", "?deleteFiles=true", 409, inUse},
+		{"location shared, with files", "twin", "?deleteFiles=true", 400, noCleanup},
+		{"forced", "used", "?force=true", 200, "{" + removed},
+		{"forced, partial cleanup", "used", "?force=true&deleteFiles=true", 200, `{"cleanup_error":"`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			h := newStorageHandlerForTest(t)
+			cfg := localCfg458(t.TempDir())
+			dest := db.StorageDestination{Name: "going", Type: "local", Config: cfg}
+			if tt.state == "legacy" {
+				dest.ReadOnly, dest.MigrationSource = true, "appdata.backup"
+			}
+			must := func(id int64, err error) int64 {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+				return id
+			}
+			id := must(h.db.CreateStorageDestination(dest))
+			switch {
+			case tt.state == "missing":
+				id = 999
+			case tt.state == "twin":
+				must(h.db.CreateStorageDestination(db.StorageDestination{Name: "twin", Type: "local", Config: cfg}))
+			case tt.state == "points":
+				seedPointOn(t, h.db, id)
+			case strings.HasPrefix(tt.state, "used"):
+				other := must(h.db.CreateStorageDestination(db.StorageDestination{Name: "other", Type: "local", Config: localCfg458(t.TempDir())}))
+				primary := must(h.db.CreateJob(db.Job{Name: "primary", StorageDestID: id, Enabled: true}))
+				secondary := must(h.db.CreateJob(db.Job{Name: "secondary", StorageDestID: other}))
+				if err := h.db.SetJobDestinations(t.Context(), secondary, []db.JobDestination{{StorageDestID: id}}); err != nil {
+					t.Fatal(err)
+				}
+				run := must(h.db.CreateJobRun(db.JobRun{JobID: primary, Status: "success", BackupType: "full"}))
+				// A top-level folder is a path the cleanup refuses to delete.
+				must(h.db.CreateRestorePoint(db.RestorePoint{JobRunID: run, JobID: primary, StorageDestID: id, BackupType: "full", StoragePath: "top", Metadata: "{}"}))
+			}
+			if strings.HasSuffix(tt.state, "busy") {
+				t.Cleanup(maintlock.HoldDestination(h.db, id))
+			}
+			w := httptest.NewRecorder()
+			h.Delete(w, reqWithID(http.MethodDelete, "/x"+tt.query, idStr(id), nil))
+			got := strings.TrimSpace(w.Body.String())
+			if strings.HasSuffix(tt.name, "partial cleanup") {
+				if !strings.HasSuffix(got, removed) {
+					t.Errorf("body = %s, want it to end %s", got, removed)
+				}
+				got = got[:min(len(got), len(tt.body))]
+			}
+			if w.Code != tt.status || got != tt.body {
+				t.Errorf("got %d %s\nwant %d %s", w.Code, w.Body.String(), tt.status, tt.body)
+			}
+		})
 	}
 }

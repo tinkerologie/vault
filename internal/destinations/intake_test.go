@@ -3,6 +3,7 @@ package destinations
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -13,11 +14,28 @@ import (
 	"github.com/tinkerologie/vault/internal/runner"
 )
 
-// effects records, in order, what Destination Intake did after a change.
-type effects struct{ log []string }
+// effects records, in order, what Destination Intake did after a change. Backup
+// files are deleted by a real Runner.
+type effects struct {
+	log    []string
+	runner *runner.Runner
+	// cleaning, when set, runs while backup files are being deleted.
+	cleaning func()
+}
 
 func (e *effects) Broadcast(data map[string]any) {
-	e.log = append(e.log, data["type"].(string)+":"+data["entity"].(string))
+	event := data["type"].(string)
+	if entity, ok := data["entity"].(string); ok {
+		event += ":" + entity
+	}
+	e.log = append(e.log, event)
+}
+
+func (e *effects) CleanupStorageDestinationHeld(dest db.StorageDestination) error {
+	if e.cleaning != nil {
+		e.cleaning()
+	}
+	return e.runner.CleanupStorageDestinationHeld(dest)
 }
 
 func (e *effects) take() []string {
@@ -33,7 +51,7 @@ func newIntake(t *testing.T) (*Intake, *db.DB, *effects) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = d.Close() })
-	e := &effects{}
+	e := &effects{runner: runner.New(d, nil, make([]byte, 32))}
 	return New(d, e, func() { e.log = append(e.log, "flush") }), d, e
 }
 
@@ -398,5 +416,55 @@ func TestSwitchToOnDemandClearsTheStaleHealthFailure(t *testing.T) {
 	saved, err := i.Update(dest.ID, Change{HealthCheckOnDemand: new(true)})
 	if err != nil || saved.LastHealthCheckStatus != "" || saved.BreakerState != "closed" {
 		t.Errorf("status %q, breaker %q (err %v), want both cleared", saved.LastHealthCheckStatus, saved.BreakerState, err)
+	}
+}
+
+// The check and the write are one step, so two simultaneous changes cannot both
+// find a location free (#1073).
+func TestSimultaneousChangesDoNotShareALocation(t *testing.T) {
+	i, d, _ := newIntake(t)
+	i.onChange, i.runner = nil, nil
+	for round := range 25 {
+		shared := t.TempDir()
+		mover := local(t, fmt.Sprintf("mover-%d", round))
+		mover.DedupEnabled = true
+		mover = create(t, i, mover)
+		changes := []func() error{
+			func() error {
+				_, err := i.Update(mover.ID, Change{Config: new(localConfig(shared))})
+				return err
+			},
+		}
+		for n := range 3 {
+			changes = append(changes, func() error {
+				_, err := i.Create(db.StorageDestination{
+					Name: fmt.Sprintf("new-%d-%d", round, n), Type: "local", Config: localConfig(shared), DedupEnabled: true,
+				})
+				return err
+			})
+		}
+		start, errs := make(chan struct{}), make(chan error, len(changes))
+		for _, change := range changes {
+			go func() { <-start; errs <- change() }()
+		}
+		close(start)
+		for range changes {
+			if err := <-errs; err != nil && !errors.Is(err, runner.ErrDedupLocationShared) {
+				t.Fatal(err)
+			}
+		}
+		dests, err := d.ListStorageDestinations()
+		if err != nil {
+			t.Fatal(err)
+		}
+		there := 0
+		for _, dest := range dests {
+			if dest.Config == localConfig(shared) {
+				there++
+			}
+		}
+		if there != 1 {
+			t.Fatalf("round %d: %d Deduplicated Destinations in one location, want 1", round, there)
+		}
 	}
 }

@@ -1,6 +1,9 @@
 package destinations
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 // ValidationError reports caller-supplied input that Destination Intake
 // refused. Its message is safe to show to the caller.
@@ -30,3 +33,31 @@ var ErrNotFound = errors.New("storage destination not found")
 // ErrReadOnlyLegacy refuses a change to a read-only legacy Destination, which
 // holds imported history (ADR 0013).
 var ErrReadOnlyLegacy = errors.New("read-only legacy storage destinations cannot be modified")
+
+// ErrReadOnlyLegacyDelete refuses to delete a read-only legacy Destination.
+var ErrReadOnlyLegacyDelete = errors.New("read-only legacy storage destinations cannot be deleted")
+
+// ErrBusy refuses a delete while other work holds the Destination (ADR 0006).
+var ErrBusy = errors.New("storage destination is in use by a backup, import or maintenance task; try again when it finishes")
+
+// ErrLocationEmptying refuses a location whose backup files are being deleted
+// together with another Destination.
+var ErrLocationEmptying = errors.New("the backup files in this location are being deleted with another storage destination; try again when that finishes")
+
+// ErrNoRunner is returned when there is no Runner to delete backup files.
+var ErrNoRunner = errors.New("runner not configured")
+
+// InUseError refuses to delete a Destination that Jobs use as their Primary or
+// that still holds Restore Points (#857). SecondaryJobs alone do not refuse it.
+type InUseError struct {
+	PrimaryJobs   int
+	SecondaryJobs int
+	RestorePoints int
+}
+
+func (e *InUseError) Error() string {
+	if e.PrimaryJobs > 0 {
+		return fmt.Sprintf("%d jobs still reference it", e.PrimaryJobs)
+	}
+	return fmt.Sprintf("it still holds %d restore points", e.RestorePoints)
+}

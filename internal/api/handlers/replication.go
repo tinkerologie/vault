@@ -9,7 +9,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tinkerologie/vault/internal/anomaly"
 	"github.com/tinkerologie/vault/internal/credentials"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/replication"
@@ -83,67 +82,18 @@ type SyncerProvider = func() *replication.Syncer
 
 // ReplicationHandler handles CRUD and sync operations for replication sources.
 type ReplicationHandler struct {
-	db             *db.DB
-	getSyncer      SyncerProvider
-	syncs          sync.WaitGroup
-	serverKey      []byte
-	schedReload    ScheduleReloader
-	broadcaster    Broadcaster
-	onConfigChange ConfigChangeHook
-}
-
-// SetConfigChangeHook registers a function called after replication source
-// mutations (typically used by the daemon to flush the DB snapshot to USB
-// flash).
-func (h *ReplicationHandler) SetConfigChangeHook(fn ConfigChangeHook) {
-	h.onConfigChange = fn
-}
-
-// notifyConfigChange invokes the persistence hook if one is registered.
-func (h *ReplicationHandler) notifyConfigChange() {
-	if h.onConfigChange != nil {
-		h.onConfigChange()
-	}
-}
-
-// Broadcaster is the minimal interface ReplicationHandler needs to publish
-// `config_changed` WebSocket events. *runner.Runner satisfies it via its
-// public Broadcast method.
-type Broadcaster interface {
-	Broadcast(map[string]any)
+	db        *db.DB
+	getSyncer SyncerProvider
+	syncs     sync.WaitGroup
+	serverKey []byte
+	// sources deletes a source and runs the effects of a saved change. It is
+	// shared with the MCP adapter.
+	sources *replication.Sources
 }
 
 // NewReplicationHandler creates a new ReplicationHandler.
-func NewReplicationHandler(database *db.DB, getSyncer SyncerProvider, serverKey []byte, reload ScheduleReloader, b Broadcaster) *ReplicationHandler {
-	return &ReplicationHandler{
-		db:          database,
-		getSyncer:   getSyncer,
-		serverKey:   serverKey,
-		schedReload: reload,
-		broadcaster: b,
-	}
-}
-
-// broadcastConfigChange sends a `config_changed` WebSocket event so that
-// the Dashboard's 3-2-1 compliance widget and other derived UI state
-// re-fetch without a manual page reload.
-func (h *ReplicationHandler) broadcastConfigChange() {
-	if h.broadcaster == nil {
-		return
-	}
-	h.broadcaster.Broadcast(map[string]any{
-		"type":   "config_changed",
-		"entity": "replication",
-	})
-}
-
-// reloadScheduler triggers a scheduler reload, logging any errors.
-func (h *ReplicationHandler) reloadScheduler() {
-	if h.schedReload != nil {
-		if err := h.schedReload(); err != nil {
-			log.Printf("Warning: scheduler reload failed: %v", err)
-		}
-	}
+func NewReplicationHandler(database *db.DB, getSyncer SyncerProvider, serverKey []byte, sources *replication.Sources) *ReplicationHandler {
+	return &ReplicationHandler{db: database, getSyncer: getSyncer, serverKey: serverKey, sources: sources}
 }
 
 // replicationResponse is a source as the API shows it: the API key is masked,
@@ -275,10 +225,8 @@ func (h *ReplicationHandler) Create(w http.ResponseWriter, r *http.Request) {
 	}
 	src.ID = id
 
-	h.reloadScheduler()
+	h.sources.Changed()
 	respondJSON(w, http.StatusCreated, newReplicationResponse(src))
-	h.broadcastConfigChange()
-	h.notifyConfigChange()
 }
 
 // Get returns a single replication source.
@@ -424,10 +372,8 @@ func (h *ReplicationHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.reloadScheduler()
+	h.sources.Changed()
 	respondJSON(w, http.StatusOK, newReplicationResponse(src))
-	h.broadcastConfigChange()
-	h.notifyConfigChange()
 }
 
 // Delete removes a replication source and its replicated jobs.
@@ -437,23 +383,11 @@ func (h *ReplicationHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Delete replicated jobs first.
-	if err := h.db.DeleteReplicatedJobs(id); err != nil {
-		log.Printf("Warning: failed to delete replicated jobs for source %d: %v", id, err) // #nosec G706 //nolint:gosec // id is int64 from URL param
-	}
-
-	if err := h.db.DeleteReplicationSource(id); err != nil {
+	if err := h.sources.Delete(id); err != nil {
 		respondInternalError(w, err)
 		return
 	}
-
-	h.reloadScheduler()
 	w.WriteHeader(http.StatusNoContent)
-	h.broadcastConfigChange()
-	h.notifyConfigChange()
-	if h.broadcaster != nil {
-		h.broadcaster.Broadcast(anomaly.ScopeDeletedEvent("replication_source_id", id))
-	}
 }
 
 // TestConnection tests connectivity to a replication target.

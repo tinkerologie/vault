@@ -63,3 +63,21 @@ func TestMCPCreateStorageNames(t *testing.T) {
 		t.Errorf("name = %q (err %v), want it trimmed", dest.Name, err)
 	}
 }
+
+func TestMCPDeleteStorageRefusesLegacyDestination(t *testing.T) {
+	session, d := setupTest(t)
+	id, err := d.CreateStorageDestination(db.StorageDestination{
+		Name: "Imported AppData", Type: "local", Config: `{"path":"/tmp/vault-mcp-legacy"}`,
+		ReadOnly: true, MigrationSource: "appdata.backup",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := callToolRaw(t, session, context.Background(), "delete_storage", map[string]any{"id": id})
+	if !r.IsError || !strings.Contains(resultText(r), "read-only legacy") {
+		t.Errorf("delete_storage on a legacy destination = %s, want a read-only legacy refusal", resultText(r))
+	}
+	if _, err := d.GetStorageDestination(id); err != nil {
+		t.Errorf("the refused delete removed the legacy destination: %v", err)
+	}
+}
