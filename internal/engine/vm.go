@@ -184,6 +184,14 @@ func (h *VMHandler) Close() error {
 // libvirtd that stops answering would keep the call and its connection forever.
 var vmListTimeout = time.Minute
 
+// vmProbeTimeout bounds ProbeActivity, which a backup waits for with the Runner's
+// lock held. vmCheckpointTimeout bounds DeleteCheckpoint, for which QEMU can have to
+// merge a dirty bitmap of each disk. Variables only so that tests can shorten them.
+var (
+	vmProbeTimeout      = time.Minute
+	vmCheckpointTimeout = 5 * time.Minute
+)
+
 // ListItems enumerates all libvirt domains as BackupItems.
 func (h *VMHandler) ListItems() ([]BackupItem, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), vmListTimeout)
@@ -580,6 +588,18 @@ func (h *VMHandler) DeleteCheckpoint(domainName, checkpointName string) error {
 	if checkpointName == "" {
 		return nil
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), vmCheckpointTimeout)
+	defer cancel()
+	stopAbort := h.abortLibvirtOnCancel(ctx, 0)
+	err := h.deleteCheckpoint(domainName, checkpointName)
+	stopAbort()
+	if h.aborted {
+		return fmt.Errorf("deleting checkpoint %s: libvirt did not answer within %s", checkpointName, vmCheckpointTimeout)
+	}
+	return err
+}
+
+func (h *VMHandler) deleteCheckpoint(domainName, checkpointName string) error {
 	dom, err := h.conn.DomainLookupByName(domainName)
 	if err != nil {
 		if isLibvirtNoDomainError(err) {
@@ -1734,12 +1754,19 @@ func checkStagingSpaceForDisks(destDir, vmName string, disks []domainDisk) error
 // comes from the cpuTime delta of DomainGetInfo across ~1s; network stats
 // are not sampled in this first cut (CPU is a strong busy proxy for VMs and
 // needs no XML interface parsing). Failures return an unknown sample
-// (fail-open).
+// (fail-open), and so does a libvirtd that stops answering.
+func (h *VMHandler) ProbeActivity(ctx context.Context, name string) ActivitySample {
+	ctx, cancel := context.WithTimeout(ctx, vmProbeTimeout)
+	defer cancel()
+	defer h.abortLibvirtOnCancel(ctx, 0)()
+	return h.sampleActivity(ctx, name)
+}
+
 // vmActivitySampleInterval is the CPU sampling window for ProbeActivity. A
 // variable only so tests can shorten it; production never reassigns it.
 var vmActivitySampleInterval = 1 * time.Second
 
-func (h *VMHandler) ProbeActivity(ctx context.Context, name string) ActivitySample {
+func (h *VMHandler) sampleActivity(ctx context.Context, name string) ActivitySample {
 	dom, err := h.conn.DomainLookupByName(name)
 	if err != nil {
 		return ActivitySample{}

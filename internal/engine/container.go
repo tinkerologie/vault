@@ -25,6 +25,7 @@ import (
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
 
+	"github.com/tinkerologie/vault/internal/bounded"
 	"github.com/tinkerologie/vault/internal/bufpool"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
@@ -190,6 +191,22 @@ func safeVolumeArchiveName(name string) bool {
 	return strings.Contains(name, ".tar")
 }
 
+// readStagedMeta reads one of the small JSON files of a staged backup. Its content
+// comes from backup storage, so its size is limited.
+func readStagedMeta(dir, name string) ([]byte, error) {
+	f, err := os.Open(filepath.Join(dir, name)) // #nosec G304 — dir is a vault-controlled staging directory
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if info, err := f.Stat(); err != nil {
+		return nil, err
+	} else if info.Size() > bounded.ManifestBytes {
+		return nil, fmt.Errorf("%w of %d bytes", bounded.ErrTooLarge, bounded.ManifestBytes)
+	}
+	return bounded.ReadAll(f, bounded.ManifestBytes)
+}
+
 // readVolumeManifest reads a staged restore point's volumes.json, reporting
 // separately whether the file was present at all.
 //
@@ -198,7 +215,7 @@ func safeVolumeArchiveName(name string) bool {
 // written. Treating a corrupt manifest as absent would re-enable the
 // loop-position fallback and hand mounts each other's archives (issue #352).
 func readVolumeManifest(dir string) ([]VolumeManifestEntry, bool, error) {
-	data, err := os.ReadFile(filepath.Join(dir, "volumes.json")) // #nosec G304 — dir is a vault-controlled staging directory
+	data, err := readStagedMeta(dir, volumesFile)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, false, nil
@@ -1742,7 +1759,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 		// Save volumes manifest so restore knows which mounts were backed up.
 		if len(manifest) > 0 {
 			manifestData, _ := json.MarshalIndent(manifest, "", "  ")
-			manifestPath := filepath.Join(destDir, "volumes.json")
+			manifestPath := filepath.Join(destDir, volumesFile)
 			if err := os.WriteFile(manifestPath, manifestData, 0600); err != nil {
 				log.Printf("engine: warning: failed to write volumes manifest: %v", err)
 			}
@@ -2019,8 +2036,7 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 
 	// Step 1: Read and authorise the container config.
 	progress(item.Name, 5, "reading config")
-	configPath := filepath.Join(sourceDir, "config.json")
-	configData, err := os.ReadFile(configPath) // #nosec G304 — sourceDir is vault-controlled temp directory
+	configData, err := readStagedMeta(sourceDir, "config.json")
 	if err != nil {
 		return fmt.Errorf("reading config: %w", err)
 	}

@@ -2,6 +2,7 @@ package drill
 
 import (
 	"path"
+	"slices"
 	"strings"
 )
 
@@ -43,7 +44,7 @@ func (l Listing) DownloadBytesFor(paths []string) int64 {
 				total += v.Size
 				continue
 			}
-			if dest := normaliseContainerPath(v.Destination); dest != "" && volumeSelectedNormalised(normPaths, dest, normDests) {
+			if slices.ContainsFunc(normaliseContainerPaths(v.Destinations), func(dest string) bool { return volumeSelectedNormalised(normPaths, dest, normDests) }) {
 				total += v.Size
 			}
 		}

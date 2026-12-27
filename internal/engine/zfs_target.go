@@ -5,6 +5,12 @@ import (
 	"strings"
 )
 
+// The files that every backup of a ZFS dataset has.
+const (
+	ZFSMetaFile = "zfs_meta.json" // its details
+	ZFSSendFile = "send.zfs"      // the stream of zfs send
+)
+
 // ValidZFSDatasetName reports whether name is a filesystem or volume name zfs
 // would accept as a receive target.
 func ValidZFSDatasetName(name string) bool { return validZFSDatasetName(name) }

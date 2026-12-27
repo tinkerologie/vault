@@ -44,7 +44,7 @@ func MergeContainerChainStagingSelected(ctx context.Context, stepDirs []string, 
 	}
 
 	// Plain sidecars: newest step wins.
-	for _, name := range []string{"config.json", "template.xml", "volumes.json"} {
+	for _, name := range []string{"config.json", "template.xml", volumesFile} {
 		for _, stepDir := range slices.Backward(stepDirs) {
 			src := filepath.Join(stepDir, name)
 			if _, err := os.Stat(src); err == nil {
@@ -59,7 +59,11 @@ func MergeContainerChainStagingSelected(ctx context.Context, stepDirs []string, 
 		return err
 	}
 
-	if err := checkMergeArchives(ctx, stepDirs, outDir, selection); err != nil {
+	steps, err := readVolumeSteps(stepDirs)
+	if err != nil {
+		return err
+	}
+	if err := checkMergeArchives(ctx, stepDirs, steps, selection); err != nil {
 		return err
 	}
 
@@ -125,17 +129,19 @@ func MergeContainerChainStagingSelected(ctx context.Context, stepDirs []string, 
 	// upgrade. Each step's volumes.json maps its archive names to mount
 	// sources, which is the identity both naming schemes share.
 	// When any step has such a map, the others have to agree with it.
-	_, err := os.Stat(filepath.Join(outDir, "volumes.json"))
-	chainMapped := err == nil
+	chainMapped := slices.ContainsFunc(steps, func(s *VolumeStep) bool { return !s.NoMap })
 	perStep := make([]map[string]string, len(stepDirs))   // canonical base -> archive base in that step
-	stepDests := make([]map[string]string, len(stepDirs)) // archive base -> mount destination
-	stepAllDests := make([][]string, len(stepDirs))
+	readers := make([]map[string][]string, len(stepDirs)) // archive base -> mount destinations in the newest step
+	var allDests []string
+	if chainMapped && selection != nil {
+		allDests = steps[len(steps)-1].Destinations()
+	}
 	canonical := map[string]struct{}{}
 	for i, dir := range stepDirs {
-		if selection != nil {
-			stepDests[i], stepAllDests[i] = stepVolumeDestinations(dir)
+		if chainMapped && selection != nil {
+			readers[i] = steps[i].Readers(steps[len(steps)-1])
 		}
-		byCanonical, err := canonicalVolumeArchives(dir, chainMapped)
+		byCanonical, err := canonicalVolumeArchives(dir, steps[i], chainMapped)
 		if err != nil {
 			return fmt.Errorf("step %d of the backup chain: %w", i+1, err)
 		}
@@ -158,16 +164,27 @@ func MergeContainerChainStagingSelected(ctx context.Context, stepDirs []string, 
 		}
 		// Overlay each step's archive, oldest first. A step that did not
 		// archive this volume (unchanged) simply has no matching archive.
-		// Of a single file only the newest archive counts. An older one can hold
-		// a folder that was at the same source, or a file with another name.
+		// Of a single file only the newest archive counts, and what takes the
+		// place of one is stored in full (ArchivesRead).
 		var newest string
-		var singleFile bool
+		first := 0 // the oldest step that counts
 		for i, dir := range slices.Backward(stepDirs) {
-			if stepBase, ok := perStep[i][base]; ok {
-				if newest = mergeSource(ctx, dir, stepBase); newest != "" {
-					singleFile = holdsSingleFile(dir, stepBase)
-					break
-				}
+			stepBase, ok := perStep[i][base]
+			if !ok {
+				continue
+			}
+			archive := mergeSource(ctx, dir, stepBase)
+			if archive == "" {
+				continue
+			}
+			file := steps[i].holdsSingleFile(stepBase)
+			if newest == "" {
+				newest = archive
+			} else if file {
+				break
+			}
+			if first = i; file {
+				break
 			}
 		}
 		listing, listed := readStagedListing(newest)
@@ -177,20 +194,19 @@ func MergeContainerChainStagingSelected(ctx context.Context, stepDirs []string, 
 		}
 		for i, dir := range stepDirs {
 			stepBase, ok := perStep[i][base]
-			if !ok {
+			if !ok || i < first {
 				continue
 			}
 			archive, err := findArchive(dir, stepBase)
-			if err != nil || singleFile && archive != newest {
+			if err != nil {
 				continue
 			}
 			var include []string
-			if dest, known := stepDests[i][stepBase]; known {
-				rels, selected := containerVolumeIncludes(selection, dest, stepAllDests[i])
-				if !selected {
+			if dests, known := readers[i][stepBase]; known {
+				var selected bool
+				if include, selected = mergeIncludes(selection, dests, allDests); !selected {
 					continue
 				}
-				include = rels
 			}
 			if err := untarDirectoryFiltered(WithChainStep(ctx, replay, archive == newest), archive, work, include); err != nil {
 				return fmt.Errorf("extracting %s from %s: %w", stepBase, dir, err)
@@ -248,128 +264,161 @@ func mergeSource(ctx context.Context, stepDir, base string) string {
 	return ""
 }
 
-// checkMergeArchives fails when a step's volumes.json says that the step stored a
-// volume whose archive is not there, unless the restore takes nothing from it.
-// Merging without it would leave files out, or at an older version (#1085).
-// volumes.json in outDir is the newest step's.
-func checkMergeArchives(ctx context.Context, stepDirs []string, outDir string, selection []string) error {
-	newest, mapped, err := readVolumeManifest(outDir)
-	if err != nil || !mapped {
+// mergeIncludes is containerVolumeIncludes for an archive that is mounted at each of
+// dests.
+func mergeIncludes(selection, dests, allDests []string) (include []string, selected bool) {
+	for _, dest := range dests {
+		rels, wanted := containerVolumeIncludes(selection, dest, allDests)
+		if !wanted {
+			continue
+		}
+		if rels == nil {
+			return nil, true
+		}
+		include, selected = append(include, rels...), true
+	}
+	return include, selected
+}
+
+// readVolumeSteps reads what each staged step of a chain says of its volumes.
+func readVolumeSteps(stepDirs []string) ([]*VolumeStep, error) {
+	steps := make([]*VolumeStep, len(stepDirs))
+	for i, dir := range slices.Backward(stepDirs) {
+		manifest, mapped, err := readVolumeManifest(dir)
+		if err != nil {
+			return nil, fmt.Errorf("step %d of the backup chain: %w", i+1, err)
+		}
+		if mapped {
+			steps[i] = &VolumeStep{Volumes: manifest}
+			continue
+		}
+		config, err := readStagedMeta(dir, "config.json")
+		if err != nil && !os.IsNotExist(err) {
+			return nil, fmt.Errorf("step %d of the backup chain: reading config.json: %w", i+1, err)
+		}
+		entries, _ := os.ReadDir(dir) // a step without a folder stored nothing
+		names := make([]string, len(entries))
+		for n, e := range entries {
+			names[n] = e.Name()
+		}
+		var newest []VolumeManifestEntry
+		if i < len(steps)-1 {
+			newest = steps[len(steps)-1].Volumes
+		}
+		s := UnmappedStep(config, newest, names)
+		for n := range s.Volumes {
+			if v := &s.Volumes[n]; v.BackedUp && !v.IsFile {
+				archive := filepath.Join(dir, v.Archive)
+				_, statErr := os.Stat(archive + ListingSuffix)
+				v.IsFile = HoldsSingleFile(v.Source, statErr == nil, func() (TarIndex, error) { return readStagedList(archive + IndexSuffix) })
+			}
+		}
+		steps[i] = s
+	}
+	return steps, nil
+}
+
+// checkMergeArchives fails when the chain lost something that the restore needs.
+// Merging without it would leave files out, or at an older version (#1085). The
+// caller names what the restore can do without in WithUnneededArchives.
+func checkMergeArchives(ctx context.Context, stepDirs []string, steps []*VolumeStep, selection []string) error {
+	lost, err := LostVolumes(ctx, steps, func(i, at int) bool {
+		v := steps[i].Volumes[at]
+		_, err := resolveVolumeArchive(stepDirs[i], v.Archive, v.Source, v.Index)
+		return err == nil
+	})
+	if err != nil || len(lost) == 0 {
 		return err
 	}
-	_, dests := stepVolumeDestinations(outDir)
-	wanted := func(source string) bool {
-		return slices.ContainsFunc(newest, func(e VolumeManifestEntry) bool {
-			if e.Source != source || e.LeftOut() {
-				return false
-			}
-			_, selected := containerVolumeIncludes(selection, e.Destination, dests)
-			return selected
-		})
-	}
-	// Of a single file only the newest archive counts, and what takes the place of
-	// one is stored in full (#1084).
-	stored, replaced := map[string]bool{}, map[string]bool{}
-	for i, dir := range slices.Backward(stepDirs) {
-		manifest, _, err := readVolumeManifest(dir)
-		if err != nil {
-			return fmt.Errorf("chain step %s: %w", dir, err)
+	newest := steps[len(steps)-1]
+	dests := newest.Destinations()
+	for _, l := range lost {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		for _, e := range manifest {
-			if !e.BackedUp || e.Archive == "" || e.Source == "" || replaced[e.Source] || e.IsFile && stored[e.Source] || !wanted(e.Source) {
-				continue
+		if l.Loss == NeverStored {
+			continue
+		}
+		dir := stepDirs[l.Step]
+		if l.Loss == MapLost {
+			if !unneededArchive(ctx, dir, volumesFile) {
+				return fmt.Errorf("step %d of the backup chain: %w: %s is missing", l.Step+1, ErrVolumeUnknown, volumesFile)
 			}
-			if _, err := resolveVolumeArchive(dir, e.Archive, e.Source, e.Index); err != nil && !unneededArchive(ctx, dir, TarBaseName(e.Archive)) {
-				return fmt.Errorf("%w: %s of volume %s, in step %d of the backup chain", ErrVolumeArchiveMissing, filepath.Base(e.Archive), e.Destination, i+1)
+			continue
+		}
+		v := newest.Volumes[l.Volume]
+		if _, selected := containerVolumeIncludes(selection, v.Destination, dests); !selected {
+			continue
+		}
+		name, bases := "an archive", VolumeArchiveCandidates("", v.Source, -1)
+		if l.Loss == ArchiveLost {
+			v = steps[l.Step].Volumes[l.Entry]
+			bases = VolumeArchiveCandidates(v.Archive, v.Source, v.Index)
+			if v.Archive != "" {
+				name = filepath.Base(v.Archive)
 			}
-			stored[e.Source], replaced[e.Source] = true, e.IsFile
+		}
+		if !slices.ContainsFunc(bases, func(base string) bool { return unneededArchive(ctx, dir, base) }) {
+			return fmt.Errorf("%w: %s of volume %s, in step %d of the backup chain", ErrVolumeArchiveMissing, name, v.Destination, l.Step+1)
 		}
 	}
 	return nil
 }
 
-// holdsSingleFile reports whether a chain step's volumes.json says that the
-// archive holds a single-file mount.
-func holdsSingleFile(stepDir, archiveBase string) bool {
-	manifest, _, err := readVolumeManifest(stepDir)
-	return err == nil && slices.ContainsFunc(manifest, func(me VolumeManifestEntry) bool {
-		return me.IsFile && me.Archive != "" && TarBaseName(me.Archive) == archiveBase
+// holdsSingleFile reports whether the archive holds a single-file mount.
+func (s *VolumeStep) holdsSingleFile(archiveBase string) bool {
+	return slices.ContainsFunc(s.Volumes, func(v VolumeManifestEntry) bool {
+		return v.IsFile && v.BackedUp && slices.Contains(v.archiveBases(), archiveBase)
 	})
 }
 
 // readStagedListing reads the effective listing next to a staged archive. ok is false
 // when there is none, or it cannot be read.
 func readStagedListing(archive string) (listing TarIndex, ok bool) {
-	f, err := os.Open(archive + ListingSuffix) // #nosec G304 — archive is in a vault-controlled staging directory
-	if err != nil {
-		return TarIndex{}, false
-	}
-	defer f.Close()
-	listing, err = ReadTarIndex(f)
+	listing, err := readStagedList(archive + ListingSuffix)
 	return listing, err == nil
 }
 
-// stepVolumeDestinations maps each backed-up volume archive of a chain step
-// to its container mount destination, from the step's volumes.json, and
-// lists every destination. A step without a readable manifest maps nothing.
-func stepVolumeDestinations(stepDir string) (map[string]string, []string) {
-	out := map[string]string{}
-	data, err := os.ReadFile(filepath.Join(stepDir, "volumes.json")) // #nosec G304 — stepDir is a vault-controlled staging directory
+func readStagedList(path string) (TarIndex, error) {
+	f, err := os.Open(path) // #nosec G304 — path is in a vault-controlled staging directory
 	if err != nil {
-		return out, nil
+		return TarIndex{}, err
 	}
-	var manifest []VolumeManifestEntry
-	if json.Unmarshal(data, &manifest) != nil {
-		return out, nil
-	}
-	var all []string
-	for _, me := range manifest {
-		if me.Destination == "" {
-			continue
-		}
-		all = append(all, me.Destination)
-		if me.Archive != "" {
-			out[TarBaseName(me.Archive)] = me.Destination
-		}
-	}
-	return out, all
+	defer f.Close()
+	return ReadTarIndex(f)
 }
 
 // canonicalVolumeArchives maps each volume archive present in a chain step to
 // the canonical name for the volume it holds, keyed canonical -> as-found.
 //
-// The canonical name is derived from the mount source recorded in the step's
-// volumes.json, so an index-named archive and a stable-key-named archive for
-// the same volume land on the same key and get overlaid. A step with no
-// manifest (or an archive the manifest does not describe) keeps its own name,
-// which preserves the previous filename-only behaviour for that archive. An
-// unreadable step yields no archives, matching the merge's long-standing
-// skip-the-step contract.
+// The canonical name is derived from the mount source that step says the archive
+// holds, so an index-named archive and a stable-key-named archive for the same
+// volume land on the same key and get overlaid. An archive that the step does not
+// describe keeps its own name. An unreadable step yields no archives, matching the
+// merge's long-standing skip-the-step contract.
 //
-// chainMapped says that another step has a manifest. An archive that is named by
-// position in a step without one is then identified by the step's config.json, or
-// the merge fails: its files and those of the other steps would end up in two
-// archives, of which a restore reads one (#1086).
-func canonicalVolumeArchives(stepDir string, chainMapped bool) (map[string]string, error) {
+// chainMapped says that a step of the chain has a volumes.json. An archive that is
+// named by position in a step without one is then identified by the step's
+// config.json, or the merge fails: its files and those of the other steps would end
+// up in two archives, of which a restore reads one (#1086).
+func canonicalVolumeArchives(stepDir string, step *VolumeStep, chainMapped bool) (map[string]string, error) {
 	sourceByArchive := map[string]string{}
-	unmapped := false
-	if data, err := os.ReadFile(filepath.Join(stepDir, "volumes.json")); err == nil { // #nosec G304 — stepDir is a vault-controlled staging directory
-		// A manifest that exists but will not parse must stop the merge.
-		// Falling back to filename-only grouping here is what silently drops
-		// a base full's data when the chain spans the #352 naming change.
-		var manifest []VolumeManifestEntry
-		if err := json.Unmarshal(data, &manifest); err != nil {
-			return nil, fmt.Errorf("parsing volumes.json in chain step %s: %w", stepDir, err)
+	if !step.NoMap || chainMapped {
+		for _, v := range step.Volumes {
+			if v.Archive != "" && v.Source != "" {
+				sourceByArchive[TarBaseName(v.Archive)] = v.Source
+			}
 		}
-		for _, me := range manifest {
-			if me.Archive == "" || me.Source == "" {
+		for _, v := range step.Volumes {
+			if v.Archive != "" || !v.BackedUp || v.Source == "" {
 				continue
 			}
-			sourceByArchive[TarBaseName(me.Archive)] = me.Source
+			for _, base := range v.archiveBases() {
+				if _, taken := sourceByArchive[base]; !taken {
+					sourceByArchive[base] = v.Source
+				}
+			}
 		}
-	} else if chainMapped && os.IsNotExist(err) {
-		unmapped = true
-		sourceByArchive = positionalVolumeSources(stepDir)
 	}
 
 	entries, err := os.ReadDir(stepDir)
@@ -389,7 +438,7 @@ func canonicalVolumeArchives(stepDir string, chainMapped bool) (map[string]strin
 		canonicalBase := base
 		if source, ok := sourceByArchive[base]; ok {
 			canonicalBase = volumeArchiveBase(source)
-		} else if unmapped && positionalArchive.MatchString(base) {
+		} else if step.NoMap && chainMapped && positionalArchive.MatchString(base) {
 			return nil, fmt.Errorf("%w: %s, because the step has no volumes.json and its config.json does not say either", ErrVolumeUnknown, e.Name())
 		}
 		out[canonicalBase] = base
@@ -403,34 +452,9 @@ var ErrVolumeUnknown = errors.New("the backup does not say which volume an archi
 // positionalArchive matches the name an archive had before #352.
 var positionalArchive = regexp.MustCompile(`^volume_[0-9]{1,9}\.tar$`)
 
-// positionalVolumeSources maps the archive names that a step without volumes.json
-// can have to their volumes' sources. The position in a name is that of the mount
-// in the config.json of the same backup: every release that used such names wrote
-// both from one inspection of the container.
-func positionalVolumeSources(stepDir string) map[string]string {
-	out := map[string]string{}
-	data, err := os.ReadFile(filepath.Join(stepDir, "config.json")) // #nosec G304 — stepDir is a vault-controlled staging directory
-	if err != nil {
-		return out
-	}
-	var inspect struct {
-		Mounts []struct{ Source string }
-	}
-	if json.Unmarshal(data, &inspect) != nil {
-		return out
-	}
-	for i, mount := range inspect.Mounts {
-		if mount.Source != "" {
-			out[fmt.Sprintf("volume_%d.tar", i)] = mount.Source
-		}
-	}
-	return out
-}
-
 // mergeVolumeRoots completes the merged volumes.json from the chain's steps.
 func mergeVolumeRoots(stepDirs []string, outDir string) error {
-	path := filepath.Join(outDir, "volumes.json")
-	merged, err := os.ReadFile(path) // #nosec G304 — outDir is a vault-controlled staging directory
+	merged, err := readStagedMeta(outDir, volumesFile)
 	if os.IsNotExist(err) {
 		return nil
 	}
@@ -439,7 +463,11 @@ func mergeVolumeRoots(stepDirs []string, outDir string) error {
 	}
 	var steps [][]byte
 	for _, stepDir := range stepDirs {
-		if data, err := os.ReadFile(filepath.Join(stepDir, "volumes.json")); err == nil { // #nosec G304 — stepDir is a vault-controlled staging directory
+		data, err := readStagedMeta(stepDir, volumesFile)
+		if err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("reading volumes.json of an earlier chain step: %w", err)
+		}
+		if err == nil {
 			steps = append(steps, data)
 		}
 	}
@@ -447,7 +475,7 @@ func mergeVolumeRoots(stepDirs []string, outDir string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(path, completed, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(outDir, volumesFile), completed, 0o600); err != nil {
 		return fmt.Errorf("writing merged volumes.json: %w", err)
 	}
 	return nil

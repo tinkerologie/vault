@@ -20,6 +20,7 @@ import (
 type FakeHypervisor struct {
 	Refuse    error // connecting fails
 	MuteList  bool  // details of a listed VM never arrive
+	MuteCheck bool  // deleting a checkpoint never ends
 	ListErr   error // listing the VMs fails
 	BackupErr error // starting the backup job fails
 	DefineErr error // defining a restored VM fails
@@ -58,12 +59,17 @@ var backupTargetRE = regexp.MustCompile(`<target file="([^"]+)"`)
 func (f *FakeHypervisor) Install(t *testing.T) {
 	t.Helper()
 	fastVMPolling(t, time.Minute)
-	oldGrace, oldList := vmAbortGrace, vmListTimeout
+	oldGrace, oldList, oldProbe, oldCheckpoint := vmAbortGrace, vmListTimeout, vmProbeTimeout, vmCheckpointTimeout
 	vmAbortGrace = 10 * time.Millisecond
 	if f.MuteList {
-		vmListTimeout = 10 * time.Millisecond
+		vmListTimeout, vmProbeTimeout = 10*time.Millisecond, 10*time.Millisecond
 	}
-	t.Cleanup(func() { vmAbortGrace, vmListTimeout = oldGrace, oldList })
+	if f.MuteCheck {
+		vmCheckpointTimeout = 10 * time.Millisecond
+	}
+	t.Cleanup(func() {
+		vmAbortGrace, vmListTimeout, vmProbeTimeout, vmCheckpointTimeout = oldGrace, oldList, oldProbe, oldCheckpoint
+	})
 	f.Hung = make(chan struct{}, 1)
 
 	disk := filepath.Join(t.TempDir(), "vdisk1.img")
@@ -105,6 +111,10 @@ func (f *FakeHypervisor) Install(t *testing.T) {
 				return os.WriteFile(backupTargetRE.FindStringSubmatch(backupXML)[1], []byte("diskdata"), 0o600)
 			},
 			DomainCheckpointDeleteFn: func(libvirt.DomainCheckpoint) error {
+				if f.MuteCheck {
+					<-sock.gone
+					return errors.New("connection lost")
+				}
 				f.CheckpointsDeleted.Add(1)
 				return nil
 			},

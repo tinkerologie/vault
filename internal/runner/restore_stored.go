@@ -2,8 +2,11 @@ package runner
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"path"
 	"path/filepath"
@@ -20,11 +23,30 @@ import (
 // recorded and the Destination does not hold any more (#1085).
 var errIncompleteBackup = errors.New("the backup is incomplete")
 
-// unneededArchives names, by Restore Point, the archives that are gone and that
-// the restore takes nothing from: their names up to ".tar".
-type unneededArchives map[int64][]string
+// storedFiles is what checkStoredFiles found out for the restore.
+type storedFiles struct {
+	// unneeded names, by Restore Point, what is gone and what the restore can do
+	// without: an archive by its name up to ".tar", or volumes.json.
+	unneeded map[int64][]string
+	// newest is the last step of a container's chain, when its volumes.json can
+	// be read. A drill picks the archives of the other steps by its volumes.
+	newest *engine.VolumeStep
+}
 
-type unneededArchivesKey struct{}
+type storedFilesKey struct{}
+
+func storedFilesFrom(ctx context.Context) storedFiles {
+	found, _ := ctx.Value(storedFilesKey{}).(storedFiles)
+	return found
+}
+
+// unneededIn gives the merge and the restore the unneeded files of a step that is
+// staged in dir.
+func (s storedFiles) unneededIn(dir string, point int64, into map[string]bool) {
+	for _, base := range s.unneeded[point] {
+		into[filepath.Join(dir, base)] = true
+	}
+}
 
 // storedStep is what one step of a Backup Chain recorded and stores of an item.
 type storedStep struct {
@@ -49,14 +71,12 @@ func (s storedStep) had() []string {
 //
 // The checksums of a Restore Point say which files there were. Without them
 // (Verify backup off, or an old backup) a folder always has its archive, and a
-// container's volumes.json names those of its volumes. What cannot be judged is
-// left to the restore itself. A Restore Drill makes its own checks, because it
-// needs fewer files.
-func (r *Runner) checkStoredFiles(ctx context.Context, chain []db.RestorePoint, itemName, itemType, passphrase string, filePaths []string) (unneededArchives, error) {
-	if engine.IsIsolatedDrill(ctx) {
-		return nil, nil
-	}
-	files := &recordedFiles{ctx: ctx, points: map[string]recordedPoint{}, opened: map[int64]storage.Adapter{}, listed: map[string]storage.Adapter{}}
+// container's volumes.json names those of its volumes; see also alwaysStored and
+// engine.LostVolumes. What cannot be judged is left to the restore itself. A
+// Restore Drill is not refused here, because it needs fewer files and makes its own
+// checks, but it can do without the same archives as a restore.
+func (r *Runner) checkStoredFiles(ctx context.Context, chain []db.RestorePoint, itemName, itemType, passphrase string, filePaths []string) (storedFiles, error) {
+	files := &recordedFiles{ctx: ctx, points: map[string]recordedPoint{}, opened: map[int64]storage.Adapter{}, listed: map[string]recordedPoint{}}
 	defer files.close()
 	q := itemSteps(chain, contents.Query{Name: itemName, Type: itemType})
 	unused := func(st contents.Step) bool { return st.Absent || st.Manifest != nil || st.Err != nil }
@@ -74,11 +94,11 @@ func (r *Runner) checkStoredFiles(ctx context.Context, chain []db.RestorePoint, 
 			continue
 		}
 		if err := files.add(r, q.Chain[i].Dir, rp, itemName); err != nil {
-			return nil, err
+			return storedFiles{}, err
 		}
 		item, err := rd.Open(q.Chain[i].Dir)
 		if err != nil && !storage.IsNotExist(err) {
-			return nil, fmt.Errorf("listing restore files: %w", err)
+			return storedFiles{}, fmt.Errorf("listing restore files: %w", err)
 		}
 		if err == nil {
 			for _, f := range item.Files() {
@@ -102,6 +122,10 @@ func (r *Runner) checkStoredFiles(ctx context.Context, chain []db.RestorePoint, 
 			if s.recorded == nil && (recorded || i == len(chain)-1 || !usesMergedRestoreChain(itemType)) {
 				gone = append(gone, fmt.Sprintf("restore point %d no longer holds any file of it", rp.ID))
 			}
+		} else if s.recorded == nil {
+			for _, file := range alwaysStored(itemType, s.stored, i == len(chain)-1) {
+				gone = append(gone, fmt.Sprintf("restore point %d no longer holds %s", rp.ID, file))
+			}
 		}
 	}
 
@@ -112,24 +136,33 @@ func (r *Runner) checkStoredFiles(ctx context.Context, chain []db.RestorePoint, 
 	}
 	lost, mapped, err := lostArchives(ctx, rd, q, steps, filePaths)
 	if err != nil {
-		return nil, err
+		return storedFiles{}, err
 	}
-	unneeded := unneededArchives{}
+	found := storedFiles{unneeded: map[int64][]string{}}
+	if itemType == "container" && len(q.Chain) > 0 {
+		if last, err := rd.Open(q.Chain[len(q.Chain)-1].Dir); err == nil {
+			if volumes, err := last.Volumes(); err == nil {
+				found.newest = volumeStep(volumes)
+			}
+		}
+	}
+	var neverStored []contents.LostArchive
 	for _, l := range lost {
 		s := steps[l.Step]
-		if l.Name == "" {
-			if l.Needed {
-				engine.RestoreWarningsFrom(ctx).Add(fmt.Sprintf(
-					"Volume %s of %s was not restored. Restore point %d left it out as unchanged, but no earlier one in the backup chain holds it.", l.Volume, itemName, s.point.ID))
-			}
+		if l.Loss == engine.NeverStored {
+			neverStored = append(neverStored, l)
 			continue
 		}
 		// The last step of a folder also restores the folder's own details.
 		if !l.Needed && (itemType != "folder" || l.Step < len(steps)-1 || len(filePaths) > 0) {
-			unneeded[s.point.ID] = append(unneeded[s.point.ID], engine.TarBaseName(l.Name))
+			found.unneeded[s.point.ID] = append(found.unneeded[s.point.ID], engine.TarBaseName(l.Name))
 			continue
 		}
-		file := fmt.Sprintf("restore point %d no longer holds %s", s.point.ID, l.Name)
+		name := l.Name
+		if l.Loss == engine.ArchiveUnknown {
+			name = "an archive"
+		}
+		file := fmt.Sprintf("restore point %d no longer holds %s", s.point.ID, name)
 		if l.Volume != "" {
 			file += fmt.Sprintf(" (volume %s)", l.Volume)
 		}
@@ -142,16 +175,48 @@ func (r *Runner) checkStoredFiles(ctx context.Context, chain []db.RestorePoint, 
 			}
 		}
 	}
+	if engine.IsIsolatedDrill(ctx) {
+		return found, nil
+	}
 	if len(gone) == 0 {
-		return unneeded, nil
+		for _, l := range neverStored {
+			if l.Needed {
+				engine.RestoreWarningsFrom(ctx).Add(fmt.Sprintf(
+					"Volume %s of %s was not restored. Restore point %d left it out as unchanged, but no earlier one in the backup chain holds it.", l.Volume, itemName, chain[len(chain)-1].ID))
+			}
+		}
+		return found, nil
 	}
 	const named = 5
 	more := ""
 	if n := len(gone) - named; n > 0 {
 		gone, more = gone[:named], fmt.Sprintf(", and %d more", n)
 	}
-	return nil, fmt.Errorf("%w: cannot restore %s, because %s%s. Nothing of it was changed. Choose another restore point or Destination, or save what is left with `vault recover`",
+	return storedFiles{}, fmt.Errorf("%w: cannot restore %s, because %s%s. Nothing of it was changed. Choose another restore point or Destination, or save what is left with `vault recover`",
 		errIncompleteBackup, itemName, strings.Join(gone, ", "), more)
+}
+
+// alwaysStored returns what a backup without checksums lost of the files that every
+// backup of its type has and that a restore needs from the step. For a folder and a
+// container's volumes lostArchives says more.
+func alwaysStored(itemType string, stored []string, last bool) (gone []string) {
+	switch itemType {
+	case "zfs":
+		for _, name := range []string{engine.ZFSSendFile, engine.ZFSMetaFile} {
+			if !hasLocal(stored, name) {
+				gone = append(gone, name)
+			}
+		}
+	case "plugin":
+		if !slices.ContainsFunc(stored, func(n string) bool { return strings.HasSuffix(localRestoreName(n), ".plg") }) {
+			gone = append(gone, "the plugin's .plg file")
+		}
+	case "container":
+		if last && !hasLocal(stored, "config.json") {
+			gone = append(gone, "config.json")
+		}
+	}
+	return gone
 }
 
 // lostArchives finds the archives of the item's file trees that are gone. mapped
@@ -174,6 +239,9 @@ func lostArchives(ctx context.Context, rd *contents.Reader, q contents.Query, st
 	default:
 		return nil, nil, fmt.Errorf("reading what the backup of %s holds: %w", q.Name, err)
 	}
+	if q.Type == "container" {
+		lost = recordedLosses(lost, steps)
+	}
 	for i, s := range steps {
 		mapped[i] = q.Type != "container" || !errors.Is(err, contents.ErrMissing) && hasLocal(s.stored, "volumes.json")
 	}
@@ -193,6 +261,32 @@ func lostArchives(ctx context.Context, rd *contents.Reader, q contents.Query, st
 		}
 	}
 	return lost, mapped, nil
+}
+
+// recordedLosses corrects what was worked out for the steps without a volumes.json
+// by what they recorded.
+func recordedLosses(lost []contents.LostArchive, steps []storedStep) []contents.LostArchive {
+	var out []contents.LostArchive
+	for _, l := range lost {
+		s := steps[l.Step]
+		stored := hasLocal(s.stored, "volumes.json")
+		switch {
+		case l.Loss == engine.NeverStored, l.Loss == engine.ArchiveLost && stored:
+		case stored:
+			continue // under a name that only the restore can read
+		case s.recorded == nil:
+		case l.Loss == engine.ArchiveLost:
+			continue // the checksums name it too; see neededFile
+		default:
+			// They show whether it was ever there. The merge does not know them.
+			if l.Loss == engine.ArchiveUnknown {
+				out = append(out, contents.LostArchive{Loss: engine.NeverStored, Step: len(steps) - 1, Volume: l.Volume, Needed: l.Needed})
+			}
+			l.Needed = false
+		}
+		out = append(out, l)
+	}
+	return out
 }
 
 // hadPluginConfig reports whether a step of a plugin stored a configuration, which
@@ -250,7 +344,7 @@ func neededFile(steps []storedStep, i int, itemType, name string, partial, mappe
 	case "folder":
 		return local == "folder_meta.json" && last && !partial
 	case "plugin":
-		return !isArchive(name, "config.tar")
+		return !isArchive(name, "config.tar") && local != engine.PluginMetaFile // see readPluginMeta
 	case "vm":
 		// The disks of the earlier steps are the layers below the last one's.
 		disk, _, _ := strings.Cut(local, ".")
@@ -283,9 +377,9 @@ func isArchive(name, archive string) bool {
 type recordedFiles struct {
 	storage.Adapter // nil: a contents.Reader only lists and reads
 	ctx             context.Context
-	points          map[string]recordedPoint   // by the item's folder
-	opened          map[int64]storage.Adapter  // by Destination
-	listed          map[string]storage.Adapter // by the path of a file
+	points          map[string]recordedPoint  // by the item's folder
+	opened          map[int64]storage.Adapter // by Destination
+	listed          map[string]recordedPoint  // by the path of a file
 }
 
 type recordedPoint struct {
@@ -327,15 +421,43 @@ func (f *recordedFiles) List(dir string) ([]storage.FileInfo, error) {
 	}
 	files, _, err = selectRestoreObjects(files, p.expected)
 	for _, file := range files {
-		f.listed[filepath.ToSlash(file.Path)] = p.adapter
+		f.listed[filepath.ToSlash(file.Path)] = p
 	}
 	return files, err
 }
 
 func (f *recordedFiles) Read(name string) (io.ReadCloser, error) {
-	adapter, ok := f.listed[name]
+	point, ok := f.listed[name]
 	if !ok {
 		return nil, fmt.Errorf("%s is not a file of this backup", name)
 	}
-	return storage.ReadContext(f.ctx, adapter, name)
+	rc, err := storage.ReadContext(f.ctx, point.adapter, name)
+	if err != nil {
+		return nil, err
+	}
+	want, ok := point.expected[path.Base(name)]
+	if !ok {
+		return rc, nil
+	}
+	return &checkedReader{ReadCloser: rc, name: path.Base(name), want: want, sum: sha256.New()}, nil
+}
+
+// checkedReader fails at the end of a file that does not match its checksum. The
+// check of stored files decides from lists that the restore itself may never
+// download, and so never verify.
+type checkedReader struct {
+	io.ReadCloser
+	name, want string
+	sum        hash.Hash
+}
+
+func (c *checkedReader) Read(p []byte) (int, error) {
+	n, err := c.ReadCloser.Read(p)
+	_, _ = c.sum.Write(p[:n])
+	if errors.Is(err, io.EOF) {
+		if got := hex.EncodeToString(c.sum.Sum(nil)); got != c.want {
+			return n, fmt.Errorf("checksum mismatch for %s: expected %s, got %s", c.name, c.want, got)
+		}
+	}
+	return n, err
 }

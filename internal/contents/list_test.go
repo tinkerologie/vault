@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"slices"
@@ -688,7 +689,7 @@ func TestLostArchives(t *testing.T) {
 		"single file, newest":    {"container", []step{{"volumes.json": volumesJSON(file), "volume_a.tar": nil}, {"volumes.json": volumesJSON(file)}}, nil, "1:/config:true"},
 		"single file, unchanged": {"container", []step{{"volumes.json": volumesJSON(file)}, {"volumes.json": volumesJSON(unchanged("/config"))}}, nil, "0:/config:true"},
 		"folder, then a file":    {"container", []step{{"volumes.json": volumesJSON(config)}, {"volumes.json": volumesJSON(file), "volume_a.tar": nil}}, nil, ""},
-		"file, then a folder":    {"container", []step{{"volumes.json": volumesJSON(file)}, {"volumes.json": volumesJSON(config), "volume_a.tar": nil}}, nil, "0:/config:false"},
+		"file, then a folder":    {"container", []step{{"volumes.json": volumesJSON(file)}, {"volumes.json": volumesJSON(config), "volume_a.tar": nil}}, nil, ""},
 		"no step stored it":      {"container", []step{{"volumes.json": volumesJSON(data), "volume_b.tar": nil}, {"volumes.json": volumesJSON(unchanged("/config"), unchanged("/data"))}}, nil, "1:/config:true"},
 		"another volume picked":  {"container", []step{{"volumes.json": volumesJSON(config, data), "volume_b.tar": nil}}, []string{"/data/x"}, "0:/config:false"},
 		"all stored again": {"container", []step{
@@ -729,4 +730,46 @@ func TestLostArchives(t *testing.T) {
 	}
 }
 
-func step1NoMap() stepFiles { return stepFiles{"config.json": []byte("{}")} }
+func step1NoMap() stepFiles { return stepFiles{"volume_a.tar": nil} }
+
+// countingStore counts how often each file is read.
+type countingStore struct {
+	*store
+	reads map[string]int
+}
+
+func (s countingStore) Read(name string) (io.ReadCloser, error) {
+	s.reads[name]++
+	return s.store.Read(name)
+}
+
+// Several steps of a tree can have lost their archive, for example after a cleanup
+// of the folder. The list of each step is still downloaded once (#1088).
+func TestLostArchivesReadsEachListOnce(t *testing.T) {
+	for itemType, base := range map[string]string{"container": "volume_a.tar", "folder": "data.tar"} {
+		s := countingStore{newStore(t), map[string]int{}}
+		var steps []stepFiles
+		for range 6 {
+			step := stepFiles{base + ".index.json": tree("x"), base + ".listing.json": tree("x")}
+			if itemType == "container" {
+				step["volumes.json"] = volumesJSON(stored("/config", base))
+			}
+			steps = append(steps, step)
+		}
+		lost, err := (&contents.Reader{Adapter: s}).LostArchives(t.Context(), s.chain(itemType, steps...), nil)
+		if err != nil || len(lost) != 6 {
+			t.Fatalf("lost %+v, %v", lost, err)
+		}
+		for i, l := range lost {
+			if l.Step != i || l.Needed != (i == 5) {
+				t.Errorf("lost[%d] = %+v", i, l)
+			}
+		}
+		for name, n := range s.reads {
+			// The index of a lost archive counts for it and for the steps before.
+			if n > 2 {
+				t.Errorf("%s was read %d times", name, n)
+			}
+		}
+	}
+}

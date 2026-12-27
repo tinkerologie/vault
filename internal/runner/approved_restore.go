@@ -165,9 +165,9 @@ func approvedRestoreOperatorDiagnostic(err error) string {
 		return "A restore filesystem ran out of space."
 	case errors.Is(err, fs.ErrPermission):
 		return "A restore file could not be accessed because of its permissions."
-	case errors.Is(err, fs.ErrNotExist):
+	case errors.Is(err, fs.ErrNotExist), errors.Is(err, engine.ErrVolumeArchiveMissing):
 		return "A required restore file is missing."
-	case errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, tar.ErrHeader), errors.Is(err, engine.ErrArchiveCutOff):
+	case errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, tar.ErrHeader), errors.Is(err, engine.ErrArchiveCutOff), errors.Is(err, engine.ErrVolumeUnknown):
 		return "A required restore archive is incomplete or invalid."
 	case errors.Is(err, engine.ErrRestoreNeedsApproval):
 		return "The container needs host-level access or another image, which a Restore Request cannot grant. Its volumes may already be restored. Use the Restore wizard to review and allow it."
