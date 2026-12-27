@@ -233,57 +233,6 @@ func TestOpenDedupManifestsSession(t *testing.T) {
 	})
 }
 
-// TestResolveItemManifestIDFromMetadata covers the multi-item dedup path
-// where the item-manifest mapping lives in metadata.
-func TestResolveItemManifestIDFromMetadata(t *testing.T) {
-	t.Parallel()
-	const hexID = "ababababababababababababababababababababababababababababababcdef"
-	rp := db.RestorePoint{
-		Metadata: `{"item_manifests":{"plex":"` + hexID + `","sonarr":"deadbeef"}}`,
-	}
-
-	id, ok := ResolveItemManifestID(rp, "plex")
-	if !ok {
-		t.Fatal("ResolveItemManifestID(plex) returned ok=false")
-	}
-	want, _ := hex.DecodeString(hexID)
-	for i := range id {
-		if id[i] != want[i] {
-			t.Errorf("byte %d: got %02x want %02x", i, id[i], want[i])
-		}
-	}
-}
-
-func TestResolveItemManifestIDFromRowFallback(t *testing.T) {
-	t.Parallel()
-	raw, _ := hex.DecodeString("1212121212121212121212121212121212121212121212121212121212121212")
-	rp := db.RestorePoint{ManifestID: raw}
-	id, ok := ResolveItemManifestID(rp, "any-item")
-	if !ok {
-		t.Fatal("ResolveItemManifestID with raw ManifestID returned ok=false")
-	}
-	if id[0] != 0x12 {
-		t.Errorf("first byte = %02x, want 12", id[0])
-	}
-}
-
-func TestResolveItemManifestIDNotDedup(t *testing.T) {
-	t.Parallel()
-	rp := db.RestorePoint{Metadata: `{}`}
-	if _, ok := ResolveItemManifestID(rp, "plex"); ok {
-		t.Error("ResolveItemManifestID on non-dedup restore point returned ok=true")
-	}
-}
-
-func TestResolveItemManifestIDBadHex(t *testing.T) {
-	t.Parallel()
-	// Hex too short / bad chars are silently skipped.
-	rp := db.RestorePoint{Metadata: `{"item_manifests":{"plex":"not-hex"}}`}
-	if _, ok := ResolveItemManifestID(rp, "plex"); ok {
-		t.Error("bad hex item_manifest should not resolve")
-	}
-}
-
 // TestRunDedupGCNonDedup covers the refuse branch; broadcasting to a nil
 // hub is also exercised here.
 func TestRunDedupGCNonDedup(t *testing.T) {

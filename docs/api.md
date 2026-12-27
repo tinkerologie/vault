@@ -333,6 +333,10 @@ and the copy of each item that uses staging. For selected classic archive items,
 expansion, so sufficient recorded space alone leaves the capacity check skipped.
 A space warning is advisory and leaves `ok` true when the other checks pass.
 
+The `metadata` check appears only when the Restore Point's record of its
+deduplicated data cannot be read. It is `fail` when the restore would refuse a
+selected item, and `warn` when Vault would restore the point as a classic one.
+
 For classic Backup Items, the `decryptable` check looks at the Restore Point's
 own files. It opens a small encrypted file of the Backup Chain with the supplied
 `passphrase`, so a later change of the Job's encryption or of the Backup
@@ -864,6 +868,8 @@ Vault masks secrets in storage responses. Send the masked value to keep the stor
 | GET    | `/mounts`              | List mounted Restore Points |
 | GET    | `/mounts/{id}`         | Get one mount               |
 | POST   | `/mounts/{id}/unmount` | Unmount a Restore Point     |
+
+A Restore Point is still mounted when some of its Backup Items cannot be read. The mount is then `active`, its `error` names the items it does not show, and the activity log has a warning.
 
 ## Replication
 

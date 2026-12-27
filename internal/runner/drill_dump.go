@@ -88,7 +88,7 @@ func (r *Runner) openDrillDump(ctx context.Context, rp db.RestorePoint, itemName
 	if err != nil {
 		return drillDumpSource{}, fmt.Errorf("adapter: %w", err)
 	}
-	if mID, isDedup := resolveManifestID(rp, itemName); isDedup {
+	if mID, isDedup, _ := rp.ItemManifest(itemName); isDedup {
 		src, err := r.openDedupDrillDump(withReadOnlyDestination(ctx), adapter, dest, mID)
 		if err != nil {
 			storage.CloseAdapter(adapter)

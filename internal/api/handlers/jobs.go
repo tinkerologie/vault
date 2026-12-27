@@ -768,7 +768,7 @@ func (h *JobHandler) RestorePointContents(w http.ResponseWriter, r *http.Request
 	// Dedup points carry a complete manifest and restore directly from it —
 	// no chain merge (and no resurrection, issue #231). Check before the
 	// chain branch so dedup increments browse as exactly their manifest.
-	if mID, isDedup := runner.ResolveItemManifestID(rp, itemName); isDedup {
+	if mID, isDedup, _ := rp.ItemManifest(itemName); isDedup {
 		// One repo open serves the item manifest and every volume
 		// sub-manifest it points at.
 		getManifest, closeSession, err := h.runner.OpenDedupManifestsContext(r.Context(), dest)
@@ -1028,7 +1028,7 @@ func (h *JobHandler) resolvedPointItemTypes(ctx context.Context, rp db.RestorePo
 // manifest for chunked points, otherwise the tar-index sidecar (decrypting
 // .age sidecars with the configured passphrase).
 func (h *JobHandler) itemIndexForPoint(ctx context.Context, getAdapter func() (storage.Adapter, error), rp db.RestorePoint, dest db.StorageDestination, itemName, itemType, archiveName string) (engine.TarIndex, error) {
-	if mID, isDedup := runner.ResolveItemManifestID(rp, itemName); isDedup {
+	if mID, isDedup, _ := rp.ItemManifest(itemName); isDedup {
 		getManifest, closeSession, err := h.runner.OpenDedupManifestsContext(ctx, dest)
 		if err != nil {
 			return engine.TarIndex{}, err

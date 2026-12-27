@@ -70,7 +70,7 @@ func (r *Runner) listFilesForDrill(ctx context.Context, rp db.RestorePoint, item
 	if err != nil {
 		return drill.Listing{}, fmt.Errorf("getting destination: %w", err)
 	}
-	if mID, isDedup := resolveManifestID(rp, itemName); isDedup {
+	if mID, isDedup, _ := rp.ItemManifest(itemName); isDedup {
 		getManifest, closeRepo, err := r.OpenDedupManifestsContext(withReadOnlyDestination(ctx), dest)
 		if err != nil {
 			return drill.Listing{}, err
