@@ -589,11 +589,9 @@ func (h *JobHandler) RestorePointContents(w http.ResponseWriter, r *http.Request
 	// Guard against browsing an item that this restore point never captured
 	// (e.g. an item added to the job after these backups ran). Without this
 	// the storage lookup below fails with a generic 500.
-	if members, known := rp.BackedUpItems(); known {
-		if _, ok := members[itemName]; !ok {
-			respondError(w, http.StatusNotFound, "this item is not in the selected restore point")
-			return
-		}
+	if rp.Lacks()(itemName) {
+		respondError(w, http.StatusNotFound, "this item is not in the selected restore point")
+		return
 	}
 	archiveName := strings.TrimSpace(r.URL.Query().Get("file"))
 	// Container manifests need synthetic-key resolution; folder and plugin
@@ -721,11 +719,10 @@ func (h *JobHandler) itemType(ctx context.Context, jobID int64, rp db.RestorePoi
 		return kind
 	}
 	// Only an item this point holds can have evidence worth reading.
-	if members, known := rp.BackedUpItems(); known {
-		if _, member := members[itemName]; member {
-			if kind := h.resolvedPointItemTypes(ctx, rp)([]string{itemName})[itemName]; kind != "" {
-				return kind
-			}
+	members, _ := rp.BackedUpItems()
+	if _, member := members[itemName]; member {
+		if kind := h.resolvedPointItemTypes(ctx, rp)([]string{itemName})[itemName]; kind != "" {
+			return kind
 		}
 	}
 	items, err := h.db.GetJobItems(jobID)
@@ -1481,12 +1478,9 @@ func itemTypeChangedError(name, recorded, current string) error {
 }
 
 func validateRestorePointTargets(point db.RestorePoint, targets []restoreTarget) error {
-	members, known := point.BackedUpItems()
-	if !known {
-		return nil
-	}
+	lacks := point.Lacks()
 	for _, target := range targets {
-		if _, ok := members[target.Name]; !ok {
+		if lacks(target.Name) {
 			return fmt.Errorf("%s is not in this restore point", target.Name)
 		}
 	}

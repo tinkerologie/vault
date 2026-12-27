@@ -7087,12 +7087,7 @@ func captureZFSResult(settings map[string]any, result *engine.BackupResult, item
 // determined (e.g. legacy restore points without per-item metadata), it fails
 // open (returns true) so existing restore chains continue without disruption.
 func rpContainsItem(rp db.RestorePoint, itemName string) bool {
-	members, known := rp.BackedUpItems()
-	if !known {
-		return true
-	}
-	_, ok := members[itemName]
-	return ok
+	return !rp.Lacks()(itemName)
 }
 
 // itemCapturedInParentRP reports whether the item was captured in the parent

@@ -203,10 +203,9 @@ func (h *FlashExportHandler) flashItem(rp db.RestorePoint, named string) (string
 		candidates = []string{named}
 	} else {
 		seen := map[string]bool{}
-		if members, known := rp.BackedUpItems(); known {
-			for name := range members {
-				seen[name] = true
-			}
+		members, _ := rp.BackedUpItems()
+		for name := range members {
+			seen[name] = true
 		}
 		if items, err := h.db.GetJobItems(rp.JobID); err == nil {
 			for _, it := range items {
@@ -219,11 +218,10 @@ func (h *FlashExportHandler) flashItem(rp db.RestorePoint, named string) (string
 		sort.Strings(candidates)
 	}
 	var found []string
+	lacks := rp.Lacks()
 	for _, name := range candidates {
-		if members, known := rp.BackedUpItems(); known {
-			if _, in := members[name]; !in {
-				continue
-			}
+		if lacks(name) {
+			continue
 		}
 		_, ok, err := h.runner.FlashRestorePoint(rp, name, "folder")
 		if err != nil {

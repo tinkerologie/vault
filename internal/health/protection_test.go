@@ -70,6 +70,23 @@ func TestProtectionClassifier(t *testing.T) {
 			wantBacked: []string{"container:plex", "container:sonarr"},
 		},
 		{
+			// Imported by a release that did not say which items were backed up.
+			name:        "an item added after an older import is not in it",
+			jobs:        []db.Job{daily},
+			items:       [][]db.JobItem{append(protectionItems(1, "plex", "added"), db.JobItem{JobID: 1, ItemType: "vm", ItemName: "win11"}, db.JobItem{JobID: 1, ItemType: "container", ItemName: "win11"})},
+			rps:         [][]db.RestorePoint{{protectionRP(recent, `{"imported":true,"item_manifests":{"plex":"ab"},"manifest_items":[{"name":"plex","type":"container"},{"name":"win11","type":"vm"}]}`)}},
+			wantBacked:  []string{"container:plex", "vm:win11"},
+			wantPending: []string{"container:added", "container:win11"},
+		},
+		{
+			name:        "an item added after an older classic import is not in it",
+			jobs:        []db.Job{daily},
+			items:       [][]db.JobItem{protectionItems(1, "plex", "added")},
+			rps:         [][]db.RestorePoint{{protectionRP(recent, `{"imported":true,"manifest_items":[{"name":"plex","type":"container"}]}`)}},
+			wantBacked:  []string{"container:plex"},
+			wantPending: []string{"container:added"},
+		},
+		{
 			name:  "one job with a recent backup is enough",
 			jobs:  []db.Job{daily, {ID: 2, Enabled: true, Schedule: "0 3 * * *"}},
 			items: [][]db.JobItem{protectionItems(1, "plex"), protectionItems(2, "plex")},
