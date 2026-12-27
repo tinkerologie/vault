@@ -644,8 +644,10 @@ func TestDrillMountsOwnership(t *testing.T) {
 			t.Fatal(err)
 		}
 		info, _ := os.Stat(m[0].host)
-		if info.Mode().Perm() != 0o700 {
-			t.Errorf("mode = %v", info.Mode())
+		// From PostgreSQL 18 the data is some folders below the volume, and the
+		// database user has to reach it through this one (#1095).
+		if info.Mode().Perm() != 0o711 {
+			t.Errorf("mode = %v, want one that lets the database user through", info.Mode())
 		}
 	})
 	t.Run("bad paths", func(t *testing.T) {

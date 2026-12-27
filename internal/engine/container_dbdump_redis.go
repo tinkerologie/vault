@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"archive/tar"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	mounttypes "github.com/moby/moby/api/types/mount"
+	"github.com/moby/moby/client"
 
 	"github.com/tinkerologie/vault/internal/safepath"
 )
@@ -915,6 +917,105 @@ func placeDumpBeforeStart(ctx context.Context, itemName string, r dumpReplay, du
 	}
 	log.Printf("engine: %s: %s snapshot placed at %s for the server to load at start-up", itemName, r.Kind, res.Path)
 	return true, ""
+}
+
+// redisDataMount returns the container path of the mount that the restored
+// container keeps its Redis/Valkey snapshot in, or "" when it has none. The data
+// was then in the container itself or in an anonymous volume, and the Database
+// Dump is the only copy of it (#1096).
+//
+// It counts every mount that the container is created with, whatever its source.
+// A volume can be named in the binds alone, and it can hold live data.
+func redisDataMount(layout RedisDataLayout, inspect restoreInspect) string {
+	snapshot := path.Join(layout.Dir, layout.DBFilename)
+	held := ""
+	consider := func(dest string) {
+		if dest = path.Clean(dest); pathWithin(dest, snapshot) && len(dest) > len(held) {
+			held = dest
+		}
+	}
+	for _, b := range inspect.HostConfig.Binds {
+		if parts := strings.SplitN(b, ":", 3); len(parts) >= 2 {
+			consider(parts[1])
+		}
+	}
+	for _, m := range inspect.HostConfig.Mounts {
+		if m.Type != mounttypes.TypeTmpfs && restorableVolume(string(m.Type), m.Source) {
+			consider(m.Target)
+		}
+	}
+	for _, m := range inspect.Mounts {
+		if backupableMount(m.Type) && restorableVolume(m.Type, m.Name) {
+			consider(m.Destination)
+		}
+	}
+	return held
+}
+
+// copyDumpIntoContainer copies a Redis/Valkey snapshot into the data directory of
+// a created container that has not started, when redisDataMount finds no mount.
+// It returns why it did not, or "".
+func (h *ContainerHandler) copyDumpIntoContainer(ctx context.Context, containerID string, layout RedisDataLayout, dumpPath string, tmpfs map[string]string) string {
+	switch {
+	case layout.AppendOnly:
+		return "AOF persistence is enabled (appendonly yes), so the server would ignore the snapshot"
+	case !validRedisFileName(layout.DBFilename):
+		return fmt.Sprintf("the RDB file name %q is not a plain file name", layout.DBFilename)
+	}
+	for dir := range tmpfs {
+		if pathWithin(path.Clean(dir), layout.Dir) {
+			return fmt.Sprintf("the data directory %s is kept in memory", layout.Dir)
+		}
+	}
+	// The archive has to name the size first, so the snapshot is read twice.
+	size, err := validatedRDB(ctx, dumpPath, io.Discard)
+	if err != nil {
+		return fmt.Sprintf("the snapshot cannot be used: %v", err)
+	}
+	pr, pw := io.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tw := tar.NewWriter(pw)
+		// Any user can read it, because the server's user is not known here. The
+		// official images hand it to that user when they start.
+		err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: layout.DBFilename, Mode: 0o644, Size: size, ModTime: time.Now()})
+		if err == nil {
+			_, err = validatedRDB(ctx, dumpPath, tw)
+		}
+		if err == nil {
+			err = tw.Close()
+		}
+		_ = pw.CloseWithError(err)
+	}()
+	_, err = h.cli.CopyToContainer(ctx, containerID, client.CopyToContainerOptions{DestinationPath: layout.Dir, Content: pr})
+	_ = pr.Close() // ends the writer when Docker did not read everything
+	<-done
+	if err != nil {
+		return fmt.Sprintf("copying the snapshot into the container failed: %v", err)
+	}
+	return ""
+}
+
+// validatedRDB writes the snapshot at dumpPath to w, uncompressed, and returns its
+// size. It fails when the snapshot is not complete and intact.
+func validatedRDB(ctx context.Context, dumpPath string, w io.Writer) (int64, error) {
+	f, err := os.Open(dumpPath) // #nosec G304 -- path derived from the restore staging directory
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	reader, closeReader, err := detectingReader(f)
+	if err != nil {
+		return 0, fmt.Errorf("decompressing it: %w", err)
+	}
+	defer func() { _ = closeReader() }()
+	v := NewRDBValidator(w)
+	n, err := io.Copy(v, ctxReader{ctx: ctx, r: reader})
+	if err != nil {
+		return n, err
+	}
+	return n, v.Finish()
 }
 
 // ctxReader stops a copy once ctx is cancelled.

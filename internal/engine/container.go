@@ -2750,7 +2750,7 @@ func (h *ContainerHandler) recreateAndStartContainerID(ctx context.Context, item
 	// Reason the dump ends up preserved rather than replayed, for the
 	// operator-facing log in Step 8. Defaults to the running-but-volume-newer
 	// case; overridden below for the not-running and not-ready cases.
-	dumpReason := "the restored volume is the newer, consistent copy"
+	dumpReason := "Vault loads it only when the volumes were backed up while the container ran"
 	if !inspect.State.Running {
 		dumpReason = "the container was not running"
 		// Docker creates a container without checking its networks, and only
@@ -2769,13 +2769,30 @@ func (h *ContainerHandler) recreateAndStartContainerID(ctx context.Context, item
 	// Redis/Valkey load dump.rdb at start-up, so their snapshot is placed
 	// into the restored data directory before the container starts — and
 	// only when no AOF files would make the server ignore it (#792).
-	if pendingDump != "" && replayAllowed && replay.beforeStart() {
-		progress(item.Name, 88, "placing database snapshot")
-		if placed, reason := placeDumpBeforeStart(ctx, item.Name, replay, pendingDump, binds, restoredHostMounts(mounts, inspect, restoreDest), inspect.restored.has); placed {
-			recordContainerCheck(ctx, ContainerDatabaseReplayed)
-			pendingDump = ""
-		} else {
-			dumpReason = reason
+	dataMissing := false // the restore wrote no mount that holds the data
+	if pendingDump != "" && replay.beforeStart() && !partialFileRestore(item) {
+		hostMounts := restoredHostMounts(mounts, inspect, restoreDest)
+		layout, unknown := redisPlacementLayout(replay, binds, hostMounts)
+		dataMount := redisDataMount(layout, inspect)
+		dataMissing = dataMount == "" || !inspect.restored.has(dataMount)
+		if dataMount == "" {
+			progress(item.Name, 88, "placing database snapshot")
+			if dumpReason = unknown; unknown == "" {
+				dumpReason = h.copyDumpIntoContainer(ctx, created.ID, layout, pendingDump, inspect.HostConfig.Tmpfs)
+			}
+			if dumpReason == "" {
+				log.Printf("engine: %s: %s snapshot copied into the container for the server to load at start-up", item.Name, replay.Kind)
+				recordContainerCheck(ctx, ContainerDatabaseReplayed)
+				pendingDump = ""
+			}
+		} else if replayAllowed {
+			progress(item.Name, 88, "placing database snapshot")
+			if placed, reason := placeDumpBeforeStart(ctx, item.Name, replay, pendingDump, binds, hostMounts, inspect.restored.has); placed {
+				recordContainerCheck(ctx, ContainerDatabaseReplayed)
+				pendingDump = ""
+			} else {
+				dumpReason = reason
+			}
 		}
 	}
 
@@ -2832,13 +2849,24 @@ func (h *ContainerHandler) recreateAndStartContainerID(ctx context.Context, item
 	// directory. Copy it somewhere durable and report the final path so the
 	// operator can locate it (and replay it manually if they choose).
 	if pendingDump != "" {
+		warn := func(format string, args ...any) {
+			// Leaving the database alone is what a restore of selected files is for.
+			if !partialFileRestore(item) {
+				RestoreWarningsFrom(ctx).Add(fmt.Sprintf(format, args...))
+			}
+		}
 		if saved, err := preserveDatabaseDump(ctx, pendingDump, restoreDest, inspect); err != nil {
 			log.Printf("engine: %s: WARNING could not preserve database dump %s: %v", item.Name, pendingDump, err)
+			warn("The Database Dump of %s was not loaded (%s), and Vault could not save it: %v. It is still in the backup.", item.Name, dumpReason, err)
 		} else if saved != "" {
 			progress(item.Name, 97, "database dump saved to "+saved)
 			log.Printf("engine: %s: database dump not reloaded (%s) — saved to %s for manual replay", item.Name, dumpReason, saved)
+			if dataMissing {
+				warn("The Database Dump of %s was not loaded (%s). It was saved to %s.", item.Name, dumpReason, saved)
+			}
 		} else {
 			log.Printf("engine: %s: database dump not reloaded (%s) and no durable restore location was available; it remains only in the temporary staging directory", item.Name, dumpReason)
+			warn("The Database Dump of %s was not loaded (%s), and there was no restored folder to save it in. It is still in the backup.", item.Name, dumpReason)
 		}
 	}
 	return created.ID, nil

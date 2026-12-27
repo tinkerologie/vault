@@ -23,6 +23,9 @@ type dockerClient interface {
 	ContainerStart(ctx context.Context, container string, options client.ContainerStartOptions) (client.ContainerStartResult, error)
 	ContainerStop(ctx context.Context, container string, options client.ContainerStopOptions) (client.ContainerStopResult, error)
 	ContainerRemove(ctx context.Context, container string, options client.ContainerRemoveOptions) (client.ContainerRemoveResult, error)
+	// CopyToContainer: a restore places a Redis or Valkey snapshot into a
+	// container whose data directory no mount holds (#1096).
+	CopyToContainer(ctx context.Context, container string, options client.CopyToContainerOptions) (client.CopyToContainerResult, error)
 	ContainerStats(ctx context.Context, container string, options client.ContainerStatsOptions) (client.ContainerStatsResult, error)
 	// ContainerLogs: Restore Drills (#794) read the tail of a throwaway
 	// database container's log when it fails.
