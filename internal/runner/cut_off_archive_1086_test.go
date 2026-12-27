@@ -259,36 +259,43 @@ func TestContainerChainWithoutTheFirstVolumeMap(t *testing.T) {
 		{"no config.json", "", "volume_0.tar", 0, true},
 		{"a config.json without that mount", inspect(config), "volume_0.tar", 0, true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			x := newIncompleteFixture(t, incompleteFormat{false, "none", "none"}, "app", "container", nil)
-			files := map[string]string{"image.tar": "i", "volume_0.tar": base, "volume_1.tar": library}
-			if tc.full != "" {
-				files["config.json"] = tc.full
-			}
-			full := x.store("full", 0, false, files)
-			latest := inspect(config, data)
-			if tc.index == 1 {
-				latest = inspect(data, config)
-			}
-			inc := x.store("incremental", full.ID, false, map[string]string{"config.json": latest, tc.archive: added, "volumes.json": volumes(tc.archive, tc.index)})
-			docker.taken()
-			dest, err := x.restore(inc, "")
-			if tc.refused {
-				x.refused(dest, err, "volume_", "step 1", "volumes.json")
-				if changes := docker.taken(); len(changes) > 0 {
-					t.Errorf("the refused restore changed Docker: %v", changes)
+		// The second time the later step lost its volumes.json too (#1088).
+		for _, mapped := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, a later map=%v", tc.name, mapped), func(t *testing.T) {
+				x := newIncompleteFixture(t, incompleteFormat{false, "none", "none"}, "app", "container", nil)
+				files := map[string]string{"image.tar": "i", "volume_0.tar": base, "volume_1.tar": library}
+				if tc.full != "" {
+					files["config.json"] = tc.full
 				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			for name, want := range map[string]string{"config/base.txt": "old", "config/both.txt": "new", "config/added.txt": "new", "data/library.txt": "old"} {
-				got, err := os.ReadFile(filepath.Join(dest, name))
-				if err != nil || string(got) != want {
-					t.Errorf("%s = %q (%v), want %q", name, got, err, want)
+				full := x.store("full", 0, false, files)
+				latest := inspect(config, data)
+				if tc.index == 1 {
+					latest = inspect(data, config)
 				}
-			}
-		})
+				later := map[string]string{"config.json": latest, tc.archive: added}
+				if mapped {
+					later["volumes.json"] = volumes(tc.archive, tc.index)
+				}
+				inc := x.store("incremental", full.ID, false, later)
+				docker.taken()
+				dest, err := x.restore(inc, "")
+				if tc.refused {
+					x.refused(dest, err, "volume_", "step 1", "volumes.json")
+					if changes := docker.taken(); len(changes) > 0 {
+						t.Errorf("the refused restore changed Docker: %v", changes)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				for name, want := range map[string]string{"config/base.txt": "old", "config/both.txt": "new", "config/added.txt": "new", "data/library.txt": "old"} {
+					got, err := os.ReadFile(filepath.Join(dest, name))
+					if err != nil || string(got) != want {
+						t.Errorf("%s = %q (%v), want %q", name, got, err, want)
+					}
+				}
+			})
+		}
 	}
 }

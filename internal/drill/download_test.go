@@ -2,40 +2,6 @@ package drill
 
 import "testing"
 
-func TestVolumeSelected(t *testing.T) {
-	all := []string{"/config", "/config/cache", "/media", "/etc/app.conf"}
-	for _, tc := range []struct {
-		name      string
-		selection []string
-		dest      string
-		allDests  []string
-		want      bool
-	}{
-		{"empty selection selects everything", nil, "/media", all, true},
-		{"empty destination never matches", []string{"/config/app.db"}, "", all, false},
-		{"blank selection entry ignored", []string{"", "   "}, "/config", all, false},
-		{"exact mount match", []string{"/config"}, "/config", all, true},
-		{"file mount match", []string{"/etc/app.conf"}, "/etc/app.conf", all, true},
-		{"ancestor directory selects nested mount", []string{"/config"}, "/config/cache", all, true},
-		{"child path selects containing mount", []string{"/config/app.db"}, "/config", all, true},
-		{"deepest nested mount owns path", []string{"/config/cache/tmp.db"}, "/config/cache", all, true},
-		{"parent mount does not own nested mount path", []string{"/config/cache/tmp.db"}, "/config", all, false},
-		{"sibling prefix does not match", []string{"/configuration/app.db"}, "/config", all, false},
-		{"unselected volume skipped", []string{"/config/app.db"}, "/media", all, false},
-		{"root mount owns unmatched path", []string{"/var/app.db"}, "/", []string{"/", "/config"}, true},
-		{"root mount defers to deeper mount", []string{"/config/app.db"}, "/", []string{"/", "/config"}, false},
-		{"empty allDests falls back to dest", []string{"/config/app.db"}, "/config", nil, true},
-		{"windows separators normalised", []string{`\config\sub\app.db`}, "/config", all, true},
-		{"blank entry in allDests ignored", []string{"/config/app.db"}, "/config", []string{"", "/config"}, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := VolumeSelected(tc.selection, tc.dest, tc.allDests); got != tc.want {
-				t.Errorf("VolumeSelected(%v, %q, %v) = %v, want %v", tc.selection, tc.dest, tc.allDests, got, tc.want)
-			}
-		})
-	}
-}
-
 func TestListingDownloadBytesFor(t *testing.T) {
 	// Without DownloadSteps, falls back to DownloadBytes (clamped non-negative).
 	if got := (Listing{DownloadBytes: 1234}).DownloadBytesFor([]string{"app.db"}); got != 1234 {

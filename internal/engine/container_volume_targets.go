@@ -173,12 +173,13 @@ func chunkedVolumeSources(m dedup.Manifest, inspect restoreInspect, selection []
 			allDests = append(allDests, dest)
 		}
 	}
+	picked := NewVolumeSelection(selection, allDests)
 	var sources []string
 	for _, mnt := range inspect.Mounts {
 		if !backupableMount(mnt.Type) || mnt.Source == "" || mnt.Destination == "" {
 			continue
 		}
-		if _, wanted := containerVolumeIncludes(selection, mnt.Destination, allDests); !wanted {
+		if _, wanted := picked.In(mnt.Destination); !wanted {
 			continue
 		}
 		for k, v := range m.Files {
