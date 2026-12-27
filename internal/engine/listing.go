@@ -302,8 +302,8 @@ func pathsToSet(paths []string) map[string]struct{} {
 // by the runner for differential/incremental classic container backups) into a
 // per-volume lookup keyed by mount source host path -> volume-relative path
 // set recorded in the parent restore point's per-volume effective listing.
-// Returns nil when the setting is absent, so pathChangedSinceWithPrev and
-// tarDirectoryFilteredReporting degrade to their mtime-only behaviour. Both the
+// Returns nil when the setting is absent. A volume that is not in the result has
+// no baseline and is archived in full (#1084). Both the
 // typed map[string][]string (direct runner->engine calls) and the JSON-decoded
 // map[string]any forms are accepted.
 func prevVolumeListingSet(settings map[string]any) map[string]map[string]struct{} {

@@ -79,6 +79,7 @@ func TestUnchangedCheckNeverSkipsAContainerWithADatabaseDump(t *testing.T) {
 			f := newSnapFixture(t)
 			f.item.Settings["snapshot_resume"] = false
 			f.item.Settings["changed_since"] = future
+			f.item.Settings["prev_volume_listing_paths"] = listedNow(t, f.live)
 			f.item.Settings["database_dump"] = dump
 			if _, err := f.h.Backup(context.Background(), f.item, t.TempDir(), f.progress()); err != nil {
 				t.Fatalf("Backup: %v", err)

@@ -4310,16 +4310,17 @@ func (r *Runner) loadParentListingPaths(parentRP *db.RestorePoint, dest db.Stora
 	return engine.ListingPaths(listing)
 }
 
-// loadParentVolumeListingPaths reads the parent restore point's volumes.json
-// manifest and each backed-up volume's effective-listing sidecar, returning a
-// map keyed by mount source host path -> volume-relative paths. Used by classic
-// container differentials/incrementals to detect NEW files whose mtime predates
-// changed_since (issue #320). Resolution is all-or-nothing: nil is returned
-// when ANY backed-up volume's listing is missing or unreadable (pre-listing
-// backups, a partial write, or a read failure); the caller then clears
-// changed_since to degrade to a full archive (see applyClassicDiffListing) —
-// never a partial map that would leave the unresolved volume on mtime-only
-// filtering.
+// loadParentVolumeListingPaths returns the baseline of each container volume
+// that has one: the paths of its effective listing in the parent, keyed by mount
+// source host path. A classic differential or incremental needs it to find new
+// files whose modification time predates changed_since (issue #320).
+//
+// Each volume stands alone (#1084). One without a baseline is not in the map,
+// and the engine then archives it in full: a single file, which never has a
+// listing, a volume whose listing is missing or cannot be read, and one that the
+// parent did not hold. The result is nil when no volume has a baseline, or when
+// a step of the chain cannot say what it holds; the caller then clears
+// changed_since to archive the whole container (see applyClassicDiffListing).
 //
 // A volume the parent left out as unchanged has its listing in the earlier
 // step that last archived it, so that one is used.
@@ -4333,11 +4334,9 @@ func (r *Runner) loadParentVolumeListingPaths(parentRP *db.RestorePoint, dest db
 }
 
 func (r *Runner) loadParentVolumeListingPathsWithAdapter(adapter storage.Adapter, parentRP *db.RestorePoint, itemName, passphrase string) (map[string][]string, map[string]string) {
-	out, resolved, unchanged := r.readVolumeListingPaths(adapter, parentRP, itemName, passphrase, nil)
-	if len(out) == 0 && len(unchanged) == 0 {
-		return nil, nil
-	}
-	for step := *parentRP; len(unchanged) > 0; {
+	out, resolved := map[string][]string{}, map[string]string{}
+	unchanged, ok := r.readVolumeListingPaths(adapter, parentRP, itemName, passphrase, nil, out, resolved)
+	for step := *parentRP; ok && len(unchanged) > 0; {
 		// Parents are always older, so a lower ID also ends a damaged chain.
 		id := step.ParentRestorePointID
 		if id <= 0 || id >= step.ID {
@@ -4347,37 +4346,32 @@ func (r *Runner) loadParentVolumeListingPathsWithAdapter(adapter storage.Adapter
 		if step, err = r.db.GetRestorePoint(id); err != nil {
 			return nil, nil
 		}
-		var paths map[string][]string
-		var sources map[string]string
-		if paths, sources, unchanged = r.readVolumeListingPaths(adapter, &step, itemName, passphrase, unchanged); paths == nil {
-			return nil, nil
-		}
-		maps.Copy(out, paths)
-		maps.Copy(resolved, sources)
+		unchanged, ok = r.readVolumeListingPaths(adapter, &step, itemName, passphrase, unchanged, out, resolved)
+	}
+	if !ok || len(out) == 0 {
+		return nil, nil
 	}
 	return out, resolved
 }
 
-// readVolumeListingPaths reads the volume listings one restore point holds,
-// keyed by mount source. With wanted set it reads only those volumes and each
-// must be accounted for. It also returns the volumes the point left out as
-// unchanged. A nil first result means a listing is missing or unreadable.
-func (r *Runner) readVolumeListingPaths(adapter storage.Adapter, parentRP *db.RestorePoint, itemName, passphrase string, wanted map[string]bool) (map[string][]string, map[string]string, map[string]bool) {
-	stored, err := r.openStoredItem(adapter, *parentRP, itemName, passphrase)
+// readVolumeListingPaths adds the baselines that one restore point holds to out,
+// and what their mount sources resolved to, to resolved. With wanted set it reads
+// only those volumes. It returns the volumes the point left out as unchanged,
+// whose baseline is in an earlier step. ok is false when the point cannot say
+// what it holds.
+func (r *Runner) readVolumeListingPaths(adapter storage.Adapter, rp *db.RestorePoint, itemName, passphrase string, wanted map[string]bool, out map[string][]string, resolved map[string]string) (unchanged map[string]bool, ok bool) {
+	stored, err := r.openStoredItem(adapter, *rp, itemName, passphrase)
 	if err != nil {
-		return nil, nil, nil
+		return nil, false
 	}
 	// The mount source is the stable correlation key: the volume_N index can
 	// shift when mounts are reordered.
 	vols, err := stored.Volumes()
 	if err != nil {
-		return nil, nil, nil
+		return nil, false
 	}
-
-	out := make(map[string][]string)
-	resolved := make(map[string]string)
-	unchanged := make(map[string]bool)
-	found := make(map[string]bool)
+	unchanged = map[string]bool{}
+	archived := map[string]bool{}
 	for _, v := range vols {
 		if wanted != nil && !wanted[v.Source] {
 			continue
@@ -4385,22 +4379,17 @@ func (r *Runner) readVolumeListingPaths(adapter storage.Adapter, parentRP *db.Re
 		if v.Archive == "" {
 			if v.SkipReason == engine.SkipReasonUnchanged {
 				unchanged[v.Source] = true
-				found[v.Source] = true
 			}
 			continue
 		}
-		found[v.Source] = true
-		if wanted != nil && v.IsFile {
-			continue // a single file has no listing and needs none
+		archived[v.Source] = true
+		if v.IsFile {
+			continue // it has no listing
 		}
 		idx, err := stored.Index(v.Archive + engine.ListingSuffix)
 		if err != nil {
-			// All-or-nothing (issue #320 review follow-up): a single
-			// missing listing would leave that volume on mtime-only
-			// filtering in the engine — silently dropping a NEW
-			// stale-mtime file. Returning nil makes the caller clear
-			// changed_since and degrade to a full archive instead.
-			return nil, nil, nil
+			log.Printf("runner: restore point %d: no file list of volume %s, so it is archived in full: %v", rp.ID, v.Source, err)
+			continue
 		}
 		paths := engine.ListingPaths(idx)
 		if v.RootMode != 0 {
@@ -4411,10 +4400,11 @@ func (r *Runner) readVolumeListingPaths(adapter storage.Adapter, parentRP *db.Re
 			resolved[v.Source] = v.ResolvedSource
 		}
 	}
-	if len(found) < len(wanted) {
-		return nil, nil, nil
+	// Of a source that is mounted twice, what this step archived is the newest.
+	for source := range archived {
+		delete(unchanged, source)
 	}
-	return out, resolved, unchanged
+	return unchanged, true
 }
 
 // classicDiffListingType reports whether an item type participates in the
@@ -4433,7 +4423,9 @@ func classicDiffListingType(itemType string) bool {
 // applyClassicDiffListing resolves the changed_since / prev-listing settings
 // for a classic (non-dedup) differential/incremental folder, container, or plugin item.
 // When the parent's effective listing is available it is attached so the engine
-// detects NEW files with stale mtimes (issue #320); when it is unavailable the
+// detects NEW files with stale mtimes (issue #320). For a container that is the
+// listings of the volumes that have one; the engine archives the others in full
+// (#1084). When it is unavailable, for a container of every volume, the
 // changed_since gate is CLEARED so the engine degrades to a FULL archive —
 // never silent mtime-only filtering, which would drop a NEW stale-mtime file
 // (e.g. cp -a), the literal issue #320 data-loss class. Dedup items carry
