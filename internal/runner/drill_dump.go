@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/tinkerologie/vault/internal/bounded"
+	"github.com/tinkerologie/vault/internal/contents"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/drill"
@@ -76,6 +77,10 @@ func (r *Runner) openDrillDump(ctx context.Context, rp db.RestorePoint, itemName
 	if err := ctx.Err(); err != nil {
 		return drillDumpSource{}, err
 	}
+	mID, isDedup, err := rp.ItemManifest(itemName)
+	if err != nil {
+		return drillDumpSource{}, err
+	}
 	job, err := r.db.GetJob(rp.JobID)
 	if err != nil {
 		return drillDumpSource{}, fmt.Errorf("getting job: %w", err)
@@ -88,7 +93,7 @@ func (r *Runner) openDrillDump(ctx context.Context, rp db.RestorePoint, itemName
 	if err != nil {
 		return drillDumpSource{}, fmt.Errorf("adapter: %w", err)
 	}
-	if mID, isDedup, _ := rp.ItemManifest(itemName); isDedup {
+	if isDedup {
 		src, err := r.openDedupDrillDump(withReadOnlyDestination(ctx), adapter, dest, mID)
 		if err != nil {
 			storage.CloseAdapter(adapter)
@@ -131,7 +136,8 @@ func (r *Runner) openClassicDrillDump(adapter storage.Adapter, rp db.RestorePoin
 	if err := checkRestorePointImageFormatSupported(rp, itemName); err != nil {
 		return drillDumpSource{}, err
 	}
-	entries, err := adapter.List(path.Join(rp.StoragePath, itemName))
+	pass := r.ResolvePassphrase()
+	stored, err := contents.OpenItem(adapter, path.Join(rp.StoragePath, itemName), pass)
 	if errors.Is(err, fs.ErrNotExist) {
 		// No directory for the item: it holds no dump either.
 		return drillDumpSource{}, errDrillDumpMissing
@@ -141,10 +147,7 @@ func (r *Runner) openClassicDrillDump(adapter storage.Adapter, rp db.RestorePoin
 	}
 	byName := map[string]storage.FileInfo{}
 	var dumps []string
-	for _, e := range entries {
-		if e.IsDir {
-			continue
-		}
+	for _, e := range stored.Files() {
 		base := path.Base(e.Path)
 		byName[base] = e
 		if engine.ClassicDrillDumpFile(base) {
@@ -158,17 +161,13 @@ func (r *Runner) openClassicDrillDump(adapter storage.Adapter, rp db.RestorePoin
 		sort.Strings(dumps)
 		return drillDumpSource{}, fmt.Errorf("the item holds %d Database Dump files (%s); a drill cannot tell which one is current", len(dumps), strings.Join(dumps, ", "))
 	}
-	pass := r.ResolvePassphrase()
 	read := func(name string, limit int64) ([]byte, error) {
-		f, ok := byName[name]
-		if !ok {
-			if f, ok = byName[name+".age"]; !ok {
-				return nil, nil
-			}
+		rc, err := stored.Open(name)
+		if errors.Is(err, contents.ErrMissing) {
+			return nil, nil
 		}
-		rc, err := openDrillSidecar(adapter, f.Path, pass)
 		if err != nil {
-			return nil, fmt.Errorf("reading %s: %w", name, err)
+			return nil, err
 		}
 		defer rc.Close()
 		return bounded.ReadAll(rc, limit)
@@ -208,7 +207,7 @@ func (r *Runner) openClassicDrillDump(adapter storage.Adapter, rp db.RestorePoin
 	return drillDumpSource{
 		info: info,
 		write: func(ctx context.Context, dir string) (string, error) {
-			rc, err := openDrillSidecar(adapter, dump.Path, pass)
+			rc, err := stored.Open(dumps[0])
 			if err != nil {
 				return "", fmt.Errorf("reading the Database Dump: %w", err)
 			}

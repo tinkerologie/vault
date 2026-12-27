@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tinkerologie/vault/internal/bounded"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/runner"
@@ -295,20 +294,4 @@ func (s *Session) chain(p Point) ([]Point, error) {
 		return []Point{job[base], p}, nil
 	}
 	return append([]Point(nil), job[base:target+1]...), nil
-}
-
-// readJSON reads one storage object, undoing encryption and transport
-// compression, and decodes it into v, up to limit bytes.
-func (s *Session) readJSON(name string, limit int64, v any) error {
-	rc, err := s.adapter.Read(name)
-	if err != nil {
-		return err
-	}
-	defer rc.Close()
-	plain, closeFn, _, err := runner.OpenStoredStream(rc, path.Base(name), s.passphrase)
-	if err != nil {
-		return err
-	}
-	defer closeFn() //nolint:errcheck // read-only stream
-	return bounded.DecodeJSON(plain, limit, v)
 }

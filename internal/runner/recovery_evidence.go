@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tinkerologie/vault/internal/contents"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/engine"
@@ -661,7 +662,7 @@ func (p *evidenceProbe) verifyDigestImageRef(point db.RestorePoint, itemName str
 
 func optionalFolderReplayObject(item ItemSelection, name string) bool {
 	return item.ItemType == "folder" && name == path.Base(name) && !strings.Contains(name, `\`) &&
-		(isSidecarBase(name, engine.IndexSuffix) || isSidecarBase(name, engine.ListingSuffix))
+		(contents.IsSidecar(name, engine.IndexSuffix) || contents.IsSidecar(name, engine.ListingSuffix))
 }
 
 // VM backups record their disks as vdisk<index>[.<format>]. A directory
