@@ -37,7 +37,11 @@ func (s *Session) Contents(p Point, itemName string) ([]Entry, error) {
 		return nil, fmt.Errorf("%s does not contain an item named %q", p.StoragePath, itemName)
 	}
 	var out []Entry
-	if id, ok := p.manifestID(item.Name); ok {
+	id, deduplicated, err := p.manifestID(item.Name)
+	if err != nil {
+		return nil, err
+	}
+	if deduplicated {
 		repo, err := s.dedupRepo()
 		if err != nil {
 			return nil, err

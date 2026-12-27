@@ -42,7 +42,7 @@ func newDedupPoint(t *testing.T) *dedupPoint {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &dedupPoint{t: t, repo: repo, session: &Session{repo: repo}, point: Point{StoragePath: "Job/run", itemManifests: map[string]string{}}}
+	return &dedupPoint{t: t, repo: repo, session: &Session{repo: repo}, point: Point{StoragePath: "Job/run", manifestIDs: db.ManifestIDs{Items: map[string]db.ManifestID{}}}}
 }
 
 func (d *dedupPoint) files(contents map[string]string) map[string]dedup.ManifestEntry {
@@ -76,7 +76,7 @@ func (d *dedupPoint) put(name string, files map[string]dedup.ManifestEntry, link
 
 func (d *dedupPoint) addItem(name, itemType string, id dedup.ID) {
 	d.point.Items = append(d.point.Items, Item{Name: name, Type: itemType})
-	d.point.itemManifests[name] = hex.EncodeToString(id[:])
+	d.point.manifestIDs.Items[name] = id
 }
 
 func (d *dedupPoint) extract(opts ExtractOptions) ItemReport {
@@ -102,6 +102,35 @@ func checkLink(t *testing.T, ir ItemReport, link, target string) {
 	}
 	if got, err := os.Readlink(filepath.Join(ir.Dir, filepath.FromSlash(link))); err != nil || got != target {
 		t.Errorf("%s -> %q, %v; want %q", link, got, err, target)
+	}
+}
+
+// An item whose manifest ID cannot be read is an error that names it, not a
+// classic item without files. The other items still work (#1075).
+func TestInvalidManifestIDIsReported(t *testing.T) {
+	d := newDedupPoint(t)
+	id := d.put("good", d.files(map[string]string{"a.cfg": "a"}), nil)
+	items := []any{map[string]any{"name": "good", "type": "folder"}, map[string]any{"name": "bad", "type": "folder"}, map[string]any{"name": "vm", "type": "vm"}}
+	d.point = pointFromManifest(map[string]any{"job_name": "Job", "storage_path": "Job/run", "items": items,
+		"item_manifests": map[string]any{"good": hex.EncodeToString(id[:]), "bad": "zz", "vm": ""}})
+
+	if entries, err := d.session.Contents(d.point, "good"); err != nil || len(entries) != 1 {
+		t.Errorf("good = %+v, %v", entries, err)
+	}
+	if _, err := d.session.Contents(d.point, "bad"); err == nil || !strings.Contains(err.Error(), `invalid manifest ID for item "bad"`) {
+		t.Errorf("contents of bad: %v", err)
+	}
+	if _, ok, err := d.point.manifestID("vm"); ok || err != nil {
+		t.Errorf("placeholder = %t, %v; want a classic item", ok, err)
+	}
+	rep, err := d.session.Extract(t.Context(), d.point, ExtractOptions{Dest: t.TempDir(), Items: []string{"bad"}})
+	if err == nil && (len(rep.Items) != 1 || !strings.Contains(rep.Items[0].Error, `"bad"`)) {
+		t.Errorf("extract of bad = %+v, want an error that names it", rep)
+	}
+
+	d.point = pointFromManifest(map[string]any{"storage_path": "Job/run", "items": items, "item_manifests": []any{"x"}})
+	if _, err := d.session.Contents(d.point, "good"); err == nil || !d.point.IsDedup() {
+		t.Errorf("unreadable item_manifests: %v, dedup %t", err, d.point.IsDedup())
 	}
 }
 

@@ -424,6 +424,8 @@ func TestSyncSourceDedupPoints585(t *testing.T) {
 	}{
 		{"dedup container", RemoteRestorePoint{ID: 1, BackupType: "full", StoragePath: "J/run1", Metadata: `{"items":1,"item_manifests":{"plex":"ab12"}}`}, true},
 		{"manifest id", RemoteRestorePoint{ID: 1, BackupType: "full", StoragePath: "J/run1", ManifestID: []byte{1, 2}}, true},
+		{"invalid manifest id", RemoteRestorePoint{ID: 1, BackupType: "full", StoragePath: "J/run1", Metadata: `{"items":1,"item_manifests":{"plex":null}}`}, true},
+		{"unreadable metadata", RemoteRestorePoint{ID: 1, BackupType: "full", StoragePath: "J/run1", Metadata: `{`}, false},
 		{"classic VM on a dedup destination", RemoteRestorePoint{ID: 1, BackupType: "full", StoragePath: "J/run1", Metadata: `{"items":1,"vm_checkpoints":{"win11":"c1"}}`}, false},
 		{"classic ZFS on a dedup destination", RemoteRestorePoint{ID: 1, BackupType: "full", StoragePath: "J/run1", Metadata: `{"items":1,"zfs_snapshots":{"tank/data":"s1"},"item_manifests":{"tank/data":""}}`}, false},
 	} {

@@ -262,7 +262,7 @@ func TestStagedContainerDeliversLinksOfUnchangedVolume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, _ := resolveManifestID(rp, "app")
+	id, _, _ := rp.ItemManifest("app")
 	m, err := repo.GetManifest(id)
 	if err != nil {
 		t.Fatal(err)

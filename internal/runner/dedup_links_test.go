@@ -322,7 +322,7 @@ func (j *linkJob) dropLinkRecord(t *testing.T, rp *db.RestorePoint) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, ok := resolveManifestID(*rp, "src")
+	id, ok, _ := rp.ItemManifest("src")
 	if !ok {
 		t.Fatal("Restore Point has no manifest")
 	}

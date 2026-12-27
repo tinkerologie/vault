@@ -1645,14 +1645,6 @@ func skippedFilesMessage(itemName, itemType string, skipped []string) string {
 		len(skipped), itemName, itemType, strings.Join(shown, ", "), suffix)
 }
 
-// ResolveItemManifestID is the public counterpart of the private
-// resolveManifestID helper. Used by API handlers that need to detect
-// whether a (rp, item) pair is a dedup restore point and, if so, fetch its
-// manifest ID without duplicating the metadata-parsing logic.
-func ResolveItemManifestID(rp db.RestorePoint, itemName string) (dedup.ID, bool) {
-	return resolveManifestID(rp, itemName)
-}
-
 // RunDedupGC runs a mark-and-sweep GC for the given destination. Intended
 // to be invoked from an HTTP handler in a goroutine — broadcasts the
 // result over the WebSocket hub as `dedup_gc_complete` and logs progress
@@ -1868,25 +1860,18 @@ func CollectLiveManifestIDs(repo *dedup.Repo, d *db.DB, destID int64) ([]dedup.I
 	}
 	for rows.Next() {
 		var (
-			rpID     int64
-			mID      []byte
+			rp       db.RestorePoint
 			metadata sql.NullString
 		)
-		if err := rows.Scan(&rpID, &mID, &metadata); err != nil {
+		if err := rows.Scan(&rp.ID, &rp.ManifestID, &metadata); err != nil {
 			return nil, err
 		}
-		switch len(mID) {
-		case 0:
-		case len(dedup.ID{}):
-			addTop(dedup.ID(mID))
-		default:
-			return nil, fmt.Errorf("restore point %d: manifest_id has %d bytes", rpID, len(mID))
-		}
-		ids, err := itemManifestIDs(metadata.String)
+		rp.Metadata = metadata.String
+		ids, err := rp.ManifestIDs()
 		if err != nil {
-			return nil, fmt.Errorf("restore point %d: %w", rpID, err)
+			return nil, fmt.Errorf("restore point %d: %w", rp.ID, err)
 		}
-		for _, id := range ids {
+		for _, id := range ids.All() {
 			addTop(id)
 		}
 	}
@@ -1927,43 +1912,6 @@ func CollectLiveManifestIDs(repo *dedup.Repo, d *db.DB, destID int64) ([]dedup.I
 		}
 	}
 	return out, nil
-}
-
-// itemManifestIDs parses a restore point's metadata for its item_manifests.
-// Empty metadata has none; malformed metadata, or a malformed ID, may be hiding
-// live manifests and is an error.
-func itemManifestIDs(metadata string) ([]dedup.ID, error) {
-	if metadata == "" {
-		return nil, nil
-	}
-	var meta map[string]any
-	if err := json.Unmarshal([]byte(metadata), &meta); err != nil {
-		return nil, fmt.Errorf("unreadable metadata: %w", err)
-	}
-	if meta == nil { // "null": no writer emits it, so it may hide item_manifests
-		return nil, errors.New("metadata is null")
-	}
-	raw, present := meta["item_manifests"]
-	if !present {
-		return nil, nil
-	}
-	im, ok := raw.(map[string]any)
-	if !ok {
-		return nil, errors.New("item_manifests is not an object")
-	}
-	ids := make([]dedup.ID, 0, len(im))
-	for item, v := range im {
-		hexStr, isString := v.(string)
-		if isString && hexStr == "" {
-			continue
-		}
-		decoded, err := hex.DecodeString(hexStr)
-		if !isString || err != nil || len(decoded) != len(dedup.ID{}) {
-			return nil, fmt.Errorf("invalid manifest ID for item %q", item)
-		}
-		ids = append(ids, dedup.ID(decoded))
-	}
-	return ids, nil
 }
 
 // backupItemChunked runs a single item backup via the dedup path. It opens
@@ -2015,7 +1963,7 @@ func (r *Runner) backupItemChunked(ctx context.Context, runID int64, item engine
 	// parent costs extra work but never drops files or fails the backup.
 	var parent *dedup.Manifest
 	if parentRP != nil {
-		if pid, ok := resolveManifestID(*parentRP, item.Name); ok {
+		if pid, ok, _ := parentRP.ItemManifest(item.Name); ok {
 			if pm, gErr := repo.GetManifest(pid); gErr == nil {
 				parent = &pm
 			} else {
@@ -3768,7 +3716,7 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 	trust.ArtifactTrusted = r.restorePointVouched(restorePoint, itemName)
 	ctx = engine.WithRestoreTrust(ctx, trust)
 
-	_, chunked, err := lookupItemManifest(restorePoint, itemName)
+	_, chunked, err := restorePoint.ItemManifest(itemName)
 	if err != nil {
 		return err
 	}
@@ -3804,7 +3752,7 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 		}
 		for _, step := range chain[:len(chain)-1] {
 			if rpContainsItem(step, itemName) {
-				if _, _, err := lookupItemManifest(step, itemName); err != nil {
+				if _, _, err := step.ItemManifest(itemName); err != nil {
 					return fmt.Errorf("restore point %d: %w", step.ID, err)
 				}
 			}
@@ -4876,7 +4824,7 @@ func (r *Runner) restoreSinglePoint(ctx context.Context, restorePoint db.Restore
 	if err := checkRestorePointImageFormatSupported(restorePoint, itemName); err != nil {
 		return err
 	}
-	manifestID, chunked, err := lookupItemManifest(restorePoint, itemName)
+	manifestID, chunked, err := restorePoint.ItemManifest(itemName)
 	if err != nil {
 		return err
 	}
@@ -4909,65 +4857,6 @@ func (r *Runner) restoreSinglePoint(ctx context.Context, restorePoint db.Restore
 	tally := engine.RestoreTallyFrom(ctx)
 	extract.end(err, map[string]any{"files_restored": tally.Files(), "bytes_restored": tally.Bytes()})
 	return err
-}
-
-// resolveManifestID finds the selected item's manifest for callers that can
-// continue without it, such as an incremental backup's carry-forward lookup.
-func resolveManifestID(rp db.RestorePoint, itemName string) (dedup.ID, bool) {
-	id, found, err := lookupItemManifest(rp, itemName)
-	return id, found && err == nil
-}
-
-var errInvalidItemManifest = errors.New("invalid deduplicated manifest metadata for the selected item")
-
-// lookupItemManifest treats the per-item map as authoritative whenever it is
-// present. A row-level ID is also stored when a mixed Restore Point has one
-// deduplicated item, so it cannot identify an item omitted by that map.
-func lookupItemManifest(rp db.RestorePoint, itemName string) (dedup.ID, bool, error) {
-	var metadata map[string]json.RawMessage
-	if rp.Metadata != "" && json.Unmarshal([]byte(rp.Metadata), &metadata) != nil {
-		if len(rp.ManifestID) != 0 {
-			return dedup.ID{}, false, errInvalidItemManifest
-		}
-		return dedup.ID{}, false, nil
-	}
-	if rawMap, present := metadata["item_manifests"]; present {
-		var entries map[string]json.RawMessage
-		if err := json.Unmarshal(rawMap, &entries); err != nil || entries == nil {
-			return dedup.ID{}, false, errInvalidItemManifest
-		}
-		rawID, exists := entries[itemName]
-		if !exists {
-			return dedup.ID{}, false, nil
-		}
-		var hexID *string
-		if err := json.Unmarshal(rawID, &hexID); err != nil || hexID == nil {
-			return dedup.ID{}, false, errInvalidItemManifest
-		}
-		if *hexID == "" {
-			// Some classic entries use an empty placeholder in a mixed point.
-			return dedup.ID{}, false, nil
-		}
-		decoded, err := hex.DecodeString(*hexID)
-		if err != nil || len(decoded) != len(dedup.ID{}) {
-			return dedup.ID{}, false, errInvalidItemManifest
-		}
-		return dedup.ID(decoded), true, nil
-	}
-	if len(rp.ManifestID) == 0 {
-		return dedup.ID{}, false, nil
-	}
-	if len(rp.ManifestID) != len(dedup.ID{}) {
-		return dedup.ID{}, false, errInvalidItemManifest
-	}
-	// Older single-item points may carry only the row-level ID. When a
-	// membership record is available it must identify exactly this item.
-	if items, known := rp.BackedUpItems(); known {
-		if _, contains := items[itemName]; len(items) != 1 || !contains {
-			return dedup.ID{}, false, errInvalidItemManifest
-		}
-	}
-	return dedup.ID(rp.ManifestID), true, nil
 }
 
 // restoreSinglePointChunked restores one item from a dedup restore point.
@@ -7172,7 +7061,7 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		}
 		if existing, duplicate := pathToRP[importRPKey{jobID: job.ID, storagePath: storagePath}]; duplicate {
 			// An import by an earlier release did not note the parent.
-			if importedPoints[existing] && parentByRPID[existing] == 0 && cand.parentStoragePath != "" && importedManifestHasClassicItems(b, importedItemManifests(b)) {
+			if importedPoints[existing] && parentByRPID[existing] == 0 && cand.parentStoragePath != "" && importedManifestHasClassicItems(b, db.SidecarItemManifests(b)) {
 				pendingLinks = append(pendingLinks, pendingImportParent{rpID: existing, jobID: job.ID, parentStoragePath: cand.parentStoragePath})
 			}
 			cand.outcome.succeed(ImportStatusAlreadyImported)
@@ -7223,10 +7112,10 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 
 		// For dedup backups the manifest carries item_manifests: a map of
 		// item name -> hex-encoded dedup manifest ID. Propagate it so the
-		// restore path's resolveManifestID lookup succeeds for imported
+		// restore path's ItemManifest lookup succeeds for imported
 		// dedup restore points. Without this, the row would appear in the
 		// UI but restore would fail (chunks unreachable, IDs lost).
-		itemManifests := importedItemManifests(b)
+		itemManifests := db.SidecarItemManifests(b)
 
 		// Reconnect parent links when this manifest contains at least one
 		// classic (non-dedup) item (for example classic containers, folders,
@@ -7303,16 +7192,10 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			Metadata:             string(metaBytes),
 			SizeBytes:            int64(sizeBytes),
 			ParentRestorePointID: parentID,
+			ManifestID:           db.RowManifestID(itemManifests),
 		}
 		// Mirror a single dedup ID onto the row for legacy readers. The
 		// item map stays authoritative for item-specific restore dispatch.
-		if len(itemManifests) == 1 {
-			for _, hexID := range itemManifests {
-				if decoded, err := hex.DecodeString(hexID); err == nil && len(decoded) == 32 {
-					rp.ManifestID = decoded
-				}
-			}
-		}
 		rpID, err := r.db.CreateRestorePoint(rp)
 		if err != nil {
 			log.Printf("runner: import: failed to create restore point for %q: %v", jobName, err)
@@ -7376,20 +7259,6 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 	}
 
 	return result, nil
-}
-
-// importedItemManifests returns the dedup manifest ID of each item that an
-// import manifest names.
-func importedItemManifests(b map[string]any) map[string]string {
-	out := map[string]string{}
-	if v, ok := b["item_manifests"].(map[string]any); ok {
-		for name, raw := range v {
-			if hexID, ok := raw.(string); ok && hexID != "" {
-				out[name] = hexID
-			}
-		}
-	}
-	return out
 }
 
 // buildImportJobItems extracts JobItem rows from an import manifest. It

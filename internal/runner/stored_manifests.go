@@ -62,18 +62,13 @@ func storedManifestIDs(adapter storage.Adapter, destType string, known []string,
 			if err != nil {
 				return nil, fmt.Errorf("the backup in %s is not in this Vault's database and cannot be read, so the data it needs is not known; import or remove it first: %w", dir, err)
 			}
-			metadata, err := json.Marshal(map[string]any{"item_manifests": m["item_manifests"]})
+			runIDs, err := db.SidecarManifestIDs(m)
 			if err != nil {
 				return nil, fmt.Errorf("manifest of %s: %w", dir, err)
 			}
-			if m["item_manifests"] == nil {
-				continue // a classic run
+			for _, id := range runIDs.All() {
+				ids = append(ids, id)
 			}
-			runIDs, err := itemManifestIDs(string(metadata))
-			if err != nil {
-				return nil, fmt.Errorf("manifest of %s: %w", dir, err)
-			}
-			ids = append(ids, runIDs...)
 		}
 	}
 	return ids, nil
