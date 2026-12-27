@@ -52,9 +52,16 @@ func TestVerifyFailsOnInvalidManifestIDs(t *testing.T) {
 // An empty placeholder marks a classic item and an older point has only a row
 // ID. Neither is a fault.
 func TestVerifyPassesWithPlaceholderAndRowID(t *testing.T) {
-	d, r, rp, _ := setupDedupVerifyFixture(t)
+	d, r, rp, storageDir := setupDedupVerifyFixture(t)
+	vmDir := filepath.Join(storageDir, rp.StoragePath, "vm")
+	if err := os.MkdirAll(vmDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vmDir, "disk"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	for name, metadata := range map[string]string{
-		"placeholder": `{"item_manifests":{"src":"` + hex.EncodeToString(rp.ManifestID) + `","vm":""}}`,
+		"placeholder": `{"item_manifests":{"src":"` + hex.EncodeToString(rp.ManifestID) + `","vm":""},"checksums":{"vm":{"disk":"00"}}}`,
 		"row ID only": "",
 	} {
 		point := rp
