@@ -4636,6 +4636,14 @@ func (r *Runner) stageContainerChainMerged(ctx context.Context, chain []db.Resto
 		if err := os.MkdirAll(stepDir, 0o755); err != nil {
 			return "", nil, fmt.Errorf("creating chain step dir: %w", err)
 		}
+		if _, deduplicated, err := rp.ItemManifest(itemName); err != nil {
+			return "", nil, fmt.Errorf("reading chain step %d (id=%d): %w", i+1, rp.ID, err)
+		} else if deduplicated {
+			// It has no archives to merge. Vault starts a new chain after a
+			// deduplicated run, so the later steps normally hold everything.
+			engine.RestoreWarningsFrom(ctx).Add(fmt.Sprintf(
+				"Restore point %d in the chain of %s is deduplicated, and nothing was restored from it. Files that only it holds are missing. `vault recover extract` can read them.", rp.ID, itemName))
+		}
 		phaseStart := (i * 40) / len(chain)
 		phaseEnd := ((i + 1) * 40) / len(chain)
 		if err := r.stageRestorePointItem(ctx, rp, itemName, stepDir, passphrase, phaseStart, phaseEnd, reporter); err != nil {

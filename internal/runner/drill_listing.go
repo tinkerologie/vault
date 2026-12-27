@@ -84,7 +84,8 @@ func (d *itemReader) listFilesForDrill(ctx context.Context, rp db.RestorePoint, 
 			return drill.Listing{}, fmt.Errorf("the restore chain is incomplete: %w", errors.Join(err, contents.ErrIncomplete))
 		}
 	}
-	listed, err := d.list(ctx, chain, contents.Query{Name: itemName, Type: itemType})
+	q := itemSteps(chain, contents.Query{Name: itemName, Type: itemType})
+	listed, err := d.list(ctx, q)
 	if errors.Is(err, contents.ErrNoListing) {
 		return drill.Listing{}, drill.ErrNoListing
 	}
@@ -99,7 +100,36 @@ func (d *itemReader) listFilesForDrill(ctx context.Context, rp db.RestorePoint, 
 	if isDedup {
 		return listing, nil
 	}
+	if itemType == "container" {
+		if err := d.checkArchives(ctx, chain, q); err != nil {
+			return drill.Listing{}, err
+		}
+	}
 	return listing, d.addDrillDownload(ctx, chain, itemName, itemType, &listing)
+}
+
+// checkArchives fails when an archive that a restore of the container needs is
+// not stored. The lists do not show that, and a restore passes over it.
+func (d *itemReader) checkArchives(ctx context.Context, chain []db.RestorePoint, q contents.Query) error {
+	volumes, err := d.Volumes(ctx, q)
+	if errors.Is(err, contents.ErrMissing) {
+		return nil // a backup without a volume map
+	}
+	if err != nil {
+		return err
+	}
+	gaps := slices.DeleteFunc(volumes.Gaps, func(g contents.Gap) bool {
+		if g.Volume != "" {
+			return false
+		}
+		// An old Restore Point does not record its items. If it stores nothing
+		// of this one, the container was added to the Job later.
+		sizes, _ := chain[g.Step].ItemSizes()
+		_, recorded := sizes[q.Name]
+		stored, err := d.Open(q.Chain[g.Step].Dir)
+		return !recorded && (storage.IsNotExist(err) || err == nil && len(stored.Files()) == 0)
+	})
+	return contents.Listing{Gaps: gaps}.Incomplete()
 }
 
 // addDrillDownload records what a classic restore of the item downloads from

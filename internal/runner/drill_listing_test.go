@@ -88,6 +88,11 @@ func (f *listingFixture) volumes(dir, item string, vols ...map[string]any) {
 	f.t.Helper()
 	data, _ := json.Marshal(vols)
 	f.raw(dir, item, "volumes.json", data)
+	for _, v := range vols {
+		if name, ok := v["archive"].(string); ok && v["backed_up"] == true {
+			f.raw(dir, item, name, []byte("archive"))
+		}
+	}
 }
 
 func paths(l drill.Listing) string {

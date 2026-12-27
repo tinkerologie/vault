@@ -148,7 +148,7 @@ func TestSavedNetworkNeeds(t *testing.T) {
 		t.Error("unknown manifest accepted")
 	}
 	// Without a collector there is nobody to tell.
-	RestoreWarningsFrom(t.Context()).add("dropped")
+	RestoreWarningsFrom(t.Context()).Add("dropped")
 	if got := RestoreWarningsFrom(t.Context()).List(); got != nil {
 		t.Errorf("list = %v", got)
 	}

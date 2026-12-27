@@ -260,18 +260,18 @@ func (it *Item) Volumes() ([]Volume, error) {
 }
 
 // volumeArchive returns the name of the archive that holds the volume, without
-// the encryption suffix, by the rule of a restore. It is empty when there is
-// none.
-func (it *Item) volumeArchive(v Volume) string {
-	if v.Archive != "" {
-		return v.Archive
-	}
-	for _, base := range engine.VolumeArchiveCandidates("", v.Source, v.Index) {
+// the encryption suffix, by the rule of a restore, and whether it is stored. The
+// name is empty when the backup recorded none and there is none.
+func (it *Item) volumeArchive(v Volume) (name string, stored bool) {
+	for _, base := range engine.VolumeArchiveCandidates(v.Archive, v.Source, v.Index) {
 		if name := it.named("", base); name != "" {
-			return strings.TrimSuffix(name, encryptedSuffix)
+			if v.Archive != "" && base == engine.TarBaseName(v.Archive) {
+				return v.Archive, true
+			}
+			return strings.TrimSuffix(name, encryptedSuffix), true
 		}
 	}
-	return ""
+	return v.Archive, false
 }
 
 // volumeSidecar names the sidecar of a volume archive. volumes may come from

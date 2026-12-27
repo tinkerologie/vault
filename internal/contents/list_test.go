@@ -557,17 +557,25 @@ func TestChainVolumes(t *testing.T) {
 	s := newStore(t)
 	r := contents.Reader{Adapter: s}
 	q := s.chain("container",
-		stepFiles{"volumes.json": volumesJSON(stored("/c", "a.tar"), with(stored("/f", "f.tar"), "is_file", true), stored("/x", "x.tar"))},
-		stepFiles{"volumes.json": volumesJSON(unchanged("/f"), stored("/c", "b.tar"), skipped("/x", "excluded"))})
+		stepFiles{"volumes.json": volumesJSON(stored("/c", "volume_a.tar"), with(stored("/f", "volume_f.tar"), "is_file", true), stored("/x", "volume_x.tar"))},
+		stepFiles{"volumes.json": volumesJSON(unchanged("/f"), stored("/c", "volume_b.tar"), skipped("/x", "excluded"))})
+	lost, err := r.Volumes(t.Context(), q)
+	if got := gaps(contents.Listing{Gaps: lost.Gaps}); err != nil || got != "0:/f,0:/c,1:/c" {
+		t.Errorf("without the archives: gaps %s, %v", got, err)
+	}
+	q = s.chain("container",
+		stepFiles{"volumes.json": volumesJSON(stored("/c", "volume_a.tar"), with(stored("/f", "volume_f.tar"), "is_file", true), stored("/x", "volume_x.tar")), "volume_a.tar": []byte("x"), "volume_f.tar": []byte("x")},
+		stepFiles{"volumes.json": volumesJSON(unchanged("/f"), stored("/c", "volume_b.tar"), skipped("/x", "excluded")), "volume_b.tar.zst": []byte("x")})
+	r = contents.Reader{Adapter: s}
 	all, err := r.Volumes(t.Context(), q)
 	got := all.Volumes
 	if err != nil || len(got) != 2 || len(all.Gaps) != 0 || !slices.Equal(all.Mounts, []string{"/f", "/c", "/x"}) {
 		t.Fatalf("volumes = %+v, %v", all, err)
 	}
-	if v := got[0]; v.Destination != "/f" || !v.IsFile || !slices.Equal(v.Archives, []string{"f.tar", ""}) {
+	if v := got[0]; v.Destination != "/f" || !v.IsFile || !slices.Equal(v.Archives, []string{"volume_f.tar", ""}) {
 		t.Errorf("unchanged file = %+v", v)
 	}
-	if v := got[1]; v.Destination != "/c" || v.IsFile || !slices.Equal(v.Archives, []string{"a.tar", "b.tar"}) {
+	if v := got[1]; v.Destination != "/c" || v.IsFile || !slices.Equal(v.Archives, []string{"volume_a.tar", "volume_b.tar"}) {
 		t.Errorf("volume = %+v", v)
 	}
 	s.put("volumes.json", []byte("{"))
