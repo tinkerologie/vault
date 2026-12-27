@@ -29,7 +29,7 @@ func setupTest(t *testing.T) (*mcp.ClientSession, *db.DB) {
 	go hub.Run()
 
 	r := runner.New(database, hub, nil)
-	srv := New(database, r, jobintake.New(database, r, nil, nil, nil), destintake.New(database, r, nil), replication.NewSources(database, r, nil, nil), Config{Version: "test-version"})
+	srv := New(database, r, jobintake.New(database, r, nil, nil, nil), destintake.New(database, r, nil, nil), replication.NewSources(database, r, nil, nil), Config{Version: "test-version"})
 
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
 

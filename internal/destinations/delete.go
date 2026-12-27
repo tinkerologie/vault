@@ -83,7 +83,14 @@ func (i *Intake) Delete(id int64, opts DeleteOptions) (Deleted, error) {
 			log.Printf("Warning: failed to clean up files for storage %d: %v", id, out.CleanupErr)
 		}
 	}
-	if err := i.locked(func() error { return i.deleteRecord(id, opts.Force, use, &out) }); err != nil {
+	err = i.locked(func() error { return i.deleteRecord(id, opts.Force, use, &out) })
+	if out.DisabledJobs > 0 && i.reload != nil {
+		// Also when the delete then failed, because the Jobs stay disabled.
+		if reloadErr := i.reload(); reloadErr != nil {
+			log.Printf("Warning: scheduler reload failed: %v", reloadErr)
+		}
+	}
+	if err != nil {
 		return Deleted{}, err
 	}
 	if out.DisabledJobs > 0 || out.DetachedJobs > 0 {

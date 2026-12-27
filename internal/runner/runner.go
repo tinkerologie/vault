@@ -5540,14 +5540,13 @@ func (r *Runner) enforceRetention(ctx context.Context, dest db.StorageDestinatio
 		log.Printf("runner: skipping retention for legacy history job %d (%q)", job.ID, job.Name)
 		return
 	}
-	points, err := r.db.ListRestorePointsForDest(ctx, job.ID, dest.ID)
+	expired, held, err := r.expiredRestorePoints(ctx, job, dest.ID)
 	if err != nil {
-		log.Printf("runner: failed to list restore points for job %d dest %d: %v", job.ID, dest.ID, err)
+		log.Printf("runner: retention for job %d dest %d: %v", job.ID, dest.ID, err)
 		return
 	}
-	expired := retention.Evaluate(retention.Input{Job: job, Points: points, Now: time.Now()}).Expired(dest.ID)
 	log.Printf("runner: retention for job %d dest %d (%q): keeping %d of %d restore points (policy: %+v)",
-		job.ID, dest.ID, dest.Name, len(points)-len(expired), len(points), retention.ForDestination(job, dest.ID))
+		job.ID, dest.ID, dest.Name, held-len(expired), held, retention.ForDestination(job, dest.ID))
 	if len(expired) == 0 {
 		return
 	}

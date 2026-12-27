@@ -63,8 +63,9 @@ type Input struct {
 	Draft *Policy
 	// ProtectNeededCopies also keeps, on a former Destination, the Job's
 	// newest Restore Point and those the policy keeps across all of the Job's
-	// Restore Points, with their ancestors. Without it a former Destination
-	// is judged only by the Restore Points it holds.
+	// Restore Points. Without it a former Destination's policy is applied only
+	// to the Restore Points it holds. Ancestors of kept points are protected
+	// either way.
 	ProtectNeededCopies bool
 	// Untouched are Destinations no sweep deletes from, such as read-only
 	// ones. What the policy would expire there is Exempt.
@@ -83,7 +84,8 @@ const (
 	Unknown Outcome = iota
 	// KeptDirectly means the policy itself keeps it.
 	KeptDirectly
-	// KeptAsAncestor means a kept incremental or differential needs it.
+	// KeptAsAncestor means a kept incremental or differential needs it, on any
+	// Destination.
 	KeptAsAncestor
 	// Exempt means the policy does not keep it, but retention never deletes
 	// it: imported history, or a Destination that is Untouched.
@@ -97,7 +99,8 @@ type Verdict struct {
 	StorageDestID int64
 	Outcome       Outcome
 	// Dependents counts the directly kept Restore Points on the same
-	// Destination whose Backup Chain includes this one.
+	// Destination whose Backup Chain includes this one. When only chains on
+	// other Destinations need it, it counts the kept points there.
 	Dependents int
 }
 
@@ -121,21 +124,43 @@ func (p Plan) Expired(destID int64) []db.RestorePoint {
 	return out
 }
 
-// Evaluate judges each Destination separately (ADR 0014), against the Restore
-// Points as they are now.
+// Evaluate decides what a sweep that starts now deletes on each Destination.
+// It decides the same after some Destinations were swept as before, so a sweep
+// can ask again at every step. A former Destination also keeps what the policy
+// needs across the Restore Points as they are, because a Destination that was
+// not swept still holds points it would have expired.
 func Evaluate(in Input) Plan {
-	plan := newPlan(in)
+	plan := foretell(in)
+	if !in.ProtectNeededCopies {
+		return plan
+	}
 	for _, destID := range destinations(in.Job, plan.points) {
-		judge(in, destID, plan.points, plan.verdicts)
+		if !isFormer(in.Job, destID) {
+			continue
+		}
+		asTheyAre := make(map[int64]Verdict)
+		judge(in, destID, plan.points, asTheyAre)
+		for id, v := range asTheyAre {
+			if v.Outcome != Expired && plan.verdicts[id].Outcome == Expired {
+				plan.verdicts[id] = v
+			}
+		}
 	}
 	return plan
 }
 
-// Preview foretells a whole sweep in which every Destination answers: current
-// Destinations first, then former ones, each judged by what the ones before it
-// left. Copies still needed on former Destinations are always protected.
+// Preview foretells a whole sweep in which every Destination answers. Copies
+// still needed on former Destinations are always protected.
 func Preview(in Input) Plan {
 	in.ProtectNeededCopies = true
+	return foretell(in)
+}
+
+// foretell judges current Destinations first, then former ones, each by its own
+// policy (ADR 0014) and by what the ones before it left. Then it keeps the
+// ancestors that kept points need on other Destinations. Those come last, so
+// that they do not count as points the policy chose from.
+func foretell(in Input) Plan {
 	plan := newPlan(in)
 	left := plan.points
 	for _, destID := range destinations(in.Job, plan.points) {
@@ -144,7 +169,36 @@ func Preview(in Input) Plan {
 			return plan.verdicts[rp.ID].Outcome == Expired
 		})
 	}
+	plan.keepAncestorsOf(left)
 	return plan
+}
+
+// keepAncestorsOf keeps every expired point that the Backup Chain of a kept one
+// needs, wherever it is stored (#1079).
+func (p Plan) keepAncestorsOf(kept []db.RestorePoint) {
+	parentOf := make(map[int64]int64, len(p.points))
+	for _, rp := range p.points {
+		parentOf[rp.ID] = rp.ParentRestorePointID
+	}
+	rescued := make(map[int64]bool)
+	for _, rp := range kept {
+		seen := map[int64]bool{rp.ID: true} // a damaged chain can loop
+		for id := rp.ParentRestorePointID; id > 0 && !seen[id]; id = parentOf[id] {
+			seen[id] = true
+			v, held := p.verdicts[id]
+			if !held {
+				break
+			}
+			if v.Outcome == Expired {
+				rescued[id] = true
+				v.Outcome = KeptAsAncestor
+			}
+			if rescued[id] && p.verdicts[rp.ID].Outcome != KeptAsAncestor {
+				v.Dependents++
+			}
+			p.verdicts[id] = v
+		}
+	}
 }
 
 func newPlan(in Input) Plan {

@@ -269,3 +269,52 @@ func TestReplicationSourceDeleteEffectsFromRESTAndMCP(t *testing.T) {
 		})
 	}
 }
+
+// A forced delete disables the Jobs on the Destination, and the scheduler drops
+// them at once (#1081).
+func TestForcedDestinationDeleteUnschedulesItsJobs(t *testing.T) {
+	d := testDB(t)
+	srv := NewServer(d, ServerConfig{Addr: ":0"})
+	var jobs, dests [2]int64
+	for i := range jobs {
+		var err error
+		if dests[i], err = d.CreateStorageDestination(db.StorageDestination{
+			Name: fmt.Sprintf("nas-%d", i), Type: "local", Config: fmt.Sprintf(`{"path":%q}`, t.TempDir()),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if jobs[i], err = d.CreateJob(db.Job{Name: fmt.Sprintf("daily-%d", i), StorageDestID: dests[i], Enabled: true, Schedule: "0 3 * * *"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sched := scheduler.New(d, func(int64) {})
+	if err := sched.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(sched.Stop)
+	srv.SetScheduleReloader(sched.Reload)
+	if _, ok := sched.NextRun(jobs[0]); !ok {
+		t.Fatal("premise: the Job is not scheduled")
+	}
+
+	ts := httptest.NewServer(srv.router)
+	t.Cleanup(ts.Close)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodDelete, fmt.Sprintf("%s/api/v1/storage/%d?force=true", ts.URL, dests[0]), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		t.Fatalf("delete = %d", resp.StatusCode)
+	}
+	if next, ok := sched.NextRun(jobs[0]); ok {
+		t.Errorf("the disabled Job still runs at %s", next)
+	}
+	if _, ok := sched.NextRun(jobs[1]); !ok {
+		t.Error("the Job on another Destination is no longer scheduled")
+	}
+}

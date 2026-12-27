@@ -209,15 +209,19 @@ func TestDeleteOfAMissingDestination(t *testing.T) {
 }
 
 func TestDeleteDetachesSecondaryReferences(t *testing.T) {
-	i, d, _ := newIntake(t)
+	i, d, e := newIntake(t)
 	primary, secondary := create(t, i, local(t, "primary")), create(t, i, local(t, "secondary"))
 	job := addJob(t, d, "daily", primary.ID)
 	if err := d.SetJobDestinations(t.Context(), job, []db.JobDestination{{StorageDestID: secondary.ID}}); err != nil {
 		t.Fatal(err)
 	}
-	out, err := i.Delete(secondary.ID, DeleteOptions{})
+	e.take()
+	out, err := i.Delete(secondary.ID, DeleteOptions{Force: true})
 	if err != nil || out != (Deleted{DetachedJobs: 1}) {
 		t.Errorf("Delete = %+v, %v, want one detached Job", out, err)
+	}
+	if got := e.take(); !slices.Equal(got, deleteEffects) {
+		t.Errorf("effects = %v, want %v and no scheduler reload", got, deleteEffects)
 	}
 	if got, err := d.GetJob(job); err != nil || !got.Enabled || len(got.SecondaryDestinations) != 0 {
 		t.Errorf("Job = enabled %v, secondaries %v (err %v), want it enabled and detached", got.Enabled, got.SecondaryDestinations, err)
@@ -249,13 +253,16 @@ func TestForcedDelete(t *testing.T) {
 	if got, err := d.GetJob(job); err != nil || got.Enabled || got.StorageDestID != 0 {
 		t.Errorf("Job = enabled %v on %d (err %v), want it disabled without a Destination", got.Enabled, got.StorageDestID, err)
 	}
-	if got := e.take(); !slices.Equal(got, deleteEffects) {
-		t.Errorf("effects = %v, want %v", got, deleteEffects)
+	// The delete disabled a Job, so the scheduler has to drop it (#1081).
+	if got, want := e.take(), append([]string{"reload"}, deleteEffects...); !slices.Equal(got, want) {
+		t.Errorf("effects = %v, want %v", got, want)
 	}
 }
 
-func TestFailedDeleteRunsNoEffects(t *testing.T) {
-	for _, table := range []string{"UPDATE ON jobs", "DELETE ON storage_destinations"} {
+// A failed delete runs no effects, except that Jobs it had already disabled
+// leave the scheduler.
+func TestFailedDelete(t *testing.T) {
+	for table, want := range map[string][]string{"UPDATE ON jobs": nil, "DELETE ON storage_destinations": {"reload"}} {
 		t.Run(table, func(t *testing.T) {
 			i, d, e := newIntake(t)
 			dest := create(t, i, local(t, "nas"))
@@ -270,8 +277,8 @@ func TestFailedDeleteRunsNoEffects(t *testing.T) {
 			if _, err := d.GetStorageDestination(dest.ID); err != nil {
 				t.Errorf("failed delete removed the record: %v", err)
 			}
-			if got := e.take(); len(got) != 0 {
-				t.Errorf("failed delete ran %v", got)
+			if got := e.take(); !slices.Equal(got, want) {
+				t.Errorf("failed delete ran %v, want %v", got, want)
 			}
 		})
 	}

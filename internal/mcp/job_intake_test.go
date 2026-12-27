@@ -37,7 +37,7 @@ func setupCountingReloads(t *testing.T) (*mcp.ClientSession, *db.DB, *atomic.Int
 		reloads.Add(1)
 		return nil
 	}, nil, nil)
-	srv := New(database, r, intake, destintake.New(database, r, nil), replication.NewSources(database, r, nil, nil), Config{Version: "reload-test"})
+	srv := New(database, r, intake, destintake.New(database, r, nil, nil), replication.NewSources(database, r, nil, nil), Config{Version: "reload-test"})
 
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
 	ctx, cancel := context.WithCancel(context.Background())
