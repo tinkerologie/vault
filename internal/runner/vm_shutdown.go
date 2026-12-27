@@ -14,11 +14,7 @@ import (
 // newVMHandler builds the VM engine handler. Tests swap it for a fake, since
 // the real one needs libvirt.
 var newVMHandler = func() (engine.Handler, error) {
-	h, err := engine.NewVMHandler()
-	if err != nil {
-		return nil, err
-	}
-	return h, nil
+	return engine.LocalVMs{}, nil
 }
 
 // applyVMShutdownSettings hands a Job's cold VM shutdown timeout and

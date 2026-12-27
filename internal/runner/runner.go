@@ -5665,16 +5665,16 @@ func (r *Runner) deleteVMCheckpointsForRP(rp db.RestorePoint) {
 	if len(checkpoints) == 0 {
 		return
 	}
-	handler, err := engine.NewVMHandler()
+	err := engine.WithVMHandler(func(handler *engine.VMHandler) error {
+		for domainName, cp := range checkpoints {
+			if err := handler.DeleteCheckpoint(domainName, cp); err != nil {
+				log.Printf("runner: failed to delete checkpoint %s for VM %s (RP %d): %v", cp, domainName, rp.ID, err)
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		log.Printf("runner: skipping VM checkpoint cleanup for RP %d: %v", rp.ID, err)
-		return
-	}
-	defer handler.Close()
-	for domainName, cp := range checkpoints {
-		if err := handler.DeleteCheckpoint(domainName, cp); err != nil {
-			log.Printf("runner: failed to delete checkpoint %s for VM %s (RP %d): %v", cp, domainName, rp.ID, err)
-		}
 	}
 }
 

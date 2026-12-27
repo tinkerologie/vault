@@ -22,7 +22,7 @@ func withConnectLibvirt(t *testing.T, fn func(*url.URL) (net.Conn, libvirtClient
 	t.Cleanup(func() { connectLibvirt = old })
 }
 
-func TestNewVMHandler458(t *testing.T) {
+func TestVMHandlerConnects458(t *testing.T) {
 	fake := &fakeLibvirt{}
 	sock := &fakeSock{}
 	var gotURI string
@@ -31,25 +31,25 @@ func TestNewVMHandler458(t *testing.T) {
 		return sock, fake, nil
 	})
 
-	h, err := NewVMHandler()
+	h, err := newVMHandler()
 	if err != nil {
-		t.Fatalf("NewVMHandler: %v", err)
+		t.Fatalf("newVMHandler: %v", err)
 	}
 	if h.conn != fake || h.sock != sock {
-		t.Fatal("NewVMHandler did not keep the connection it was given")
+		t.Fatal("newVMHandler did not keep the connection it was given")
 	}
 	if gotURI != string(libvirt.QEMUSystem) {
 		t.Fatalf("connect URI = %q, want %q", gotURI, libvirt.QEMUSystem)
 	}
 }
 
-func TestNewVMHandlerConnectError458(t *testing.T) {
+func TestVMHandlerConnectError458(t *testing.T) {
 	withConnectLibvirt(t, func(*url.URL) (net.Conn, libvirtClient, error) {
 		return nil, nil, errors.New("no socket")
 	})
-	h, err := NewVMHandler()
+	h, err := newVMHandler()
 	if err == nil || h != nil {
-		t.Fatalf("NewVMHandler = %v, %v; want error", h, err)
+		t.Fatalf("newVMHandler = %v, %v; want error", h, err)
 	}
 	if !strings.Contains(err.Error(), "connecting to libvirt: no socket") {
 		t.Fatalf("error = %v", err)

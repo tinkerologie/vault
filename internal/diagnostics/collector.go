@@ -380,16 +380,15 @@ func (c *Collector) collectConnectivity() ConnectivityInfo {
 		}
 	}
 
-	// libvirt — NewVMHandler returns the stub error on non-Linux.
-	if vh, err := engine.NewVMHandler(); err != nil { //nolint:staticcheck // platform-dependent: stub returns error on non-Linux
-		conn.Libvirt.Error = err.Error()
-	} else {
+	// libvirt — always an error on non-Linux.
+	err := engine.WithVMHandler(func(vh *engine.VMHandler) error {
 		conn.Libvirt.Available = true
-		if items, listErr := vh.ListItems(); listErr != nil { //nolint:staticcheck
-			conn.Libvirt.Error = listErr.Error()
-		} else {
-			conn.Libvirt.VMCount = len(items)
-		}
+		items, listErr := vh.ListItems()
+		conn.Libvirt.VMCount = len(items)
+		return listErr
+	})
+	if err != nil {
+		conn.Libvirt.Error = err.Error()
 	}
 
 	return conn

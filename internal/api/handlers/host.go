@@ -26,11 +26,7 @@ type LocalHost struct{}
 
 // VMs lists libvirt domains.
 func (LocalHost) VMs() ([]engine.BackupItem, error) {
-	h, err := engine.NewVMHandler() //nolint:staticcheck // platform-dependent: stub always returns error on non-Linux
-	if err != nil {                 //nolint:staticcheck // platform-dependent: stub always returns error on non-Linux
-		return nil, err
-	}
-	return h.ListItems() //nolint:staticcheck // platform-dependent
+	return engine.LocalVMs{}.ListItems()
 }
 
 // Folders lists folder presets, such as the Flash Drive.
