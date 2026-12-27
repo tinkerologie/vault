@@ -100,7 +100,7 @@ func TestReadableNamesLinkBetweenRenamedFolders(t *testing.T) {
 // An older step does not write a path that the chosen point has as another
 // kind of entry (#1032).
 func TestStaleComparesTheKindOfEntry(t *testing.T) {
-	x := &extractor{older: true, covered: map[string]treeArchive{"data": {}}, listed: map[string]listedKind{
+	x := &extractor{older: true, covered: map[string]bool{"": true}, listed: map[string]listedKind{
 		"file": {linkKnown: true}, "dir": {dir: true, linkKnown: true}, "link": {link: true, linkKnown: true}, "unknown": {},
 	}}
 	for _, tt := range []struct {

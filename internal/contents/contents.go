@@ -1,7 +1,8 @@
-// Package contents reads what a classic Restore Point stores about the files
-// of a Backup Item: its tar indexes and effective listings, and a container's
-// volumes.json. The restore file picker, Restore Drills, `vault recover` and
-// incremental backups all read them here.
+// Package contents works out which files a Backup Item holds at a Restore
+// Point. Reader.List reads the file lists of classic backups and the manifests
+// of deduplicated ones, and merges a Backup Chain. The restore file picker,
+// Restore Drills and `vault recover` all list through it. Item reads the single
+// files that a classic backup stores beside its archives.
 //
 // It needs only a storage adapter and a passphrase, so it also works without
 // Vault's database. It reports faults and leaves it to the caller to refuse a
@@ -238,52 +239,6 @@ func (it *Item) Volumes() ([]Volume, error) {
 		return err
 	})
 	return volumes, err
-}
-
-// VolumeFiles is what the item holds about one backed-up volume.
-type VolumeFiles struct {
-	Volume Volume
-	// Files have container-internal absolute paths ("/config/app.yml").
-	Files []engine.TarIndexEntry
-	// Err says why Files is empty: ErrMissing when the item has no sidecar for
-	// this volume, otherwise the sidecar could not be read.
-	Err error
-}
-
-// VolumeFiles reads the sidecar of one kind for every volume in volumes that
-// was backed up, in order. A volume that cannot be read does not stop the
-// others: its Err is set, and the caller decides whether that is acceptable.
-//
-// A symbolic link that a deeper mount covers is left out, because a restore of
-// that path takes it from the deeper mount.
-func (it *Item) VolumeFiles(volumes []Volume, kind string) []VolumeFiles {
-	mounts := make([]string, 0, len(volumes))
-	for _, v := range volumes {
-		if v.Destination != "" {
-			mounts = append(mounts, v.Destination)
-		}
-	}
-	out := make([]VolumeFiles, 0, len(volumes))
-	for _, v := range volumes {
-		if !v.BackedUp || v.Archive == "" || v.Destination == "" {
-			continue
-		}
-		idx, err := it.Index(it.volumeSidecar(v.Archive, kind))
-		vf := VolumeFiles{Volume: v, Files: idx.Files[:0], Err: err}
-		for _, f := range idx.Files {
-			if v.IsFile {
-				f.Path = engine.ContainerVolumePath(v.Destination, "")
-			} else {
-				f.Path = engine.ContainerVolumePath(v.Destination, f.Path)
-				if f.IsSymlink && !engine.ContainerVolumeOwns(v.Destination, f.Path, mounts) {
-					continue
-				}
-			}
-			vf.Files = append(vf.Files, f)
-		}
-		out = append(out, vf)
-	}
-	return out
 }
 
 // volumeSidecar names the sidecar of a volume archive. volumes may come from

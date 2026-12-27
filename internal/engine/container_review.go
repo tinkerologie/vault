@@ -122,14 +122,15 @@ func (h *ContainerHandler) ReviewClassicRestore(ctx context.Context, item Backup
 	default:
 		return ContainerRestoreReview{}, errors.New("backup has no container image archive")
 	}
-	manifest, err := decodeContainerVolumes(volumes)
-	if err != nil {
-		return ContainerRestoreReview{}, err
-	}
 	if volumes != nil {
+		var err error
 		if volumes, err = completeVolumeRoots(volumes, volumeSteps); err != nil {
 			return ContainerRestoreReview{}, err
 		}
+	}
+	manifest, err := decodeContainerVolumes(volumes)
+	if err != nil {
+		return ContainerRestoreReview{}, err
 	}
 	// A chain restores the newest step's Database Dump and replay marker
 	// only (MergeContainerChainStaging carries them together).

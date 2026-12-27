@@ -7,9 +7,8 @@ import (
 
 // The restore file picker presents a container's contents as container-internal
 // absolute paths — `/config/settings.yml` for the file `settings.yml` inside
-// the volume mounted at `/config` (see dedupManifestToTarIndex and the classic
-// volume index merge in the jobs handler). Extraction, however, happens one
-// volume at a time against paths relative to that volume's root. These helpers
+// the volume mounted at `/config` (internal/contents lists them so). Extraction,
+// however, happens one volume at a time against paths relative to that volume's root. These helpers
 // are the translation between the two, so classic and chunked restore agree on
 // what a selection means (issue #275).
 

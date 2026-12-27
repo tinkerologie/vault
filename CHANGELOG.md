@@ -105,6 +105,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- List and restore the files of a container volume that an incremental or differential run skipped as unchanged. The restore file picker, Restore Drills and `vault recover` left these volumes out, so a drill could pass without testing their databases, and `vault recover extract` did not unpack them ([#1082](https://github.com/tinkerologie/vault/issues/1082)).
+- Show the same files in the restore file picker, Restore Drills and `vault recover`. A drill of a container with a single-file mount no longer fails for a missing file list, `vault recover` lists single-file mounts, and folders and symbolic links have no size ([#1078](https://github.com/tinkerologie/vault/issues/1078)).
 - MCP `create_storage` and `update_storage` now follow the same rules as the web UI: they refuse a blank name, a changed type and any edit of a read-only legacy Destination. Their changes are saved to the flash drive promptly and appear on open pages. ([#1072](https://github.com/tinkerologie/vault/issues/1072))
 - MCP `delete_storage` now refuses to delete a read-only legacy Destination, and the change is saved to the flash drive promptly and appears on open pages. A Replication Source deleted through MCP `delete_replication` stops being scheduled at once instead of after the next restart. ([#1073](https://github.com/tinkerologie/vault/issues/1073))
 - Remapping paths after a recovery now refuses a folder that another Deduplicated Destination already uses. The other paths in the request are still applied. ([#1073](https://github.com/tinkerologie/vault/issues/1073))

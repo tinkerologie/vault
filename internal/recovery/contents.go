@@ -1,8 +1,10 @@
 package recovery
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"path"
 	"slices"
 	"sort"
@@ -35,47 +37,120 @@ func (s *Session) Contents(p Point, itemName string) ([]Entry, error) {
 	if !ok {
 		return nil, fmt.Errorf("%s does not contain an item named %q", p.StoragePath, itemName)
 	}
-	var out []Entry
 	id, deduplicated, err := p.manifestID(item.Name)
 	if err != nil {
 		return nil, err
 	}
+	var out []Entry
 	if deduplicated {
-		repo, err := s.dedupRepo()
-		if err != nil {
-			return nil, err
-		}
-		m, err := repo.GetManifest(id)
-		if err != nil {
-			return nil, fmt.Errorf("read dedup manifest for %s: %w", item.Name, err)
-		}
-		err = walkDedup(repo, item.Type, m, func(p string, e dedup.ManifestEntry) error {
-			out = append(out, Entry{Path: p, Size: e.Size, IsDir: e.IsDir, Mode: e.Mode & 0o7777, ModTime: e.ModTime})
-			return nil
-		}, func(p string, l dedup.ManifestLink) error {
-			out = append(out, Entry{Path: p, IsSymlink: true, ModTime: l.ModTime})
-			return nil
-		})
-		if err != nil {
-			return nil, err
-		}
+		out, err = s.dedupContents(p, item, id)
 	} else {
-		var err error
-		if out, err = s.classicContents(p, item); err != nil {
-			return nil, err
-		}
+		out, err = s.classicContents(p, item)
+	}
+	if err != nil {
+		return nil, err
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
 	return out, nil
 }
 
+// reader lists what the storage holds, without Vault's database.
+func (s *Session) reader(ctx context.Context) contents.Reader {
+	return contents.Reader{Adapter: s.adapter, Passphrase: s.passphrase, Manifests: func() (contents.Manifests, error) {
+		repo, err := s.dedupRepoContext(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return repo.GetManifest, nil
+	}}
+}
+
+// query asks for an item at the last point of chain.
+func query(item Item, chain ...Point) contents.Query {
+	q := contents.Query{Name: item.Name, Type: item.Type}
+	for _, p := range chain {
+		_, holds := p.Item(item.Name)
+		step := contents.Step{Dir: path.Join(p.StoragePath, item.Name), Absent: !holds}
+		if id, deduplicated, err := p.manifestID(item.Name); err != nil {
+			step.Err = err
+		} else if deduplicated {
+			step.Manifest = &id
+		}
+		q.Chain = append(q.Chain, step)
+	}
+	return q
+}
+
+// list returns the files and links of an item under the names they are
+// recovered under. A list that the backup does not hold is left out: recovery
+// shows what there is. One that is damaged or cannot be decrypted is an error.
+func (s *Session) list(q contents.Query, chain []Point) ([]Entry, error) {
+	listing, err := s.reader(context.Background()).List(context.Background(), q)
+	if err != nil && !errors.Is(err, contents.ErrNoListing) {
+		return nil, err
+	}
+	for _, gap := range listing.Gaps {
+		// A path that leaves its volume is not something to recover.
+		if errors.Is(gap.Err, contents.ErrMissing) || errors.Is(gap.Err, contents.ErrOutside) || storage.IsNotExist(gap.Err) {
+			continue
+		}
+		return nil, fmt.Errorf("read %s: %w", chain[gap.Step].StoragePath, gap.Err)
+	}
+	stored := make([]string, len(listing.Files))
+	for i, f := range listing.Files {
+		if stored[i] = path.Clean(strings.TrimLeft(f.Path, "/")); stored[i] == "." {
+			stored[i] = ""
+		}
+	}
+	names := newReadableNames()
+	names.add(stored)
+	out := make([]Entry, 0, len(stored))
+	for i, f := range listing.Files {
+		if name := names.show(stored[i]); name != "" {
+			out = append(out, Entry{Path: name, Size: f.Size, IsDir: f.IsDir, IsSymlink: f.IsSymlink, Mode: parseMode(f.Mode), ModTime: f.ModTime})
+		}
+	}
+	return out, nil
+}
+
+func (s *Session) dedupContents(p Point, item Item, id dedup.ID) ([]Entry, error) {
+	out, err := s.list(query(item, p), []Point{p})
+	if err != nil || item.Type != "container" {
+		return out, err
+	}
+	repo, err := s.dedupRepo()
+	if err != nil {
+		return nil, err
+	}
+	m, err := repo.GetManifest(id)
+	if err != nil {
+		return nil, fmt.Errorf("read dedup manifest for %s: %w", item.Name, err)
+	}
+	return out, walkMetadata(m, func(name string, e dedup.ManifestEntry) error {
+		out = append(out, Entry{Path: name, Size: e.Size, Mode: e.Mode & 0o7777, ModTime: e.ModTime})
+		return nil
+	})
+}
+
+// walkMetadata visits what a container's manifest holds beside its volumes.
+// That is worth having on a new host (the Unraid template recreates the
+// container); markers without data are not.
+func walkMetadata(m dedup.Manifest, entry func(string, dedup.ManifestEntry) error) error {
+	for _, key := range slices.Sorted(maps.Keys(containerMetadataNames)) {
+		if e, ok := m.Files[key]; ok && len(e.Chunks) > 0 {
+			if err := entry(path.Join(metadataDir, containerMetadataNames[key]), e); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // walkDedup visits every restorable path of a dedup item: all files and
 // directories with entry, then all symbolic links with link, so that nothing
-// is written after the first link exists. Folder and plugin manifests map
-// paths to entries directly. A container manifest holds synthetic metadata
-// keys (skipped) and one pointer per volume whose files and links live in a
-// sub-manifest; those are expanded under the volume's path. A manifest with an
-// invalid link record is refused before any of its paths are visited.
+// is written after the first link exists. A container's files come under their
+// volume's path and its metadata under metadataDir. A manifest with an invalid
+// link record is refused before any of its paths are visited.
 func walkDedup(repo *dedup.Repo, itemType string, m dedup.Manifest, entry func(string, dedup.ManifestEntry) error, link func(string, dedup.ManifestLink) error) error {
 	type pendingLink struct {
 		path string
@@ -90,91 +165,49 @@ func walkDedup(repo *dedup.Repo, itemType string, m dedup.Manifest, entry func(s
 		l.Target = names.target(name, l.Target)
 		return writeLink(names.show(name), l)
 	}
+	trees, err := contents.Trees(itemType, m, repo.GetManifest)
+	if err != nil {
+		return err
+	}
+	if itemType == "container" {
+		if err := walkMetadata(m, entry); err != nil {
+			return err
+		}
+	}
 	var links []pendingLink
-	if itemType != "container" {
-		if err := m.ValidateLinks(); err != nil {
-			return err
+	for tr := range trees {
+		if tr.Err != nil {
+			return tr.Err
 		}
-		for p, l := range m.Links {
-			links = append(links, pendingLink{p, l})
+		root := strings.TrimPrefix(tr.Destination, "/")
+		if tr.IsFile {
+			if err := entry(root, tr.Root); err != nil {
+				return err
+			}
+			continue
 		}
-	}
-	keys := make([]string, 0, len(m.Files))
-	for k := range m.Files {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	if itemType != "container" {
-		stored := make([]string, 0, len(keys)+len(links))
-		for _, k := range keys {
-			stored = append(stored, strings.TrimPrefix(k, "/"))
+		at := func(p string) string {
+			if root == "" {
+				return strings.TrimPrefix(p, "/")
+			}
+			return path.Join(root, p)
 		}
-		for _, l := range links {
-			stored = append(stored, l.path)
+		stored := make([]string, 0, len(tr.Files)+len(tr.Links))
+		for p := range tr.Files {
+			stored = append(stored, at(p))
+		}
+		for p, l := range tr.Links {
+			links = append(links, pendingLink{at(p), l})
+			stored = append(stored, at(p))
 		}
 		names.add(stored)
-	}
-	for _, k := range keys {
-		e := m.Files[k]
-		if itemType != "container" {
-			if err := entry(strings.TrimPrefix(k, "/"), e); err != nil {
+		if tr.Destination != "" {
+			if err := entry(root, dedup.ManifestEntry{IsDir: true, Mode: tr.Root.Mode, ModTime: tr.Root.ModTime}); err != nil {
 				return err
 			}
-			continue
 		}
-		if engine.IsSyntheticContainerKey(k) {
-			// Container metadata is worth having on a new host (the Unraid
-			// template recreates the container); markers without data are not.
-			if name, ok := containerMetadataNames[k]; ok && len(e.Chunks) > 0 {
-				if err := entry(path.Join(metadataDir, name), e); err != nil {
-					return err
-				}
-			}
-			continue
-		}
-		if dest, ok := engine.ContainerVolumeFileDest(k); ok {
-			if err := entry(strings.TrimPrefix(dest, "/"), e); err != nil {
-				return err
-			}
-			continue
-		}
-		dest, ok := engine.ContainerVolumeDest(k)
-		if !ok {
-			if err := entry(strings.TrimPrefix(k, "/"), e); err != nil {
-				return err
-			}
-			continue
-		}
-		if engine.IsSkippedVolumeEntry(e) || len(e.Chunks) == 0 {
-			continue
-		}
-		sub, err := repo.GetManifest(e.Chunks[0])
-		if err != nil {
-			return fmt.Errorf("read volume %s: %w", dest, err)
-		}
-		if err := sub.ValidateLinks(); err != nil {
-			return fmt.Errorf("read volume %s: %w", dest, err)
-		}
-		root := strings.TrimPrefix(dest, "/")
-		stored := make([]string, 0, len(sub.Files)+len(sub.Links))
-		for p, l := range sub.Links {
-			links = append(links, pendingLink{path.Join(root, p), l})
-			stored = append(stored, path.Join(root, p))
-		}
-		for p := range sub.Files {
-			stored = append(stored, path.Join(root, p))
-		}
-		names.add(stored)
-		if err := entry(root, dedup.ManifestEntry{IsDir: true, Mode: e.Mode, ModTime: e.ModTime}); err != nil {
-			return err
-		}
-		subKeys := make([]string, 0, len(sub.Files))
-		for sk := range sub.Files {
-			subKeys = append(subKeys, sk)
-		}
-		sort.Strings(subKeys)
-		for _, sk := range subKeys {
-			if err := entry(path.Join(root, sk), sub.Files[sk]); err != nil {
+		for _, p := range slices.Sorted(maps.Keys(tr.Files)) {
+			if err := entry(at(p), tr.Files[p]); err != nil {
 				return err
 			}
 		}
@@ -222,42 +255,67 @@ func isSidecar(name string) bool {
 	return contents.IsSidecar(name, engine.IndexSuffix) || contents.IsSidecar(name, engine.ListingSuffix)
 }
 
-// treeArchives returns the classic archives of an item that hold a file tree,
-// keyed by archiveKey. Other files (container images, VM disks, metadata) are
-// recovered as-is. A container's volume map comes from its volumes.json; when
-// that file exists but cannot be read (or decrypted) it is an error, rather
-// than silently recovering the volume archives as opaque files. The volumes are
-// returned as well.
-func (s *Session) treeArchives(p Point, item Item) (map[string]treeArchive, []contents.Volume, error) {
+// treeArchives returns, for each step of the chain, the classic archives that
+// hold a file tree, keyed by archiveKey. Other files (container images, VM
+// disks, metadata) are recovered as-is. A container's volumes come from the last
+// step's volume map, and each step names its own archives of them: a volume that
+// a step skipped as unchanged is in an earlier one. A map that exists but cannot
+// be read (or decrypted) is an error, rather than silently recovering the volume
+// archives as opaque files. The result is nil when the item holds no tree. A
+// deduplicated step has no archives; its trees are in its manifest.
+func (s *Session) treeArchives(ctx context.Context, chain []Point, item Item) (*itemTrees, error) {
+	steps := make([]map[string]treeArchive, len(chain))
 	switch item.Type {
-	case "folder":
-		return map[string]treeArchive{"data.tar": {}}, nil, nil
-	case "plugin":
-		return map[string]treeArchive{"config.tar": {}}, nil, nil
+	case "folder", "plugin":
+		archive := "data.tar"
+		if item.Type == "plugin" {
+			archive = "config.tar"
+		}
+		for i := range steps {
+			steps[i] = map[string]treeArchive{archive: {}}
+		}
+		return &itemTrees{steps: steps, prefixes: []string{""}}, nil
 	case "container":
-		out := map[string]treeArchive{}
-		stored, err := s.storedItem(p, item.Name)
-		if err != nil {
-			return nil, nil, err
+	default:
+		return nil, nil
+	}
+	volumes, err := s.reader(ctx).Volumes(ctx, query(item, chain...))
+	if errors.Is(err, contents.ErrMissing) || storage.IsNotExist(err) {
+		// No volume map recorded: the volume archives are recovered as stored
+		// files rather than unpacked.
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read %s volume map: %w", item.Name, err)
+	}
+	trees := &itemTrees{steps: steps}
+	for _, v := range volumes {
+		trees.prefixes = append(trees.prefixes, strings.TrimPrefix(v.Destination, "/"))
+	}
+	found := false
+	for i := range steps {
+		if _, deduplicated, _ := chain[i].manifestID(item.Name); deduplicated {
+			found = true
 		}
-		vols, err := stored.Volumes()
-		if errors.Is(err, contents.ErrMissing) {
-			// No volume map recorded: the volume archives are recovered
-			// as stored files rather than unpacked.
-			return out, nil, nil
-		}
-		if err != nil {
-			return nil, nil, fmt.Errorf("read %s volume map: %w", item.Name, err)
-		}
-		for _, v := range vols {
-			if v.BackedUp && v.Archive != "" {
-				out[archiveKey(v.Archive)] = treeArchive{prefix: strings.TrimPrefix(v.Destination, "/"), isFile: v.IsFile}
+		steps[i] = map[string]treeArchive{}
+		for _, v := range volumes {
+			if v.Archives[i] != "" {
+				steps[i][archiveKey(v.Archives[i])] = treeArchive{prefix: strings.TrimPrefix(v.Destination, "/"), isFile: v.IsFile}
+				found = true
 			}
 		}
-		return out, vols, nil
-	default:
-		return nil, nil, nil
 	}
+	if !found {
+		return nil, nil
+	}
+	return trees, nil
+}
+
+// itemTrees says which classic archives of a chain hold the file trees of an
+// item, and where every tree goes.
+type itemTrees struct {
+	steps    []map[string]treeArchive // by step, then by archiveKey
+	prefixes []string
 }
 
 // storedItem opens what one restore point stores for one item. An item without
@@ -270,82 +328,30 @@ func (s *Session) storedItem(p Point, item string) (*contents.Item, error) {
 	return stored, err
 }
 
-// classicContents builds a classic item's file list from its sidecars: the
-// newest chain step's effective listings when present (they describe the
-// whole tree at that point), otherwise the union of every step's tar index.
+// classicContents lists a classic item as extracting it would leave it: its
+// files, and what else is stored beside its archives.
 func (s *Session) classicContents(p Point, item Item) ([]Entry, error) {
 	chain, err := s.chain(p)
 	if err != nil {
 		return nil, err
 	}
-	trees, vols, err := s.treeArchives(p, item)
+	trees, err := s.treeArchives(context.Background(), chain, item)
 	if err != nil {
 		return nil, err
 	}
-	byPath := map[string]Entry{}
-	add := func(root string, files []engine.TarIndexEntry) {
-		for _, f := range files {
-			// A path that leaves its volume is not something to recover.
-			full, err := cleanBackupPath(f.Path)
-			if err != nil || root != "" && full != root && !strings.HasPrefix(full, root+"/") {
-				continue
-			}
-			byPath[full] = Entry{Path: full, Size: f.Size, IsDir: f.IsDir, IsSymlink: f.IsSymlink, Mode: parseMode(f.Mode), ModTime: f.ModTime}
+	var out []Entry
+	if trees != nil {
+		if out, err = s.list(query(item, chain...), chain); err != nil {
+			return nil, err
 		}
-	}
-	readSidecars := func(step Point, suffix string) (bool, error) {
-		stored, err := s.storedItem(step, item.Name)
-		if err != nil {
-			return false, err
+		if len(out) == 0 {
+			return nil, errors.New("this backup has no file index; use `vault recover extract` to unpack it")
 		}
-		found := false
-		if item.Type == "container" {
-			for _, vf := range stored.VolumeFiles(vols, suffix) {
-				if errors.Is(vf.Err, contents.ErrMissing) {
-					continue
-				}
-				if vf.Err != nil {
-					return false, fmt.Errorf("read %s: %w", step.StoragePath, vf.Err)
-				}
-				add(strings.TrimPrefix(engine.ContainerVolumePath(vf.Volume.Destination, ""), "/"), vf.Files)
-				found = true
-			}
-			return found, nil
-		}
-		for _, name := range stored.Sidecars(suffix) {
-			idx, err := stored.Index(name)
-			if err != nil {
-				return false, fmt.Errorf("read %s: %w", step.StoragePath, err)
-			}
-			if _, ok := trees[archiveKey(name)]; ok {
-				add("", idx.Files)
-			}
-			found = true
-		}
-		return found, nil
-	}
-
-	newest := chain[len(chain)-1]
-	found, err := readSidecars(newest, engine.ListingSuffix)
-	if err != nil {
-		return nil, err
-	}
-	if !found {
-		for _, step := range chain {
-			if _, ok := step.Item(item.Name); !ok {
-				continue
-			}
-			if _, err := readSidecars(step, engine.IndexSuffix); err != nil {
-				return nil, err
-			}
-		}
-	}
-	if len(byPath) == 0 && len(trees) > 0 {
-		return nil, errors.New("this backup has no file index; use `vault recover extract` to unpack it")
 	}
 	// Files that are not tree archives (VM disks, container images, metadata)
 	// are listed as stored, under their recovered name.
-	stored, err := s.storedItem(newest, item.Name)
+	last := len(chain) - 1
+	stored, err := s.storedItem(chain[last], item.Name)
 	if err != nil {
 		return nil, err
 	}
@@ -353,20 +359,14 @@ func (s *Session) classicContents(p Point, item Item) ([]Entry, error) {
 		if isSidecar(f.Path) {
 			continue
 		}
-		if _, isTree := trees[archiveKey(f.Path)]; isTree {
-			continue
-		}
-		name := rawName(f.Path)
 		dir := ""
-		if len(trees) > 0 {
+		if trees != nil {
+			if _, isTree := trees.steps[last][archiveKey(f.Path)]; isTree {
+				continue
+			}
 			dir = metadataDir
 		}
-		full := path.Join(dir, name)
-		byPath[full] = Entry{Path: full, Size: f.Size}
-	}
-	out := make([]Entry, 0, len(byPath))
-	for _, e := range byPath {
-		out = append(out, e)
+		out = append(out, Entry{Path: path.Join(dir, rawName(f.Path)), Size: f.Size})
 	}
 	return out, nil
 }
