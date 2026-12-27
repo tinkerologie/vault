@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tinkerologie/vault/internal/testutil"
+
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/storage"
 )
@@ -113,6 +115,7 @@ func TestSyncRestorePointRejectsUnmanagedPaths514(t *testing.T) {
 			src := db.ReplicationSource{ID: 1, Name: "S", StorageDestID: destID}
 			rj := RemoteJob{ID: 8, StorageDestID: 3, Name: "J"}
 			s := NewSyncer(d, nil)
+			testutil.AddReplicationSource(t, d, 1)
 			jobID, err := s.ensureLocalJob(src, src.StorageDestID, rj)
 			if err != nil {
 				t.Fatal(err)
@@ -166,6 +169,7 @@ func TestSyncJobMatchesNormalisedPaths514(t *testing.T) {
 	src := db.ReplicationSource{ID: 1, Name: "S", StorageDestID: destID}
 	rj := RemoteJob{ID: 8, Name: "J"}
 	s := NewSyncer(d, nil)
+	testutil.AddReplicationSource(t, d, 1)
 	jobID, err := s.ensureLocalJob(src, src.StorageDestID, rj)
 	if err != nil {
 		t.Fatal(err)
@@ -213,6 +217,7 @@ func TestSyncJobSkipsInvalidRemotePath514(t *testing.T) {
 	d := openTestDB(t)
 	destID, _ := d.CreateStorageDestination(db.StorageDestination{Name: "d", Type: "local", Config: `{"path":"` + t.TempDir() + `"}`})
 	s := NewSyncer(d, nil)
+	testutil.AddReplicationSource(t, d, 1)
 	n, _, err := s.syncJob(c, db.ReplicationSource{ID: 1, Name: "S", StorageDestID: destID}, destID, RemoteJob{ID: 8, Name: "J"}, storage.NewLocalAdapter(t.TempDir()))
 	if n != 0 || err == nil || !strings.Contains(err.Error(), "invalid remote storage path") {
 		t.Fatalf("syncJob = %d, %v; want the invalid point refused and reported", n, err)

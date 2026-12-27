@@ -597,7 +597,7 @@ func (s *MCPServer) addListRestorePointsTool() {
 	mcp.AddTool(s.server, &mcp.Tool{
 		Name:        "list_restore_points",
 		Description: "List available restore points for a backup job",
-	}, func(_ context.Context, _ *mcp.CallToolRequest, input listRestorePointsInput) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, input listRestorePointsInput) (*mcp.CallToolResult, any, error) {
 		job, err := s.db.GetJob(input.JobID)
 		if err != nil {
 			return nil, nil, fmt.Errorf("getting job %d: %w", input.JobID, err)
@@ -606,7 +606,11 @@ func (s *MCPServer) addListRestorePointsTool() {
 		if err != nil {
 			return nil, nil, fmt.Errorf("listing restore points: %w", err)
 		}
-		r, _ := textResult(runner.AnnotateRestorePoints(job, rps))
+		annotated, err := runner.AnnotateRestorePoints(ctx, s.db, job, rps)
+		if err != nil {
+			return nil, nil, fmt.Errorf("evaluating retention for job %d: %w", input.JobID, err)
+		}
+		r, _ := textResult(annotated)
 		return r, nil, nil
 	})
 }

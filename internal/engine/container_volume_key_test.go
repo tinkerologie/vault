@@ -250,14 +250,14 @@ func TestResolveVolumeArchive(t *testing.T) {
 func TestFindVolumeManifestEntryCorrelatesBySource(t *testing.T) {
 	t.Parallel()
 
-	manifest := []volumeManifestEntry{
+	manifest := []VolumeManifestEntry{
 		{Index: 0, Source: "/srv/config", Destination: "/config", BackedUp: true, RootMode: 0o750},
 		{Index: 1, Source: "/srv/data", Destination: "/data", BackedUp: true, IsFile: true},
 	}
 
 	cases := []struct {
 		name      string
-		manifest  []volumeManifestEntry
+		manifest  []VolumeManifestEntry
 		source    string
 		index     int
 		wantFound bool
@@ -288,7 +288,7 @@ func TestFindVolumeManifestEntryCorrelatesBySource(t *testing.T) {
 		},
 		{
 			name: "a mount left out on purpose does not hide the stored one",
-			manifest: []volumeManifestEntry{
+			manifest: []VolumeManifestEntry{
 				{Source: "/srv/both", Destination: "/left-out", SkipReason: "excluded"},
 				{Source: "/srv/both", Destination: "/stored", BackedUp: true},
 			},
@@ -298,7 +298,7 @@ func TestFindVolumeManifestEntryCorrelatesBySource(t *testing.T) {
 		},
 		{
 			name: "a mount left out on purpose is found when it is the only one",
-			manifest: []volumeManifestEntry{
+			manifest: []VolumeManifestEntry{
 				{Source: "/srv/one", Destination: "/left-out", SkipReason: "excluded"},
 			},
 			source:    "/srv/one",
@@ -307,7 +307,7 @@ func TestFindVolumeManifestEntryCorrelatesBySource(t *testing.T) {
 		},
 		{
 			name:      "source-less legacy entry falls back to the index",
-			manifest:  []volumeManifestEntry{{Index: 1, Destination: "/legacy", BackedUp: true}},
+			manifest:  []VolumeManifestEntry{{Index: 1, Destination: "/legacy", BackedUp: true}},
 			source:    "/srv/whatever",
 			index:     1,
 			wantFound: true,
@@ -462,10 +462,10 @@ func writeStepVolume(t *testing.T, stepDir, archiveBase, fileName string) {
 // archive-name pairs.
 func writeStepManifest(t *testing.T, stepDir string, archiveBySource map[string]string) {
 	t.Helper()
-	manifest := make([]volumeManifestEntry, 0, len(archiveBySource))
+	manifest := make([]VolumeManifestEntry, 0, len(archiveBySource))
 	i := 0
 	for source, archive := range archiveBySource {
-		manifest = append(manifest, volumeManifestEntry{
+		manifest = append(manifest, VolumeManifestEntry{
 			Index: i, Source: source, Destination: "/mnt" + source, BackedUp: true, Archive: archive,
 		})
 		i++
@@ -689,7 +689,7 @@ func TestLegacyVolumeIndex(t *testing.T) {
 
 	cases := []struct {
 		name            string
-		entry           volumeManifestEntry
+		entry           VolumeManifestEntry
 		entryFound      bool
 		manifestPresent bool
 		loopIndex       int
@@ -698,7 +698,7 @@ func TestLegacyVolumeIndex(t *testing.T) {
 		{
 			// The backup-time index, not the current loop position.
 			name:            "matched entry uses its recorded index",
-			entry:           volumeManifestEntry{Index: 3},
+			entry:           VolumeManifestEntry{Index: 3},
 			entryFound:      true,
 			manifestPresent: true,
 			loopIndex:       0,

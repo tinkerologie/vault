@@ -70,3 +70,8 @@ var ErrJobChanged = errors.New("this job was changed after you opened it, so not
 // ErrLegacyHistoryProtected refuses deleting a read-only Legacy History Job so
 // its imported legacy Restore Points cannot be cascade-deleted (ADR 0011).
 var ErrLegacyHistoryProtected = errors.New("legacy history jobs are read-only and cannot be deleted")
+
+// ErrDestinationEmptying refuses a Job that names a Destination, as Primary or
+// Secondary, while that is being deleted together with its backup files. The
+// delete could otherwise be refused after the files are gone (ADR 0021).
+var ErrDestinationEmptying = errors.New("a storage destination of this job is being deleted together with its backup files; choose another one, or try again when that finishes")

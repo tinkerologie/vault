@@ -46,7 +46,7 @@ func stageDrillContainerDir(t *testing.T, configImage string, imageRef []byte, w
 		Type: "bind", Source: mountSource, Destination: "/config",
 	})
 	archiveName := volumeArchiveBase(mountSource)
-	vols, err := json.Marshal([]volumeManifestEntry{{
+	vols, err := json.Marshal([]VolumeManifestEntry{{
 		Index: 0, Source: mountSource, Destination: "/config", BackedUp: true, Archive: archiveName,
 	}})
 	if err != nil {

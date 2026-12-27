@@ -176,13 +176,13 @@ func TestContainerBackupRepointedSymlinkCapturesInFull(t *testing.T) {
 }
 
 // readManifestForTest decodes a staged backup's volumes.json.
-func readManifestForTest(t *testing.T, dir string) []volumeManifestEntry {
+func readManifestForTest(t *testing.T, dir string) []VolumeManifestEntry {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join(dir, "volumes.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var manifest []volumeManifestEntry
+	var manifest []VolumeManifestEntry
 	if err := json.Unmarshal(data, &manifest); err != nil {
 		t.Fatal(err)
 	}

@@ -2,8 +2,11 @@ package replication
 
 import (
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/tinkerologie/vault/internal/db"
@@ -61,5 +64,39 @@ func TestSourcesDelete(t *testing.T) {
 	_ = d.Close()
 	if err := s.Delete(id); err == nil || len(log) != 0 {
 		t.Errorf("failed delete = %v with effects %v, want an error and none", err, log)
+	}
+}
+
+// A sync that still runs when its source is deleted does not bring the source's
+// Jobs back (#1071).
+func TestDeleteDuringASyncLeavesNoJobs(t *testing.T) {
+	d := openTestDB(t)
+	dest, err := d.CreateStorageDestination(db.StorageDestination{Name: "d", Type: "local", Config: `{"path":"` + t.TempDir() + `"}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var id int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/jobs"): // the sync goes on after this answer
+			if err := NewSources(d, nil, nil, nil).Delete(id); err != nil {
+				t.Error(err)
+			}
+			_, _ = w.Write([]byte(`[{"id":1,"name":"docs","backup_type_chain":"full"}]`))
+		case strings.HasSuffix(r.URL.Path, "/restore-points"):
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	if id, err = d.CreateReplicationSource(db.ReplicationSource{Name: "peer", URL: srv.URL, StorageDestID: dest, Config: "{}"}); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := NewSyncer(d, nil).SyncSource(id, nil); err != nil || res.JobsFailed != 1 {
+		t.Errorf("sync = %+v, %v, want its Job refused", res, err)
+	}
+	if jobs, err := d.ListJobs(); err != nil || len(jobs) != 0 {
+		t.Errorf("Jobs after the delete = %+v (err %v), want none", jobs, err)
 	}
 }

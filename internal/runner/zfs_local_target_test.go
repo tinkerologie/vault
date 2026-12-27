@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tinkerologie/vault/internal/testutil"
+
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/engine"
 )
@@ -21,6 +23,7 @@ func TestZFSDatasetFromTrustedItemName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	testutil.AddReplicationSource(t, database, 4)
 	replicated, err := database.CreateReplicatedJob(db.Job{Name: "[S] remote", StorageDestID: dest.ID, SourceID: 4})
 	if err != nil {
 		t.Fatal(err)

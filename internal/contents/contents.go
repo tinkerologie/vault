@@ -231,27 +231,7 @@ func (it *Item) Index(name string) (engine.TarIndex, error) {
 const volumesFile = "volumes.json"
 
 // Volume is one mount of a container, as its volumes.json records it.
-type Volume struct {
-	Source string `json:"source"`
-	// ResolvedSource is Source without symbolic links, which is what the
-	// volume's listing describes. Empty in older backups (#353).
-	ResolvedSource string `json:"resolved_source,omitempty"`
-	Destination    string `json:"destination"`
-	// Index is the mount's position, which names the archive in older backups.
-	Index int `json:"index"`
-	// BackedUp is false for a mount left out on purpose, and in an incremental
-	// or differential backup for one that had not changed
-	// (engine.SkipReasonUnchanged). The data of the latter is in an earlier
-	// step of the Backup Chain.
-	BackedUp   bool   `json:"backed_up"`
-	SkipReason string `json:"skip_reason,omitempty"`
-	Archive    string `json:"archive,omitempty"`
-	// IsFile marks a single-file bind mount: Destination is the file itself.
-	IsFile   bool   `json:"is_file,omitempty"`
-	RootMode uint32 `json:"root_mode,omitempty"`
-	RootUID  int    `json:"root_uid,omitempty"`
-	RootGID  int    `json:"root_gid,omitempty"`
-}
+type Volume engine.VolumeManifestEntry
 
 // DecodeVolumes reads a plain volumes.json.
 func DecodeVolumes(r io.Reader) ([]Volume, error) {

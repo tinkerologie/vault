@@ -80,19 +80,13 @@ func NewestRestorePoints(items []db.JobItem, rps []db.RestorePoint) map[string]d
 		if rp.IsLegacy() {
 			continue
 		}
-		members, known := rp.BackedUpItems()
-		var types map[string]string
-		if known {
-			types = rp.RecordedItemTypes()
-		}
+		lacks, types := rp.Lacks(), rp.RecordedItemTypes()
 		for _, item := range items {
-			if known {
-				if _, member := members[item.ItemName]; !member {
-					continue
-				}
-				if typ, recorded := types[item.ItemName]; recorded && typ != item.ItemType {
-					continue
-				}
+			if lacks(item.ItemName) {
+				continue
+			}
+			if typ, recorded := types[item.ItemName]; recorded && typ != item.ItemType {
+				continue
 			}
 			key := ItemKey(item.ItemType, item.ItemName)
 			if prev, ok := newest[key]; !ok || rp.CreatedAt.After(prev.CreatedAt) {

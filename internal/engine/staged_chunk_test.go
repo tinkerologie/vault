@@ -168,7 +168,7 @@ func TestChunkStagedItemContainer(t *testing.T) {
 		t.Fatalf("tarFile: %v", err)
 	}
 
-	vols := []volumeManifestEntry{
+	vols := []VolumeManifestEntry{
 		{Source: "/mnt/user/appdata/app", Destination: "/config", BackedUp: true, Archive: volArchive},
 		{Source: "/mnt/user/appdata/hook.sh", Destination: "/hook.sh", BackedUp: true, IsFile: true, Archive: fileArchive},
 		{Source: "/var/run/docker.sock", Destination: "/var/run/docker.sock", BackedUp: false, SkipReason: "socket"},
@@ -396,7 +396,7 @@ func TestChunkStagedItemSQLiteSnapshotAndCarryForward(t *testing.T) {
 	if err := tarFile(ctx, fMount, filepath.Join(stage1, fArch), "none"); err != nil {
 		t.Fatal(err)
 	}
-	vols1, _ := json.Marshal([]volumeManifestEntry{
+	vols1, _ := json.Marshal([]VolumeManifestEntry{
 		{Source: "/data1", Destination: "/data1", BackedUp: true, Archive: vol1Arch},
 		{Source: "/data2", Destination: "/data2", BackedUp: true, Archive: vol2Arch},
 		{Source: "/one.conf", Destination: "/one.conf", BackedUp: true, IsFile: true, Archive: fArch},
@@ -436,7 +436,7 @@ func TestChunkStagedItemSQLiteSnapshotAndCarryForward(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(stage2, vol1Arch+ListingSuffix), vol1Listing, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	vols2, _ := json.Marshal([]volumeManifestEntry{
+	vols2, _ := json.Marshal([]VolumeManifestEntry{
 		{Source: "/data1", Destination: "/data1", BackedUp: true, Archive: vol1Arch},
 		{Source: "/data2", Destination: "/data2", BackedUp: false, SkipReason: SkipReasonUnchanged},
 		{Source: "/one.conf", Destination: "/one.conf", BackedUp: false, IsFile: true, SkipReason: SkipReasonUnchanged},
@@ -552,7 +552,7 @@ func TestChunkStagedItemErrorBranchesAndCancellation(t *testing.T) {
 	// 9. Unsafe volume archive name.
 	unsafeVol := t.TempDir()
 	_ = os.WriteFile(filepath.Join(unsafeVol, "config.json"), []byte(`{}`), 0o600)
-	unsafeBytes, _ := json.Marshal([]volumeManifestEntry{{Destination: "/cfg", BackedUp: true, Archive: "../escape.tar"}})
+	unsafeBytes, _ := json.Marshal([]VolumeManifestEntry{{Destination: "/cfg", BackedUp: true, Archive: "../escape.tar"}})
 	_ = os.WriteFile(filepath.Join(unsafeVol, "volumes.json"), unsafeBytes, 0o600)
 	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c", Type: "container"}, unsafeVol, repo, nil, StagedChunkOptions{}, nil); err == nil {
 		t.Errorf("expected error for unsafe volume archive name")
@@ -560,14 +560,14 @@ func TestChunkStagedItemErrorBranchesAndCancellation(t *testing.T) {
 	// 10. Missing volume archive & missing single-file archive & empty single-file tar.
 	missingVol := t.TempDir()
 	_ = os.WriteFile(filepath.Join(missingVol, "config.json"), []byte(`{}`), 0o600)
-	missVolBytes, _ := json.Marshal([]volumeManifestEntry{{Destination: "/cfg", BackedUp: true, Archive: volumeArchiveBase("/cfg") + ".tar"}})
+	missVolBytes, _ := json.Marshal([]VolumeManifestEntry{{Destination: "/cfg", BackedUp: true, Archive: volumeArchiveBase("/cfg") + ".tar"}})
 	_ = os.WriteFile(filepath.Join(missingVol, "volumes.json"), missVolBytes, 0o600)
 	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c", Type: "container"}, missingVol, repo, nil, StagedChunkOptions{}, nil); err == nil {
 		t.Errorf("expected error for missing volume archive")
 	}
 	missingFileVol := t.TempDir()
 	_ = os.WriteFile(filepath.Join(missingFileVol, "config.json"), []byte(`{}`), 0o600)
-	missFileBytes, _ := json.Marshal([]volumeManifestEntry{{Destination: "/f", BackedUp: true, IsFile: true, Archive: volumeArchiveBase("/f") + ".tar"}})
+	missFileBytes, _ := json.Marshal([]VolumeManifestEntry{{Destination: "/f", BackedUp: true, IsFile: true, Archive: volumeArchiveBase("/f") + ".tar"}})
 	_ = os.WriteFile(filepath.Join(missingFileVol, "volumes.json"), missFileBytes, 0o600)
 	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c", Type: "container"}, missingFileVol, repo, nil, StagedChunkOptions{}, nil); err == nil {
 		t.Errorf("expected error for missing single-file archive")
@@ -577,7 +577,7 @@ func TestChunkStagedItemErrorBranchesAndCancellation(t *testing.T) {
 	emptyDir := t.TempDir()
 	emptyTarName := volumeArchiveBase("/f") + ".tar"
 	_ = tarDirectory(ctx, emptyDir, filepath.Join(emptyFileVol, emptyTarName), nil, "none")
-	emptyFileBytes, _ := json.Marshal([]volumeManifestEntry{{Destination: "/f", BackedUp: true, IsFile: true, Archive: emptyTarName}})
+	emptyFileBytes, _ := json.Marshal([]VolumeManifestEntry{{Destination: "/f", BackedUp: true, IsFile: true, Archive: emptyTarName}})
 	_ = os.WriteFile(filepath.Join(emptyFileVol, "volumes.json"), emptyFileBytes, 0o600)
 	if _, err := ChunkStagedItem(ctx, BackupItem{Name: "c", Type: "container"}, emptyFileVol, repo, nil, StagedChunkOptions{}, nil); err == nil {
 		t.Errorf("expected error for single-file archive containing no regular file")
@@ -726,7 +726,7 @@ func TestChunkStagedItemErrorBranchesAndCancellation(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(contStage, "image_meta.json"), []byte(`{"img":"unique-img-meta-12345678901234567890"}`), 0o600)
 	volArch := volumeArchiveBase("/v") + ".tar"
 	_ = tarDirectory(ctx, fSrc, filepath.Join(contStage, volArch), nil, "none")
-	volJSON, _ := json.Marshal([]volumeManifestEntry{{Source: "/v", Destination: "/v", BackedUp: true, Archive: volArch}})
+	volJSON, _ := json.Marshal([]VolumeManifestEntry{{Source: "/v", Destination: "/v", BackedUp: true, Archive: volArch}})
 	_ = os.WriteFile(filepath.Join(contStage, "volumes.json"), volJSON, 0o600)
 
 	primeNextPutFail()
@@ -999,7 +999,7 @@ func TestChunkStagedIncrementalRequiresListing(t *testing.T) {
 	_ = tarDirectory(ctx, incSrc, filepath.Join(contStage, volArch), nil, "none")
 	volListing, _ := json.Marshal(TarIndex{Version: 1, Files: []TarIndexEntry{{Path: "changed.txt"}}})
 	_ = os.WriteFile(filepath.Join(contStage, volArch+ListingSuffix), volListing, 0o600)
-	volsBytes, _ := json.Marshal([]volumeManifestEntry{{Source: "/data", Destination: "/data", BackedUp: true, Archive: volArch, RootMode: 0o755}})
+	volsBytes, _ := json.Marshal([]VolumeManifestEntry{{Source: "/data", Destination: "/data", BackedUp: true, Archive: volArch, RootMode: 0o755}})
 	_ = os.WriteFile(filepath.Join(contStage, "volumes.json"), volsBytes, 0o600)
 	brokenParent := dedup.Manifest{
 		Version: dedup.ManifestVersion,
@@ -1047,7 +1047,7 @@ func TestChunkStagedContainerImageMetaCarryForwardAndCapturedRootMeta(t *testing
 	if err := tarDirectory(ctx, volSrc, filepath.Join(stage1, volGoneArch), nil, "none"); err != nil {
 		t.Fatal(err)
 	}
-	vols1, _ := json.Marshal([]volumeManifestEntry{
+	vols1, _ := json.Marshal([]VolumeManifestEntry{
 		{Source: liveDir, Destination: "/live", BackedUp: true, Archive: volLiveArch, RootMode: 0o751, RootUID: 99, RootGID: 100},
 		{Source: nonexistentSource, Destination: "/gone", BackedUp: true, Archive: volGoneArch, RootMode: 0o775, RootUID: 1000, RootGID: 1000},
 	})

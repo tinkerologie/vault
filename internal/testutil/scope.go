@@ -28,3 +28,14 @@ func EnsureScope(t testing.TB, d interface {
 		t.Fatalf("create job %d: %v", id, err)
 	}
 }
+
+// AddReplicationSource records a replication source with the given ID, so that a
+// replicated job can name it.
+func AddReplicationSource(t testing.TB, d interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}, id int64) {
+	t.Helper()
+	if _, err := d.Exec(`INSERT INTO replication_sources (id, name, url) VALUES (?, 'source-' || ?, 'http://fixture.invalid')`, id, id); err != nil {
+		t.Fatalf("create replication source %d: %v", id, err)
+	}
+}

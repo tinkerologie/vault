@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tinkerologie/vault/internal/credentials"
 	"github.com/tinkerologie/vault/internal/db"
@@ -470,5 +471,62 @@ func TestSimultaneousChangesDoNotShareALocation(t *testing.T) {
 		if there != 1 {
 			t.Fatalf("round %d: %d Deduplicated Destinations in one location, want 1", round, there)
 		}
+	}
+}
+
+// hang makes every look at a path under root wait, as a hung mount does, until
+// the test ends. It returns a channel that says when something waits.
+func hang(t *testing.T, root string) <-chan struct{} {
+	t.Helper()
+	real, waiting, release := locate, make(chan struct{}, 8), make(chan struct{})
+	locate = func(dest db.StorageDestination) string {
+		if strings.Contains(dest.Config, root) {
+			waiting <- struct{}{}
+			<-release
+		}
+		return real(dest)
+	}
+	t.Cleanup(func() { close(release); locate = real })
+	return waiting
+}
+
+// A change that waits for a hung mount does not hold up the others.
+func TestHungMountDelaysOnlyItsOwnChange(t *testing.T) {
+	i, _, _ := newIntake(t)
+	i.onChange, i.reload, i.runner = nil, nil, nil
+	hung := local(t, "hung")
+	hung.DedupEnabled = true
+	root := strings.TrimSuffix(strings.TrimPrefix(hung.Config, `{"path":"`), `"}`)
+	other, spare := create(t, i, local(t, "other")), create(t, i, local(t, "spare"))
+
+	done := make(chan error, 1)
+	t.Cleanup(func() { // runs after the one of hang
+		if err := <-done; err != nil {
+			t.Errorf("Create once the mount answers = %v", err)
+		}
+	})
+	waiting := hang(t, root)
+	go func() { _, err := i.Create(hung); done <- err }()
+	select {
+	case <-waiting:
+	case <-time.After(5 * time.Second):
+		t.Fatal("nothing looked at the hung mount")
+	}
+
+	finished := make(chan error, 1)
+	go func() {
+		_, renamed := i.Update(other.ID, Change{Name: new("renamed")})
+		_, moved := i.Update(other.ID, Change{Config: new(localConfig(t.TempDir()))})
+		_, created := i.Create(local(t, "new"))
+		_, deleted := i.Delete(spare.ID, DeleteOptions{})
+		finished <- errors.Join(renamed, moved, created, i.Remap(other.ID, t.TempDir()), deleted)
+	}()
+	select {
+	case err := <-finished:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("changes to other Destinations wait for the hung mount")
 	}
 }

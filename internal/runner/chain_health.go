@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -23,14 +24,15 @@ type AnnotatedRestorePoint struct {
 	BaseFullSizeBytes           int64      `json:"base_full_size_bytes,omitempty"`
 }
 
-// AnnotateRestorePoints enriches restore points with chain-health information
-// and retention hints without changing their existing API shape.
-func AnnotateRestorePoints(job db.Job, points []db.RestorePoint) []AnnotatedRestorePoint {
-	return annotateRestorePoints(job, points, time.Now())
-}
-
-func annotateRestorePoints(job db.Job, points []db.RestorePoint, now time.Time) []AnnotatedRestorePoint {
-	plan := retention.Evaluate(retention.Input{Job: job, Points: points, Now: now})
+// AnnotateRestorePoints enriches all of a Job's Restore Points with chain-health
+// information and what the next retention sweep keeps for others, without
+// changing their existing API shape.
+func AnnotateRestorePoints(ctx context.Context, dests retention.Destinations, job db.Job, points []db.RestorePoint) ([]AnnotatedRestorePoint, error) {
+	evaluation, err := retention.New(ctx, dests, job, points)
+	if err != nil {
+		return nil, err
+	}
+	plan := evaluation.Preview()
 	byID := make(map[int64]db.RestorePoint, len(points))
 	for _, rp := range points {
 		byID[rp.ID] = rp
@@ -58,7 +60,7 @@ func annotateRestorePoints(job db.Job, points []db.RestorePoint, now time.Time) 
 		annotated = append(annotated, entry)
 	}
 
-	return annotated
+	return annotated, nil
 }
 
 // RestorePointChainHealth reports the recorded parent chain without accessing storage.

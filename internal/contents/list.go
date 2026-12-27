@@ -301,7 +301,7 @@ type stepVolume struct {
 // leftOut reports whether the backup skipped the volume on purpose. Its data in
 // an earlier step is then not restored either (#742).
 func (v Volume) leftOut() bool {
-	return v.Destination == "" || engine.VolumeLeftOut(v.BackedUp, v.SkipReason)
+	return v.Destination == "" || engine.VolumeManifestEntry(v).LeftOut()
 }
 
 // holds returns the step's own entry for the volume if the step stores it. The

@@ -35,7 +35,7 @@ func reviewImageRefBytes(t *testing.T, image, digest string) []byte {
 func TestReviewClassicRestore_DigestOnlySingleAndChain(t *testing.T) {
 	dir := t.TempDir()
 	config := ctrcovConfig(t, "/app", "nginx:1.27", true, nil, ctrcovMount{Type: "bind", Source: dir, Destination: "/config"})
-	vols := ctrcovJSON(t, []volumeManifestEntry{{Index: 0, Source: dir, BackedUp: true, Archive: volumeArchiveBase(dir)}})
+	vols := ctrcovJSON(t, []VolumeManifestEntry{{Index: 0, Source: dir, BackedUp: true, Archive: volumeArchiveBase(dir)}})
 	ref1 := reviewImageRefBytes(t, "nginx:1.27", reviewDigest1)
 	ref2 := reviewImageRefBytes(t, "nginx:1.27", reviewDigest2)
 
@@ -108,7 +108,7 @@ func TestReviewClassicRestore_DigestOnlySingleAndChain(t *testing.T) {
 func TestReviewClassicRestore_DigestOnlyValidationAndApprovalGate(t *testing.T) {
 	dir := t.TempDir()
 	config := ctrcovConfig(t, "/app", "nginx:1.27", true, nil, ctrcovMount{Type: "bind", Source: dir, Destination: "/config"})
-	vols := ctrcovJSON(t, []volumeManifestEntry{{Index: 0, Source: dir, BackedUp: true, Archive: volumeArchiveBase(dir)}})
+	vols := ctrcovJSON(t, []VolumeManifestEntry{{Index: 0, Source: dir, BackedUp: true, Archive: volumeArchiveBase(dir)}})
 	h := &ContainerHandler{cli: &fakeDocker458{}}
 
 	for name, step := range map[string]ContainerBackupMetadata{

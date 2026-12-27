@@ -254,7 +254,7 @@ func TestIntakeSecondaryDestinationsValidationAndLifecycle(t *testing.T) {
 	}
 	run2, _ := d.CreateJobRun(db.JobRun{JobID: attachedJob.ID, Status: "completed", BackupType: "full"})
 	_, _ = d.CreateRestorePoint(db.RestorePoint{JobRunID: run2, JobID: attachedJob.ID, StorageDestID: goneDestID, BackupType: "full", StoragePath: "attached-del/r1"})
-	_ = d.DeleteStorageDestination(goneDestID)
+	_, _ = d.DeleteStorageDestination(goneDestID)
 	if out2, err := intake.Delete(attachedJob.ID, jobs.DeleteOptions{DeleteFiles: true}); err != nil || !out2.CleanupStarted {
 		t.Fatalf("Delete attached-del with deleted RP dest: out=%+v err=%v", out2, err)
 	}

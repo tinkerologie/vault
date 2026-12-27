@@ -75,7 +75,7 @@ func respondIntakeError(w http.ResponseWriter, err error, entity string) {
 	switch {
 	case errors.Is(err, jobintake.ErrJobNotFound):
 		respondError(w, http.StatusNotFound, "not found")
-	case errors.Is(err, jobintake.ErrRestoreInProgress), errors.Is(err, jobintake.ErrScheduleLocked), errors.Is(err, jobintake.ErrLegacyHistoryProtected), errors.Is(err, jobintake.ErrJobChanged):
+	case errors.Is(err, jobintake.ErrRestoreInProgress), errors.Is(err, jobintake.ErrScheduleLocked), errors.Is(err, jobintake.ErrLegacyHistoryProtected), errors.Is(err, jobintake.ErrJobChanged), errors.Is(err, jobintake.ErrDestinationEmptying):
 		respondError(w, http.StatusConflict, err.Error())
 	default:
 		if ve, ok := jobintake.IsValidation(err); ok {
@@ -530,7 +530,11 @@ func (h *JobHandler) GetRestorePoints(w http.ResponseWriter, r *http.Request) {
 		respondInternalError(w, err)
 		return
 	}
-	annotated := runner.AnnotateRestorePoints(job, rps)
+	annotated, err := runner.AnnotateRestorePoints(r.Context(), h.db, job, rps)
+	if err != nil {
+		respondInternalError(w, err)
+		return
+	}
 	if annotated == nil {
 		annotated = []runner.AnnotatedRestorePoint{}
 	}
@@ -585,11 +589,9 @@ func (h *JobHandler) RestorePointContents(w http.ResponseWriter, r *http.Request
 	// Guard against browsing an item that this restore point never captured
 	// (e.g. an item added to the job after these backups ran). Without this
 	// the storage lookup below fails with a generic 500.
-	if members, known := rp.BackedUpItems(); known {
-		if _, ok := members[itemName]; !ok {
-			respondError(w, http.StatusNotFound, "this item is not in the selected restore point")
-			return
-		}
+	if rp.Lacks()(itemName) {
+		respondError(w, http.StatusNotFound, "this item is not in the selected restore point")
+		return
 	}
 	archiveName := strings.TrimSpace(r.URL.Query().Get("file"))
 	// Container manifests need synthetic-key resolution; folder and plugin
@@ -717,11 +719,10 @@ func (h *JobHandler) itemType(ctx context.Context, jobID int64, rp db.RestorePoi
 		return kind
 	}
 	// Only an item this point holds can have evidence worth reading.
-	if members, known := rp.BackedUpItems(); known {
-		if _, member := members[itemName]; member {
-			if kind := h.resolvedPointItemTypes(ctx, rp)([]string{itemName})[itemName]; kind != "" {
-				return kind
-			}
+	members, _ := rp.BackedUpItems()
+	if _, member := members[itemName]; member {
+		if kind := h.resolvedPointItemTypes(ctx, rp)([]string{itemName})[itemName]; kind != "" {
+			return kind
 		}
 	}
 	items, err := h.db.GetJobItems(jobID)
@@ -830,14 +831,12 @@ func (h *JobHandler) RetentionPreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	untouched, err := runner.UntouchedByRetention(h.db, job, rps)
+	evaluation, err := retention.New(r.Context(), h.db, job, rps)
 	if err != nil {
 		respondInternalError(w, err)
 		return
 	}
-	plan := retention.Preview(retention.Input{
-		Job: job, Points: rps, Draft: &draft, Untouched: untouched, Now: time.Now(),
-	})
+	plan := evaluation.WithDraft(draft).Preview()
 	directIDs := make([]int64, 0, len(rps))
 	protectedIDs := make([]int64, 0, len(rps))
 	deleteIDs := make([]int64, 0, len(rps))
@@ -1479,12 +1478,9 @@ func itemTypeChangedError(name, recorded, current string) error {
 }
 
 func validateRestorePointTargets(point db.RestorePoint, targets []restoreTarget) error {
-	members, known := point.BackedUpItems()
-	if !known {
-		return nil
-	}
+	lacks := point.Lacks()
 	for _, target := range targets {
-		if _, ok := members[target.Name]; !ok {
+		if lacks(target.Name) {
 			return fmt.Errorf("%s is not in this restore point", target.Name)
 		}
 	}

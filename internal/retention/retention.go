@@ -2,11 +2,16 @@
 // Policy keeps. It is the only owner of that rule: the sweep after a Backup
 // Run, the Job editor's preview and the Restore Point list all ask here.
 //
-// The package is pure. It reads no database and deletes nothing; the Runner
-// takes the Destination's lock and deletes what a Plan calls Expired.
+// The package deletes nothing: the Runner takes the Destination's lock and
+// deletes what Sweep returns. All it reads itself is which Destinations no sweep
+// deletes from, so that no caller can leave that out.
 package retention
 
 import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
 	"slices"
 	"time"
 
@@ -53,27 +58,273 @@ func (p Policy) LongTerm() bool {
 // Active reports whether the policy can expire anything.
 func (p Policy) Active() bool { return p.LongTerm() || p.Count > 0 || p.Days > 0 }
 
-// Input is what a Plan is worked out from.
-type Input struct {
-	Job db.Job
-	// Points are the Job's Restore Points, in any order.
-	Points []db.RestorePoint
-	// Draft, when set, stands in for the Job's own policy. A Secondary with
-	// its own retention keeps it.
-	Draft *Policy
-	// ProtectNeededCopies also keeps, on a former Destination, the Job's
-	// newest Restore Point and those the policy keeps across all of the Job's
-	// Restore Points. Without it a former Destination's policy is applied only
-	// to the Restore Points it holds. Ancestors of kept points are protected
-	// either way.
-	ProtectNeededCopies bool
-	// Untouched are Destinations no sweep deletes from, such as read-only
-	// ones. What the policy would expire there is Exempt.
-	Untouched map[int64]bool
-	Now       time.Time
-	// Location sets where days, weeks, months and years begin; nil means the
-	// server's own time zone.
-	Location *time.Location
+// Destinations looks up a Destination. *db.DB implements it.
+type Destinations interface {
+	GetStorageDestinationContext(ctx context.Context, id int64) (db.StorageDestination, error)
+}
+
+// Evaluation applies a Job's Retention Policies to its Restore Points. The
+// sweep, the preview and the Restore Point list all start from New, so they
+// cannot follow different rules.
+//
+// Each Destination is judged by its own policy (ADR 0014). Besides what the
+// policy keeps, these stay:
+//   - on a former Destination, the Job's newest Restore Point;
+//   - imported history, and everything on a Destination no sweep deletes from;
+//   - every ancestor of a point that stays, and of any point still recorded on
+//     another Destination, even one that is about to expire there. That
+//     Destination may be skipped, so the ancestor waits for a later sweep
+//     (#1079).
+//
+// So a sweep never leaves a Restore Point without its parent, whichever
+// Destinations it reaches.
+type Evaluation struct {
+	job       db.Job
+	points    []db.RestorePoint // newest first
+	destOf    []int64           // by position in points
+	parentOf  []int             // position of the parent, or -1
+	untouched map[int64]bool    // Destinations no sweep deletes from
+	now       time.Time
+	loc       *time.Location // where days, weeks, months and years begin
+}
+
+// New prepares the evaluation of points, which are all of the Job's Restore
+// Points in any order. Only their identity, time, parent, Destination and
+// import fields matter.
+func New(ctx context.Context, dests Destinations, job db.Job, points []db.RestorePoint) (Evaluation, error) {
+	untouched := make(map[int64]bool)
+	for _, rp := range points {
+		destID := db.EffectiveStorageDestID(rp, job)
+		if _, checked := untouched[destID]; checked {
+			continue
+		}
+		dest, err := dests.GetStorageDestinationContext(ctx, destID)
+		if err != nil && !errors.Is(err, db.ErrNotFound) {
+			return Evaluation{}, fmt.Errorf("read storage destination %d: %w", destID, err)
+		}
+		untouched[destID] = err != nil || dest.IsReadOnlyLegacy()
+	}
+	return newEvaluation(job, points, untouched, time.Now(), time.Local), nil
+}
+
+func newEvaluation(job db.Job, points []db.RestorePoint, untouched map[int64]bool, now time.Time, loc *time.Location) Evaluation {
+	points = slices.Clone(points)
+	slices.SortFunc(points, func(a, b db.RestorePoint) int {
+		if c := b.CreatedAt.Compare(a.CreatedAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(b.ID, a.ID)
+	})
+	e := Evaluation{
+		job: job, points: points, untouched: untouched, now: now, loc: loc,
+		destOf: make([]int64, len(points)), parentOf: make([]int, len(points)),
+	}
+	at := make(map[int64]int, len(points))
+	for i, rp := range points {
+		at[rp.ID] = i
+		e.destOf[i] = db.EffectiveStorageDestID(rp, job)
+	}
+	for i, rp := range points {
+		e.parentOf[i] = -1
+		if parent, held := at[rp.ParentRestorePointID]; held && parent != i {
+			e.parentOf[i] = parent
+		}
+	}
+	return e
+}
+
+// WithDraft returns the evaluation with draft as the Job's own policy. A
+// Secondary with its own retention keeps it.
+func (e Evaluation) WithDraft(draft Policy) Evaluation {
+	e.job = withPolicy(e.job, draft)
+	return e
+}
+
+// Sweep returns what a sweep of destID that starts now deletes, newest first,
+// and how many Restore Points it holds. It judges the points as they are.
+func (e Evaluation) Sweep(destID int64) (expired []db.RestorePoint, held int) {
+	verdicts := make([]Verdict, len(e.points))
+	e.judge(destID, make([]bool, len(e.points)), verdicts)
+	for i, v := range verdicts {
+		if e.destOf[i] == destID {
+			held++
+		}
+		if v.Outcome == Expired {
+			expired = append(expired, e.points[i])
+		}
+	}
+	return expired, held
+}
+
+// Preview foretells the next sweep of every Destination, in the order a Backup
+// Run makes them and with each one reachable.
+func (e Evaluation) Preview() Plan {
+	verdicts := make([]Verdict, len(e.points))
+	gone := make([]bool, len(e.points))
+	for _, destID := range e.sweepOrder() {
+		direct := e.judge(destID, gone, verdicts)
+		dependents := e.dependents(true, func(i int) bool { return direct[i] })
+		for i := range e.points {
+			if e.destOf[i] == destID {
+				verdicts[i].Dependents = dependents[i]
+				gone[i] = verdicts[i].Outcome == Expired
+			}
+		}
+	}
+	e.countDependentsElsewhere(verdicts)
+
+	plan := Plan{verdicts: make(map[int64]Verdict, len(e.points))}
+	for i, rp := range e.points {
+		plan.verdicts[rp.ID] = verdicts[i]
+	}
+	return plan
+}
+
+// judge records the verdict on every point of destID and returns which ones its
+// policy keeps. Points that are gone were deleted by an earlier sweep.
+func (e Evaluation) judge(destID int64, gone []bool, verdicts []Verdict) (direct []bool) {
+	var here []int
+	newest := -1
+	for i := range e.points {
+		if gone[i] {
+			continue
+		}
+		if newest < 0 {
+			newest = i
+		}
+		if e.destOf[i] == destID {
+			here = append(here, i)
+		}
+	}
+	direct = make([]bool, len(e.points))
+	e.selectDirect(ForDestination(e.job, destID), here, direct)
+	if newest >= 0 && e.destOf[newest] == destID && isFormer(e.job, destID) {
+		direct[newest] = true
+	}
+
+	exempt := func(i int) bool {
+		return e.untouched[destID] || e.job.IsLegacyHistory() || e.points[i].IsLegacy()
+	}
+	needed := make([]bool, len(e.points))
+	for i := range e.points {
+		if gone[i] || (e.destOf[i] == destID && !direct[i] && !exempt(i)) {
+			continue
+		}
+		// A parent that is already marked has its own ancestors marked too.
+		for p := e.parentOf[i]; p >= 0 && !needed[p]; p = e.parentOf[p] {
+			needed[p] = true
+		}
+	}
+	for _, i := range here {
+		switch {
+		case direct[i]:
+			verdicts[i].Outcome = KeptDirectly
+		case needed[i]:
+			verdicts[i].Outcome = KeptAsAncestor
+		case exempt(i):
+			verdicts[i].Outcome = Exempt
+		default:
+			verdicts[i].Outcome = Expired
+		}
+	}
+	return direct
+}
+
+// countDependentsElsewhere fills in Dependents for ancestors that nothing kept
+// on their own Destination needs.
+func (e Evaluation) countDependentsElsewhere(verdicts []Verdict) {
+	for _, counts := range []func(i int) bool{
+		func(i int) bool { return verdicts[i].Outcome == KeptDirectly || verdicts[i].Outcome == Exempt },
+		func(int) bool { return true }, // only points that expire later need it
+	} {
+		missing := func(v Verdict) bool { return v.Outcome == KeptAsAncestor && v.Dependents == 0 }
+		if !slices.ContainsFunc(verdicts, missing) {
+			return
+		}
+		dependents := e.dependents(false, counts)
+		for i, v := range verdicts {
+			if missing(v) {
+				verdicts[i].Dependents = dependents[i]
+			}
+		}
+	}
+}
+
+// dependents counts, for each point, the counted points whose Backup Chain
+// needs it, or with sameDest only through links on one Destination. It adds up
+// from the newest links towards the full backups, so a long chain costs no more
+// than many short ones.
+func (e Evaluation) dependents(sameDest bool, counted func(i int) bool) []int {
+	parentOf := e.parentOf
+	if sameDest {
+		parentOf = slices.Clone(parentOf)
+		for i, p := range parentOf {
+			if p >= 0 && e.destOf[p] != e.destOf[i] {
+				parentOf[i] = -1
+			}
+		}
+	}
+	below := make([]int, len(e.points)) // counted points that need this one
+	children := make([]int, len(e.points))
+	own := func(i int) int {
+		if counted(i) {
+			return 1
+		}
+		return 0
+	}
+	for _, p := range parentOf {
+		if p >= 0 {
+			children[p]++
+		}
+	}
+	done := make([]bool, len(e.points))
+	for i := range e.points {
+		for j := i; j >= 0 && !done[j] && children[j] == 0; j = parentOf[j] {
+			done[j] = true
+			if p := parentOf[j]; p >= 0 {
+				below[p] += below[j] + own(j)
+				children[p]--
+			}
+		}
+	}
+	// Only damaged chains that loop are left. Each point of a loop is needed by
+	// everything on it or hanging from it, except itself.
+	for i := range e.points {
+		if done[i] {
+			continue
+		}
+		total := 0
+		for j := i; !done[j]; j = parentOf[j] {
+			done[j] = true
+			total += below[j] + own(j)
+		}
+		for j, first := i, true; first || j != i; j, first = parentOf[j], false {
+			below[j] = total - own(j)
+		}
+	}
+	return below
+}
+
+// sweepOrder lists the Destinations that hold points in the order a Backup Run
+// sweeps them: current before former, each by ascending ID.
+func (e Evaluation) sweepOrder() []int64 {
+	dests := slices.Clone(e.destOf)
+	slices.Sort(dests)
+	dests = slices.Compact(dests)
+	slices.SortStableFunc(dests, func(a, b int64) int {
+		switch formerA, formerB := isFormer(e.job, a), isFormer(e.job, b); {
+		case formerA == formerB:
+			return 0
+		case formerB:
+			return -1
+		}
+		return 1
+	})
+	return dests
+}
+
+func isFormer(job db.Job, destID int64) bool {
+	return destID != job.StorageDestID && !job.UsesStorageDestination(destID)
 }
 
 // Outcome is what retention does with one Restore Point.
@@ -84,11 +335,11 @@ const (
 	Unknown Outcome = iota
 	// KeptDirectly means the policy itself keeps it.
 	KeptDirectly
-	// KeptAsAncestor means a kept incremental or differential needs it, on any
-	// Destination.
+	// KeptAsAncestor means the Backup Chain of another Restore Point needs it,
+	// on any Destination.
 	KeptAsAncestor
 	// Exempt means the policy does not keep it, but retention never deletes
-	// it: imported history, or a Destination that is Untouched.
+	// it: imported history, or a Destination that no sweep deletes from.
 	Exempt
 	// Expired means a sweep deletes it.
 	Expired
@@ -96,191 +347,21 @@ const (
 
 // Verdict is the decision on one Restore Point.
 type Verdict struct {
-	StorageDestID int64
-	Outcome       Outcome
-	// Dependents counts the directly kept Restore Points on the same
-	// Destination whose Backup Chain includes this one. When only chains on
-	// other Destinations need it, it counts the kept points there.
+	Outcome Outcome
+	// Dependents counts the Restore Points whose Backup Chain needs this one:
+	// those the policy keeps on the same Destination. When there are none, it
+	// counts the ones kept elsewhere, or else all that still need it. It is
+	// never 0 for KeptAsAncestor.
 	Dependents int
 }
 
-// Plan holds the Verdict on every Restore Point of an Input.
+// Plan holds the Verdict on every Restore Point of an Evaluation.
 type Plan struct {
-	points   []db.RestorePoint // newest first
 	verdicts map[int64]Verdict
 }
 
 // Of returns the Verdict on a Restore Point.
 func (p Plan) Of(restorePointID int64) Verdict { return p.verdicts[restorePointID] }
-
-// Expired returns the Restore Points a sweep of destID deletes, newest first.
-func (p Plan) Expired(destID int64) []db.RestorePoint {
-	var out []db.RestorePoint
-	for _, rp := range p.points {
-		if v := p.verdicts[rp.ID]; v.Outcome == Expired && v.StorageDestID == destID {
-			out = append(out, rp)
-		}
-	}
-	return out
-}
-
-// Evaluate decides what a sweep that starts now deletes on each Destination.
-// It decides the same after some Destinations were swept as before, so a sweep
-// can ask again at every step. A former Destination also keeps what the policy
-// needs across the Restore Points as they are, because a Destination that was
-// not swept still holds points it would have expired.
-func Evaluate(in Input) Plan {
-	plan := foretell(in)
-	if !in.ProtectNeededCopies {
-		return plan
-	}
-	for _, destID := range destinations(in.Job, plan.points) {
-		if !isFormer(in.Job, destID) {
-			continue
-		}
-		asTheyAre := make(map[int64]Verdict)
-		judge(in, destID, plan.points, asTheyAre)
-		for id, v := range asTheyAre {
-			if v.Outcome != Expired && plan.verdicts[id].Outcome == Expired {
-				plan.verdicts[id] = v
-			}
-		}
-	}
-	return plan
-}
-
-// Preview foretells a whole sweep in which every Destination answers. Copies
-// still needed on former Destinations are always protected.
-func Preview(in Input) Plan {
-	in.ProtectNeededCopies = true
-	return foretell(in)
-}
-
-// foretell judges current Destinations first, then former ones, each by its own
-// policy (ADR 0014) and by what the ones before it left. Then it keeps the
-// ancestors that kept points need on other Destinations. Those come last, so
-// that they do not count as points the policy chose from.
-func foretell(in Input) Plan {
-	plan := newPlan(in)
-	left := plan.points
-	for _, destID := range destinations(in.Job, plan.points) {
-		judge(in, destID, left, plan.verdicts)
-		left = slices.DeleteFunc(slices.Clone(left), func(rp db.RestorePoint) bool {
-			return plan.verdicts[rp.ID].Outcome == Expired
-		})
-	}
-	plan.keepAncestorsOf(left)
-	return plan
-}
-
-// keepAncestorsOf keeps every expired point that the Backup Chain of a kept one
-// needs, wherever it is stored (#1079).
-func (p Plan) keepAncestorsOf(kept []db.RestorePoint) {
-	parentOf := make(map[int64]int64, len(p.points))
-	for _, rp := range p.points {
-		parentOf[rp.ID] = rp.ParentRestorePointID
-	}
-	rescued := make(map[int64]bool)
-	for _, rp := range kept {
-		seen := map[int64]bool{rp.ID: true} // a damaged chain can loop
-		for id := rp.ParentRestorePointID; id > 0 && !seen[id]; id = parentOf[id] {
-			seen[id] = true
-			v, held := p.verdicts[id]
-			if !held {
-				break
-			}
-			if v.Outcome == Expired {
-				rescued[id] = true
-				v.Outcome = KeptAsAncestor
-			}
-			if rescued[id] && p.verdicts[rp.ID].Outcome != KeptAsAncestor {
-				v.Dependents++
-			}
-			p.verdicts[id] = v
-		}
-	}
-}
-
-func newPlan(in Input) Plan {
-	points := slices.Clone(in.Points)
-	slices.SortFunc(points, func(a, b db.RestorePoint) int {
-		if c := b.CreatedAt.Compare(a.CreatedAt); c != 0 {
-			return c
-		}
-		if a.ID > b.ID {
-			return -1
-		}
-		return 1
-	})
-	return Plan{points: points, verdicts: make(map[int64]Verdict, len(points))}
-}
-
-// destinations lists the Destinations that hold points in the order a sweep
-// visits them: current before former, each by ascending ID.
-func destinations(job db.Job, points []db.RestorePoint) []int64 {
-	var current, former []int64
-	seen := make(map[int64]bool)
-	for _, rp := range points {
-		destID := db.EffectiveStorageDestID(rp, job)
-		if seen[destID] {
-			continue
-		}
-		seen[destID] = true
-		if isFormer(job, destID) {
-			former = append(former, destID)
-		} else {
-			current = append(current, destID)
-		}
-	}
-	slices.Sort(current)
-	slices.Sort(former)
-	return append(current, former...)
-}
-
-func isFormer(job db.Job, destID int64) bool {
-	return destID != job.StorageDestID && !job.UsesStorageDestination(destID)
-}
-
-// judge records the Verdict on every point of destID. points are all of the
-// Job's Restore Points, newest first.
-func judge(in Input, destID int64, points []db.RestorePoint, verdicts map[int64]Verdict) {
-	job := in.Job
-	if in.Draft != nil {
-		job = withPolicy(job, *in.Draft)
-	}
-	policy := ForDestination(job, destID)
-
-	var here []db.RestorePoint
-	for _, rp := range points {
-		if db.EffectiveStorageDestID(rp, in.Job) == destID {
-			here = append(here, rp)
-		}
-	}
-	direct := policy.selects(here, in.Now, in.Location)
-	kept, dependents := withAncestors(here, direct)
-	if in.ProtectNeededCopies && isFormer(in.Job, destID) {
-		needed, _ := withAncestors(points, policy.selects(points, in.Now, in.Location))
-		for id := range needed {
-			kept[id] = true
-		}
-		direct[points[0].ID], kept[points[0].ID] = true, true
-	}
-
-	for _, rp := range here {
-		v := Verdict{StorageDestID: destID, Dependents: dependents[rp.ID]}
-		switch {
-		case direct[rp.ID]:
-			v.Outcome = KeptDirectly
-		case kept[rp.ID]:
-			v.Outcome = KeptAsAncestor
-		case rp.IsLegacy() || in.Job.IsLegacyHistory() || in.Untouched[destID]:
-			v.Outcome = Exempt
-		default:
-			v.Outcome = Expired
-		}
-		verdicts[rp.ID] = v
-	}
-}
 
 // withPolicy returns the Job with p as its own policy.
 func withPolicy(job db.Job, p Policy) db.Job {
@@ -290,27 +371,24 @@ func withPolicy(job db.Job, p Policy) db.Job {
 	return job
 }
 
-// selects returns the IDs the policy itself keeps from points, newest first.
-func (p Policy) selects(points []db.RestorePoint, now time.Time, loc *time.Location) map[int64]bool {
-	kept := make(map[int64]bool, len(points))
+// selectDirect marks in direct what the policy itself keeps of the points at the
+// positions here, newest first.
+func (e Evaluation) selectDirect(p Policy, here []int, direct []bool) {
 	if !p.LongTerm() {
-		if p.Count > 0 && p.Count < len(points) {
-			points = points[:p.Count]
+		if p.Count > 0 && p.Count < len(here) {
+			here = here[:p.Count]
 		}
-		cutoff := now.AddDate(0, 0, -p.Days)
-		for _, rp := range points {
-			if p.Days <= 0 || !rp.CreatedAt.Before(cutoff) {
-				kept[rp.ID] = true
+		cutoff := e.now.AddDate(0, 0, -p.Days)
+		for _, i := range here {
+			if p.Days <= 0 || !e.points[i].CreatedAt.Before(cutoff) {
+				direct[i] = true
 			}
 		}
-		return kept
+		return
 	}
 
 	// Each bucket keeps the newest point of each of its latest periods. One
 	// point can fill several buckets.
-	if loc == nil {
-		loc = time.Local
-	}
 	buckets := []struct {
 		keep   int
 		period func(time.Time) [2]int
@@ -320,44 +398,19 @@ func (p Policy) selects(points []db.RestorePoint, now time.Time, loc *time.Locat
 		{p.Monthly, func(t time.Time) [2]int { return [2]int{t.Year(), int(t.Month())} }},
 		{p.Yearly, func(t time.Time) [2]int { return [2]int{t.Year()} }},
 	}
-	for _, rp := range points[:min(max(p.Latest, 0), len(points))] {
-		kept[rp.ID] = true
+	for _, i := range here[:min(max(p.Latest, 0), len(here))] {
+		direct[i] = true
 	}
 	for _, b := range buckets {
 		seen := make(map[[2]int]bool)
-		for _, rp := range points {
+		for _, i := range here {
 			if len(seen) >= b.keep {
 				break
 			}
-			if period := b.period(rp.CreatedAt.In(loc)); !seen[period] {
+			if period := b.period(e.points[i].CreatedAt.In(e.loc)); !seen[period] {
 				seen[period] = true
-				kept[rp.ID] = true
+				direct[i] = true
 			}
 		}
 	}
-	return kept
-}
-
-// withAncestors returns direct plus every ancestor among points that a direct
-// point's Backup Chain needs, and how many direct points need each ancestor.
-func withAncestors(points []db.RestorePoint, direct map[int64]bool) (kept map[int64]bool, dependents map[int64]int) {
-	parentOf := make(map[int64]int64, len(points))
-	for _, rp := range points {
-		parentOf[rp.ID] = rp.ParentRestorePointID
-	}
-	kept = make(map[int64]bool, len(points))
-	dependents = make(map[int64]int)
-	for id := range direct {
-		kept[id] = true
-		seen := map[int64]bool{id: true} // a damaged chain can loop
-		for parent := parentOf[id]; parent > 0 && !seen[parent]; parent = parentOf[parent] {
-			if _, held := parentOf[parent]; !held {
-				break
-			}
-			seen[parent] = true
-			kept[parent] = true
-			dependents[parent]++
-		}
-	}
-	return kept, dependents
 }

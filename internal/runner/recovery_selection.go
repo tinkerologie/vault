@@ -62,13 +62,13 @@ func IdentifyPoint(p db.RestorePoint) PointIdentity {
 // Membership derives existence only from the Restore Point's recorded items.
 // An explicitly recorded different type never counts as a match.
 func Membership(point db.RestorePoint, item ItemSelection) Status {
-	names, complete := point.BackedUpItems()
+	names, _ := point.BackedUpItems()
 	_, found := names[item.ItemName]
 	switch {
-	case !found && !complete:
-		return Unknown
-	case !found || recordedItemType(point, item) == Missing:
+	case point.Lacks()(item.ItemName) || (found && recordedItemType(point, item) == Missing):
 		return Missing
+	case !found:
+		return Unknown
 	}
 	return Confirmed
 }

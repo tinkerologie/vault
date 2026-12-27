@@ -74,4 +74,18 @@ describe('Restore page', () => {
     expect(copyText).toHaveBeenLastCalledWith('/mnt/addons/vault-fuse/mount-4')
     expect(await screen.findByText('Copied')).toBeTruthy()
   })
+
+  it('says what an active mount does not show, as a warning', async () => {
+    const mount = { status: 'active', job_id: 3, job_name: 'Nightly', restore_point_id: 9 }
+    api.listJobsForRestore.mockResolvedValue([])
+    api.listMounts.mockResolvedValue([
+      { ...mount, id: 4, mount_path: '/mnt/a', error: 'They are not shown: "vm".' },
+      { ...mount, id: 5, mount_path: '/mnt/b' },
+    ])
+    render(Restore)
+    const notes = await screen.findAllByTestId('mount-warning')
+    expect(notes.map((n) => n.textContent.trim())).toEqual(['They are not shown: "vm".'])
+    expect(notes[0].className).toContain('text-warning')
+    expect(screen.getAllByText('active')).toHaveLength(2)
+  })
 })

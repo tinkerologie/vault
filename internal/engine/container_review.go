@@ -156,7 +156,7 @@ func (h *ContainerHandler) ReviewClassicRestore(ctx context.Context, item Backup
 				}
 			}
 			if restorableVolume(mount.Type, mount.Name) &&
-				(!found || !entry.leftOut()) {
+				(!found || !entry.LeftOut()) {
 				return "", errors.New("required container volume archive is missing")
 			}
 			return "configuration_only", nil
@@ -336,8 +336,8 @@ func (h *ContainerHandler) reviewContainerRestore(ctx context.Context, item Back
 	return result, trustErr
 }
 
-func decodeContainerVolumes(body []byte) ([]volumeManifestEntry, error) {
-	var manifest []volumeManifestEntry
+func decodeContainerVolumes(body []byte) ([]VolumeManifestEntry, error) {
+	var manifest []VolumeManifestEntry
 	if body != nil {
 		if err := json.Unmarshal(body, &manifest); err != nil {
 			return nil, err

@@ -132,7 +132,8 @@ func seedSweepScenario(t *testing.T, d *db.DB, dests [4]db.StorageDestination, n
 // whole sweep deletes, and which ones the Restore Point list marks as kept for
 // others, so a difference here is a changed deletion rule. The golden file was
 // written by the code before retention evaluation became one module (#1074);
-// #1079 then kept the ancestors that chains on other Destinations need. The
+// #1079 then kept the ancestors that chains on other Destinations need, at first
+// for kept points and then for every point still recorded there (#1071). The
 // preview must foretell every deletion, and no kept point may lose its parent.
 func TestRetentionSweepDeletesTheSameRestorePoints(t *testing.T) {
 	const scenarios = 80
@@ -153,18 +154,28 @@ func TestRetentionSweepDeletesTheSameRestorePoints(t *testing.T) {
 			return slices.IndexFunc(s.points, func(p db.RestorePoint) bool { return p.ID == id })
 		}
 		preserved := map[int]int{}
-		for _, a := range AnnotateRestorePoints(s.job, before) {
+		annotated, err := AnnotateRestorePoints(t.Context(), d, s.job, before)
+		if err != nil {
+			t.Fatalf("AnnotateRestorePoints: %v", err)
+		}
+		for _, a := range annotated {
 			if a.RetentionPreserved {
 				preserved[index(a.ID)] = a.RetentionPreservedFor
 			}
 		}
 
-		input := retention.Input{Job: s.job, Points: before, Now: time.Now()}
-		preview := retention.Preview(input)
+		evaluation, err := retention.New(t.Context(), d, s.job, before)
+		if err != nil {
+			t.Fatalf("retention.New: %v", err)
+		}
+		preview := evaluation.Preview()
 		// A preview of the Job's saved policy as a draft is the same preview.
-		draft := retention.ForJob(s.job)
-		input.Job.RetentionCount, input.Job.KeepLatest, input.Draft = 99, 99, &draft
-		fromDraft := retention.Preview(input)
+		other := s.job
+		other.RetentionCount, other.KeepLatest = 99, 99
+		if evaluation, err = retention.New(t.Context(), d, other, before); err != nil {
+			t.Fatalf("retention.New: %v", err)
+		}
+		fromDraft := evaluation.WithDraft(retention.ForJob(s.job)).Preview()
 
 		var current []int64
 		for _, dest := range dests[:3] {

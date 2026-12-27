@@ -2643,6 +2643,7 @@
           <div>
             <p class="text-sm font-medium text-text">Backup mounted read-only</p>
             <p class="text-xs text-text-muted mt-1">Available at <code class="text-text font-mono bg-surface-3 px-1.5 py-0.5 rounded select-all">{mountedSession.mount_path}</code></p>
+            {#if mountedSession.error}<p class="text-xs text-warning mt-1 break-words" data-testid="mount-warning">{mountedSession.error}</p>{/if}
           </div>
         </div>
         <div class="flex items-center gap-2">

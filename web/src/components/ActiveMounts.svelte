@@ -85,6 +85,8 @@
               </button>
               {#if copyFailedId === m.id}<span role="alert" class="text-xs text-danger">Select the path and copy it.</span>{/if}
             </div>
+            <!-- The daemon puts here what a working mount does not show. -->
+            {#if m.error}<p class="text-xs text-warning pt-0.5 break-words" data-testid="mount-warning">{m.error}</p>{/if}
             {#if m.started_at}
               <p class="text-2xs text-text-dim pt-0.5">Mounted {formatDate(m.started_at)} ({relTime(m.started_at)})</p>
             {/if}

@@ -139,7 +139,7 @@ func TestDeleteJobErrorPath(t *testing.T) {
 	}
 }
 
-// TestDeleteStorageNotFoundError exercises the error path when CountJobsByStorageDestID
+// TestDeleteStorageNotFoundError exercises the error path when use-count
 // fails (e.g., DB closed) or when the storage destination cannot be deleted.
 func TestDeleteStorageDBClosed(t *testing.T) {
 	t.Parallel()

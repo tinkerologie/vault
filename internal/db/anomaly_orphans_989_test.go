@@ -153,8 +153,8 @@ func TestDeleteRollsBackWhenAnomaliesCannotBeResolved(t *testing.T) {
 	if err := d.DeleteJob(job); err == nil {
 		t.Error("DeleteJob succeeded, want the anomaly error")
 	}
-	if err := d.DeleteReplicatedJobs(7); err == nil {
-		t.Error("DeleteReplicatedJobs succeeded, want the anomaly error")
+	if err := d.DeleteReplicationSource(7); err == nil {
+		t.Error("DeleteReplicationSource succeeded, want the anomaly error")
 	}
 	if err := d.DeleteStorageDestinationUnlessInUse(spare); err == nil {
 		t.Error("DeleteStorageDestinationUnlessInUse succeeded, want the anomaly error")
@@ -169,7 +169,7 @@ func TestDeleteRollsBackWhenAnomaliesCannotBeResolved(t *testing.T) {
 
 func TestDeleteDestinationResolvesItsOpenAnomalies(t *testing.T) {
 	for name, remove := range map[string]func(*DB, int64) error{
-		"forced":        (*DB).DeleteStorageDestination,
+		"forced":        func(d *DB, id int64) error { _, err := d.DeleteStorageDestination(id); return err },
 		"unless in use": (*DB).DeleteStorageDestinationUnlessInUse,
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -210,7 +210,7 @@ func TestRefusedDeleteDestinationLeavesAnomaliesOpen(t *testing.T) {
 	wantAnomalyOpen(t, d, open)
 }
 
-func TestDeleteReplicatedJobsResolvesTheirOpenAnomalies(t *testing.T) {
+func TestDeleteReplicationSourceResolvesTheAnomaliesOfItsJobs(t *testing.T) {
 	d := setupTestDB(t)
 	dest := newLocalDest(t, d, "dest")
 	replicated, local := newJobOn(t, d, "replicated", dest), newJobOn(t, d, "local", dest)
@@ -220,7 +220,7 @@ func TestDeleteReplicatedJobsResolvesTheirOpenAnomalies(t *testing.T) {
 	gone := openAnomalyOn(t, d, "replicated", "job", replicated)
 	kept := openAnomalyOn(t, d, "local", "job", local)
 
-	if err := d.DeleteReplicatedJobs(7); err != nil {
+	if err := d.DeleteReplicationSource(7); err != nil {
 		t.Fatal(err)
 	}
 	wantAnomalyResolved(t, d, gone, "Job deleted")
@@ -280,7 +280,7 @@ func TestInsertOpenAnomalyRefusesADeletedScope(t *testing.T) {
 	if err := d.DeleteJob(job); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.DeleteStorageDestination(dest); err != nil {
+	if _, err := d.DeleteStorageDestination(dest); err != nil {
 		t.Fatal(err)
 	}
 	for kind, id := range map[string]int64{"job": job, "destination": dest} {
@@ -311,8 +311,8 @@ func TestDeletesRollBackWhenAnomaliesCannotResolve(t *testing.T) {
 	}
 	for name, del := range map[string]func() error{
 		"DeleteJob":                func() error { return d.DeleteJob(job) },
-		"DeleteReplicatedJobs":     func() error { return d.DeleteReplicatedJobs(7) },
-		"DeleteStorageDestination": func() error { return d.DeleteStorageDestination(unused) },
+		"DeleteReplicationSource":  func() error { return d.DeleteReplicationSource(7) },
+		"DeleteStorageDestination": func() error { _, err := d.DeleteStorageDestination(unused); return err },
 	} {
 		if err := del(); err == nil || !strings.Contains(err.Error(), "refused") {
 			t.Errorf("%s = %v, want the trigger's error", name, err)

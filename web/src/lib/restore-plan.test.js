@@ -71,6 +71,19 @@ describe('restore-plan module', () => {
     const job1 = { id: 1, name: 'Job 1' }
     const job2 = { id: 2, name: 'Job 2' }
 
+    it('leaves out an item that was added to the Job after an older import (#1076)', () => {
+      const item = (name) => ({ name, type: 'container', jobs: [job1] })
+      const point = (metadata) => ({ id: 1, jobId: 1, metadata })
+      const manifest_items = [{ name: 'docs' }, { name: 'win11' }]
+      for (const metadata of [{ item_manifests: { docs: 'ab' }, manifest_items }, { manifest_items }]) {
+        const coverage = getPointCoverage(point(metadata), [item('docs'), item('win11'), item('added')])
+        expect(coverage.coveredNames).toEqual(['docs', 'win11'])
+        expect(coverage.missingItems.map((m) => [m.name, m.reasonCode])).toEqual([['added', 'not_in_point']])
+      }
+      const unnamed = { manifest_items: [{ name: 'docs' }, { type: 'vm' }] }
+      expect(getPointCoverage(point(unnamed), [item('added')]).coveredNames).toEqual(['added'])
+    })
+
     const itemPlex = { name: 'plex', type: 'container', jobs: [job1] }
     const itemSonarr = { name: 'sonarr', type: 'container', jobs: [job1] }
     const itemVM = { name: 'ha-vm', type: 'vm', jobs: [job2] }

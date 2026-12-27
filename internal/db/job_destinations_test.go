@@ -270,15 +270,15 @@ func TestJobDestinationsAggregateAndQueries(t *testing.T) {
 	}
 
 	// Secondary job counts & deletion of Secondary-only destination detaches without disabling Job!
-	secCnt, err := d.CountSecondaryJobsByStorageDestID(s1ID)
-	if err != nil || secCnt != 1 {
-		t.Fatalf("CountSecondaryJobsByStorageDestID(s1) = %d, %v", secCnt, err)
+	use, err := d.CountStorageDestinationUse(s1ID)
+	if err != nil || use.SecondaryJobs != 1 {
+		t.Fatalf("CountStorageDestinationUse(s1) = %+v, %v", use, err)
 	}
 	secRefs, err := d.ListSecondaryJobsByStorageDestID(s1ID)
 	if err != nil || len(secRefs) != 1 || secRefs[0].ID != multi.ID {
 		t.Fatalf("ListSecondaryJobsByStorageDestID(s1) = %+v, %v", secRefs, err)
 	}
-	if err := d.DeleteStorageDestination(s1ID); err != nil {
+	if _, err := d.DeleteStorageDestination(s1ID); err != nil {
 		t.Fatalf("DeleteStorageDestination(s1): %v", err)
 	}
 	afterDel, err := d.GetJob(multi.ID)

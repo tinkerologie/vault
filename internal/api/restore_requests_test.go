@@ -737,7 +737,7 @@ func TestRestoreRequestReportsMissingStorageAndDoesNotAuthorizeMalformedIDs(t *t
 	job, point, _, _ := requestFolderFixture(t, d)
 	config, err := d.GetJob(job)
 	config = requireFixture(t, config, err)
-	if err := d.DeleteStorageDestination(config.StorageDestID); err != nil {
+	if _, err := d.DeleteStorageDestination(config.StorageDestID); err != nil {
 		t.Fatal(err)
 	}
 	operation := submitFolderRequest(t, srv, key.Key, job, point, "")

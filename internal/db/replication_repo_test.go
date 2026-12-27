@@ -1,6 +1,7 @@
 package db
 
 import (
+	"errors"
 	"testing"
 )
 
@@ -290,9 +291,12 @@ func TestReplicatedJobs(t *testing.T) {
 		t.Errorf("GetJob().SourceID = %d, want %d", got.SourceID, srcID)
 	}
 
-	// Delete replicated jobs for the source.
-	if err := database.DeleteReplicatedJobs(srcID); err != nil {
-		t.Fatalf("DeleteReplicatedJobs() error = %v", err)
+	// Its Jobs go with the source, and a sync that still runs cannot add one.
+	if err := database.DeleteReplicationSource(srcID); err != nil {
+		t.Fatalf("DeleteReplicationSource() error = %v", err)
+	}
+	if _, err := database.CreateReplicatedJob(Job{Name: "late", SourceID: srcID}); !errors.Is(err, ErrNotFound) {
+		t.Errorf("CreateReplicatedJob() after the delete = %v, want ErrNotFound", err)
 	}
 	remaining, _ := database.ListReplicatedJobs(srcID)
 	if len(remaining) != 0 {

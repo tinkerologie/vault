@@ -159,7 +159,7 @@ func TestListStorageDestinations(t *testing.T) {
 func TestDeleteStorageDestination(t *testing.T) {
 	d := setupTestDB(t)
 	id, _ := d.CreateStorageDestination(StorageDestination{Name: "del", Type: "local", Config: "{}"})
-	if err := d.DeleteStorageDestination(id); err != nil {
+	if _, err := d.DeleteStorageDestination(id); err != nil {
 		t.Fatalf("Delete error = %v", err)
 	}
 	_, err := d.GetStorageDestination(id)
@@ -178,7 +178,7 @@ func TestDeleteStorageDestination(t *testing.T) {
 func TestDeleteStorageDestinationOrphansDependents(t *testing.T) {
 	d := setupTestDB(t)
 	destID, _ := d.CreateStorageDestination(StorageDestination{Name: "webdav", Type: "webdav", Config: "{}"})
-	jobID, err := d.CreateJob(Job{Name: "nextcloud-backup", StorageDestID: destID, BackupTypeChain: "full"})
+	jobID, err := d.CreateJob(Job{Name: "nextcloud-backup", Enabled: true, StorageDestID: destID, BackupTypeChain: "full"})
 	if err != nil {
 		t.Fatalf("CreateJob error = %v", err)
 	}
@@ -188,8 +188,8 @@ func TestDeleteStorageDestinationOrphansDependents(t *testing.T) {
 	}
 
 	// This is the operation that failed in #113.
-	if err := d.DeleteStorageDestination(destID); err != nil {
-		t.Fatalf("DeleteStorageDestination with dependents error = %v", err)
+	if disabled, err := d.DeleteStorageDestination(destID); err != nil || disabled != 1 {
+		t.Fatalf("DeleteStorageDestination with dependents = %d disabled jobs, error %v; want 1", disabled, err)
 	}
 
 	if _, err := d.GetStorageDestination(destID); err == nil {
@@ -200,6 +200,9 @@ func TestDeleteStorageDestinationOrphansDependents(t *testing.T) {
 	job, err := d.GetJob(jobID)
 	if err != nil {
 		t.Fatalf("GetJob after delete error = %v (orphaned job must remain readable)", err)
+	}
+	if job.Enabled {
+		t.Error("orphaned job is still enabled, with nowhere to write")
 	}
 	if job.StorageDestID != 0 {
 		t.Errorf("orphaned job StorageDestID = %d, want 0", job.StorageDestID)
@@ -222,7 +225,7 @@ func TestDeleteStorageDestinationOrphansDependents(t *testing.T) {
 	}
 }
 
-func TestCountJobsByStorageDestID(t *testing.T) {
+func TestCountStorageDestinationUsePrimaryJobs(t *testing.T) {
 	d := setupTestDB(t)
 	destID, _ := d.CreateStorageDestination(StorageDestination{Name: "test", Type: "local", Config: "{}"})
 	otherID, _ := d.CreateStorageDestination(StorageDestination{Name: "other", Type: "local", Config: "{}"})
@@ -260,12 +263,12 @@ func TestCountJobsByStorageDestID(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			tt.setup()
-			got, err := d.CountJobsByStorageDestID(tt.storageID)
+			use, err := d.CountStorageDestinationUse(tt.storageID)
 			if err != nil {
-				t.Fatalf("CountJobsByStorageDestID() error = %v", err)
+				t.Fatalf("CountStorageDestinationUse() error = %v", err)
 			}
-			if got != tt.want {
-				t.Errorf("CountJobsByStorageDestID(%d) = %d, want %d", tt.storageID, got, tt.want)
+			if got := use.PrimaryJobs; got != tt.want {
+				t.Errorf("CountStorageDestinationUse(%d) = %d primary jobs, want %d", tt.storageID, got, tt.want)
 			}
 		})
 	}
