@@ -46,12 +46,12 @@ func TestContentsContainerVolumes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	entries, err := s.Contents(p, "app")
+	entries, err := s.Contents(t.Context(), p, "app")
 	if err != nil {
 		t.Fatal(err)
 	}
 	var got []string
-	for _, e := range entries {
+	for _, e := range entries.Entries {
 		if !strings.HasPrefix(e.Path, metadataDir) {
 			got = append(got, e.Path)
 		}
@@ -60,13 +60,19 @@ func TestContentsContainerVolumes(t *testing.T) {
 		t.Errorf("contents = %v, want %s", got, want)
 	}
 
-	for ref, want := range map[string]string{"Bad/latest": "2026-10-01_020000", "BadMap/latest": "app volume map"} {
-		p, err := s.FindPoint(ref)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := s.Contents(p, "app"); !errors.Is(err, contents.ErrCorrupt) || !strings.Contains(err.Error(), want) {
-			t.Errorf("%s = %v, want ErrCorrupt naming %q", ref, err, want)
-		}
+	p, err = s.FindPoint("Bad/latest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Contents(t.Context(), p, "app"); !errors.Is(err, contents.ErrCorrupt) || !strings.Contains(err.Error(), "2026-10-01_020000") {
+		t.Errorf("Bad = %v, want ErrCorrupt naming the run", err)
+	}
+	// Without a volume map the files are listed as they are stored, with the reason.
+	p, err = s.FindPoint("BadMap/latest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l, err := s.Contents(t.Context(), p, "app"); err != nil || len(l.Missing) != 1 || !errors.Is(l.Missing[0], contents.ErrCorrupt) || !strings.Contains(l.Missing[0].Error(), "app volume map") {
+		t.Errorf("BadMap = %+v, %v, want ErrCorrupt naming the volume map", l, err)
 	}
 }

@@ -283,12 +283,12 @@ func (w *contentsWorld) recover(rp db.RestorePoint) string {
 	defer s.Close()
 	p, err := s.FindPoint(rp.StoragePath)
 	w.must(err)
-	entries, err := s.Contents(p, "app")
+	entries, err := s.Contents(w.t.Context(), p, "app")
 	if err != nil {
 		return "error: " + err.Error()
 	}
 	var files []engine.TarIndexEntry
-	for _, e := range entries {
+	for _, e := range entries.Entries {
 		if strings.HasPrefix(e.Path, "_vault-metadata/") {
 			continue // what recover adds: files that are not in a volume
 		}
@@ -304,6 +304,41 @@ func (w *contentsWorld) check(rp db.RestorePoint, want string) {
 		if c.got != want {
 			w.t.Errorf("%s lists\n%s\nwant\n%s", c.name, c.got, want)
 		}
+	}
+}
+
+// When a classic container step leans on a deduplicated one, a restore lacks what
+// only the latter holds. The picker does not offer it, a drill fails, and
+// `vault recover`, which reads both, has it.
+func TestContentsOfAContainerChainOnADeduplicatedStep(t *testing.T) {
+	w := newContentsWorld(t, "container")
+	w.run("dedup", "full", volumeRun{dest: "/config", all: "a.txt 1\nb.txt 2"}, volumeRun{dest: "/data", all: "d.db 6"})
+	rp := w.run("classic", "incremental", volumeRun{dest: "/config", archived: "b.txt 3", all: "a.txt 1\nb.txt 3"}, volumeRun{dest: "/data", archived: "-"})
+	if got, want := w.picker(rp), "config/b.txt 3"; got != want {
+		t.Errorf("picker lists\n%s\nwant\n%s", got, want)
+	}
+	if got := w.drill(rp); !strings.Contains(got, "volume /config") || !strings.Contains(got, "volume /data") {
+		t.Errorf("drill = %s, want an error for both volumes", got)
+	}
+	if got, want := w.recover(rp), "config/a.txt 1\nconfig/b.txt 3\ndata/d.db 6"; got != want {
+		t.Errorf("recover lists\n%s\nwant\n%s", got, want)
+	}
+}
+
+// Files below the mount point of another volume are listed from that volume
+// only, by all three.
+func TestContentsAgreeOnNestedMounts(t *testing.T) {
+	nested := []volumeRun{
+		{dest: "/config", archived: "app.yml 1\ncache/ 0\ncache/x.db 2\ncache/only 3", all: "app.yml 1\ncache/ 0\ncache/x.db 2\ncache/only 3"},
+		{dest: "/config/cache", archived: "x.db 7", all: "x.db 7"},
+	}
+	for _, kind := range []string{"classic", "encrypted", "dedup"} {
+		t.Run(kind, func(t *testing.T) {
+			w := newContentsWorld(t, "container")
+			const want = "config/app.yml 1\nconfig/cache/ 0\nconfig/cache/x.db 7"
+			w.check(w.run(kind, "full", nested...), want)
+			w.check(w.run(kind, "incremental", nested...), want)
+		})
 	}
 }
 
@@ -365,12 +400,20 @@ func TestContentsAgree(t *testing.T) {
 						}
 						return append([]volumeRun{{dest: "/config", archived: archived, all: all + "\ncache@ 9"}}, others(full)...)
 					}
+					// A restore of a container's classic chain takes nothing
+					// from a deduplicated step, so the classic run after one
+					// stores everything.
+					alone := itemType == "container" && kinds.full == "dedup" && kinds.later == "classic"
+					next := diff2
+					if alone {
+						next = tree2
+					}
 					rp := w.run(kinds.full, "full", mounts(tree1, tree1, true)...)
 					switch backupType {
 					case "differential":
-						rp = w.run(kinds.later, "differential", mounts(diff2, tree2, false)...)
+						rp = w.run(kinds.later, "differential", mounts(next, tree2, alone)...)
 					case "incremental":
-						w.run(kinds.later, "incremental", mounts(diff2, tree2, false)...)
+						w.run(kinds.later, "incremental", mounts(next, tree2, alone)...)
 						rp = w.run(kinds.later, "incremental", mounts("new.txt 5", tree3, false)...)
 					}
 					want := folder[backupType]

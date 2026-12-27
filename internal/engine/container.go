@@ -143,9 +143,10 @@ type VolumeManifestEntry struct {
 	RootGID  int    `json:"root_gid,omitempty"`
 }
 
-// leftOut reports whether the backup skipped the mount on purpose, rather than
-// because nothing in it had changed.
-func (me VolumeManifestEntry) leftOut() bool {
+// LeftOut reports whether the backup skipped the mount on purpose, rather than
+// because nothing in it had changed. A restore then does not bring back an
+// earlier step's data (#742).
+func (me VolumeManifestEntry) LeftOut() bool {
 	return !me.BackedUp && me.SkipReason != "" && me.SkipReason != SkipReasonUnchanged
 }
 
@@ -232,16 +233,17 @@ func legacyVolumeIndex(entry VolumeManifestEntry, entryFound, manifestPresent bo
 	}
 }
 
-// resolveVolumeArchive locates a volume's archive on disk, preferring the name
-// the manifest recorded, then the stable-key name, then the legacy index name
-// so restore points written before #352 keep restoring.
+// VolumeArchiveCandidates returns the names, up to ".tar", that a restore looks
+// for a volume's archive under: the one the manifest recorded, then the
+// stable-key name, then the legacy index name, so restore points written before
+// #352 keep restoring.
 //
 // legacyIndex is the index the legacy name is built from, or a negative value
 // to disable that fallback entirely. It must be the index the BACKUP recorded,
 // never the current loop position: falling back to the loop position would
 // reintroduce the very mis-pairing #352 fixes, since that position is exactly
 // what a container recreate can shift.
-func volumeArchiveCandidates(manifestArchive, source string, legacyIndex int) []string {
+func VolumeArchiveCandidates(manifestArchive, source string, legacyIndex int) []string {
 	bases := make([]string, 0, 3)
 	if safeVolumeArchiveName(manifestArchive) {
 		// Normalise away the compression suffix: a chain merge re-tars the
@@ -258,11 +260,13 @@ func volumeArchiveCandidates(manifestArchive, source string, legacyIndex int) []
 	return bases
 }
 
+// resolveVolumeArchive locates a volume's archive on disk under the first of
+// its VolumeArchiveCandidates that is there.
 func resolveVolumeArchive(sourceDir, manifestArchive, source string, legacyIndex int) (string, error) {
 	if manifestArchive != "" && !safeVolumeArchiveName(manifestArchive) {
 		log.Printf("engine: restore: ignoring unsafe volume archive name in volumes.json")
 	}
-	bases := volumeArchiveCandidates(manifestArchive, source, legacyIndex)
+	bases := VolumeArchiveCandidates(manifestArchive, source, legacyIndex)
 	if len(bases) == 0 {
 		return "", fmt.Errorf("no archive name could be resolved for volume %s in %s", source, sourceDir)
 	}
@@ -301,7 +305,7 @@ func deliberatelySkipped(manifest []VolumeManifestEntry, source, destination str
 	dest := filepath.Clean(destination)
 	for _, me := range manifest {
 		if me.Source == source && me.Destination != "" && filepath.Clean(me.Destination) == dest {
-			return me.leftOut()
+			return me.LeftOut()
 		}
 	}
 	return false
@@ -318,7 +322,7 @@ func findVolumeManifestEntry(manifest []VolumeManifestEntry, source string, inde
 		for i, me := range manifest {
 			switch {
 			case me.Source != source:
-			case !me.leftOut():
+			case !me.LeftOut():
 				return me, true
 			case leftOut < 0:
 				leftOut = i

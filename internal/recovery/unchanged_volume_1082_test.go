@@ -50,12 +50,12 @@ func TestExtractUnchangedVolumes(t *testing.T) {
 
 	check := func(t *testing.T, s *Session, p Point) {
 		t.Helper()
-		entries, err := s.Contents(p, "app")
+		entries, err := s.Contents(t.Context(), p, "app")
 		if err != nil {
 			t.Fatal(err)
 		}
 		listed := map[string]bool{}
-		for _, e := range entries {
+		for _, e := range entries.Entries {
 			listed[e.Path] = true
 		}
 		rep, err := s.Extract(t.Context(), p, ExtractOptions{Dest: t.TempDir()})

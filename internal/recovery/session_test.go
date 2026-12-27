@@ -66,12 +66,12 @@ func TestDedupRepoNeedsTheRightKey(t *testing.T) {
 	if !s.IsDedup() {
 		t.Fatal("IsDedup = false for a dedup destination")
 	}
-	if _, err := s.dedupRepo(); err == nil || !strings.Contains(err.Error(), "--key") {
+	if _, err := s.dedupRepo(t.Context()); err == nil || !strings.Contains(err.Error(), "--key") {
 		t.Fatalf("no key: %v", err)
 	}
 	wrong := make([]byte, len(fixtureServerKey()))
 	s = openPlain(t, root, wrong)
-	if _, err := s.dedupRepo(); err == nil || !strings.Contains(err.Error(), "vault.key from the server") {
+	if _, err := s.dedupRepo(t.Context()); err == nil || !strings.Contains(err.Error(), "vault.key from the server") {
 		t.Fatalf("wrong key: %v", err)
 	}
 	if openPlain(t, t.TempDir(), nil).IsDedup() {
@@ -149,12 +149,12 @@ func TestContentsClassicVariants(t *testing.T) {
 	s := openPlain(t, root, nil)
 	for ref, want := range map[string]string{"P/latest": "settings.cfg", "C/latest": "etc/app.conf"} {
 		p, _ := s.FindPoint(ref)
-		entries, err := s.Contents(p, p.Items[0].Name)
+		entries, err := s.Contents(t.Context(), p, p.Items[0].Name)
 		if err != nil {
 			t.Fatalf("%s: %v", ref, err)
 		}
 		found := false
-		for _, e := range entries {
+		for _, e := range entries.Entries {
 			found = found || e.Path == want
 		}
 		if !found {
@@ -162,10 +162,10 @@ func TestContentsClassicVariants(t *testing.T) {
 		}
 	}
 	p, _ := s.FindPoint("F/latest")
-	if _, err := s.Contents(p, "f"); err == nil || !strings.Contains(err.Error(), "no file index") {
+	if _, err := s.Contents(t.Context(), p, "f"); err == nil || !strings.Contains(err.Error(), "no file index") {
 		t.Fatalf("no index: %v", err)
 	}
-	if _, err := s.Contents(p, "nope"); err == nil {
+	if _, err := s.Contents(t.Context(), p, "nope"); err == nil {
 		t.Fatal("unknown item listed")
 	}
 }
@@ -217,7 +217,7 @@ func TestDedupRepoEmptyIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = d.Close()
-	if _, err := openPlain(t, root, fixtureServerKey()).dedupRepo(); err != nil {
+	if _, err := openPlain(t, root, fixtureServerKey()).dedupRepo(t.Context()); err != nil {
 		t.Fatalf("empty repository: %v", err)
 	}
 }

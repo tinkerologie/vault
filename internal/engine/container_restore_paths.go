@@ -86,11 +86,54 @@ func containerVolumeIncludes(selection []string, destination string, allDests []
 	return rels, true
 }
 
-// ContainerVolumeOwns reports whether picking the container path p restores it
-// from the volume at destination, and not from a deeper one of allDests.
-func ContainerVolumeOwns(destination, p string, allDests []string) bool {
+// ContainerMounts answers which mount of a container owns a path. It gives the
+// same answer as containerVolumeIncludes, for many volumes and paths.
+type ContainerMounts struct {
+	dests map[string]bool
+	above map[string]bool // directories with a mount somewhere below them
+}
+
+// NewContainerMounts takes the destination of every mount in the backup.
+func NewContainerMounts(destinations []string) ContainerMounts {
+	m := ContainerMounts{dests: make(map[string]bool, len(destinations)), above: map[string]bool{}}
+	for _, d := range destinations {
+		dest := normaliseContainerPath(d)
+		if dest == "" {
+			continue
+		}
+		m.dests[dest] = true
+		for dir := dest; dir != "/"; {
+			dir = path.Dir(dir)
+			if m.above[dir] {
+				break
+			}
+			m.above[dir] = true
+		}
+	}
+	return m
+}
+
+// Below returns a function that reports whether a mount below destination owns
+// the container path p, so that picking p restores nothing from the volume at
+// destination. A directory where another volume is mounted belongs to the volume
+// around it. Below returns nil when no mount is below destination.
+func (m ContainerMounts) Below(destination string) func(p string, isDir bool) bool {
 	dest := normaliseContainerPath(destination)
-	return deepestDest(normaliseContainerPath(p), allDests, dest) == dest
+	if !m.above[dest] {
+		return nil
+	}
+	return func(p string, isDir bool) bool {
+		at := normaliseContainerPath(p)
+		if isDir {
+			at = path.Dir(at)
+		}
+		for ; len(at) > len(dest); at = path.Dir(at) {
+			if m.dests[at] {
+				return true
+			}
+		}
+		return false
+	}
 }
 
 // containsPath reports whether the normalised directory path parent contains

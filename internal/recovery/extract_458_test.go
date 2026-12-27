@@ -103,7 +103,7 @@ func TestExtract458_WriteFileGuards(t *testing.T) {
 	if _, err := x.writeFile("f", strings.NewReader("x"), 0o644, time.Time{}); !errors.Is(err, context.Canceled) {
 		t.Errorf("cancelled write: %v", err)
 	}
-	if err := x.finish(); !errors.Is(err, context.Canceled) {
+	if err := x.finish(nil); !errors.Is(err, context.Canceled) {
 		t.Errorf("finish after cancel: %v", err)
 	}
 }
@@ -222,12 +222,14 @@ func TestExtract458_DedupFailures(t *testing.T) {
 	if err := repo.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	// Sorted walk: missing.txt first, whose chunk cannot be read.
-	if err := s.extractDedup(x, repo, mid, Item{Name: "i", Type: "folder"}); err == nil || !strings.Contains(err.Error(), "read chunk") {
-		t.Errorf("missing chunk: %v", err)
+	// One damaged file does not keep back the others, and each is reported.
+	err = x.finish(s.extractDedup(x, repo, mid, Item{Name: "i", Type: "folder"}))
+	for _, want := range []string{"missing.txt: only the first 0 bytes could be read: read chunk", "short.txt: rebuilt 4 bytes, backup recorded 99"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %v, want %q", err, want)
+		}
 	}
-	x.include = []string{"short.txt"}
-	if err := s.extractDedup(x, repo, mid, Item{Name: "i", Type: "folder"}); err == nil || !strings.Contains(err.Error(), "backup recorded 99") {
-		t.Errorf("size mismatch: %v", err)
+	if got, err := os.ReadFile(filepath.Join(x.root, "short.txt")); err != nil || string(got) != "four" {
+		t.Errorf("short.txt = %q, %v", got, err)
 	}
 }

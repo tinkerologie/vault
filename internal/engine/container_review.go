@@ -147,7 +147,7 @@ func (h *ContainerHandler) ReviewClassicRestore(ctx context.Context, item Backup
 			if deliberatelySkipped(manifest, mount.Source, mount.Destination) {
 				return "configuration_only", nil
 			}
-			for _, base := range volumeArchiveCandidates(entry.Archive, mount.Source, legacyVolumeIndex(entry, found, volumes != nil, i)) {
+			for _, base := range VolumeArchiveCandidates(entry.Archive, mount.Source, legacyVolumeIndex(entry, found, volumes != nil, i)) {
 				if files[base] {
 					if entry.IsFile {
 						return "overwrite_file", nil
@@ -156,7 +156,7 @@ func (h *ContainerHandler) ReviewClassicRestore(ctx context.Context, item Backup
 				}
 			}
 			if restorableVolume(mount.Type, mount.Name) &&
-				(!found || entry.BackedUp || entry.SkipReason == "" || entry.SkipReason == SkipReasonUnchanged) {
+				(!found || !entry.LeftOut()) {
 				return "", errors.New("required container volume archive is missing")
 			}
 			return "configuration_only", nil
@@ -377,7 +377,7 @@ func reviewedContainerArchives(step ContainerBackupMetadata, merged bool) (map[s
 			continue
 		}
 		available := false
-		for _, base := range volumeArchiveCandidates(entry.Archive, entry.Source, entry.Index) {
+		for _, base := range VolumeArchiveCandidates(entry.Archive, entry.Source, entry.Index) {
 			key := base
 			if source := sources[base]; merged && source != "" {
 				key = volumeArchiveBase(source)

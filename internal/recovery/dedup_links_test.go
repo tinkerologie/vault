@@ -114,10 +114,10 @@ func TestInvalidManifestIDIsReported(t *testing.T) {
 	d.point = pointFromManifest(map[string]any{"job_name": "Job", "storage_path": "Job/run", "items": items,
 		"item_manifests": map[string]any{"good": hex.EncodeToString(id[:]), "bad": "zz", "vm": ""}})
 
-	if entries, err := d.session.Contents(d.point, "good"); err != nil || len(entries) != 1 {
+	if entries, err := d.session.Contents(t.Context(), d.point, "good"); err != nil || len(entries.Entries) != 1 {
 		t.Errorf("good = %+v, %v", entries, err)
 	}
-	if _, err := d.session.Contents(d.point, "bad"); err == nil || !strings.Contains(err.Error(), `invalid manifest ID for item "bad"`) {
+	if _, err := d.session.Contents(t.Context(), d.point, "bad"); err == nil || !strings.Contains(err.Error(), `invalid manifest ID for item "bad"`) {
 		t.Errorf("contents of bad: %v", err)
 	}
 	if _, ok, err := d.point.manifestID("vm"); ok || err != nil {
@@ -129,7 +129,7 @@ func TestInvalidManifestIDIsReported(t *testing.T) {
 	}
 
 	d.point = pointFromManifest(map[string]any{"storage_path": "Job/run", "items": items, "item_manifests": []any{"x"}})
-	if _, err := d.session.Contents(d.point, "good"); err == nil || !d.point.IsDedup() {
+	if _, err := d.session.Contents(t.Context(), d.point, "good"); err == nil || !d.point.IsDedup() {
 		t.Errorf("unreadable item_manifests: %v, dedup %t", err, d.point.IsDedup())
 	}
 }
@@ -139,17 +139,17 @@ func TestDedupPluginLinks(t *testing.T) {
 	d.addItem("plug", "plugin", d.put("plug", d.files(map[string]string{"a.cfg": "a", "sub/b.cfg": "b"}),
 		map[string]string{"current.cfg": "a.cfg", "sub/up": "../a.cfg", "abs": "/etc/hosts"}))
 
-	entries, err := d.session.Contents(d.point, "plug")
+	entries, err := d.session.Contents(t.Context(), d.point, "plug")
 	if err != nil {
 		t.Fatal(err)
 	}
 	links := 0
-	for _, e := range entries {
+	for _, e := range entries.Entries {
 		if e.IsSymlink {
 			links++
 		}
 	}
-	if links != 3 || len(entries) != 5 {
+	if links != 3 || len(entries.Entries) != 5 {
 		t.Errorf("Contents = %+v, want 2 files and 3 links", entries)
 	}
 
@@ -241,7 +241,7 @@ func TestDedupHostileLinkRecordsAreRefused(t *testing.T) {
 				if len(left) != 0 || len(outside) != 1 {
 					t.Errorf("something was written: %v, %v", left, outside)
 				}
-				if _, err := d.session.Contents(d.point, "item"); err == nil {
+				if _, err := d.session.Contents(t.Context(), d.point, "item"); err == nil {
 					t.Error("Contents listed a refused manifest")
 				}
 			})

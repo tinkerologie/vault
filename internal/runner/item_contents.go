@@ -11,11 +11,80 @@ import (
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
+// itemReader reads what one Destination holds of Backup Items during one
+// operation. It connects at most once, and reads nothing twice.
+type itemReader struct {
+	contents.Reader
+	r    *Runner
+	dest db.StorageDestination
+	repo *dedup.Repo
+}
+
+// newItemReader makes a reader that opens the Destination when it is needed.
+// The caller closes it.
+func (r *Runner) newItemReader(ctx context.Context, dest db.StorageDestination) *itemReader {
+	d := &itemReader{r: r, dest: dest}
+	d.Passphrase = r.ResolvePassphrase()
+	d.Manifests = func() (contents.Manifests, error) {
+		repo, err := d.repository(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return repo.GetManifest, nil
+	}
+	return d
+}
+
+func (d *itemReader) connect() error {
+	if d.Adapter != nil {
+		return nil
+	}
+	adapter, err := storage.NewAdapter(d.dest.Type, d.dest.Config)
+	if err != nil {
+		return fmt.Errorf("adapter: %w", err)
+	}
+	d.Adapter = adapter
+	return nil
+}
+
+func (d *itemReader) repository(ctx context.Context) (*dedup.Repo, error) {
+	if d.repo != nil {
+		return d.repo, nil
+	}
+	if !d.dest.DedupEnabled {
+		return nil, fmt.Errorf("destination %q is not dedup-enabled", d.dest.Name)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := d.connect(); err != nil {
+		return nil, err
+	}
+	repo, err := d.r.openExistingDedupRepoContext(ctx, d.Adapter, d.dest)
+	if err != nil {
+		return nil, fmt.Errorf("open dedup repo: %w", err)
+	}
+	d.repo = repo
+	return repo, nil
+}
+
+func (d *itemReader) close() {
+	if d.Adapter != nil {
+		storage.CloseAdapter(d.Adapter)
+	}
+}
+
 // ItemContents lists what one Backup Item holds at the last Restore Point of
 // chain, which BuildRestoreChain returns, or the point alone when it is a full
 // backup or holds the item deduplicated. It fills in q.Chain. The restore file
 // picker and Restore Drills both list through it.
 func (r *Runner) ItemContents(ctx context.Context, dest db.StorageDestination, chain []db.RestorePoint, q contents.Query) (contents.Listing, error) {
+	d := r.newItemReader(ctx, dest)
+	defer d.close()
+	return d.list(ctx, chain, q)
+}
+
+func (d *itemReader) list(ctx context.Context, chain []db.RestorePoint, q contents.Query) (contents.Listing, error) {
 	classic := false
 	q.Chain = make([]contents.Step, 0, len(chain))
 	for _, rp := range chain {
@@ -31,25 +100,18 @@ func (r *Runner) ItemContents(ctx context.Context, dest db.StorageDestination, c
 		}
 		q.Chain = append(q.Chain, step)
 	}
-
-	reader := contents.Reader{Passphrase: r.ResolvePassphrase()}
+	if q.Type == "container" {
+		// A restore of a container's classic chain merges the archives of its
+		// steps (stageContainerChainMerged). A deduplicated step has none, so
+		// it adds nothing. The first classic run after one stores everything.
+		for i := range q.Chain[:len(q.Chain)-1] {
+			q.Chain[i].Unused = q.Chain[i].Manifest != nil
+		}
+	}
 	if classic {
-		adapter, err := storage.NewAdapter(dest.Type, dest.Config)
-		if err != nil {
-			return contents.Listing{}, fmt.Errorf("adapter: %w", err)
+		if err := d.connect(); err != nil {
+			return contents.Listing{}, err
 		}
-		defer storage.CloseAdapter(adapter)
-		reader.Adapter = adapter
 	}
-	closeRepo := func() {}
-	defer func() { closeRepo() }()
-	reader.Manifests = func() (contents.Manifests, error) {
-		get, closeFn, err := r.OpenDedupManifestsContext(ctx, dest)
-		if err != nil {
-			return nil, err
-		}
-		closeRepo = closeFn
-		return get, nil
-	}
-	return reader.List(ctx, q)
+	return d.List(ctx, q)
 }

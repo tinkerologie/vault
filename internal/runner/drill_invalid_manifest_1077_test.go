@@ -21,7 +21,7 @@ func TestDrillFailsOnInvalidManifestID(t *testing.T) {
 	if l, err := f.r.ListForDrill(ctx, rp, "data", "folder"); !errors.Is(err, db.ErrInvalidItemManifest) {
 		t.Errorf("file list = %+v, %v; want ErrInvalidItemManifest", l, err)
 	}
-	if rec, err := f.r.drillDumpRecord(ctx, rp, "pg"); !errors.Is(err, db.ErrInvalidItemManifest) {
-		t.Errorf("dump record = %+v, %v; want ErrInvalidItemManifest", rec, err)
+	if file, err := f.r.ExtractDumpForDrill(ctx, rp, "pg", t.TempDir()); !errors.Is(err, db.ErrInvalidItemManifest) {
+		t.Errorf("dump = %q, %v; want ErrInvalidItemManifest", file, err)
 	}
 }
