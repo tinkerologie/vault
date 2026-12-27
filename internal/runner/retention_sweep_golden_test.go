@@ -130,9 +130,10 @@ func seedSweepScenario(t *testing.T, d *db.DB, dests [4]db.StorageDestination, n
 
 // TestRetentionSweepDeletesTheSameRestorePoints pins which Restore Points a
 // whole sweep deletes, and which ones the Restore Point list marks as kept for
-// others. The golden file was written by the code before retention evaluation
-// became one module (#1074), so a difference here is a changed deletion rule. The
-// preview must foretell every deletion.
+// others, so a difference here is a changed deletion rule. The golden file was
+// written by the code before retention evaluation became one module (#1074);
+// #1079 then kept the ancestors that chains on other Destinations need. The
+// preview must foretell every deletion, and no kept point may lose its parent.
 func TestRetentionSweepDeletesTheSameRestorePoints(t *testing.T) {
 	const scenarios = 80
 	r, d, root := setupTestRunner(t)
@@ -183,6 +184,8 @@ func TestRetentionSweepDeletesTheSameRestorePoints(t *testing.T) {
 			gone := !slices.ContainsFunc(after, func(left db.RestorePoint) bool { return left.ID == p.ID })
 			if gone {
 				deleted = append(deleted, i)
+			} else if p.ParentRestorePointID > 0 && !slices.ContainsFunc(after, func(left db.RestorePoint) bool { return left.ID == p.ParentRestorePointID }) {
+				t.Errorf("scenario %d (%s): the sweep kept point %d and deleted its parent %d", n, s.desc, i, index(p.ParentRestorePointID))
 			}
 			for name, plan := range map[string]retention.Plan{"preview": preview, "draft preview": fromDraft} {
 				if expired := plan.Of(p.ID).Outcome == retention.Expired; expired != gone {
