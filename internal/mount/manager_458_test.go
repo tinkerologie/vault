@@ -397,7 +397,8 @@ func TestManager458_BroadcastUnmarshalableIsDropped(t *testing.T) {
 }
 
 // A mount shows the items it can read and records a warning that names each one
-// it cannot (#1075).
+// it cannot (#1075). Classic items are named too, but they are no fault, so the
+// activity log has nothing about them.
 func TestMountWarnsAboutItemsItCannotShow(t *testing.T) {
 	_, _, _ = redirectRoots(t)
 	f := newMount458Fixture(t)
@@ -415,15 +416,21 @@ func TestMountWarnsAboutItemsItCannotShow(t *testing.T) {
 
 	for name, tc := range map[string]struct {
 		rp   db.RestorePoint
-		want string // the warning, or "" for none
+		want string // the logged warning, or "" for none
+		note string // what else the session says
 	}{
 		"invalid and unreadable": {
 			db.RestorePoint{Metadata: `{"item_manifests":{` + alpha + `,"beta":"zz","gone":"` + missing + `","nil":null,"vm":""}}`},
 			`"beta", "gone", "nil"`,
+			`a mount cannot show. Restore them to look at their files: "vm"`,
 		},
-		"row ID replaces its own invalid entry": {db.RestorePoint{ManifestID: a[:], Metadata: `{"item_manifests":{"alpha":"zz"}}`}, ""},
-		"row ID with unreadable metadata":       {db.RestorePoint{ManifestID: a[:], Metadata: `{bad`}, "unreadable metadata"},
-		"all readable":                          {db.RestorePoint{ManifestID: a[:], Metadata: `{"item_manifests":{` + alpha + `,"vm":""}}`}, ""},
+		"row ID replaces its own invalid entry": {db.RestorePoint{ManifestID: a[:], Metadata: `{"item_manifests":{"alpha":"zz"}}`}, "", ""},
+		"row ID with unreadable metadata":       {db.RestorePoint{ManifestID: a[:], Metadata: `{bad`}, "unreadable metadata", ""},
+		"all readable":                          {db.RestorePoint{ManifestID: a[:], Metadata: `{"item_manifests":{` + alpha + `}}`}, "", ""},
+		"classic items": {
+			db.RestorePoint{ManifestID: a[:], Metadata: `{"item_sizes":{"alpha":1,"vm":2,"zfs":3},"item_manifests":{` + alpha + `,"vm":""}}`},
+			"", `ordinary archives, which a mount cannot show. Restore them to look at their files: "vm", "zfs"`,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := f.d.Exec(`DELETE FROM activity_log`); err != nil {
@@ -440,8 +447,11 @@ func TestMountWarnsAboutItemsItCannotShow(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if tc.note != "" && !strings.Contains(sess.Error, tc.note) {
+				t.Errorf("session error = %q, want it to say %s", sess.Error, tc.note)
+			}
 			if tc.want == "" {
-				if len(logs) != 0 || sess.Error != "" {
+				if len(logs) != 0 || (sess.Error == "") != (tc.note == "") {
 					t.Errorf("unexpected warning: %+v, session error %q", logs, sess.Error)
 				}
 				return

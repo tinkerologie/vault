@@ -869,7 +869,7 @@ Vault masks secrets in storage responses. Send the masked value to keep the stor
 | GET    | `/mounts/{id}`         | Get one mount               |
 | POST   | `/mounts/{id}/unmount` | Unmount a Restore Point     |
 
-A Restore Point is still mounted when some of its Backup Items cannot be read. The mount is then `active`, its `error` names the items it does not show, and the activity log has a warning.
+A Restore Point is still mounted when some of its Backup Items cannot be read. The mount is then `active`, its `error` names the items it does not show, and the activity log has a warning. The `error` of an `active` mount also names the Classic Backup Items of the same Restore Point, which a mount never shows. That is not a fault, so the activity log does not mention it. The Restore page shows this text as a warning.
 
 ## Replication
 

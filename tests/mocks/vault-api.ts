@@ -4,7 +4,7 @@ import {
   type MockActivityEntry, type MockActivityHistory, type MockLogs, type MockRunLogEntry,
 } from './logs';
 import {
-  daemonAnomaly, daemonJob, daemonJobDetail, daemonJobItem, daemonRestorePoint, daemonRun, daemonStorage, type JobView,
+  daemonAnomaly, daemonJob, daemonJobDetail, daemonJobItem, daemonRestorePoint, daemonRun, daemonStorage, mockMountSession, type JobView,
 } from './daemon-records';
 import { MOCK_ROUTES } from './mock-routes';
 import { matchRoute } from '../helpers/route-contract';
@@ -1030,6 +1030,12 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         contentType: 'application/json',
         body: JSON.stringify(mockRestorePointContents(url.searchParams.get('item') || '')),
       });
+    }
+
+    const mountPoint = path.match(/\/jobs\/(\d+)\/restore-points\/(\d+)\/mount$/);
+    if (mountPoint) {
+      const session = options.mounts?.[0] ?? mockMountSession({ job_id: Number(mountPoint[1]), restore_point_id: Number(mountPoint[2]) });
+      return route.fulfill({ status: 201, json: session });
     }
 
     // Specific restore points
@@ -2184,6 +2190,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       const mount = (options.mounts ?? []).find((m) => Number(m.id) === Number(mountMatch[1]));
       return mount ? route.fulfill({ json: mount }) : route.fulfill({ status: 404, json: { error: 'mount not found' } });
     }
+    if (/\/mounts\/\d+\/unmount$/.test(path)) return route.fulfill({ json: { status: 'unmounted' } });
     if (path.includes('/mounts')) {
       return route.fulfill({
         status: 200,
