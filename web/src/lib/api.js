@@ -184,6 +184,11 @@ export const api = {
   // (#900). Returns { dedup_repository: boolean }; throws when the storage
   // can't be read.
   detectStorageDedup: (payload) => request('POST', '/storage/detect-dedup', payload, { timeoutMs: TEST_TIMEOUT_MS }),
+  // Google Drive sign-in for an unsaved destination: gdriveConnect returns the
+  // code to enter at Google, and gdrivePoll asks once whether that is done.
+  gdriveStatus: () => request('GET', '/storage/gdrive'),
+  gdriveConnect: (payload) => request('POST', '/storage/gdrive/connect', payload, { timeoutMs: TEST_TIMEOUT_MS }),
+  gdrivePoll: (payload) => request('POST', '/storage/gdrive/poll', payload, { timeoutMs: TEST_TIMEOUT_MS }),
   // On-demand storage capacity probe (Task 9 in storage-capacity feature).
   // 30s ceiling on the server side; returns { capacity: {...} } on success.
   refreshCapacity: (id) => request('POST', `/storage/${id}/capacity-check`),

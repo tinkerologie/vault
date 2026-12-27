@@ -193,6 +193,9 @@ func (s *Server) setupRoutes() *chi.Mux {
 			// Read-only: Disaster Recovery Step 1 checks for deduplicated
 			// backups before it saves its connection (#900).
 			r.Post("/detect-dedup", storageH.DetectDedup)
+			r.Get("/gdrive", storageH.GDriveStatus)
+			r.Post("/gdrive/connect", storageH.GDriveConnect)
+			r.Post("/gdrive/poll", storageH.GDrivePoll)
 			r.Get("/{id}", storageH.Get)
 			r.Put("/{id}", storageH.Update)
 			r.With(guardReplicaFileCleanup(s.config.ReadOnly)).Delete("/{id}", storageH.Delete)

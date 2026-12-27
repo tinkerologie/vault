@@ -167,6 +167,12 @@ func newRawAdapter(storageType, configJSON string) (Adapter, error) {
 			return nil, fmt.Errorf("parse s3 config: %w", err)
 		}
 		return NewS3Adapter(cfg)
+	case "gdrive":
+		var cfg GDriveConfig
+		if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil {
+			return nil, fmt.Errorf("parse gdrive config: %w", err)
+		}
+		return NewGDriveAdapter(cfg)
 	default:
 		return nil, fmt.Errorf("unknown storage type: %s", storageType)
 	}

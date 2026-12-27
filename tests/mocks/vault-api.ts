@@ -1400,6 +1400,28 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       });
     }
 
+    // Google Drive sign-in (#1091): connected on the first poll.
+    if (path.endsWith('/storage/gdrive') && method === 'GET') {
+      return route.fulfill({ json: { built_in_client: true } });
+    }
+    if (path.endsWith('/storage/gdrive/connect') && method === 'POST') {
+      return route.fulfill({
+        json: {
+          device_code: 'mock-device-code',
+          user_code: 'ABCD-EFGH',
+          verification_url: 'https://www.google.com/device',
+          expires_in: 1800,
+          interval: 1,
+        },
+      });
+    }
+    if (path.endsWith('/storage/gdrive/poll') && method === 'POST') {
+      if (!request.postDataJSON()?.device_code) {
+        return route.fulfill({ status: 400, json: { error: 'device_code is required' } });
+      }
+      return route.fulfill({ json: { status: 'connected', refresh_token: 'mock-refresh-token' } });
+    }
+
     // Disaster Recovery Step 1's read-only dedup check (#900): plain storage
     // by default; tests that need deduplicated storage or a failed check
     // route it themselves.

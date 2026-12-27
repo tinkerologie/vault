@@ -115,6 +115,8 @@ func (a *metadataAdapter) ListContext(ctx context.Context, prefix string) ([]Fil
 		return provider.listBounded(merged, prefix, a.limit)
 	case *SMBAdapter:
 		return provider.listBounded(merged, prefix, a.limit)
+	case *GDriveAdapter:
+		return provider.listBounded(merged, prefix, a.limit)
 	default:
 		// WebDAV listings read split-file sidecars; callers fall back to
 		// recorded names and single-object Stat.
@@ -134,6 +136,8 @@ func (a *metadataAdapter) Stat(p string) (FileInfo, error) {
 	case *SFTPAdapter:
 		return provider.statContext(a.ctx, p)
 	case *SMBAdapter:
+		return provider.statContext(a.ctx, p)
+	case *GDriveAdapter:
 		return provider.statContext(a.ctx, p)
 	default:
 		return a.Adapter.Stat(p)

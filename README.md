@@ -9,7 +9,7 @@
 
 Vault is a backup and restore daemon for [Unraid](https://unraid.net/) servers.
 It backs up Docker containers, libvirt VMs, ZFS datasets, folders, and plugins.
-It supports local disk, SFTP, SMB, NFS, WebDAV, and S3-compatible storage.
+It supports local disk, SFTP, SMB, NFS, WebDAV, S3-compatible storage, and Google Drive.
 
 Vault includes a Svelte 5 web UI, a REST API, and an MCP server.
 It sends progress updates over WebSocket.
@@ -28,7 +28,7 @@ It sends progress updates over WebSocket.
 
 **Storage destinations**
 
-- Local disk, SFTP, SMB, NFS, WebDAV, and S3-compatible storage.
+- Local disk, SFTP, SMB, NFS, WebDAV, S3-compatible storage, and Google Drive.
 - Bandwidth limits for each remote destination.
 - Connection and storage health tests.
 - Import of backups from other Vault servers or AppData Backup.

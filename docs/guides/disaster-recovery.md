@@ -347,7 +347,7 @@ Linux the `vault` binary from the plugin package works the same way.
 ### What you need
 
 - **Access to the backup storage.** A local disk, a mounted network share, or
-  the connection details of an SFTP, SMB, WebDAV or S3 destination. NFS
+  the connection details of an SFTP, SMB, WebDAV, S3 or Google Drive destination. NFS
   exports are not mounted for you: mount the export and point `--path` at it.
 - **Deduplicated backups.** The original server key protects the deduplication master key. Copy `/boot/config/plugins/vault/vault.key` from the Unraid flash drive or its backup. Specify the file with `--key`. If the destination has a recovery copy of the key, you can use the Backup Passphrase instead. Use `--passphrase-file` or `VAULT_PASSPHRASE`.
 - **The Backup Passphrase, for classic backups with age encryption.** Put it in a file
@@ -405,6 +405,9 @@ the same fields as the destination's settings in Vault. For example
 | `sftp`   | `host`, `port`, `user`, `password` or `key_file`, `base_path`, `host_key` or `known_hosts_file` (required. If you omit both, the error shows the server's fingerprint. Confirm the fingerprint before you use it as `host_key`) |
 | `smb`    | `host`, `port`, `user`, `password`, `share`, `base_path`                                                                                                                                                                        |
 | `webdav` | `url`, `username`, `password`, `base_path`                                                                                                                                                                                      |
+| `gdrive` | `base_path` (default `Vault`), and `client_id` and `client_secret` if the destination used your own Google client                                                                                                               |
+
+For Google Drive, leave out `refresh_token`. `vault recover` then shows a code to enter at Google and waits for you to sign in. It does not save the sign-in, so each command asks again. Use the Google account and the Google client that made the backups: Google hides them from any other client.
 
 Keep that file private — it contains your storage credentials.
 

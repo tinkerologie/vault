@@ -46,4 +46,5 @@ const (
 	StorageSFTP   StorageType = "sftp"
 	StorageWebDAV StorageType = "webdav"
 	StorageS3     StorageType = "s3"
+	StorageGDrive StorageType = "gdrive"
 )

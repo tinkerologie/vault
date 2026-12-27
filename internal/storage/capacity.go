@@ -11,7 +11,7 @@ import "time"
 // Source identifies which probe method produced the numbers so support
 // reports can distinguish "statfs reported 320 GB" from "ListObjectsV2
 // pagination summed 320 GB". Valid values: "statfs", "webdav-quota",
-// "sftp-statvfs", "smb-fsctl", "s3-list-sum", "unknown".
+// "sftp-statvfs", "smb-fsctl", "s3-list-sum", "gdrive-about", "unknown".
 type Capacity struct {
 	TotalBytes int64     `json:"total_bytes"`
 	UsedBytes  int64     `json:"used_bytes"`

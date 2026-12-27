@@ -20,7 +20,7 @@ CLI (Cobra) -> API Server (Chi + WebSocket Hub) -> Handlers -> DB / Storage / En
 | Job Intake         | `internal/jobs/`         | Applies the same policy to REST and MCP job changes. Imports use a separate path                 |
 | Destination Intake | `internal/destinations/` | Applies one policy to Destination changes from REST, MCP and recovery path remap                 |
 | Database           | `internal/db/`           | SQLite (WAL, pure-Go driver) with hybrid snapshot + USB shadow                                   |
-| Storage            | `internal/storage/`      | Local, SFTP, SMB, NFS, WebDAV, and S3 adapters (factory-dispatched)                              |
+| Storage            | `internal/storage/`      | Local, SFTP, SMB, NFS, WebDAV, S3, and Google Drive adapters (factory-dispatched)                |
 | Engine             | `internal/engine/`       | Per-type backup/restore handlers (container, VM, ZFS, folder, plugin)                            |
 | Runner             | `internal/runner/`       | Job orchestration, retention, verification, compression                                          |
 | Retention          | `internal/retention/`    | Decides which Restore Points a Retention Policy keeps. The Runner deletes the rest               |
@@ -140,7 +140,8 @@ Do not delete `.vault` or `.vault-stage` while Vault is running. Pool discovery 
 │   │   ├── smb.go         # SMB
 │   │   ├── nfs.go         # NFS
 │   │   ├── webdav.go      # WebDAV (with chunked upload + manifest)
-│   │   └── s3.go          # AWS SDK Go v2 (S3-compatible safe)
+│   │   ├── s3.go          # AWS SDK Go v2 (S3-compatible safe)
+│   │   └── gdrive.go      # Google Drive (REST v3 and device sign-in in gdrive_api.go)
 │   ├── unraid/            # Pool discovery, /mnt scanning helpers
 │   └── ws/                # WebSocket hub
 ├── plugin/                # Unraid plugin files (.plg, PHP, RC script)

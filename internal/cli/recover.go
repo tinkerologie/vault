@@ -135,7 +135,7 @@ differential chain is copied into its own folder.`,
 
 func init() {
 	pf := recoverCmd.PersistentFlags()
-	pf.StringVar(&recoverType, "type", "local", "storage type: local, s3, sftp, smb or webdav")
+	pf.StringVar(&recoverType, "type", "local", "storage type: local, s3, sftp, smb, webdav or gdrive")
 	pf.StringVar(&recoverPath, "path", "", "backup folder (local storage, or a mounted network share)")
 	pf.StringVar(&recoverConfigFile, "config-file", "", "JSON file with the storage destination's settings")
 	pf.StringVar(&recoverKeyFile, "key", "", "vault.key from the server that made the backups (needed for deduplicated backups)")
@@ -184,6 +184,11 @@ func recoverOptions() (recovery.Options, error) {
 			return opts, fmt.Errorf("--config-file %s is not valid JSON", recoverConfigFile)
 		}
 		opts.StorageConfig = string(body)
+		if opts.StorageType == "gdrive" {
+			if opts.StorageConfig, err = signInToGDrive(opts.StorageConfig); err != nil {
+				return opts, err
+			}
+		}
 	case recoverPath != "":
 		if opts.StorageType != "local" {
 			return opts, fmt.Errorf("--path is for local storage; use --config-file for %s", opts.StorageType)

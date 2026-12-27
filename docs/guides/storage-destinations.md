@@ -8,14 +8,15 @@ Vault writes compressed (and optionally encrypted) backup archives to a storage 
 
 ![Storage type picker](../screenshots/13-add-storage-picker.png)
 
-| Type       | When to use                                                                                 |
-| ---------- | ------------------------------------------------------------------------------------------- |
-| **Local**  | Unraid array share, directly attached USB/SSD, or any locally mounted path                  |
-| **SFTP**   | Any Linux/BSD server reachable by SSH — another NAS, a VPS, a cloud VM                      |
-| **SMB**    | Windows shares and Samba servers, including Synology and TrueNAS SCALE                      |
-| **NFS**    | NFS exports from Linux/BSD servers and most NAS devices                                     |
-| **WebDAV** | Stateless HTTP backup target — Nextcloud, ownCloud, Synology WebDAV, generic WebDAV servers |
-| **S3**     | AWS S3 and S3-compatible object storage — Backblaze B2, MinIO, Cloudflare R2, Wasabi        |
+| Type             | When to use                                                                                 |
+| ---------------- | ------------------------------------------------------------------------------------------- |
+| **Local**        | Unraid array share, directly attached USB/SSD, or any locally mounted path                  |
+| **SFTP**         | Any Linux/BSD server reachable by SSH — another NAS, a VPS, a cloud VM                      |
+| **SMB**          | Windows shares and Samba servers, including Synology and TrueNAS SCALE                      |
+| **NFS**          | NFS exports from Linux/BSD servers and most NAS devices                                     |
+| **WebDAV**       | Stateless HTTP backup target — Nextcloud, ownCloud, Synology WebDAV, generic WebDAV servers |
+| **S3**           | AWS S3 and S3-compatible object storage — Backblaze B2, MinIO, Cloudflare R2, Wasabi        |
+| **Google Drive** | An offsite copy in a Google account you already have                                        |
 
 ---
 
@@ -205,12 +206,60 @@ Vault writes to:    /mnt/user/backups/vault/my-server
 
 ---
 
+## Google Drive
+
+Vault keeps its backups in one folder of your My Drive. It cannot see your other files.
+
+1. Select **Google Drive** and click **Connect Google Drive**.
+2. Click **Copy code and open Google**. You can also open the address on your phone and type the code.
+3. Sign in to Google, enter the code and allow access.
+4. Vault shows **Connected to Google Drive**. Click **Test connection**, then save.
+
+| Field             | Description                                                                                                                              |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| **Folder**        | The folder in My Drive. Vault creates it. The default is `Vault`. Give each Vault server that uses the same account a folder of its own. |
+| **Client ID**     | Optional. See [Use your own Google client](#use-your-own-google-client).                                                                 |
+| **Client secret** | Optional. The secret of that client.                                                                                                     |
+
+**Notes:**
+
+- Vault needs a sign-in with a code because Google does not send a browser back to a server on a home network.
+- Backups count against the storage of the Google account. When the account is full, backups fail with an out-of-space error.
+- Vault deletes old backups for good, not to the trash, so they free space at once. Empty folders do go to the trash, because deleting a folder would also delete files that Vault cannot see.
+- Do not move or rename files in the folder.
+- Google limits how fast an app can call Drive, and how much an account can upload in a day (750 GB for Workspace). A deduplicated destination makes fewer, larger files, but the first backup of a large server can take several days.
+- Shared drives are not supported.
+- Vault cannot tell two Google accounts apart. If you add two deduplicated destinations in different accounts, give their folders different names.
+- **Encrypt the backups.** Google can read files that are not encrypted. Set a Backup Passphrase and turn on encryption for the Job.
+
+**If access stops.** Google ends a sign-in when you remove Vault from your Google account, sometimes when you change your password, or after six months without use. Edit the destination and click **Reconnect**. Your backups stay where they are.
+
+**On a new server.** Add the destination with the same Google account, folder and client. Google shows Vault only the files made with the same client, so a different client finds no backups.
+
+### Use your own Google client
+
+A build of Vault can have its own Google client. If yours has none, or if you want a Google quota that you do not share, create a client. It is free.
+
+1. Open the [Google Cloud console](https://console.cloud.google.com/) and create a project.
+2. Enable the [Google Drive API](https://console.cloud.google.com/apis/library/drive.googleapis.com) for it.
+3. Open the [Google Auth Platform](https://console.cloud.google.com/auth/overview), click **Get started** and complete the form. Select **External** as the audience.
+4. Under **Audience**, click **Publish app**. In testing mode, Google ends each sign-in after 7 days and scheduled backups stop. If the button is not available, Google wants a home page and a privacy policy address under **Branding** first.
+5. Under **Clients**, create a client of the type **TVs and Limited Input devices**. No other type works.
+6. Enter its client ID and client secret in Vault, then connect.
+
+Google can show a warning that it has not verified the app. The app is your own, so you can continue.
+
+Keep the client. Without it, Vault cannot see the backups that were made with it, although you can still download them from Drive yourself.
+
+---
+
 ## Testing a Connection
 
 After filling in the fields, always click **Test connection** before saving. What the test checks depends on the destination type:
 
 - **All types** — the destination is reachable and the credentials work.
 - **Local, SFTP, NFS, WebDAV** — Vault also writes and deletes a small test file, so write access is confirmed. On local destinations the test file has a unique name, so an existing file is never overwritten.
+- **Google Drive** — Vault writes, reads and deletes a small test file.
 - **S3** — Vault only checks that the bucket exists and is accessible (no data is written).
 - **SMB** — Vault only lists the configured directory (no data is written).
 

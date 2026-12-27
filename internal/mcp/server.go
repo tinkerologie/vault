@@ -808,7 +808,7 @@ type createStorageInput struct {
 func (s *MCPServer) addCreateStorageTool() {
 	mcp.AddTool(s.server, &mcp.Tool{
 		Name:        "create_storage",
-		Description: "Create a new storage destination. Type is one of: local, smb, nfs, sftp. Config is a JSON string with the backend-specific configuration.",
+		Description: "Create a new storage destination. Type is one of: local, smb, nfs, sftp, webdav, s3. Google Drive needs a sign-in, so add it in the Vault UI. Config is a JSON string with the backend-specific configuration.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, input createStorageInput) (*mcp.CallToolResult, any, error) {
 		dest := db.StorageDestination{
 			Name:                input.Name,

@@ -376,6 +376,7 @@ var destinationFields = map[string][]string{
 	"smb":    {"host", "port"},
 	"webdav": {"url", "insecure_skip_verify"},
 	"s3":     {"endpoint", "bucket", "region"},
+	"gdrive": {"client_id"}, // the server is always Google; the secrets belong to this client
 }
 
 var defaultPorts = map[string]string{"sftp": "22", "smb": "445"}

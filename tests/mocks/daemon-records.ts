@@ -147,7 +147,7 @@ const STORAGE_DEFAULTS = {
 };
 
 /** Backends that count as offsite by default (offsiteBackendTypes in internal/db/models.go). */
-const OFFSITE_TYPES = ['s3', 'sftp', 'webdav', 'smb', 'nfs'];
+const OFFSITE_TYPES = ['s3', 'sftp', 'webdav', 'smb', 'nfs', 'gdrive'];
 
 export function daemonStorage(dest: Rec): Rec {
   const offsite = dest.counts_as_offsite ?? OFFSITE_TYPES.includes(String(dest.type));

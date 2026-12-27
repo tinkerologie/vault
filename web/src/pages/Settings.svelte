@@ -1627,7 +1627,7 @@
                 class="w-full px-3 py-2 bg-surface-3 border border-border rounded-lg text-sm text-text placeholder:text-text-muted max-lg:min-h-11" />
             </div>
           </div>
-          <p class="text-xs text-text-dim">Applies to uploads to network destinations (SFTP, SMB, NFS, WebDAV, S3). Per-destination bandwidth caps still apply — the stricter limit wins. Takes effect within a few seconds of saving, no restart needed.</p>
+          <p class="text-xs text-text-dim">Applies to uploads to network destinations (SFTP, SMB, NFS, WebDAV, S3, Google Drive). Per-destination bandwidth caps still apply — the stricter limit wins. Takes effect within a few seconds of saving, no restart needed.</p>
           {#if !readOnly}
           <div class="flex flex-wrap items-center justify-end gap-3">
             {@render unsavedNote(dirty.throttle, 'throttle')}

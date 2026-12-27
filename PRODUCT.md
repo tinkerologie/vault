@@ -17,7 +17,7 @@ Both groups are Unraid server administrators with root-level authority over the 
 
 ## Product Purpose
 
-Vault is a backup and restore daemon for Unraid servers. It protects Docker containers (images, templates, volumes), libvirt VMs, ZFS datasets, folders and Unraid plugins, and sends the data to local disk, SFTP, SMB, NFS, WebDAV or S3-compatible storage. It covers the whole life cycle: scheduling, verification, retention, replication, restore and full disaster recovery onto a replacement server.
+Vault is a backup and restore daemon for Unraid servers. It protects Docker containers (images, templates, volumes), libvirt VMs, ZFS datasets, folders and Unraid plugins, and sends the data to local disk, SFTP, SMB, NFS, WebDAV, S3-compatible storage or Google Drive. It covers the whole life cycle: scheduling, verification, retention, replication, restore and full disaster recovery onto a replacement server.
 
 Success means an owner can always answer "am I protected?" at a glance, and when something breaks, they can restore exactly what they need without fear of overwriting the wrong thing.
 
