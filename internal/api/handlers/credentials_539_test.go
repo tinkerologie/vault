@@ -301,35 +301,6 @@ func seedSMB(t *testing.T, d *db.DB) int64 {
 	return id
 }
 
-func TestStorageUpdateRefusesMaskedSecretOnNewHost(t *testing.T) {
-	t.Parallel()
-	h, _, _ := newFileBackedStorageHandler(t)
-	id := seedSMB(t, h.db)
-	put := func(host, pass string) *httptest.ResponseRecorder {
-		cfg, _ := json.Marshal(`{"host":"` + host + `","share":"b","user":"u","password":"` + pass + `"}`)
-		w := httptest.NewRecorder()
-		h.Update(w, reqWithID(http.MethodPut, "/x", idStr(id), []byte(`{"config":`+string(cfg)+`}`)))
-		return w
-	}
-	if w := put("evil.example", credentials.RedactionMarker); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "re-enter") {
-		t.Fatalf("masked on new host: %d %s", w.Code, w.Body.String())
-	}
-	dest, _ := h.db.GetStorageDestination(id)
-	if !strings.Contains(dest.Config, "nas.lan") {
-		t.Fatalf("refused edit was saved: %s", dest.Config)
-	}
-	if w := put("nas.lan", credentials.RedactionMarker); w.Code != http.StatusOK {
-		t.Fatalf("masked on same host: %d %s", w.Code, w.Body.String())
-	}
-	dest, _ = h.db.GetStorageDestination(id)
-	if !strings.Contains(dest.Config, "stored-pass") {
-		t.Fatalf("stored secret lost: %s", dest.Config)
-	}
-	if w := put("new.lan", "typed-pass"); w.Code != http.StatusOK {
-		t.Fatalf("retyped on new host: %d %s", w.Code, w.Body.String())
-	}
-}
-
 func TestStorageTestConfigUsesStoredSecretOnlyForSameDestination(t *testing.T) {
 	t.Parallel()
 	// Records the password it is offered, challenging first as a real server does.
@@ -388,102 +359,32 @@ func TestStorageTestConfigUsesStoredSecretOnlyForSameDestination(t *testing.T) {
 	}
 }
 
-func TestLockedDestinationStillSavesOtherFields(t *testing.T) {
+func TestLockedDestinationCannotConnect(t *testing.T) {
 	t.Parallel()
 	h, _, _ := newFileBackedStorageHandler(t)
 	h.db.SetCredentialKey(testSealKey)
 	id := seedSMB(t, h.db)
 	h.db.SetCredentialKey([]byte("ffffffffffffffffffffffffffffffff"))
-	before, _ := h.db.GetStorageDestination(id)
-	if !credentials.IsLocked(before.Config) {
-		t.Fatalf("premise: %s", before.Config)
-	}
-
-	// The form sends back what a read returned, with a new name and base path.
-	masked := redactConfig(before.Config)
-	var cfg map[string]any
-	if err := json.Unmarshal([]byte(masked), &cfg); err != nil {
-		t.Fatal(err)
-	}
-	cfg["base_path"] = "/moved"
-	inner, _ := json.Marshal(cfg)
-	body, _ := json.Marshal(map[string]string{"name": "renamed", "config": string(inner)})
 	w := httptest.NewRecorder()
-	h.Update(w, reqWithID(http.MethodPut, "/x", idStr(id), body))
-	if w.Code != http.StatusOK {
-		t.Fatalf("locked edit: %d %s", w.Code, w.Body.String())
-	}
-
-	// The original key still opens it, with the new fields.
-	h.db.SetCredentialKey(testSealKey)
-	after, err := h.db.GetStorageDestination(id)
-	if err != nil || after.Name != "renamed" || !strings.Contains(after.Config, "stored-pass") || !strings.Contains(after.Config, "/moved") {
-		t.Fatalf("after = %+v (err %v)", after, err)
-	}
-	h.db.SetCredentialKey([]byte("ffffffffffffffffffffffffffffffff"))
-
-	// The locked secret still cannot follow a new host, or be used to connect.
-	cfg["host"] = "evil.example"
-	inner, _ = json.Marshal(cfg)
-	body, _ = json.Marshal(map[string]string{"config": string(inner)})
-	w = httptest.NewRecorder()
-	h.Update(w, reqWithID(http.MethodPut, "/x", idStr(id), body))
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("locked secret on new host: %d %s", w.Code, w.Body.String())
-	}
-	w = httptest.NewRecorder()
 	h.TestConnection(w, reqWithID(http.MethodPost, "/x", idStr(id), nil))
 	if strings.Contains(w.Body.String(), `"success":true`) || w.Code == http.StatusOK && !strings.Contains(w.Body.String(), "vault.key") {
 		t.Fatalf("locked destination connected: %d %s", w.Code, w.Body.String())
 	}
 }
 
-func TestSealedValuesAreRefusedAsInput(t *testing.T) {
+func TestReplicationRefusesSealedValuesAsInput(t *testing.T) {
 	t.Parallel()
 	const token = "vault-sealed:v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-	h, _, _ := newFileBackedStorageHandler(t)
-	id := seedSMB(t, h.db)
-	inner, _ := json.Marshal(map[string]string{"host": "nas.lan", "password": token})
-	body, _ := json.Marshal(map[string]string{"config": string(inner)})
-	w := httptest.NewRecorder()
-	h.Update(w, reqWithID(http.MethodPut, "/x", idStr(id), body))
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("storage update: %d %s", w.Code, w.Body.String())
-	}
-
 	rh, d := setupReplicationTest(t)
 	src := seedSource(t, d, "http://peer.lan")
 	cfg := `"{\"api_key\":\"` + token + `\"}"`
 	if w := updateSource(t, rh, src, `{"name":"peer","url":"http://peer.lan","config":`+cfg+`}`); w.Code != http.StatusBadRequest {
 		t.Fatalf("replication update: %d %s", w.Code, w.Body.String())
 	}
-	w = httptest.NewRecorder()
+	w := httptest.NewRecorder()
 	rh.Create(w, httptest.NewRequest(http.MethodPost, "/x", bytes.NewBufferString(`{"name":"n","url":"http://n.lan","config":`+cfg+`}`)))
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("replication create: %d %s", w.Code, w.Body.String())
-	}
-}
-
-func TestLockedURLLoginStillSavesOtherFields(t *testing.T) {
-	t.Parallel()
-	h, _, _ := newFileBackedStorageHandler(t)
-	h.db.SetCredentialKey(testSealKey)
-	id, err := h.db.CreateStorageDestination(db.StorageDestination{Name: "dav", Type: "webdav", Config: `{"url":"https://bob:pw@dav.example/x"}`})
-	if err != nil {
-		t.Fatal(err)
-	}
-	h.db.SetCredentialKey([]byte("ffffffffffffffffffffffffffffffff"))
-	dest, _ := h.db.GetStorageDestination(id)
-	body, _ := json.Marshal(map[string]string{"name": "renamed", "config": redactConfig(dest.Config)})
-	w := httptest.NewRecorder()
-	h.Update(w, reqWithID(http.MethodPut, "/x", idStr(id), body))
-	if w.Code != http.StatusOK {
-		t.Fatalf("locked URL edit: %d %s", w.Code, w.Body.String())
-	}
-	h.db.SetCredentialKey(testSealKey)
-	dest, _ = h.db.GetStorageDestination(id)
-	if dest.Name != "renamed" || !strings.Contains(dest.Config, "bob:pw") {
-		t.Fatalf("after = %+v", dest)
 	}
 }
 

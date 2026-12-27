@@ -1,11 +1,12 @@
 package runner
 
 import (
+	"context"
 	"fmt"
-	"sort"
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/retention"
 )
 
 // AnnotatedRestorePoint extends a restore point with chain-health and
@@ -23,54 +24,17 @@ type AnnotatedRestorePoint struct {
 	BaseFullSizeBytes           int64      `json:"base_full_size_bytes,omitempty"`
 }
 
-// AnnotateRestorePoints enriches restore points with chain-health information
-// and retention hints without changing their existing API shape.
-func AnnotateRestorePoints(job db.Job, points []db.RestorePoint) []AnnotatedRestorePoint {
-	return annotateRestorePoints(job, points, time.Now())
-}
-
-func annotateRestorePoints(job db.Job, points []db.RestorePoint, now time.Time) []AnnotatedRestorePoint {
-	sorted := sortRestorePointsNewest(points)
-
-	// Retention runs independently per (Job, Destination), applying either the
-	// Job's policy (Primary or inheriting Secondary) or a Secondary's override.
-	overrideByDest := make(map[int64]db.JobDestination, len(job.SecondaryDestinations))
-	for _, sd := range job.SecondaryDestinations {
-		overrideByDest[sd.StorageDestID] = sd
+// AnnotateRestorePoints enriches all of a Job's Restore Points with chain-health
+// information and what the next retention sweep keeps for others, without
+// changing their existing API shape.
+func AnnotateRestorePoints(ctx context.Context, dests retention.Destinations, job db.Job, points []db.RestorePoint) ([]AnnotatedRestorePoint, error) {
+	evaluation, err := retention.New(ctx, dests, job, points)
+	if err != nil {
+		return nil, err
 	}
-	byDest := make(map[int64][]db.RestorePoint)
-	for _, rp := range sorted {
-		destID := db.EffectiveStorageDestID(rp, job)
-		byDest[destID] = append(byDest[destID], rp)
-	}
-	directKeep := make(map[int64]struct{}, len(sorted))
-	protected := make(map[int64]struct{}, len(sorted))
-	dependencyCounts := make(map[int64]int)
-	for destID, group := range byDest {
-		var (
-			groupDirect    map[int64]struct{}
-			groupProtected map[int64]struct{}
-		)
-		ltr, keepCount, keepDays := effectiveRetentionForDest(job, destID, overrideByDest)
-		if ltr.IsActive() {
-			groupDirect = ltrDirectlyKept(group, ltr, time.Local)
-			groupProtected = ltrProtectedRestorePointIDs(group, ltr, time.Local)
-		} else {
-			groupDirect = directlyKeptRestorePointIDs(group, keepCount, keepDays, now)
-			groupProtected = protectedRestorePointIDs(group, keepCount, keepDays, now)
-		}
-		for id := range groupDirect {
-			directKeep[id] = struct{}{}
-		}
-		for id := range groupProtected {
-			protected[id] = struct{}{}
-		}
-		for id, cnt := range retainedDependencyCounts(group, groupDirect) {
-			dependencyCounts[id] += cnt
-		}
-	}
-	byID := make(map[int64]db.RestorePoint, len(sorted))
-	for _, rp := range sorted {
+	plan := evaluation.Preview()
+	byID := make(map[int64]db.RestorePoint, len(points))
+	for _, rp := range points {
 		byID[rp.ID] = rp
 	}
 
@@ -89,99 +53,14 @@ func annotateRestorePoints(job db.Job, points []db.RestorePoint, now time.Time) 
 			entry.BaseFullCreatedAt = &base.CreatedAt
 			entry.BaseFullSizeBytes = base.SizeBytes
 		}
-		if _, isProtected := protected[rp.ID]; isProtected {
-			if _, isDirectKeep := directKeep[rp.ID]; !isDirectKeep && dependencyCounts[rp.ID] > 0 {
-				entry.RetentionPreserved = true
-				entry.RetentionPreservedFor = dependencyCounts[rp.ID]
-			}
+		if v := plan.Of(rp.ID); v.Outcome == retention.KeptAsAncestor {
+			entry.RetentionPreserved = true
+			entry.RetentionPreservedFor = v.Dependents
 		}
 		annotated = append(annotated, entry)
 	}
 
-	return annotated
-}
-
-// effectiveRetentionForDest returns the LTR policy or count/days retention
-// effective for (job, destID): Primary and inheriting Secondaries use the Job's
-// policy; a Secondary with inherit_retention == false uses its own overrides.
-func effectiveRetentionForDest(job db.Job, destID int64, overrides map[int64]db.JobDestination) (LTRPolicy, int, int) {
-	if sd, ok := overrides[destID]; ok && !sd.InheritRetention {
-		ltr := LTRPolicy{
-			KeepLatest:  sd.KeepLatest,
-			KeepDaily:   sd.KeepDaily,
-			KeepWeekly:  sd.KeepWeekly,
-			KeepMonthly: sd.KeepMonthly,
-			KeepYearly:  sd.KeepYearly,
-		}
-		return ltr, sd.RetentionCount, sd.RetentionDays
-	}
-	return ltrPolicyFromJob(job), job.RetentionCount, job.RetentionDays
-}
-
-func sortRestorePointsNewest(points []db.RestorePoint) []db.RestorePoint {
-	sorted := make([]db.RestorePoint, len(points))
-	copy(sorted, points)
-	sort.Slice(sorted, func(i, j int) bool {
-		if sorted[i].CreatedAt.Equal(sorted[j].CreatedAt) {
-			return sorted[i].ID > sorted[j].ID
-		}
-		return sorted[i].CreatedAt.After(sorted[j].CreatedAt)
-	})
-	return sorted
-}
-
-func directlyKeptRestorePointIDs(points []db.RestorePoint, keepCount, keepDays int, now time.Time) map[int64]struct{} {
-	candidates := points
-	if keepCount > 0 && keepCount < len(candidates) {
-		candidates = candidates[:keepCount]
-	}
-	if keepDays > 0 {
-		cutoff := now.AddDate(0, 0, -keepDays)
-		filtered := make([]db.RestorePoint, 0, len(candidates))
-		for _, rp := range candidates {
-			if !rp.CreatedAt.Before(cutoff) {
-				filtered = append(filtered, rp)
-			}
-		}
-		candidates = filtered
-	}
-
-	kept := make(map[int64]struct{}, len(candidates))
-	for _, rp := range candidates {
-		kept[rp.ID] = struct{}{}
-	}
-	return kept
-}
-
-func retainedDependencyCounts(points []db.RestorePoint, directKeep map[int64]struct{}) map[int64]int {
-	byID := make(map[int64]db.RestorePoint, len(points))
-	for _, rp := range points {
-		byID[rp.ID] = rp
-	}
-
-	counts := make(map[int64]int)
-	for _, rp := range points {
-		if _, keep := directKeep[rp.ID]; !keep {
-			continue
-		}
-		current := rp
-		seen := map[int64]struct{}{rp.ID: {}}
-		for current.ParentRestorePointID > 0 {
-			parentID := current.ParentRestorePointID
-			if _, ok := seen[parentID]; ok {
-				break
-			}
-			parent, ok := byID[parentID]
-			if !ok {
-				break
-			}
-			counts[parent.ID]++
-			seen[parent.ID] = struct{}{}
-			current = parent
-		}
-	}
-
-	return counts
+	return annotated, nil
 }
 
 // RestorePointChainHealth reports the recorded parent chain without accessing storage.

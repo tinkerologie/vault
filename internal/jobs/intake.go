@@ -31,6 +31,11 @@ type ConfigChangeHook = func()
 // caller-supplied folder path.
 type PathValidator = func(string) error
 
+// EmptyingCheck reports whether a Destination is being deleted together with its
+// backup files. It is called inside a transaction, so it must not use the
+// database. Destination Intake provides it.
+type EmptyingCheck = func(destID int64) bool
+
 // Runner is the slice of *runner.Runner that Job Intake needs. Declaring it
 // here rather than taking the concrete type keeps the effects substitutable in
 // tests without a live runner.
@@ -51,6 +56,7 @@ type Intake struct {
 	reload       ScheduleReloader
 	onChange     ConfigChangeHook
 	validatePath PathValidator
+	emptying     EmptyingCheck
 }
 
 // New builds the Job Intake module.
@@ -70,6 +76,10 @@ func (i *Intake) SetPathValidator(fn PathValidator) { i.validatePath = fn }
 
 // SetConfigChangeHook installs the configuration flush hook after construction.
 func (i *Intake) SetConfigChangeHook(fn ConfigChangeHook) { i.onChange = fn }
+
+// SetEmptyingCheck installs the check that keeps Jobs off a Destination while it
+// is being deleted with its backup files. Without one, no Job is refused for it.
+func (i *Intake) SetEmptyingCheck(fn EmptyingCheck) { i.emptying = fn }
 
 // Create validates and commits a new Job and its items, then runs the effects.
 func (i *Intake) Create(job db.Job, items []db.JobItem) (db.Job, []db.JobItem, error) {
@@ -96,7 +106,7 @@ func (i *Intake) Create(job db.Job, items []db.JobItem) (db.Job, []db.JobItem, e
 	if err := i.checkRequest(&job, items); err != nil {
 		return db.Job{}, nil, err
 	}
-	saved, savedItems, err := i.db.CreateJobWithItems(context.Background(), job, items, checkMutation(job, items))
+	saved, savedItems, err := i.db.CreateJobWithItems(context.Background(), job, items, i.checkMutation(job, items))
 	if err != nil {
 		return db.Job{}, nil, saveError(err)
 	}
@@ -169,7 +179,7 @@ func (i *Intake) UpdateUnchanged(id int64, job db.Job, items []db.JobItem, readA
 		if !readAt.IsZero() && state.Current != nil && !state.Current.UpdatedAt.Equal(readAt) {
 			return ErrJobChanged
 		}
-		return checkMutation(job, items)(state)
+		return i.checkMutation(job, items)(state)
 	})
 	if errors.Is(err, db.ErrNotFound) {
 		return db.Job{}, nil, ErrJobNotFound
@@ -372,7 +382,7 @@ func (i *Intake) checkRequest(job *db.Job, items []db.JobItem) error {
 	return i.checkFolderPaths(items)
 }
 
-func checkMutation(job db.Job, items []db.JobItem) func(db.JobMutationState) error {
+func (i *Intake) checkMutation(job db.Job, items []db.JobItem) func(db.JobMutationState) error {
 	destID := job.StorageDestID
 	return func(state db.JobMutationState) error {
 		// Legacy History Jobs are read-only groupings of imported archives (ADR 0011).
@@ -410,6 +420,9 @@ func checkMutation(job db.Job, items []db.JobItem) func(db.JobMutationState) err
 		if state.DestinationFound && state.Destination.IsReadOnlyLegacy() && (state.Current == nil || !state.Current.IsLegacyHistory()) {
 			return invalid("storage_dest_id", "cannot assign a backup job to a read-only legacy storage destination")
 		}
+		if i.emptying != nil && i.emptying(destID) {
+			return ErrDestinationEmptying
+		}
 		overlapItems := items
 		if overlapItems == nil {
 			overlapItems = state.Items
@@ -431,6 +444,9 @@ func checkMutation(job db.Job, items []db.JobItem) func(db.JobMutationState) err
 			secDest, ok := state.SecondaryDestinations[sd.StorageDestID]
 			if !ok {
 				return invalid("secondary_destinations", "secondary storage destination %d not found", sd.StorageDestID)
+			}
+			if i.emptying != nil && i.emptying(sd.StorageDestID) {
+				return ErrDestinationEmptying
 			}
 			if secDest.IsReadOnlyLegacy() {
 				return invalid("secondary_destinations", "cannot assign a read-only legacy storage destination as a secondary destination")

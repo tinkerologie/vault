@@ -18,7 +18,7 @@ func TestServeAssistantRefusesRevokedKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = database.Close() })
-	server := New(database, nil, nil, Config{Version: "fldcov"})
+	server := New(database, nil, nil, nil, nil, Config{Version: "fldcov"})
 	defer server.Close()
 	w := httptest.NewRecorder()
 	server.ServeAssistant(w, httptest.NewRequest(http.MethodPost, "/api/v1/mcp", nil), 1, "digest", "", func() bool { return false })

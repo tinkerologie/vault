@@ -4,6 +4,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/tinkerologie/vault/internal/testutil"
 )
 
 // A replication source's replicated jobs follow its destination. Moving the
@@ -115,6 +117,7 @@ func TestCreateReplicatedRestorePointChecksDestination600(t *testing.T) {
 	d := setupTestDB(t)
 	a, _ := d.CreateStorageDestination(StorageDestination{Name: "a", Type: "local", Config: "{}"})
 	b, _ := d.CreateStorageDestination(StorageDestination{Name: "b", Type: "local", Config: "{}"})
+	testutil.AddReplicationSource(t, d, 1)
 	jobID, _ := d.CreateReplicatedJob(Job{Name: "[s] j", SourceID: 1, StorageDestID: b})
 	run := JobRun{JobID: jobID, Status: "success", BackupType: "full"}
 	rp := RestorePoint{JobID: jobID, BackupType: "full", StoragePath: "J/r1"}

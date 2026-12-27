@@ -353,3 +353,28 @@ func TestJobList_HistoryResolvesUntypedItemSharingNameWithDifferentCurrentType(t
 		t.Fatalf("historical items = %+v, want only %+v", got, want)
 	}
 }
+
+// An older import can be sure of some items without knowing whether it lists
+// them all. Evidence still decides their type, and an item that its manifest
+// does not name either was added to the Job later (#1076).
+func TestOlderImportWithIncompleteMembership(t *testing.T) {
+	t.Parallel()
+	h, d := newJobHandlerDB(t)
+	jobID := seedJob(t, d)
+	if _, err := d.AddJobItem(db.JobItem{JobID: jobID, ItemType: "folder", ItemName: "Sonarr", ItemID: "/data"}); err != nil {
+		t.Fatal(err)
+	}
+	rpID := seedPointWithRunLog(t, d, jobID, `{"imported":true,"item_manifests":{"Sonarr":"aa"},"manifest_items":[{"name":"Sonarr"},{"name":"win11"}]}`, map[string]string{"Sonarr": "container"})
+	rp, err := d.GetRestorePoint(rpID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := h.itemType(context.Background(), jobID, rp, "Sonarr"); got != "container" {
+		t.Errorf("type of a recorded item = %q, want the one its Backup Run logged", got)
+	}
+	for name, refused := range map[string]bool{"Sonarr": false, "win11": false, "added": true} {
+		if err := validateRestorePointTargets(rp, []restoreTarget{{Name: name}}); (err != nil) != refused {
+			t.Errorf("restore of %q: %v, want refused %v", name, err, refused)
+		}
+	}
+}

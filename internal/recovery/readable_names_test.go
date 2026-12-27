@@ -33,16 +33,16 @@ func TestWalkDedupKeepsReadableNamesApart(t *testing.T) {
 		},
 	}
 	files, links := map[string]int64{}, map[string]string{}
-	err := walkDedup(nil, "folder", m, func(p string, e dedup.ManifestEntry) error {
+	err := walkDedup(nil, "folder", m, dedupVisitor{entry: func(_, p string, e dedup.ManifestEntry) error {
 		if _, twice := files[p]; twice {
 			t.Errorf("%q is written twice", p)
 		}
 		files[p] = e.Size
 		return nil
-	}, func(p string, l dedup.ManifestLink) error {
+	}, link: func(_, p string, l dedup.ManifestLink) error {
 		links[p] = l.Target
 		return nil
-	})
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +100,7 @@ func TestReadableNamesLinkBetweenRenamedFolders(t *testing.T) {
 // An older step does not write a path that the chosen point has as another
 // kind of entry (#1032).
 func TestStaleComparesTheKindOfEntry(t *testing.T) {
-	x := &extractor{older: true, covered: map[string]treeArchive{"data": {}}, listed: map[string]listedKind{
+	x := &extractor{older: true, covered: map[string]bool{"": true}, listed: map[string]listedKind{
 		"file": {linkKnown: true}, "dir": {dir: true, linkKnown: true}, "link": {link: true, linkKnown: true}, "unknown": {},
 	}}
 	for _, tt := range []struct {
@@ -119,7 +119,7 @@ func TestStaleComparesTheKindOfEntry(t *testing.T) {
 		{"unknown", false, false, false},
 		{"gone", false, false, true},
 	} {
-		if got := x.stale(tt.name, tt.dir, tt.link); got != tt.mustNotCome {
+		if got := x.stale("", tt.name, tt.dir, tt.link); got != tt.mustNotCome {
 			t.Errorf("stale(%s, dir %v, link %v) = %v", tt.name, tt.dir, tt.link, got)
 		}
 	}

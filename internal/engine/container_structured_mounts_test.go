@@ -310,7 +310,7 @@ func TestStructuredBindReviewChecksExcludedSource(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			saved := structuredBindFixture(source, tc.create)
-			manifest := ctrcovJSON(t, []volumeManifestEntry{{Index: 0, Source: source, SkipReason: "excluded by selection"}})
+			manifest := ctrcovJSON(t, []VolumeManifestEntry{{Index: 0, Source: source, SkipReason: "excluded by selection"}})
 			_, err := (&ContainerHandler{}).ReviewClassicRestore(sameServerRestore(t), BackupItem{Name: "fixture"},
 				[]ContainerBackupMetadata{{Inspect: []byte(saved), Volumes: manifest, Files: []string{"image.tar"}}}, "", false)
 			if tc.wantBlocked {
@@ -361,7 +361,7 @@ func TestStructuredBindRevalidationRefusesMissingExcludedSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	saved := structuredBindFixture(source, false)
-	manifest := ctrcovJSON(t, []volumeManifestEntry{{Index: 0, Source: source, SkipReason: "excluded by selection"}})
+	manifest := ctrcovJSON(t, []VolumeManifestEntry{{Index: 0, Source: source, SkipReason: "excluded by selection"}})
 	review, err := (&ContainerHandler{}).ReviewClassicRestore(sameServerRestore(t), BackupItem{Name: "fixture"},
 		[]ContainerBackupMetadata{{Inspect: []byte(saved), Volumes: manifest, Files: []string{"image.tar"}}}, "", false)
 	if err != nil {

@@ -17,7 +17,7 @@ import (
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
-func createLocalDestWithMode(t *testing.T, d *db.DB, name, dir string, dedupEnabled bool) db.StorageDestination {
+func createLocalDestWithMode(t testing.TB, d *db.DB, name, dir string, dedupEnabled bool) db.StorageDestination {
 	t.Helper()
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		t.Fatalf("mkdir dest %s: %v", name, err)
@@ -668,7 +668,7 @@ func TestAnnotateRestorePointsPerDestinationRetention(t *testing.T) {
 		{ID: 2, JobID: 1, StorageDestID: 20, BackupType: "incremental", ParentRestorePointID: 1, CreatedAt: now.Add(-1 * time.Hour)},
 		{ID: 3, JobID: 1, StorageDestID: 10, BackupType: "full", CreatedAt: now.Add(-1 * time.Hour)},
 	}
-	annotated := annotateRestorePoints(job, points, now)
+	annotated := annotate(t, job, points)
 	var foundPreserved bool
 	for _, a := range annotated {
 		if a.ID == 1 && a.RetentionPreserved {

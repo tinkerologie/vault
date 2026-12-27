@@ -6,11 +6,11 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"path"
 	"slices"
 	"strings"
@@ -162,17 +162,14 @@ func (r *Runner) RunVerifyWithPassphrase(rp db.RestorePoint, mode VerifyMode, pa
 // runVerifyLoop is the actual work goroutine. Updates the verify_runs row
 // incrementally; broadcasts WebSocket progress for the UI.
 //
-// Dedup restore points (rp.ManifestID populated) take an entirely different
-// path: there are no per-file tarballs on storage, just a manifest plus a
-// pack of chunks. The dedup branch is in runVerifyLoopDedup; the classic
-// per-file flow below is unchanged.
+// Deduplicated items have no files of their own on storage, just a manifest and
+// chunks in packs; classic items have files with recorded checksums. A Restore
+// Point can hold both, for example a folder and a virtual machine on a
+// Deduplicated Destination, and passes only when every item was checked (#1080).
 func (r *Runner) runVerifyLoop(ctx context.Context, verifyID int64, rp db.RestorePoint, mode VerifyMode, dest db.StorageDestination, explicitPassphrase string) {
-	// A dedup restore point is identified by either the single-item
-	// manifest_id shortcut OR per-item IDs in metadata.item_manifests
-	// (multi-item jobs). The classic per-file path below has neither and
-	// relies on metadata.checksums instead.
-	if len(restorePointTopManifestIDs(rp)) > 0 {
-		r.runVerifyLoopDedup(ctx, verifyID, rp, mode, dest, explicitPassphrase)
+	ids, err := rp.ManifestIDs()
+	if err != nil {
+		r.finishVerify(verifyID, "failed", r.unreadableManifestIDs(rp, err))
 		return
 	}
 	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
@@ -181,15 +178,38 @@ func (r *Runner) runVerifyLoop(ctx context.Context, verifyID int64, rp db.Restor
 		return
 	}
 	defer storage.CloseAdapter(adapter)
-
-	expected, err := parseRestorePointChecksums(rp.Metadata)
+	expected, err := expectedChecksums(rp)
 	if err != nil {
 		r.finishVerify(verifyID, "failed", fmt.Sprintf("parsing recorded checksums: %v", err))
 		return
 	}
-	if len(expected) == 0 {
+
+	v := &verification{r: r, id: verifyID, rp: rp, mode: mode, adapter: adapter, passphrase: explicitPassphrase}
+	var checks []func(context.Context)
+	tops := ids.All()
+	if len(tops) > 0 {
+		// Only classic items have checksums, so any there make the point mixed.
+		v.noteUncheckableItems()
+		mixed := len(expected) > 0 || len(v.failures) > 0
+		check, err := v.prepareDedup(ctx, tops, dest)
+		switch {
+		case err != nil && errors.Is(err, ctx.Err()):
+			r.finishVerifyCancelled(verifyID, 0, 0, 0)
+			return
+		case err != nil && !mixed:
+			r.finishVerify(verifyID, "failed", err.Error())
+			return
+		case err != nil:
+			v.fail("%v", err) // the classic items can still be checked
+		default:
+			checks = append(checks, check)
+		}
+	} else if len(expected) == 0 {
 		r.finishVerify(verifyID, "failed", "no recorded file checksums in restore point metadata (was this backup created with verify_backup enabled?)")
 		return
+	}
+	if len(expected) > 0 {
+		checks = append(checks, v.prepareClassic(expected))
 	}
 
 	r.broadcast(map[string]any{
@@ -197,22 +217,113 @@ func (r *Runner) runVerifyLoop(ctx context.Context, verifyID int64, rp db.Restor
 		"verify_run_id":    verifyID,
 		"restore_point_id": rp.ID,
 		"mode":             string(mode),
-		"files_total":      len(expected),
+		"files_total":      v.total,
 	})
+	for _, check := range checks {
+		check(ctx)
+		if ctx.Err() != nil {
+			r.finishVerifyCancelled(verifyID, v.checked, v.failed, v.bytesRead)
+			return
+		}
+	}
+	v.finish()
+}
 
-	var (
-		filesChecked int
-		filesFailed  int
-		bytesRead    int64
-		failures     []string
-		warnings     []string
-	)
+// verification is one run over a Restore Point. Its counts cover the classic
+// and the deduplicated items together.
+type verification struct {
+	r          *Runner
+	id         int64
+	rp         db.RestorePoint
+	mode       VerifyMode
+	adapter    storage.Adapter
+	passphrase string // supplied by the caller, or empty
+
+	total, checked, failed int
+	bytesRead              int64
+	failures, warnings     []string
+}
+
+func (v *verification) fail(format string, args ...any) {
+	v.failed++
+	v.failures = append(v.failures, fmt.Sprintf(format, args...))
+}
+
+// saveProgress stores the counts reached so far.
+func (v *verification) saveProgress() {
+	if err := v.r.db.UpdateVerifyRunProgress(v.id, v.checked, v.failed, v.bytesRead); err != nil {
+		log.Printf("runner: verify progress update failed for run %d: %v", v.id, err)
+	}
+}
+
+// emitProgress stores the counts and tells the UI.
+func (v *verification) emitProgress() {
+	v.saveProgress()
+	v.r.broadcast(map[string]any{
+		"type":          "verify_progress",
+		"verify_run_id": v.id,
+		"files_checked": v.checked,
+		"files_total":   v.total,
+		"files_failed":  v.failed,
+		"bytes_read":    v.bytesRead,
+	})
+}
+
+func (v *verification) finish() {
+	v.saveProgress()
+	status := "passed"
+	if v.failed > 0 {
+		status = "failed"
+	}
+	v.r.finishVerifyWithWarnings(v.id, status, strings.Join(v.failures, "\n"), strings.Join(v.warnings, "\n"))
+	completeEvent := map[string]any{
+		"type":          "verify_complete",
+		"verify_run_id": v.id,
+		"status":        status,
+		"files_checked": v.checked,
+		"files_failed":  v.failed,
+		"bytes_read":    v.bytesRead,
+	}
+	if len(v.warnings) > 0 {
+		completeEvent["warnings"] = v.warnings
+	}
+	v.r.broadcast(completeEvent)
+}
+
+// noteUncheckableItems fails the items of a Restore Point with deduplicated
+// items that have neither a manifest nor a checksum, because a pass must mean
+// that every item was checked. An item that an older import only may hold gets
+// a warning instead.
+func (v *verification) noteUncheckableItems() {
+	unchecked := func(name string) bool { return len(v.rp.ItemChecksums(name)) == 0 }
+	items, complete := v.rp.BackedUpItems()
+	for _, name := range slices.Sorted(maps.Keys(items)) {
+		if _, chunked, err := v.rp.ItemManifest(name); err != nil {
+			v.fail("%s: %v", name, err)
+		} else if !chunked && unchecked(name) {
+			v.fail("%s: no recorded file checksums (was this backup created with verify_backup enabled?)", name)
+		}
+	}
+	if complete || len(items) == 0 {
+		return
+	}
+	for _, name := range slices.Sorted(maps.Keys(v.rp.RecordedItemTypes())) {
+		if _, known := items[name]; !known && unchecked(name) {
+			v.warnings = append(v.warnings, fmt.Sprintf("%s: not checked, because the imported backup does not record whether it holds this item, and has no checksums for it", name))
+		}
+	}
+}
+
+// prepareClassic checks what is recorded about the classic items and returns
+// the check of their files.
+func (v *verification) prepareClassic(expected map[string]recordedChecksum) func(context.Context) {
+	r, rp := v.r, v.rp
+	v.total += len(expected)
 	if badItem, badFormat, fmtErr := rp.ValidateImageFormats(""); fmtErr != nil {
-		filesFailed++
 		if badItem == "" {
-			failures = append(failures, fmt.Sprintf("malformed item_image_formats metadata (%s) — upgrade Vault to verify this restore point", badFormat))
+			v.fail("malformed item_image_formats metadata (%s) — upgrade Vault to verify this restore point", badFormat)
 		} else {
-			failures = append(failures, fmt.Sprintf("%s: unsupported container image format %q — upgrade Vault to verify this restore point", badItem, badFormat))
+			v.fail("%s: unsupported container image format %q — upgrade Vault to verify this restore point", badItem, badFormat)
 		}
 	}
 	recordedDigests := rp.ItemImageDigests()
@@ -227,96 +338,59 @@ func (r *Runner) runVerifyLoop(ctx context.Context, verifyID int64, rp db.Restor
 		_, hasAge := expected[ageKey]
 		switch {
 		case hasPlain && hasAge:
-			filesFailed++
-			failures = append(failures, fmt.Sprintf("%s: ambiguous %s (both plaintext and encrypted checksums present)", itemName, engine.ContainerImageRefFile))
+			v.fail("%s: ambiguous %s (both plaintext and encrypted checksums present)", itemName, engine.ContainerImageRefFile)
 		case hasPlain:
 			digestRefItems[plainKey] = itemName
 		case hasAge:
 			digestRefItems[ageKey] = itemName
 		default:
-			filesFailed++
-			failures = append(failures, fmt.Sprintf("%s/%s: missing recorded checksum for digest-only container", itemName, engine.ContainerImageRefFile))
+			v.fail("%s/%s: missing recorded checksum for digest-only container", itemName, engine.ContainerImageRefFile)
 		}
 	}
 	var (
 		passphrase   string
-		explicitPass = explicitPassphrase != ""
+		explicitPass = v.passphrase != ""
 	)
 	if len(digestRefItems) > 0 {
 		if explicitPass {
-			passphrase = explicitPassphrase
+			passphrase = v.passphrase
 		} else {
 			passphrase = r.resolvePassphrase()
 		}
 	}
 
-	for storageRelPath, want := range expected {
-		if ctx.Err() != nil {
-			r.finishVerifyCancelled(verifyID, filesChecked, filesFailed, bytesRead)
-			return
-		}
-		fullPath := path.Join(rp.StoragePath, storageRelPath)
-		var result VerifyResult
-		if itemName, isDigestRef := digestRefItems[storageRelPath]; isDigestRef {
-			result = r.verifyDigestImageRefFile(ctx, adapter, fullPath, want, recordedDigests[itemName], passphrase, explicitPass)
-		} else {
-			result = r.verifyOneFile(ctx, adapter, fullPath, want, mode)
-		}
-		if ctx.Err() != nil {
-			r.finishVerifyCancelled(verifyID, filesChecked, filesFailed, bytesRead+result.Size)
-			return
-		}
-		filesChecked++
-		bytesRead += result.Size
-		if result.Err != nil {
-			filesFailed++
-			failures = append(failures, fmt.Sprintf("%s: %v", fullPath, result.Err))
-		} else if result.Warning != "" {
-			warnings = append(warnings, fmt.Sprintf("%s: %s", fullPath, result.Warning))
-			log.Printf("runner: verify run %d warning for %s: %s", verifyID, fullPath, result.Warning)
-		}
-		if filesChecked%5 == 0 || result.Err != nil {
-			if err := r.db.UpdateVerifyRunProgress(verifyID, filesChecked, filesFailed, bytesRead); err != nil {
-				log.Printf("runner: verify progress update failed for run %d: %v", verifyID, err)
+	return func(ctx context.Context) {
+		for storageRelPath, want := range expected {
+			if ctx.Err() != nil {
+				return
 			}
-			r.broadcast(map[string]any{
-				"type":          "verify_progress",
-				"verify_run_id": verifyID,
-				"files_checked": filesChecked,
-				"files_total":   len(expected),
-				"files_failed":  filesFailed,
-				"bytes_read":    bytesRead,
-			})
+			fullPath := path.Join(rp.StoragePath, storageRelPath)
+			var result VerifyResult
+			if itemName, isDigestRef := digestRefItems[storageRelPath]; isDigestRef {
+				result = r.verifyDigestImageRefFile(ctx, v.adapter, fullPath, want, recordedDigests[itemName], passphrase, explicitPass)
+			} else {
+				result = r.verifyOneFile(ctx, v.adapter, fullPath, want, v.mode)
+			}
+			v.bytesRead += result.Size
+			if ctx.Err() != nil {
+				return
+			}
+			v.checked++
+			if result.Err != nil {
+				v.fail("%s: %v", fullPath, result.Err)
+			} else if result.Warning != "" {
+				v.warnings = append(v.warnings, fmt.Sprintf("%s: %s", fullPath, result.Warning))
+				log.Printf("runner: verify run %d warning for %s: %s", v.id, fullPath, result.Warning)
+			}
+			if v.checked%5 == 0 || result.Err != nil {
+				v.emitProgress()
+			}
 		}
 	}
-
-	// Final progress flush.
-	if err := r.db.UpdateVerifyRunProgress(verifyID, filesChecked, filesFailed, bytesRead); err != nil {
-		log.Printf("runner: verify final progress update failed for run %d: %v", verifyID, err)
-	}
-
-	status := "passed"
-	summary := ""
-	if filesFailed > 0 {
-		status = "failed"
-		summary = strings.Join(failures, "\n")
-	}
-	r.finishVerifyWithWarnings(verifyID, status, summary, strings.Join(warnings, "\n"))
-	completeEvent := map[string]any{
-		"type":          "verify_complete",
-		"verify_run_id": verifyID,
-		"status":        status,
-		"files_checked": filesChecked,
-		"files_failed":  filesFailed,
-		"bytes_read":    bytesRead,
-	}
-	if len(warnings) > 0 {
-		completeEvent["warnings"] = warnings
-	}
-	r.broadcast(completeEvent)
 }
 
-// runVerifyLoopDedup verifies a dedup restore point. Quick mode reads the
+// prepareDedup finds what the deduplicated items consist of and returns the
+// check of it. The error is ctx's own when it was cancelled. Quick mode reads the
 // manifest, collects the unique set of pack files referenced by every chunk,
 // and Stats each pack (no decryption, cheap). Deep mode batch-locates every
 // chunk in the closure, streams each referenced pack sequentially once,
@@ -327,22 +401,13 @@ func (r *Runner) runVerifyLoop(ctx context.Context, verifyID int64, rp db.Restor
 // as the classic loop so the WebSocket UI consumer needs no branching.
 // `files_checked` reflects packs verified in quick mode and chunks verified
 // in deep mode (chunk granularity is the natural unit for dedup stats).
-func (r *Runner) runVerifyLoopDedup(ctx context.Context, verifyID int64, rp db.RestorePoint, mode VerifyMode, dest db.StorageDestination, explicitPassphrase string) {
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
-	if err != nil {
-		r.finishVerify(verifyID, "failed", fmt.Sprintf("storage adapter: %v", err))
-		return
-	}
-	defer storage.CloseAdapter(adapter)
-
-	repo, err := r.openExistingDedupRepoContext(ctx, adapter, dest, explicitPassphrase)
+func (v *verification) prepareDedup(ctx context.Context, tops []db.ManifestID, dest db.StorageDestination) (func(context.Context), error) {
+	repo, err := v.r.openExistingDedupRepoContext(ctx, v.adapter, dest, v.passphrase)
 	if ctx.Err() != nil {
-		r.finishVerifyCancelled(verifyID, 0, 0, 0)
-		return
+		return nil, ctx.Err()
 	}
 	if err != nil {
-		r.finishVerify(verifyID, "failed", dedupOpenError(err).Error())
-		return
+		return nil, dedupOpenError(err)
 	}
 
 	// Collect every top-level manifest for this restore point (one per item
@@ -350,143 +415,86 @@ func (r *Runner) runVerifyLoopDedup(ctx context.Context, verifyID int64, rp db.R
 	// sub-manifests so deep verify re-hashes the actual file data — not just
 	// the manifest pointers. allChunks therefore covers manifest chunks AND
 	// leaf data chunks, exactly what a restore would read.
-	tops := restorePointTopManifestIDs(rp)
-	if len(tops) == 0 {
-		r.finishVerify(verifyID, "failed", "dedup restore point has no manifest IDs")
-		return
+	manifests := make([]dedup.ID, len(tops))
+	for i, id := range tops {
+		manifests[i] = id
 	}
-	manifestChunks, dataChunks, err := engine.WalkManifestClosure(repo, tops)
+	manifestChunks, dataChunks, err := engine.WalkManifestClosure(repo, manifests)
 	if err != nil {
-		r.finishVerify(verifyID, "failed", fmt.Sprintf("walking manifest closure: %v", err))
-		return
+		return nil, fmt.Errorf("walking manifest closure: %w", err)
 	}
 	allChunks := slices.Concat(manifestChunks, dataChunks)
 
-	var (
-		filesChecked int
-		filesFailed  int
-		bytesRead    int64
-		failures     []string
-		quickPacks   map[string]struct{}
-	)
-
-	// totalUnits is what the UI shows as the denominator on the progress bar.
+	// The total is what the UI shows as the denominator on the progress bar.
 	// Quick = unique pack count; Deep = total chunks across the closure.
-	totalUnits := 0
-	switch mode {
+	var quickPacks map[string]struct{}
+	switch v.mode {
 	case VerifyModeQuick:
 		locs, locErr := repo.LocateBatchForVerify(ctx, allChunks)
 		if ctx.Err() != nil {
-			r.finishVerifyCancelled(verifyID, 0, 0, 0)
-			return
+			return nil, ctx.Err()
 		}
 		if locErr != nil {
-			r.finishVerify(verifyID, "failed", fmt.Sprintf("locate chunks: %v", locErr))
-			return
+			return nil, fmt.Errorf("locate chunks: %w", locErr)
 		}
 		quickPacks = make(map[string]struct{})
 		for _, cid := range allChunks {
 			loc, ok := locs[cid]
 			if !ok {
-				filesFailed++
-				failures = append(failures, fmt.Sprintf("locate chunk %x: %v", cid[:8], sql.ErrNoRows))
+				v.fail("locate chunk %x: %v", cid[:8], sql.ErrNoRows)
 				continue
 			}
 			quickPacks[loc.PackPath] = struct{}{}
 		}
-		totalUnits = len(quickPacks)
+		v.total += len(quickPacks)
 	case VerifyModeDeep:
-		totalUnits = len(allChunks)
+		v.total += len(allChunks)
 	default:
-		r.finishVerify(verifyID, "failed", fmt.Sprintf("unknown verify mode: %s", mode))
-		return
+		return nil, fmt.Errorf("unknown verify mode: %s", v.mode)
 	}
 
-	r.broadcast(map[string]any{
-		"type":             "verify_started",
-		"verify_run_id":    verifyID,
-		"restore_point_id": rp.ID,
-		"mode":             string(mode),
-		"files_total":      totalUnits,
-	})
-
-	emitProgress := func() {
-		if err := r.db.UpdateVerifyRunProgress(verifyID, filesChecked, filesFailed, bytesRead); err != nil {
-			log.Printf("runner: verify progress update failed for run %d: %v", verifyID, err)
-		}
-		r.broadcast(map[string]any{
-			"type":          "verify_progress",
-			"verify_run_id": verifyID,
-			"files_checked": filesChecked,
-			"files_total":   totalUnits,
-			"files_failed":  filesFailed,
-			"bytes_read":    bytesRead,
-		})
-	}
-
-	switch mode {
-	case VerifyModeQuick:
-		for p := range quickPacks {
-			if ctx.Err() != nil {
-				break
-			}
-			if _, statErr := adapter.Stat(p); statErr != nil {
-				filesFailed++
-				failures = append(failures, fmt.Sprintf("stat pack %s: %v", p, statErr))
-				continue
-			}
-			filesChecked++
-			if filesChecked%5 == 0 || filesFailed > 0 {
-				emitProgress()
-			}
-		}
-
-	case VerifyModeDeep:
-		// Batch-locate all chunks in the closure, group by pack sorted by
-		// offset, and stream each pack sequentially once. FailFast is false
-		// so we report every missing or corrupt chunk across the closure.
-		_, verifyErr := repo.VerifyChunks(ctx, allChunks, dedup.VerifyOptions{
-			FailFast: false,
-			OnChunkVerified: func(_ dedup.ID, plaintextBytes int64, _ int64) {
-				bytesRead += plaintextBytes
-				filesChecked++
-				if filesChecked%50 == 0 {
-					emitProgress()
+	return func(ctx context.Context) {
+		switch v.mode {
+		case VerifyModeQuick:
+			for p := range quickPacks {
+				if ctx.Err() != nil {
+					break
 				}
-			},
-			OnFailure: func(cid dedup.ID, err error) {
-				filesFailed++
-				failures = append(failures, fmt.Sprintf("chunk %x: %v", cid[:8], err))
-			},
-		})
-		if verifyErr != nil && ctx.Err() == nil {
-			filesFailed++
-			failures = append(failures, fmt.Sprintf("verify chunks: %v", verifyErr))
+				if _, statErr := v.adapter.Stat(p); statErr != nil {
+					v.fail("stat pack %s: %v", p, statErr)
+					continue
+				}
+				v.checked++
+				if v.checked%5 == 0 || v.failed > 0 {
+					v.emitProgress()
+				}
+			}
+
+		case VerifyModeDeep:
+			// Batch-locate all chunks in the closure, group by pack sorted by
+			// offset, and stream each pack sequentially once. FailFast is false
+			// so we report every missing or corrupt chunk across the closure.
+			_, verifyErr := repo.VerifyChunks(ctx, allChunks, dedup.VerifyOptions{
+				FailFast: false,
+				OnChunkVerified: func(_ dedup.ID, plaintextBytes int64, _ int64) {
+					v.bytesRead += plaintextBytes
+					v.checked++
+					if v.checked%50 == 0 {
+						v.emitProgress()
+					}
+				},
+				OnFailure: func(cid dedup.ID, err error) {
+					v.fail("chunk %x: %v", cid[:8], err)
+				},
+			})
+			if verifyErr != nil && ctx.Err() == nil {
+				v.fail("verify chunks: %v", verifyErr)
+			}
 		}
-	}
 
-	// Final progress flush so the row's counters match the totals we report.
-	emitProgress()
-	if ctx.Err() != nil {
-		r.finishVerifyCancelled(verifyID, filesChecked, filesFailed, bytesRead)
-		return
-	}
-
-	status := "passed"
-	summary := ""
-	if filesFailed > 0 {
-		status = "failed"
-		summary = strings.Join(failures, "\n")
-	}
-	r.finishVerify(verifyID, status, summary)
-	r.broadcast(map[string]any{
-		"type":          "verify_complete",
-		"verify_run_id": verifyID,
-		"status":        status,
-		"files_checked": filesChecked,
-		"files_failed":  filesFailed,
-		"bytes_read":    bytesRead,
-	})
+		// Final progress flush so the row's counters match the totals we report.
+		v.emitProgress()
+	}, nil
 }
 
 // verifyCancelledSummary is recorded on a verify run stopped by shutdown.
@@ -723,45 +731,26 @@ func (r *Runner) finishVerifyWithWarnings(verifyID int64, status, errorSummary, 
 	}
 }
 
-// restorePointTopManifestIDs returns every top-level dedup manifest ID for a
-// restore point: the single-item shortcut (restore_points.manifest_id) plus
-// each per-item hex ID under metadata.item_manifests (multi-item jobs). Used
-// both to detect a dedup restore point and to seed the verify closure walk.
-// Returns nil for a classic (non-dedup) restore point.
-func restorePointTopManifestIDs(rp db.RestorePoint) []dedup.ID {
-	var (
-		out  []dedup.ID
-		seen = map[dedup.ID]struct{}{}
-	)
-	add := func(id dedup.ID) {
-		if _, ok := seen[id]; ok {
-			return
-		}
-		seen[id] = struct{}{}
-		out = append(out, id)
+// unreadableManifestIDs is the summary of a Verification that stops because a
+// manifest ID cannot be read. A pass must mean that every item was checked.
+// When the fault is not in one item's entry, it names the items of the Job.
+func (r *Runner) unreadableManifestIDs(rp db.RestorePoint, err error) string {
+	var fault *db.ManifestIDsError
+	if errors.As(err, &fault) && len(fault.Items) > 0 {
+		return fmt.Sprintf("cannot check every item: %v", err)
 	}
-	if len(rp.ManifestID) == 32 {
-		var id dedup.ID
-		copy(id[:], rp.ManifestID)
-		add(id)
+	items, itemsErr := r.db.GetJobItems(rp.JobID)
+	if itemsErr != nil {
+		log.Printf("runner: list items of job %d: %v", rp.JobID, itemsErr)
 	}
-	if rp.Metadata != "" {
-		var meta struct {
-			ItemManifests map[string]string `json:"item_manifests"`
-		}
-		if err := json.Unmarshal([]byte(rp.Metadata), &meta); err == nil {
-			for _, hexID := range meta.ItemManifests {
-				raw, derr := hex.DecodeString(hexID)
-				if derr != nil || len(raw) != 32 {
-					continue
-				}
-				var id dedup.ID
-				copy(id[:], raw)
-				add(id)
-			}
-		}
+	names := make([]string, len(items))
+	for i, item := range items {
+		names[i] = item.ItemName
 	}
-	return out
+	if len(names) == 0 {
+		return fmt.Sprintf("cannot check the items of this restore point: %v", err)
+	}
+	return fmt.Sprintf("cannot check %s: %v", db.QuoteItemNames(names), err)
 }
 
 // recordedChecksum holds what we know about a file from the restore point's
@@ -771,32 +760,18 @@ type recordedChecksum struct {
 	Size   int64
 }
 
-// parseRestorePointChecksums extracts the per-file SHA-256 checksums from a
-// restore point's metadata.checksums map (written by runner.writeManifest).
-// Returns a map keyed by the storage-relative path (e.g.
-// "ItemName/data.tar.zst").
-//
-// The actual restore-point metadata shape (see writeManifest in runner.go)
-// records `items` as a *count* and `item_sizes` as the per-item total size;
-// per-file sizes are not currently persisted, so verify quick-mode can only
-// rely on the SHA-256 list. Size mismatches are still surfaced when the
-// adapter's Stat() differs from a recorded size > 0; today's restore points
-// always carry Size = 0 and the check is skipped.
-func parseRestorePointChecksums(metadata string) (map[string]recordedChecksum, error) {
-	if metadata == "" {
-		return nil, nil
-	}
-	var meta struct {
-		Checksums map[string]map[string]string `json:"checksums"`
-	}
-	if err := json.Unmarshal([]byte(metadata), &meta); err != nil {
+// expectedChecksums returns the recorded checksum of every stored file, keyed
+// by the path below the Restore Point (e.g. "ItemName/data.tar.zst"). No release
+// has recorded file sizes, so Size is 0 and the size check is skipped.
+func expectedChecksums(rp db.RestorePoint) (map[string]recordedChecksum, error) {
+	checksums, err := rp.Checksums()
+	if err != nil {
 		return nil, err
 	}
 	out := make(map[string]recordedChecksum)
-	for itemName, files := range meta.Checksums {
+	for itemName, files := range checksums {
 		for fileName, hexHash := range files {
-			key := path.Join(itemName, fileName)
-			out[key] = recordedChecksum{SHA256: hexHash}
+			out[path.Join(itemName, fileName)] = recordedChecksum{SHA256: hexHash}
 		}
 	}
 	return out, nil

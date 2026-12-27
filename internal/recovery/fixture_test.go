@@ -354,12 +354,12 @@ func checkScenario(t *testing.T, root string, sc scenario, safeNames bool) {
 		t.Fatal(err)
 	}
 
-	entries, err := s.Contents(p, sc.Item)
+	entries, err := s.Contents(t.Context(), p, sc.Item)
 	if err != nil {
 		t.Fatalf("Contents: %v", err)
 	}
 	listed := map[string]bool{}
-	for _, e := range entries {
+	for _, e := range entries.Entries {
 		listed[e.Path] = true
 		_, rel := sc.RelLinks[e.Path]
 		_, skipped := sc.SkippedLinks[e.Path]

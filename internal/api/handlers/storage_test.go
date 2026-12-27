@@ -20,11 +20,20 @@ import (
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
+	destintake "github.com/tinkerologie/vault/internal/destinations"
 	"github.com/tinkerologie/vault/internal/maintlock"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/storage"
 	"github.com/tinkerologie/vault/internal/ws"
 )
+
+// newTestStorageHandler gives a handler its own Destination Intake.
+func newTestStorageHandler(d *db.DB, r *runner.Runner, serverKey []byte) *StorageHandler {
+	if r == nil {
+		return NewStorageHandler(d, nil, serverKey, destintake.New(d, nil, nil, nil))
+	}
+	return NewStorageHandler(d, r, serverKey, destintake.New(d, r, nil, nil))
+}
 
 // newDedupStorageHandler provisions a StorageHandler backed by a real DB
 // and runner so the dedup-stats / gc endpoints exercise the actual code
@@ -76,7 +85,7 @@ func newDedupStorageHandler(t *testing.T, dedupEnabled bool) (*StorageHandler, i
 		storage.CloseAdapter(adapter)
 	}
 
-	return NewStorageHandler(d, r, serverKey), destID
+	return newTestStorageHandler(d, r, serverKey), destID
 }
 
 // reqWithID is a small helper that attaches an `id` URL parameter to a
@@ -590,30 +599,6 @@ func TestStorageCreate_StageBesideDestination_Local(t *testing.T) {
 	}
 }
 
-func TestStorageCreate_StageBesideDestination_NonLocal_Rejected(t *testing.T) {
-	t.Parallel()
-	h, _ := newDedupStorageHandler(t, false)
-
-	cfgJSON, _ := json.Marshal(map[string]string{
-		"bucket":     "vault-bk",
-		"region":     "us-east-1",
-		"access_key": "AK",
-		"secret_key": "SK",
-	})
-	payload, _ := json.Marshal(map[string]any{
-		"name":                     "s3-stage-beside",
-		"type":                     "s3",
-		"config":                   string(cfgJSON),
-		"stage_beside_destination": true,
-	})
-
-	w := httptest.NewRecorder()
-	h.Create(w, httptest.NewRequest(http.MethodPost, "/api/v1/storage", bytes.NewReader(payload)))
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400; body: %s", w.Code, w.Body.String())
-	}
-}
-
 func TestStorageCreate_MissingName(t *testing.T) {
 	t.Parallel()
 	h, _ := newDedupStorageHandler(t, false)
@@ -707,28 +692,6 @@ func TestStorageUpdate_StageBesideDestination_Local(t *testing.T) {
 	}
 	if !saved.StageBesideDestination {
 		t.Errorf("saved.StageBesideDestination = false, want true")
-	}
-}
-
-func TestStorageUpdate_StageBesideDestination_NonLocal_Rejected(t *testing.T) {
-	t.Parallel()
-	h, _ := newDedupStorageHandler(t, false)
-
-	s3ID, err := h.db.CreateStorageDestination(db.StorageDestination{
-		Name:   "s3-test",
-		Type:   "s3",
-		Config: `{"bucket":"b","region":"r","access_key":"k","secret_key":"s"}`,
-	})
-	if err != nil {
-		t.Fatalf("create s3 destination: %v", err)
-	}
-	idStr := strconv.FormatInt(s3ID, 10)
-
-	body := []byte(`{"stage_beside_destination":true}`)
-	w := httptest.NewRecorder()
-	h.Update(w, reqWithID(http.MethodPut, "/api/v1/storage/"+idStr, idStr, body))
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400; body: %s", w.Code, w.Body.String())
 	}
 }
 
@@ -1184,7 +1147,7 @@ func TestStorageDownloadFile_Success(t *testing.T) {
 		t.Fatalf("write test file: %v", err)
 	}
 
-	h := NewStorageHandler(d, nil, nil)
+	h := newTestStorageHandler(d, nil, nil)
 
 	idStr := strconv.FormatInt(destID, 10)
 	targetPath := `backups/archive-"sample".tar.zst`
@@ -1274,7 +1237,7 @@ func TestStorageSetConfigChangeHook(t *testing.T) {
 func TestStorageBroadcastConfigChange_NilRunner(t *testing.T) {
 	t.Parallel()
 	// Handler with nil runner should not panic.
-	h := NewStorageHandler(newTestDB(t), nil, nil)
+	h := newTestStorageHandler(newTestDB(t), nil, nil)
 	h.broadcastConfigChange("storage") // should not panic
 }
 
@@ -1579,7 +1542,7 @@ func TestStorageHealthCheck_NilRunnerReturns503(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := NewStorageHandler(d, nil, nil)
+	h := newTestStorageHandler(d, nil, nil)
 	idStr := strconv.FormatInt(destID, 10)
 
 	w := httptest.NewRecorder()
@@ -1609,7 +1572,7 @@ func TestStorageCloseBreaker_SuccessNotifiesAndBroadcasts(t *testing.T) {
 	go hub.Run()
 	t.Cleanup(hub.Stop)
 	r := runner.New(d, hub, nil)
-	h := NewStorageHandler(d, r, nil)
+	h := newTestStorageHandler(d, r, nil)
 
 	hookCalls := 0
 	h.SetConfigChangeHook(func() { hookCalls++ })
@@ -1732,7 +1695,7 @@ func TestStorageDelete_ForceWithoutDependentsStillNoContent(t *testing.T) {
 func TestStorageListAndGet_ExposesReadOnlyAndMigrationSource(t *testing.T) {
 	t.Parallel()
 	d := newTestDB(t)
-	h := NewStorageHandler(d, nil, nil)
+	h := newTestStorageHandler(d, nil, nil)
 
 	stdCfg, _ := json.Marshal(map[string]string{"path": t.TempDir()})
 	stdID, err := d.CreateStorageDestination(db.StorageDestination{

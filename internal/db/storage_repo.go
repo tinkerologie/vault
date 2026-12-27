@@ -388,8 +388,43 @@ func (d *DB) CloseBreaker(destID int64) error {
 // destination — then delete the row, all in one transaction. Tables that
 // reference the destination with ON DELETE CASCADE (dedup_*, capacity samples)
 // are cleaned up automatically.
-func (d *DB) DeleteStorageDestination(id int64) error {
+//
+// It also disables the Jobs that had it as their Primary, and returns how many
+// there were: left enabled, they would keep starting runs that have nowhere to
+// write. The operator picks a live Destination and enables them again.
+func (d *DB) DeleteStorageDestination(id int64) (disabledJobs int, err error) {
 	return d.deleteStorageDestination(id, false)
+}
+
+// StorageDestinationUse counts what depends on a Destination.
+type StorageDestinationUse struct {
+	PrimaryJobs   int
+	SecondaryJobs int
+	RestorePoints int
+}
+
+// CountStorageDestinationUse counts what depends on a Destination. It reads in a
+// write transaction, so it waits for a Job save that is under way and counts it.
+func (d *DB) CountStorageDestinationUse(id int64) (StorageDestinationUse, error) {
+	var use StorageDestinationUse
+	tx, err := d.Begin()
+	if err != nil {
+		return use, fmt.Errorf("count what uses storage destination %d: %w", id, err)
+	}
+	defer tx.Rollback() //nolint:errcheck // nothing was written
+	for _, c := range []struct {
+		query string
+		into  *int
+	}{
+		{countPrimaryJobsByStorageDestSQL, &use.PrimaryJobs},
+		{countSecondaryJobsByStorageDestSQL, &use.SecondaryJobs},
+		{countRestorePointsByStorageDestSQL, &use.RestorePoints},
+	} {
+		if err := tx.QueryRow(c.query, id).Scan(c.into); err != nil {
+			return use, fmt.Errorf("count what uses storage destination %d: %w", id, err)
+		}
+	}
+	return use, nil
 }
 
 // StorageDestinationInUseError reports why DeleteStorageDestinationUnlessInUse
@@ -412,51 +447,58 @@ func (e *StorageDestinationInUseError) Error() string {
 // holding the Destination can record one while it is deleted.
 // Returns *StorageDestinationInUseError when refused.
 func (d *DB) DeleteStorageDestinationUnlessInUse(id int64) error {
-	return d.deleteStorageDestination(id, true)
+	_, err := d.deleteStorageDestination(id, true)
+	return err
 }
 
-func (d *DB) deleteStorageDestination(id int64, refuseInUse bool) error {
+func (d *DB) deleteStorageDestination(id int64, refuseInUse bool) (disabledJobs int, err error) {
 	tx, err := d.Begin()
 	if err != nil {
-		return fmt.Errorf("delete storage destination: begin transaction: %w", err)
+		return 0, fmt.Errorf("delete storage destination: begin transaction: %w", err)
 	}
 	defer tx.Rollback() //nolint:errcheck // rollback after a successful Commit is a no-op
 
 	if refuseInUse {
 		var inUse StorageDestinationInUseError
-		if err := tx.QueryRow("SELECT COUNT(*) FROM jobs WHERE storage_dest_id = ?", id).Scan(&inUse.PrimaryJobs); err != nil {
-			return fmt.Errorf("delete storage destination: count primary jobs: %w", err)
+		if err := tx.QueryRow(countPrimaryJobsByStorageDestSQL, id).Scan(&inUse.PrimaryJobs); err != nil {
+			return 0, fmt.Errorf("delete storage destination: count primary jobs: %w", err)
 		}
 		if err := tx.QueryRow(countRestorePointsByStorageDestSQL, id).Scan(&inUse.RestorePoints); err != nil {
-			return fmt.Errorf("delete storage destination: count restore points: %w", err)
+			return 0, fmt.Errorf("delete storage destination: count restore points: %w", err)
 		}
 		if inUse.PrimaryJobs > 0 || inUse.RestorePoints > 0 {
-			return &inUse
+			return 0, &inUse
 		}
 	}
 
 	if _, err := tx.Exec("DELETE FROM job_destinations WHERE storage_dest_id = ?", id); err != nil {
-		return fmt.Errorf("delete storage destination: detach secondary job destinations: %w", err)
+		return 0, fmt.Errorf("delete storage destination: detach secondary job destinations: %w", err)
 	}
-	if _, err := tx.Exec("UPDATE jobs SET storage_dest_id = NULL WHERE storage_dest_id = ?", id); err != nil {
-		return fmt.Errorf("delete storage destination: orphan jobs: %w", err)
+	// NULL, not 0, because the column is a foreign key. Go scans it back as 0.
+	orphaned, err := tx.Exec("UPDATE jobs SET enabled = 0, storage_dest_id = NULL WHERE storage_dest_id = ?", id)
+	if err != nil {
+		return 0, fmt.Errorf("delete storage destination: orphan jobs: %w", err)
+	}
+	disabled, err := orphaned.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("delete storage destination: count orphaned jobs: %w", err)
 	}
 	if _, err := tx.Exec("UPDATE replication_sources SET storage_dest_id = NULL WHERE storage_dest_id = ?", id); err != nil {
-		return fmt.Errorf("delete storage destination: orphan replication sources: %w", err)
+		return 0, fmt.Errorf("delete storage destination: orphan replication sources: %w", err)
 	}
 	if _, err := tx.Exec("DELETE FROM storage_destinations WHERE id = ?", id); err != nil {
-		return fmt.Errorf("delete storage destination: delete row: %w", err)
+		return 0, fmt.Errorf("delete storage destination: delete row: %w", err)
 	}
 	if err := resolveOrphanAnomalies(context.Background(), tx); err != nil {
-		return fmt.Errorf("delete storage destination: %w", err)
+		return 0, fmt.Errorf("delete storage destination: %w", err)
 	}
 	if err := d.deleteDedupIndexForStorage(id); err != nil {
-		return fmt.Errorf("delete storage destination: purge dedup index: %w", err)
+		return 0, fmt.Errorf("delete storage destination: purge dedup index: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("delete storage destination: commit: %w", err)
+		return 0, fmt.Errorf("delete storage destination: commit: %w", err)
 	}
-	return nil
+	return int(disabled), nil
 }
 
 // ListDBBackupDestinations returns all destinations with
@@ -476,40 +518,7 @@ func (d *DB) ListDBBackupDestinations() ([]StorageDestination, error) {
 	return out, nil
 }
 
-// CountJobsByStorageDestID returns the number of jobs that reference the
-// given storage destination.
-func (d *DB) CountJobsByStorageDestID(storageDestID int64) (int, error) {
-	var count int
-	err := d.QueryRow("SELECT COUNT(*) FROM jobs WHERE storage_dest_id = ?", storageDestID).Scan(&count)
-	return count, err
-}
-
-// DisableJobsByStorageDestID disables every job that references the given
-// storage destination and clears the reference, returning the number of jobs
-// changed.
-//
-// Called on a forced destination delete. Previously the destination row was
-// removed while dependent jobs kept `storage_dest_id` pointing at the dead id
-// (the UI renders that as "Unknown") AND kept `enabled = 1`, so the scheduler
-// would keep firing a job that can never write anywhere. Disabling makes the
-// breakage explicit and stops the pointless runs; the operator re-points the
-// job at a live destination and re-enables it.
-func (d *DB) DisableJobsByStorageDestID(storageDestID int64) (int, error) {
-	// NULL, not 0: the column is a nullable FK to storage_destinations(id), so
-	// 0 would violate the constraint. Go scans NULL back as 0, which the API
-	// and UI already treat as "no destination configured".
-	res, err := d.Exec(
-		"UPDATE jobs SET enabled = 0, storage_dest_id = NULL WHERE storage_dest_id = ?",
-		storageDestID)
-	if err != nil {
-		return 0, fmt.Errorf("disable jobs for storage destination %d: %w", storageDestID, err)
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return 0, fmt.Errorf("disable jobs for storage destination %d: rows affected: %w", storageDestID, err)
-	}
-	return int(n), nil
-}
+const countPrimaryJobsByStorageDestSQL = "SELECT COUNT(*) FROM jobs WHERE storage_dest_id = ?"
 
 // DeleteDedupState removes all deduplication index rows (packs, chunks, GC
 // runs) for a storage destination. Called when the last dedup job on a

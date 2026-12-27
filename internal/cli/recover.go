@@ -112,6 +112,10 @@ Typical use:
 own subfolder of --to. Classic incremental and differential backups are
 rebuilt from their whole chain.
 
+Damage to one part of a backup does not stop the rest: everything that can be
+read is extracted, and what is missing is printed as INCOMPLETE, recorded in the
+report, and makes the command fail.
+
 On Windows, names Windows cannot store (for example "a:b", "CON", a
 trailing dot) and names that differ only by case are given safe names; every
 rename is printed and recorded in ` + recoverReportName + `.
@@ -332,17 +336,22 @@ func runRecoverContents(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
-	entries, err := s.Contents(p, recoverItems[0])
+	ctx, stop := recoverContext()
+	defer stop()
+	listing, err := s.Contents(ctx, p, recoverItems[0])
 	if err != nil {
 		return err
 	}
 	out := cmd.OutOrStdout()
 	if recoverJSON {
-		return writeJSON(out, entries)
+		if err := writeJSON(out, listing.Entries); err != nil {
+			return err
+		}
+		return reportMissing(cmd.ErrOrStderr(), listing)
 	}
 	var total int64
 	files, links := 0, 0
-	for _, e := range entries {
+	for _, e := range listing.Entries {
 		if e.IsDir {
 			fmt.Fprintf(out, "%12s  %s/\n", "", format.Terminal(e.Path))
 			continue
@@ -361,7 +370,26 @@ func runRecoverContents(cmd *cobra.Command, _ []string) error {
 		linkCount = fmt.Sprintf(", %d links", links)
 	}
 	fmt.Fprintf(cmd.ErrOrStderr(), "\n%d files, %s%s\n", files, format.Bytes(float64(total)), linkCount)
-	return nil
+	return reportMissing(cmd.ErrOrStderr(), listing)
+}
+
+// recoverContext ends at an interrupt. A second one ends the process, in case
+// the storage does not answer.
+func recoverContext() (context.Context, func()) {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	context.AfterFunc(ctx, stop)
+	return ctx, stop
+}
+
+// reportMissing says why a list may lack files. It goes to stderr, and into the
+// exit status, so the JSON on stdout keeps its shape.
+func reportMissing(w io.Writer, listing recovery.Listing) error {
+	if len(listing.Missing) == 0 {
+		return nil
+	}
+	_, _ = fmt.Fprintln(w, "\nThis list may lack files, or name files that cannot be recovered as they were:")
+	printLimited(w, "  could not be read", len(listing.Missing), func(i int) string { return listing.Missing[i].Error() })
+	return errors.New("the backup is not complete; extract still recovers what it can")
 }
 
 func runRecoverExtract(cmd *cobra.Command, _ []string) error {
@@ -387,7 +415,7 @@ func runRecoverExtract(cmd *cobra.Command, _ []string) error {
 		return err
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := recoverContext()
 	defer stop()
 	errOut := cmd.ErrOrStderr()
 	rep, err := s.Extract(ctx, p, recovery.ExtractOptions{
@@ -405,11 +433,13 @@ func runRecoverExtract(cmd *cobra.Command, _ []string) error {
 
 	out := cmd.OutOrStdout()
 	for _, it := range rep.Items {
-		if it.Error != "" {
+		if it.Error != "" && (it.Files == 0 || len(it.Missing) == 0) {
 			fmt.Fprintf(out, "%s: FAILED: %s\n", format.Terminal(it.Item), format.Terminal(it.Error))
 			continue
 		}
 		fmt.Fprintf(out, "%s: %d files, %s -> %s\n", format.Terminal(it.Item), it.Files, format.Bytes(float64(it.Bytes)), format.Terminal(it.Dir))
+		printLimited(out, "  INCOMPLETE", len(it.Missing), func(i int) string { return it.Missing[i] })
+		printLimited(out, "  may be an older version", len(it.Outdated), func(i int) string { return it.Outdated[i] })
 		printLimited(out, "  renamed", len(it.Renamed), func(i int) string {
 			return it.Renamed[i].From + " -> " + it.Renamed[i].To
 		})
@@ -428,7 +458,7 @@ func runRecoverExtract(cmd *cobra.Command, _ []string) error {
 		fmt.Fprintf(out, "Report: %s\n", reportPath)
 	}
 	if rep.Failed() {
-		return errors.New("some items could not be recovered")
+		return errors.New("some items could not be recovered, or not completely")
 	}
 	return nil
 }

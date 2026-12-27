@@ -53,11 +53,36 @@ describe('restore-plan module', () => {
       expect(mem.known).toBe(false)
       expect(mem.itemNames.size).toBe(0)
     })
+
+    it('does not report an item as missing when an imported point cannot tell (#1076)', () => {
+      const manifest_items = [{ name: 'docs', type: 'folder' }, { name: 'win11', type: 'vm' }]
+      const mixed = { metadata: { item_manifests: { docs: 'ab' }, manifest_items } }
+      expect(getPointMembership(mixed).known).toBe(false)
+
+      const allDeduplicated = { metadata: { item_manifests: { docs: 'ab', win11: 'cd' }, manifest_items } }
+      expect(getPointMembership(allDeduplicated).known).toBe(true)
+
+      const recorded = { metadata: { item_sizes: { docs: 1 }, item_manifests: { docs: 'ab' }, manifest_items } }
+      expect(getPointMembership(recorded).known).toBe(true)
+    })
   })
 
   describe('getPointCoverage', () => {
     const job1 = { id: 1, name: 'Job 1' }
     const job2 = { id: 2, name: 'Job 2' }
+
+    it('leaves out an item that was added to the Job after an older import (#1076)', () => {
+      const item = (name) => ({ name, type: 'container', jobs: [job1] })
+      const point = (metadata) => ({ id: 1, jobId: 1, metadata })
+      const manifest_items = [{ name: 'docs' }, { name: 'win11' }]
+      for (const metadata of [{ item_manifests: { docs: 'ab' }, manifest_items }, { manifest_items }]) {
+        const coverage = getPointCoverage(point(metadata), [item('docs'), item('win11'), item('added')])
+        expect(coverage.coveredNames).toEqual(['docs', 'win11'])
+        expect(coverage.missingItems.map((m) => [m.name, m.reasonCode])).toEqual([['added', 'not_in_point']])
+      }
+      const unnamed = { manifest_items: [{ name: 'docs' }, { type: 'vm' }] }
+      expect(getPointCoverage(point(unnamed), [item('added')]).coveredNames).toEqual(['added'])
+    })
 
     const itemPlex = { name: 'plex', type: 'container', jobs: [job1] }
     const itemSonarr = { name: 'sonarr', type: 'container', jobs: [job1] }

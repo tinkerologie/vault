@@ -8,169 +8,23 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"path"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 
-	"github.com/tinkerologie/vault/internal/bounded"
-	"github.com/tinkerologie/vault/internal/crypto"
+	"github.com/tinkerologie/vault/internal/contents"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/health"
 	jobintake "github.com/tinkerologie/vault/internal/jobs"
 	"github.com/tinkerologie/vault/internal/restorerequest"
+	"github.com/tinkerologie/vault/internal/retention"
 	"github.com/tinkerologie/vault/internal/runner"
-	"github.com/tinkerologie/vault/internal/storage"
 )
-
-// subManifestFunc resolves a nested sub-manifest by chunk ID. Container
-// manifests reference volume file data only indirectly, so browsing one
-// requires a second fetch per volume.
-type subManifestFunc func(dedup.ID) (dedup.Manifest, error)
-
-// validatedManifests refuses a manifest whose link record a restore would
-// refuse, so the picker never offers what cannot be restored.
-func validatedManifests(get func(dedup.ID) (dedup.Manifest, error)) subManifestFunc {
-	return func(id dedup.ID) (dedup.Manifest, error) {
-		m, err := get(id)
-		if err != nil {
-			return dedup.Manifest{}, err
-		}
-		if err := m.ValidateLinks(); err != nil {
-			return dedup.Manifest{}, err
-		}
-		return m, nil
-	}
-}
-
-// linkIndexEntry lists a symbolic link the way a classic archive's index does.
-// The target is untrusted and is left out.
-func linkIndexEntry(p string, l dedup.ManifestLink) engine.TarIndexEntry {
-	return engine.TarIndexEntry{Path: p, Mode: "0777", ModTime: l.ModTime, IsSymlink: true}
-}
-
-// dedupManifestToTarIndex synthesizes a TarIndex-shaped response from a
-// dedup manifest so the restore wizard's file picker can render dedup
-// restore points using the same UI as classic tar-backed restore points.
-// The "archive" field is set to the item name (there is no single archive
-// in dedup mode — content lives in /_vault/packs/) so the picker still has
-// a label to show.
-//
-// Folder and plugin manifests map one key to one file, so they pass through
-// unchanged. Container manifests do not: their Files map holds only synthetic
-// keys (see the contract above engine.BackupChunked), and the real per-file
-// entries live one level down in a FolderHandler sub-manifest per volume.
-// Emitting the top-level keys verbatim surfaced engine metadata as files,
-// listed excluded volumes as restorable, and rendered the skipped-volume
-// sentinel as "-1 B" (issue #333). So container entries are resolved:
-// synthetic metadata is dropped, skipped volumes are dropped, and each
-// backed-up volume is expanded from its sub-manifest with paths prefixed by
-// the volume's container-internal destination.
-//
-// The synthetic-key rules apply ONLY to container items. A folder or plugin
-// manifest maps one key to one real path, so a user file legitimately named
-// "__inspect" or living under a "__vol__…" directory must pass through
-// untouched rather than be dropped or mis-expanded as a volume.
-//
-// getSub may be nil, in which case volumes cannot be expanded and are omitted
-// rather than reported with pointer-entry sizes.
-func dedupManifestToTarIndex(itemName, itemType string, m dedup.Manifest, getSub subManifestFunc) engine.TarIndex {
-	isContainer := itemType == "container"
-	idx := engine.TarIndex{
-		Version: 1,
-		Archive: itemName,
-		Files:   make([]engine.TarIndexEntry, 0, len(m.Files)+len(m.Links)),
-	}
-	var mounts []string
-	if isContainer {
-		for p, e := range m.Files {
-			if dest, ok := engine.ContainerVolumeDest(p); ok && !engine.IsSkippedVolumeEntry(e) {
-				mounts = append(mounts, dest)
-			} else if dest, ok := engine.ContainerVolumeFileDest(p); ok {
-				mounts = append(mounts, dest)
-			}
-		}
-	}
-	for p, e := range m.Files {
-		if isContainer && engine.IsSyntheticContainerKey(p) {
-			continue
-		}
-		// A single-file bind mount holds its chunks directly, so it needs no
-		// expansion — only its container-internal path, which is what the
-		// user recognises in the picker (issue #380).
-		if dest, isVolFile := engine.ContainerVolumeFileDest(p); isVolFile && isContainer {
-			idx.Files = append(idx.Files, engine.TarIndexEntry{
-				Path:    dest,
-				Size:    e.Size,
-				Mode:    fmt.Sprintf("%04o", e.Mode&0o7777),
-				ModTime: e.ModTime,
-			})
-			continue
-		}
-		if dest, isVol := engine.ContainerVolumeDest(p); isVol && isContainer {
-			if engine.IsSkippedVolumeEntry(e) || getSub == nil {
-				continue
-			}
-			idx.Files = append(idx.Files, expandVolumeEntry(dest, e, mounts, getSub)...)
-			continue
-		}
-		idx.Files = append(idx.Files, engine.TarIndexEntry{
-			Path:    p,
-			Size:    e.Size,
-			Mode:    fmt.Sprintf("%04o", e.Mode&0o7777),
-			ModTime: e.ModTime,
-			IsDir:   e.IsDir,
-		})
-	}
-	// A container's links are in its volumes' sub-manifests.
-	if !isContainer {
-		for p, l := range m.Links {
-			idx.Files = append(idx.Files, linkIndexEntry(p, l))
-		}
-	}
-	sort.Slice(idx.Files, func(i, j int) bool { return idx.Files[i].Path < idx.Files[j].Path })
-	return idx
-}
-
-// expandVolumeEntry resolves one __vol__<dest> entry into the real file list
-// held by its sub-manifest, with every path rewritten to the container-internal
-// absolute path the user recognises (e.g. "/config/settings.yml").
-//
-// A volume whose sub-manifest cannot be read yields no entries: showing nothing
-// is better than showing a pointer entry whose size describes the manifest
-// rather than the volume.
-//
-// A link that a deeper one of mounts covers is left out: picking its path
-// restores that mount's data instead.
-func expandVolumeEntry(dest string, e dedup.ManifestEntry, mounts []string, getSub subManifestFunc) []engine.TarIndexEntry {
-	sub, err := getSub(e.Chunks[0])
-	if err != nil {
-		log.Printf("api: restore contents: volume %s sub-manifest unreadable, omitting from picker: %v", dest, err)
-		return nil
-	}
-	out := make([]engine.TarIndexEntry, 0, len(sub.Files)+len(sub.Links))
-	for p, se := range sub.Files {
-		out = append(out, engine.TarIndexEntry{
-			Path:    path.Join(dest, p),
-			Size:    se.Size,
-			Mode:    fmt.Sprintf("%04o", se.Mode&0o7777),
-			ModTime: se.ModTime,
-			IsDir:   se.IsDir,
-		})
-	}
-	for p, l := range sub.Links {
-		if full := path.Join(dest, p); engine.ContainerVolumeOwns(dest, full, mounts) {
-			out = append(out, linkIndexEntry(full, l))
-		}
-	}
-	return out
-}
 
 // ScheduleReloader is called after job CRUD to reload the cron scheduler.
 type ScheduleReloader = func() error
@@ -221,7 +75,7 @@ func respondIntakeError(w http.ResponseWriter, err error, entity string) {
 	switch {
 	case errors.Is(err, jobintake.ErrJobNotFound):
 		respondError(w, http.StatusNotFound, "not found")
-	case errors.Is(err, jobintake.ErrRestoreInProgress), errors.Is(err, jobintake.ErrScheduleLocked), errors.Is(err, jobintake.ErrLegacyHistoryProtected), errors.Is(err, jobintake.ErrJobChanged):
+	case errors.Is(err, jobintake.ErrRestoreInProgress), errors.Is(err, jobintake.ErrScheduleLocked), errors.Is(err, jobintake.ErrLegacyHistoryProtected), errors.Is(err, jobintake.ErrJobChanged), errors.Is(err, jobintake.ErrDestinationEmptying):
 		respondError(w, http.StatusConflict, err.Error())
 	default:
 		if ve, ok := jobintake.IsValidation(err); ok {
@@ -377,9 +231,10 @@ func (h *JobHandler) List(w http.ResponseWriter, r *http.Request) {
 			listed[i] = listedJobItem{JobItem: item, HasIcon: hasIcon(icons, item.ItemType, item.ItemName)}
 			key := health.ItemKey(item.ItemType, item.ItemName)
 			if rp, ok := newest[key]; ok {
+				verified := rp.VerifiedDuringBackup()
 				listed[i].LatestRestorePoint = &latestRestorePoint{
 					CreatedAt: rp.CreatedAt.UTC().Format(time.RFC3339),
-					Verified:  restorePointVerified(rp),
+					Verified:  verified != nil && *verified,
 					OutOfDate: classes.IsOutOfDate(key),
 				}
 			}
@@ -395,15 +250,6 @@ func (h *JobHandler) List(w http.ResponseWriter, r *http.Request) {
 		result = append(result, entry)
 	}
 	respondJSON(w, http.StatusOK, result)
-}
-
-// restorePointVerified reports whether the backup that made rp passed
-// Verification, as recorded in its metadata.
-func restorePointVerified(rp db.RestorePoint) bool {
-	var meta struct {
-		Verified bool `json:"verified"`
-	}
-	return json.Unmarshal([]byte(rp.Metadata), &meta) == nil && meta.Verified
 }
 
 // historicalItem is a Backup Item that a job's retained Restore Points hold
@@ -452,10 +298,7 @@ func historicalItems(jobItems []db.JobItem, points []db.RestorePoint, types map[
 	byKey := map[historicalItemKey]*historicalItem{}
 	var order []historicalItemKey
 	for _, point := range points {
-		members, known := point.BackedUpItems()
-		if !known {
-			continue
-		}
+		members, _ := point.BackedUpItems()
 		for name, kind := range types[point.ID] {
 			if kind == "" {
 				continue
@@ -687,7 +530,11 @@ func (h *JobHandler) GetRestorePoints(w http.ResponseWriter, r *http.Request) {
 		respondInternalError(w, err)
 		return
 	}
-	annotated := runner.AnnotateRestorePoints(job, rps)
+	annotated, err := runner.AnnotateRestorePoints(r.Context(), h.db, job, rps)
+	if err != nil {
+		respondInternalError(w, err)
+		return
+	}
 	if annotated == nil {
 		annotated = []runner.AnnotatedRestorePoint{}
 	}
@@ -742,15 +589,13 @@ func (h *JobHandler) RestorePointContents(w http.ResponseWriter, r *http.Request
 	// Guard against browsing an item that this restore point never captured
 	// (e.g. an item added to the job after these backups ran). Without this
 	// the storage lookup below fails with a generic 500.
-	if members, known := rp.BackedUpItems(); known {
-		if _, ok := members[itemName]; !ok {
-			respondError(w, http.StatusNotFound, "this item is not in the selected restore point")
-			return
-		}
+	if rp.Lacks()(itemName) {
+		respondError(w, http.StatusNotFound, "this item is not in the selected restore point")
+		return
 	}
 	archiveName := strings.TrimSpace(r.URL.Query().Get("file"))
 	// Container manifests need synthetic-key resolution; folder and plugin
-	// manifests must pass through untouched (see dedupManifestToTarIndex).
+	// manifests must pass through untouched (see contents.Trees).
 	itemType := h.itemType(r.Context(), jobID, rp, itemName)
 
 	job, err := h.db.GetJob(jobID)
@@ -764,68 +609,73 @@ func (h *JobHandler) RestorePointContents(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Dedup points carry a complete manifest and restore directly from it —
-	// no chain merge (and no resurrection, issue #231). Check before the
-	// chain branch so dedup increments browse as exactly their manifest.
-	if mID, isDedup := runner.ResolveItemManifestID(rp, itemName); isDedup {
-		// One repo open serves the item manifest and every volume
-		// sub-manifest it points at.
-		getManifest, closeSession, err := h.runner.OpenDedupManifestsContext(r.Context(), dest)
-		if err != nil {
-			if respondDedupLocked(w, err) {
-				return
-			}
-			respondInternalError(w, err)
-			return
-		}
-		defer closeSession()
-		getValid := validatedManifests(getManifest)
-		manifest, err := getValid(mID)
-		if err != nil {
-			respondInternalError(w, err)
-			return
-		}
-		respondJSON(w, http.StatusOK, dedupManifestToTarIndex(itemName, itemType, manifest, getValid))
+	// A deduplicated point carries a complete manifest and restores directly
+	// from it. Any other incremental or differential point replays its chain.
+	_, isDedup, err := rp.ItemManifest(itemName)
+	if err != nil {
+		respondError(w, http.StatusNotFound, "the manifest ID of this item is invalid; file browsing is unavailable for this restore point")
 		return
 	}
-
-	// Restoring a classic incremental/differential point replays the whole
-	// chain, so the file picker must show the merged chain contents — this
-	// point's own index only lists the files that changed in this increment
-	// (often none, which rendered as an empty picker).
-	if rp.BackupType == "incremental" || rp.BackupType == "differential" {
-		chain, chainErr := h.runner.BuildRestoreChain(rp)
-		if chainErr != nil || len(chain) < 2 {
+	chain := []db.RestorePoint{rp}
+	if !isDedup && (rp.BackupType == "incremental" || rp.BackupType == "differential") {
+		chain, err = h.runner.BuildRestoreChain(rp)
+		if err != nil || len(chain) < 2 {
 			// Fail closed: a broken/incomplete chain must not silently browse
 			// as just this increment's delta.
-			log.Printf("api: restore point %d: chain walk failed (len=%d): %v", rp.ID, len(chain), chainErr) // #nosec G706 //nolint:gosec // IDs are validated int64s, err is from the internal DB layer
+			log.Printf("api: restore point %d: chain walk failed (len=%d): %v", rp.ID, len(chain), err) // #nosec G706 //nolint:gosec // IDs are validated int64s, err is from the internal DB layer
 			respondError(w, http.StatusNotFound, "restore chain is incomplete; file browsing is unavailable for this restore point")
 			return
 		}
-		h.respondMergedChainContents(r.Context(), w, chain, dest, itemName, itemType, archiveName)
-		return
 	}
-
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	listing, err := h.runner.ItemContents(r.Context(), dest, chain, contents.Query{
+		Name: itemName, Type: itemType, FromArchives: true, Archive: archiveName,
+	})
 	if err != nil {
-		respondInternalError(w, err)
+		if !errors.Is(err, contents.ErrNoListing) {
+			respondInternalError(w, err)
+			return
+		}
+		listing.Gaps = []contents.Gap{{Err: contents.ErrMissing}}
+	}
+	for _, gap := range listing.Gaps {
+		if gapIsTolerable(gap) {
+			log.Printf("api: restore contents: restore point %d: listing without %q: %v", rp.ID, gap.Volume, gap.Err) // #nosec G706 //nolint:gosec // IDs are validated int64s, %q escapes the stored path
+			continue
+		}
+		respondContentsGap(w, chain, gap)
 		return
 	}
-	defer storage.CloseAdapter(adapter)
+	archive := itemName
+	if len(chain) == 1 && listing.Archive != "" {
+		archive = listing.Archive
+	}
+	respondJSON(w, http.StatusOK, engine.TarIndex{Version: 1, Archive: archive, Files: listing.Files})
+}
 
-	idx, err := h.classicItemIndex(adapter, rp.StoragePath, itemName, itemType, archiveName)
+// gapIsTolerable reports whether the picker shows an item without the part that
+// could not be listed. Leaving out one volume beats refusing them all; leaving
+// out a chain step would offer a partial file list as if it were the whole.
+func gapIsTolerable(gap contents.Gap) bool {
+	return gap.Volume != "" || errors.Is(gap.Err, contents.ErrAmbiguous) || errors.Is(gap.Err, contents.ErrOutside)
+}
+
+// respondContentsGap answers a request for an item that cannot be listed. On
+// 404 the restore wizard falls back to restoring the whole item.
+func respondContentsGap(w http.ResponseWriter, chain []db.RestorePoint, gap contents.Gap) {
 	switch {
-	case errors.Is(err, errNoIndexSidecar):
-		respondError(w, http.StatusNotFound, errNoIndexSidecar.Error())
-		return
-	case errors.Is(err, errIndexEncryptedNoPassphrase):
-		respondError(w, http.StatusFailedDependency, errIndexEncryptedNoPassphrase.Error())
-		return
-	case err != nil:
-		respondInternalError(w, err)
-		return
+	case errors.Is(gap.Err, contents.ErrNoPassphrase):
+		respondError(w, http.StatusFailedDependency, "index is encrypted but no passphrase is configured")
+	case respondDedupLocked(w, gap.Err):
+	case len(chain) > 1:
+		step := chain[gap.Step].ID
+		log.Printf("api: restore point %d: chain step %d index unavailable: %v", chain[len(chain)-1].ID, step, gap.Err) // #nosec G706 //nolint:gosec // IDs are validated int64s, err is from an admin-configured adapter
+		respondError(w, http.StatusNotFound, fmt.Sprintf(
+			"index for chain step %d is missing or unreadable; file browsing is unavailable for this restore point", step))
+	case errors.Is(gap.Err, contents.ErrMissing), errors.Is(gap.Err, contents.ErrUnopened):
+		respondError(w, http.StatusNotFound, "no readable tar index sidecar found for this item")
+	default:
+		respondInternalError(w, gap.Err)
 	}
-	respondJSON(w, http.StatusOK, idx)
 }
 
 // dedupKeyMismatchCode is the stable error code for a dedup destination this
@@ -852,123 +702,6 @@ func respondDedupLocked(w http.ResponseWriter, err error) bool {
 	return true
 }
 
-// errIndexEncryptedNoPassphrase marks a chain-step index that cannot be read
-// because it is age-encrypted and no passphrase is configured.
-var errIndexEncryptedNoPassphrase = errors.New("index is encrypted but no passphrase is configured")
-
-// respondMergedChainContents merges the per-item indexes of every restore
-// point in the chain (oldest full first) and responds with the union, later
-// steps overriding earlier ones by path — mirroring what a chain restore
-// actually produces on disk. A step is skipped only when its metadata
-// conclusively shows the item was not captured by that step; a missing or
-// unreadable index otherwise fails the request (fail closed) so the wizard
-// falls back to whole-item restore instead of presenting a partial file list.
-func (h *JobHandler) respondMergedChainContents(ctx context.Context, w http.ResponseWriter, chain []db.RestorePoint, dest db.StorageDestination, itemName, itemType, archiveName string) {
-	var adapter storage.Adapter
-	getAdapter := func() (storage.Adapter, error) {
-		if adapter == nil {
-			a, err := storage.NewAdapter(dest.Type, dest.Config)
-			if err != nil {
-				return nil, err
-			}
-			adapter = a
-		}
-		return adapter, nil
-	}
-	defer func() {
-		if adapter != nil {
-			storage.CloseAdapter(adapter)
-		}
-	}()
-
-	merged := make(map[string]engine.TarIndexEntry)
-	for i, step := range chain {
-		// Skip steps that conclusively did not capture this item (e.g. the
-		// item was added to the job after this step's backup ran).
-		if members, known := step.BackedUpItems(); known {
-			if _, ok := members[itemName]; !ok {
-				continue
-			}
-		}
-		// The `file` query targets the selected (newest) point's archive;
-		// parent steps auto-discover their own sidecar.
-		stepArchive := ""
-		if i == len(chain)-1 {
-			stepArchive = archiveName
-		}
-		idx, err := h.itemIndexForPoint(ctx, getAdapter, step, dest, itemName, itemType, stepArchive)
-		if err != nil {
-			if errors.Is(err, errIndexEncryptedNoPassphrase) {
-				respondError(w, http.StatusFailedDependency, errIndexEncryptedNoPassphrase.Error())
-				return
-			}
-			if respondDedupLocked(w, err) {
-				return
-			}
-			if i < len(chain)-1 && itemType == "plugin" && errors.Is(err, errNoIndexSidecar) &&
-				pluginStepHasNoConfig(getAdapter, path.Join(step.StoragePath, itemName)) {
-				continue
-			}
-			log.Printf("api: restore point %d: chain step %d index unavailable: %v", chain[len(chain)-1].ID, step.ID, err) // #nosec G706 //nolint:gosec // IDs are validated int64s, err is from an admin-configured adapter
-			respondError(w, http.StatusNotFound, fmt.Sprintf(
-				"index for chain step %d is missing or unreadable; file browsing is unavailable for this restore point", step.ID))
-			return
-		}
-		for _, f := range idx.Files {
-			merged[f.Path] = f
-		}
-	}
-
-	// When the newest point has an authoritative listing, drop merged
-	// entries absent from it — the chain-restore prune pass removes those
-	// files, so the picker must not offer them (issue #231). Without a
-	// listing (pre-listing backups) the union stays, matching the restore.
-	newest := chain[len(chain)-1]
-	if listing, ok := h.effectiveListing(getAdapter, dest, newest, itemName, itemType); ok {
-		keep := make(map[string]struct{}, len(listing.Files))
-		for _, f := range listing.Files {
-			keep[f.Path] = struct{}{}
-		}
-		for p := range merged {
-			if _, ok := keep[p]; !ok {
-				delete(merged, p)
-			}
-		}
-	}
-
-	files := make([]engine.TarIndexEntry, 0, len(merged))
-	for _, f := range merged {
-		files = append(files, f)
-	}
-	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
-	respondJSON(w, http.StatusOK, engine.TarIndex{Version: 1, Archive: itemName, Files: files})
-}
-
-// pluginStepHasNoConfig reports whether a classic plugin backup holds only the
-// installer. It then has no index because there is nothing to list, not because
-// the index was lost (#1025).
-func pluginStepHasNoConfig(getAdapter func() (storage.Adapter, error), itemPrefix string) bool {
-	adapter, err := getAdapter()
-	if err != nil {
-		return false
-	}
-	entries, err := adapter.List(itemPrefix)
-	if err != nil {
-		return false
-	}
-	installer := false
-	for _, e := range entries {
-		name := path.Base(e.Path)
-		if strings.HasPrefix(name, "config.tar") {
-			return false
-		}
-		if strings.HasSuffix(strings.TrimSuffix(name, ".age"), ".plg") {
-			installer = true
-		}
-	}
-	return installer
-}
-
 // itemType resolves an item's type ("container", "folder", "plugin", …).
 //
 // The Restore Point's own record comes first: it describes the data being
@@ -986,11 +719,10 @@ func (h *JobHandler) itemType(ctx context.Context, jobID int64, rp db.RestorePoi
 		return kind
 	}
 	// Only an item this point holds can have evidence worth reading.
-	if members, known := rp.BackedUpItems(); known {
-		if _, member := members[itemName]; member {
-			if kind := h.resolvedPointItemTypes(ctx, rp)([]string{itemName})[itemName]; kind != "" {
-				return kind
-			}
+	members, _ := rp.BackedUpItems()
+	if _, member := members[itemName]; member {
+		if kind := h.resolvedPointItemTypes(ctx, rp)([]string{itemName})[itemName]; kind != "" {
+			return kind
 		}
 	}
 	items, err := h.db.GetJobItems(jobID)
@@ -1023,296 +755,12 @@ func (h *JobHandler) resolvedPointItemTypes(ctx context.Context, rp db.RestorePo
 	}
 }
 
-// itemIndexForPoint fetches one restore point's index for an item: the dedup
-// manifest for chunked points, otherwise the tar-index sidecar (decrypting
-// .age sidecars with the configured passphrase).
-func (h *JobHandler) itemIndexForPoint(ctx context.Context, getAdapter func() (storage.Adapter, error), rp db.RestorePoint, dest db.StorageDestination, itemName, itemType, archiveName string) (engine.TarIndex, error) {
-	if mID, isDedup := runner.ResolveItemManifestID(rp, itemName); isDedup {
-		getManifest, closeSession, err := h.runner.OpenDedupManifestsContext(ctx, dest)
-		if err != nil {
-			return engine.TarIndex{}, err
-		}
-		defer closeSession()
-		getValid := validatedManifests(getManifest)
-		manifest, err := getValid(mID)
-		if err != nil {
-			return engine.TarIndex{}, err
-		}
-		return dedupManifestToTarIndex(itemName, itemType, manifest, getValid), nil
-	}
-
-	adapter, err := getAdapter()
-	if err != nil {
-		return engine.TarIndex{}, err
-	}
-	return h.classicItemIndex(adapter, rp.StoragePath, itemName, itemType, archiveName)
-}
-
-// effectiveListing reads the newest chain step's authoritative listing, in the
-// same path vocabulary as the merged chain contents it prunes.
-//
-// That last part is the whole point. A container's listing sidecars are
-// per-volume and volume-relative (`settings.yml`), while the merged listing is
-// container-absolute (`/config/settings.yml`) — comparing the two directly
-// keeps nothing and empties the picker. Containers therefore go through the
-// same volume merge the index listing uses, and everything else keeps reading
-// its single sidecar.
-func (h *JobHandler) effectiveListing(getAdapter func() (storage.Adapter, error), dest db.StorageDestination, rp db.RestorePoint, itemName, itemType string) (engine.TarIndex, bool) {
-	if itemType == "container" {
-		adapter, err := getAdapter()
-		if err == nil {
-			idx, ok, complete, err := h.containerVolumeIndex(adapter, path.Join(rp.StoragePath, itemName), itemName, engine.ListingSuffix)
-			if err == nil && ok {
-				if !complete {
-					// A volume's listing is missing or unreadable, so this
-					// listing under-reports. Pruning against it would delete
-					// every inherited path for that volume; keeping the union
-					// shows a file the restore may no longer write, which is
-					// the safer of the two.
-					log.Printf("api: restore contents: incomplete volume listing for restore point %d — skipping the chain prune", rp.ID) // #nosec G706 //nolint:gosec // rp.ID is a validated int64
-					return engine.TarIndex{}, false
-				}
-				return idx, true
-			}
-		}
-		// No volumes manifest (or the adapter is unavailable): fall through to
-		// the single-sidecar read, whose paths match the single-archive
-		// listing this point would then have produced.
-	}
-	return h.runner.ReadItemSidecar(dest, rp, itemName, engine.ListingSuffix)
-}
-
-// errNoIndexSidecar marks an item whose tar index sidecar is absent or
-// unreadable at every candidate path.
-var errNoIndexSidecar = errors.New("no readable tar index sidecar found for this item")
-
-// classicItemIndex reads one non-dedup restore point's file listing for an item.
-//
-// A container is listed across ALL of its volumes at once, in container-internal
-// absolute paths — the same vocabulary the dedup listing uses. Before this, the
-// item directory was listed and the FIRST readable *.index.json won, so a
-// multi-volume container showed one arbitrary volume's files under bare
-// volume-relative names, with no way to tell which mount they belonged to and
-// nothing to map a selection back onto at restore time (issue #275).
-//
-// An explicit archiveName still addresses one archive directly and is returned
-// verbatim; so is a container backed up before volumes.json existed, since
-// without it there is nothing to attribute paths to.
-func (h *JobHandler) classicItemIndex(adapter storage.Adapter, storagePath, itemName, itemType, archiveName string) (engine.TarIndex, error) {
-	itemPrefix := path.Join(storagePath, itemName)
-	if itemType == "container" && archiveName == "" {
-		idx, ok, _, err := h.containerVolumeIndex(adapter, itemPrefix, itemName, engine.IndexSuffix)
-		if err != nil {
-			return engine.TarIndex{}, err
-		}
-		if ok {
-			return idx, nil
-		}
-		log.Printf("api: restore contents: no volumes manifest under %q — falling back to the single-archive listing", itemPrefix) // #nosec G706 //nolint:gosec // itemPrefix is built from vault-controlled storage paths
-	}
-	return h.singleArchiveIndex(adapter, itemPrefix, archiveName)
-}
-
-// containerVolumeIndex merges every backed-up volume's sidecar into one
-// listing, each entry prefixed with the volume's container-internal mount
-// destination. suffix selects which sidecar to merge: engine.IndexSuffix for
-// the browsable contents, engine.ListingSuffix for the effective listing the
-// chain prune compares against.
-//
-// ok=false means this restore point has no volumes.json to attribute paths
-// with, so the caller must fall back. complete=false means at least one
-// backed-up volume's sidecar was missing or unreadable and its entries are
-// absent: fine for a listing, which degrades by a volume rather than failing,
-// but never safe to prune a chain against — an omitted volume would take every
-// inherited path with it.
-func (h *JobHandler) containerVolumeIndex(adapter storage.Adapter, itemPrefix, itemName, suffix string) (engine.TarIndex, bool, bool, error) {
-	entries, err := adapter.List(itemPrefix)
-	if err != nil {
-		return engine.TarIndex{}, false, false, err
-	}
-	byName := make(map[string]string, len(entries))
-	for _, e := range entries {
-		if !e.IsDir {
-			byName[path.Base(e.Path)] = e.Path
-		}
-	}
-	open := func(name string) (io.ReadCloser, error) {
-		p, ok := byName[name]
-		if !ok {
-			if p, ok = byName[name+".age"]; !ok {
-				return nil, errNoIndexSidecar
-			}
-		}
-		return h.openMaybeEncrypted(adapter, p)
-	}
-
-	manifestRC, err := open("volumes.json")
-	if err != nil {
-		// No manifest (or it cannot be decrypted): nothing to attribute
-		// volume paths with.
-		return engine.TarIndex{}, false, false, nil
-	}
-	var volumes []struct {
-		Destination string `json:"destination"`
-		BackedUp    bool   `json:"backed_up"`
-		Archive     string `json:"archive,omitempty"`
-		IsFile      bool   `json:"is_file,omitempty"`
-	}
-	decodeErr := bounded.DecodeJSON(manifestRC, bounded.ManifestBytes, &volumes)
-	_ = manifestRC.Close()
-	if decodeErr != nil {
-		return engine.TarIndex{}, false, false, nil
-	}
-
-	complete := true
-	mounts := make([]string, 0, len(volumes))
-	for _, v := range volumes {
-		if v.Destination != "" {
-			mounts = append(mounts, v.Destination)
-		}
-	}
-	files := make([]engine.TarIndexEntry, 0, len(volumes))
-	for _, v := range volumes {
-		if !v.BackedUp || v.Archive == "" || v.Destination == "" {
-			continue
-		}
-		rc, openErr := open(v.Archive + suffix)
-		if openErr != nil {
-			// A volume archived in an earlier step of a chain has no index
-			// here; the chain merge picks it up from that step. Degrading the
-			// listing beats failing the whole request over one volume.
-			complete = false
-			log.Printf("api: restore contents: no %s sidecar for a volume archive under %q — omitting it", suffix, itemPrefix) // #nosec G706 //nolint:gosec // itemPrefix is built from vault-controlled storage paths
-			continue
-		}
-		volIdx, readErr := engine.ReadTarIndex(rc)
-		_ = rc.Close()
-		if readErr != nil {
-			complete = false
-			log.Printf("api: restore contents: unreadable volume %s under %q: %v — omitting it", suffix, itemPrefix, readErr) // #nosec G706 //nolint:gosec // itemPrefix is vault-controlled, err is from the index decoder
-			continue
-		}
-		if v.IsFile {
-			// A single-file bind mount: the destination IS the file, and the
-			// archive holds it under its base name.
-			for _, f := range volIdx.Files {
-				f.Path = engine.ContainerVolumePath(v.Destination, "")
-				files = append(files, f)
-			}
-			continue
-		}
-		for _, f := range volIdx.Files {
-			f.Path = engine.ContainerVolumePath(v.Destination, f.Path)
-			if f.IsSymlink && !engine.ContainerVolumeOwns(v.Destination, f.Path, mounts) {
-				continue // a deeper mount covers this link, and a pick restores that
-			}
-			files = append(files, f)
-		}
-	}
-	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
-	return engine.TarIndex{Version: 1, Archive: itemName, Files: files}, true, complete, nil
-}
-
-// openMaybeEncrypted opens a stored sidecar, transparently decrypting an .age
-// path with the configured passphrase.
-func (h *JobHandler) openMaybeEncrypted(adapter storage.Adapter, storedPath string) (io.ReadCloser, error) {
-	rc, err := adapter.Read(storedPath)
-	if err != nil {
-		return nil, err
-	}
-	if !strings.HasSuffix(storedPath, ".age") {
-		return rc, nil
-	}
-	pass := h.runner.ResolvePassphrase()
-	if pass == "" {
-		_ = rc.Close()
-		return nil, errIndexEncryptedNoPassphrase
-	}
-	dec, err := crypto.DecryptReader(pass, rc)
-	if err != nil {
-		_ = rc.Close()
-		return nil, err
-	}
-	return multiCloseReader{Reader: dec, closes: []io.Closer{dec, rc}}, nil
-}
-
-// multiCloseReader closes a decrypting reader and the underlying storage reader
-// together, so a caller only has to close what it was handed.
-type multiCloseReader struct {
-	io.Reader
-	closes []io.Closer
-}
-
-func (r multiCloseReader) Close() error {
-	var firstErr error
-	for _, c := range r.closes {
-		if err := c.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	return firstErr
-}
-
-// singleArchiveIndex reads one archive's tar index sidecar — the pre-existing
-// behaviour, still used for non-container items and for an explicitly
-// addressed archive.
-func (h *JobHandler) singleArchiveIndex(adapter storage.Adapter, itemPrefix, archiveName string) (engine.TarIndex, error) {
-	candidates, err := resolveIndexCandidates(adapter, itemPrefix, archiveName)
-	if err != nil {
-		return engine.TarIndex{}, err
-	}
-	for _, candidate := range candidates {
-		rc, openErr := h.openMaybeEncrypted(adapter, candidate)
-		if errors.Is(openErr, errIndexEncryptedNoPassphrase) {
-			return engine.TarIndex{}, openErr
-		}
-		if openErr != nil {
-			continue
-		}
-		idx, readErr := engine.ReadTarIndex(rc)
-		_ = rc.Close()
-		if readErr != nil {
-			return engine.TarIndex{}, readErr
-		}
-		return idx, nil
-	}
-	return engine.TarIndex{}, errNoIndexSidecar
-}
-
-// resolveIndexCandidates returns the list of storage paths to probe for the
-// requested archive's tar index sidecar. When `archiveName` is supplied the
-// list is just the two encryption variants of `<itemPrefix>/<archive>.index.json`.
-// Otherwise the item directory is listed and any `*.index.json[.age]` files
-// found are returned in their natural order (alphabetical from List()).
-func resolveIndexCandidates(adapter storage.Adapter, itemPrefix, archiveName string) ([]string, error) {
-	if archiveName != "" {
-		// Strip any user-supplied .age suffix so we always probe the plain
-		// path first then the encrypted variant.
-		base := strings.TrimSuffix(archiveName, ".age")
-		stem := path.Join(itemPrefix, base+engine.IndexSuffix)
-		return []string{stem, stem + ".age"}, nil
-	}
-	entries, err := adapter.List(itemPrefix)
-	if err != nil {
-		return nil, err
-	}
-	var out []string
-	for _, e := range entries {
-		if e.IsDir {
-			continue
-		}
-		base := path.Base(e.Path)
-		if strings.HasSuffix(base, engine.IndexSuffix) || strings.HasSuffix(base, engine.IndexSuffix+".age") {
-			out = append(out, e.Path)
-		}
-	}
-	return out, nil
-}
-
 // RetentionPreview returns the impact of a hypothetical Long-Term Retention
 // (LTR) policy against the job's current restore points without actually
 // applying it. Used by the Jobs wizard to show "would keep X of Y" as the
-// user tunes the keep_* fields.
+// user tunes the keep_* fields. The lists cover every Destination that holds
+// the Job's points: a Secondary with its own retention keeps it, and points
+// that retention never deletes count as kept directly.
 //
 //	GET /api/v1/jobs/{id}/retention-preview?keep_latest=3&keep_daily=7&keep_weekly=4&keep_monthly=12&keep_yearly=5
 //
@@ -1365,16 +813,14 @@ func (h *JobHandler) RetentionPreview(w http.ResponseWriter, r *http.Request) {
 		}
 		return 0
 	}
-	policy := runner.LTRPolicy{
-		KeepLatest:  parseN("keep_latest"),
-		KeepDaily:   parseN("keep_daily"),
-		KeepWeekly:  parseN("keep_weekly"),
-		KeepMonthly: parseN("keep_monthly"),
-		KeepYearly:  parseN("keep_yearly"),
+	draft := retention.Policy{
+		Latest:  parseN("keep_latest"),
+		Daily:   parseN("keep_daily"),
+		Weekly:  parseN("keep_weekly"),
+		Monthly: parseN("keep_monthly"),
+		Yearly:  parseN("keep_yearly"),
 	}
-	sorted := sortRestorePointsNewestFirst(rps)
-
-	if !policy.IsActive() {
+	if !draft.Active() {
 		respondJSON(w, http.StatusOK, map[string]any{
 			"total_restore_points": len(rps),
 			"kept_directly":        []int64{},
@@ -1385,21 +831,24 @@ func (h *JobHandler) RetentionPreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	direct := runner.LTRDirectlyKept(sorted, policy, time.Local)
-	protected := runner.LTRProtectedRestorePointIDs(sorted, policy, time.Local)
-	directIDs := make([]int64, 0, len(direct))
-	for k := range direct {
-		directIDs = append(directIDs, k)
+	evaluation, err := retention.New(r.Context(), h.db, job, rps)
+	if err != nil {
+		respondInternalError(w, err)
+		return
 	}
-	protectedIDs := make([]int64, 0, len(protected))
-	for k := range protected {
-		protectedIDs = append(protectedIDs, k)
-	}
+	plan := evaluation.WithDraft(draft).Preview()
+	directIDs := make([]int64, 0, len(rps))
+	protectedIDs := make([]int64, 0, len(rps))
 	deleteIDs := make([]int64, 0, len(rps))
 	for _, rp := range rps {
-		if _, ok := protected[rp.ID]; !ok {
+		switch plan.Of(rp.ID).Outcome {
+		case retention.Expired:
 			deleteIDs = append(deleteIDs, rp.ID)
+			continue
+		case retention.KeptDirectly, retention.Exempt:
+			directIDs = append(directIDs, rp.ID)
 		}
+		protectedIDs = append(protectedIDs, rp.ID)
 	}
 	respondJSON(w, http.StatusOK, map[string]any{
 		"total_restore_points": len(rps),
@@ -1408,22 +857,6 @@ func (h *JobHandler) RetentionPreview(w http.ResponseWriter, r *http.Request) {
 		"would_delete":         deleteIDs,
 		"policy_active":        true,
 	})
-}
-
-// sortRestorePointsNewestFirst is a local copy of the chain_health helper
-// so the API handler can pre-sort without importing internal sorting.
-func sortRestorePointsNewestFirst(points []db.RestorePoint) []db.RestorePoint {
-	out := make([]db.RestorePoint, len(points))
-	copy(out, points)
-	for i := 0; i < len(out)-1; i++ {
-		for j := i + 1; j < len(out); j++ {
-			if out[j].CreatedAt.After(out[i].CreatedAt) ||
-				(out[j].CreatedAt.Equal(out[i].CreatedAt) && out[j].ID > out[i].ID) {
-				out[i], out[j] = out[j], out[i]
-			}
-		}
-	}
-	return out
 }
 
 // VerifyRestorePoint kicks off a verification of a restore point.
@@ -2045,12 +1478,9 @@ func itemTypeChangedError(name, recorded, current string) error {
 }
 
 func validateRestorePointTargets(point db.RestorePoint, targets []restoreTarget) error {
-	members, known := point.BackedUpItems()
-	if !known {
-		return nil
-	}
+	lacks := point.Lacks()
 	for _, target := range targets {
-		if _, ok := members[target.Name]; !ok {
+		if lacks(target.Name) {
 			return fmt.Errorf("%s is not in this restore point", target.Name)
 		}
 	}

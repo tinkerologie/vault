@@ -70,7 +70,7 @@ func TestRestoreDedupContainer(t *testing.T) {
 		}
 		fullRP.ID = fullRPID
 
-		// Use a real 32-byte hex manifest ID so resolveManifestID succeeds.
+		// Use a real 32-byte hex manifest ID so ItemManifest finds it.
 		var manifestBytes [32]byte
 		for i := range manifestBytes {
 			manifestBytes[i] = byte(i + 1)
@@ -147,9 +147,9 @@ func TestRestoreDedupContainer(t *testing.T) {
 
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
-				_, ok := resolveManifestID(tt.rp, tt.itemName)
+				_, ok, _ := tt.rp.ItemManifest(tt.itemName)
 				if ok != tt.wantOK {
-					t.Fatalf("resolveManifestID returned ok=%v for %s, want %v", ok, tt.name, tt.wantOK)
+					t.Fatalf("ItemManifest returned ok=%v for %s, want %v", ok, tt.name, tt.wantOK)
 				}
 			})
 		}

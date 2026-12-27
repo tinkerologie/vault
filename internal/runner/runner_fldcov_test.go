@@ -12,30 +12,14 @@ import (
 	"github.com/tinkerologie/vault/internal/db"
 )
 
-func TestLookupItemManifestRejectsAmbiguousRowLevelIDs(t *testing.T) {
-	rowID := make([]byte, 32)
-	for name, point := range map[string]db.RestorePoint{
-		"unreadable metadata":   {Metadata: "{not json", ManifestID: rowID},
-		"multi-item membership": {Metadata: `{"item_sizes":{"archive":1,"other":2}}`, ManifestID: rowID},
-		"other item membership": {Metadata: `{"item_sizes":{"other":2}}`, ManifestID: rowID},
-	} {
-		if _, _, err := lookupItemManifest(point, "archive"); !errors.Is(err, errInvalidItemManifest) {
-			t.Fatalf("%s: %v", name, err)
-		}
-	}
-	if _, chunked, err := lookupItemManifest(db.RestorePoint{Metadata: "{not json"}, "archive"); err != nil || chunked {
-		t.Fatalf("unreadable classic metadata: %v %v", chunked, err)
-	}
-}
-
 func TestRestoreChainRefusesInvalidManifestMetadata(t *testing.T) {
 	f := newFldcovFixture(t)
 	const invalid = `{"item_manifests":{"archive":"short"}}`
 	bad := f.point(t, "full", "invalid/full", 0, invalid)
-	if err := f.r.restoreItemChain(t.Context(), bad, "archive", "folder", "", "", nil, false, restoreProgressReporter{}); !errors.Is(err, errInvalidItemManifest) {
+	if err := f.r.restoreItemChain(t.Context(), bad, "archive", "folder", "", "", nil, false, restoreProgressReporter{}); !errors.Is(err, db.ErrInvalidItemManifest) {
 		t.Fatalf("selected point: %v", err)
 	}
-	if err := f.r.restoreSinglePoint(t.Context(), bad, "archive", "folder", "", "", nil, false, restoreProgressReporter{}); !errors.Is(err, errInvalidItemManifest) {
+	if err := f.r.restoreSinglePoint(t.Context(), bad, "archive", "folder", "", "", nil, false, restoreProgressReporter{}); !errors.Is(err, db.ErrInvalidItemManifest) {
 		t.Fatalf("single point: %v", err)
 	}
 
@@ -47,7 +31,7 @@ func TestRestoreChainRefusesInvalidManifestMetadata(t *testing.T) {
 
 	child := f.point(t, "incremental", "invalid/incr", bad.ID, `{"item_sizes":{"archive":1}}`)
 	err := f.r.restoreItemChain(t.Context(), child, "archive", "folder", "", "", nil, false, restoreProgressReporter{})
-	if !errors.Is(err, errInvalidItemManifest) || !strings.Contains(err.Error(), fmt.Sprintf("restore point %d", bad.ID)) {
+	if !errors.Is(err, db.ErrInvalidItemManifest) || !strings.Contains(err.Error(), fmt.Sprintf("restore point %d", bad.ID)) {
 		t.Fatalf("invalid earlier step: %v", err)
 	}
 }

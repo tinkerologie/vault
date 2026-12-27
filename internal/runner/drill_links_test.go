@@ -2,7 +2,6 @@ package runner
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -11,7 +10,6 @@ import (
 	"testing"
 
 	"github.com/tinkerologie/vault/internal/db"
-	"github.com/tinkerologie/vault/internal/dedup"
 )
 
 // A link named like a database is listed as a link on either kind of
@@ -72,16 +70,5 @@ func TestSQLiteRestoreDrillIgnoresLinks(t *testing.T) {
 				t.Errorf("restored %v, want only app.db", staged)
 			}
 		})
-	}
-}
-
-func TestDrillListingRefusesHostileLinkRecords(t *testing.T) {
-	hostile := dedup.Manifest{Links: map[string]dedup.ManifestLink{"../app.db": {Target: "x"}}}
-	get := func(dedup.ID) (dedup.Manifest, error) { return hostile, nil }
-	container := dedup.Manifest{Files: map[string]dedup.ManifestEntry{"__vol__/config": {Size: 1, Chunks: []dedup.ID{{1}}}}}
-	for itemType, m := range map[string]dedup.Manifest{"folder": hostile, "container": container} {
-		if files, err := drillManifestFiles(itemType, m, get); !errors.Is(err, dedup.ErrInvalidLinks) {
-			t.Errorf("%s: listed %v, %v, want a refusal", itemType, files, err)
-		}
 	}
 }

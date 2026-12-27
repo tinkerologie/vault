@@ -201,36 +201,6 @@ func TestBuildRestoreChainMissingParent(t *testing.T) {
 	}
 }
 
-// TestVMCheckpointFromRPMetaEmpty covers all early-return branches.
-func TestVMCheckpointFromRPMetaEmpty(t *testing.T) {
-	t.Parallel()
-	if cp := vmCheckpointFromRPMeta("", "vm1"); cp != "" {
-		t.Errorf("empty metadata → %q, want \"\"", cp)
-	}
-	if cp := vmCheckpointFromRPMeta(`{}`, ""); cp != "" {
-		t.Errorf("empty itemName → %q, want \"\"", cp)
-	}
-	if cp := vmCheckpointFromRPMeta("not json", "vm1"); cp != "" {
-		t.Errorf("bad JSON → %q, want \"\"", cp)
-	}
-	if cp := vmCheckpointFromRPMeta(`{"other":"data"}`, "vm1"); cp != "" {
-		t.Errorf("no vm_checkpoints → %q, want \"\"", cp)
-	}
-}
-
-// TestVMCheckpointFromRPMetaPresent covers the happy path.
-func TestVMCheckpointFromRPMetaPresent(t *testing.T) {
-	t.Parallel()
-	meta := `{"vm_checkpoints":{"plex-vm":"checkpoint-abc","other-vm":"checkpoint-def"}}`
-	if cp := vmCheckpointFromRPMeta(meta, "plex-vm"); cp != "checkpoint-abc" {
-		t.Errorf("got %q, want checkpoint-abc", cp)
-	}
-	// Missing item returns "" (the empty type-asserted value).
-	if cp := vmCheckpointFromRPMeta(meta, "missing-vm"); cp != "" {
-		t.Errorf("missing item → %q, want \"\"", cp)
-	}
-}
-
 // TestRPContainsItem tests restore point membership checking and fail-open paths.
 func TestRPContainsItem(t *testing.T) {
 	t.Parallel()
@@ -458,45 +428,6 @@ func TestCleanupStorageDestinationBadAdapter(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected error from unknown adapter type")
-	}
-}
-
-// TestParseItemChecksumsValid covers the happy path of parseItemChecksums.
-func TestParseItemChecksumsValid(t *testing.T) {
-	t.Parallel()
-	meta := `{"checksums":{"plex":{"file1.tar":"abc","file2.tar":"def"}}}`
-	out := parseItemChecksums(meta, "plex")
-	if out["file1.tar"] != "abc" || out["file2.tar"] != "def" {
-		t.Errorf("checksums = %+v, want file1:abc file2:def", out)
-	}
-	// Unknown item returns nil/empty map.
-	if got := parseItemChecksums(meta, "missing"); got != nil {
-		t.Errorf("missing item should return nil, got %+v", got)
-	}
-}
-
-// TestParseItemChecksumsInvalid covers all early-return branches.
-func TestParseItemChecksumsInvalid(t *testing.T) {
-	t.Parallel()
-	if got := parseItemChecksums("not json", "plex"); got != nil {
-		t.Errorf("bad JSON → %+v, want nil", got)
-	}
-	if got := parseItemChecksums(`{"other":1}`, "plex"); got != nil {
-		t.Errorf("no checksums → %+v, want nil", got)
-	}
-	if got := parseItemChecksums(`{"checksums":"not-a-map"}`, "plex"); got != nil {
-		t.Errorf("non-map checksums → %+v, want nil", got)
-	}
-	if got := parseItemChecksums(`{"checksums":{"plex":"not-a-map"}}`, "plex"); got != nil {
-		t.Errorf("non-map per-item checksums → %+v, want nil", got)
-	}
-	// Non-string hash values must be skipped silently.
-	got := parseItemChecksums(`{"checksums":{"plex":{"a":"hash-a","b":42}}}`, "plex")
-	if got["a"] != "hash-a" {
-		t.Errorf("expected hash-a for file a, got %q", got["a"])
-	}
-	if _, present := got["b"]; present {
-		t.Errorf("non-string hash should be skipped, got %v", got["b"])
 	}
 }
 

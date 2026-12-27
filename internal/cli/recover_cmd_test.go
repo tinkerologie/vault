@@ -380,3 +380,40 @@ func TestRecoverListReportsSkippedBackups(t *testing.T) {
 		t.Errorf("--job Photos: stdout = %q, %v", out, err)
 	}
 }
+
+// A damaged backup gives what it still holds, says what is missing, and fails.
+func TestRecoverCommandsOfADamagedBackup(t *testing.T) {
+	root := writeRecoverFixture(t)
+	full, next := filepath.Join(root, "Docs", "2026-10-01_020000"), filepath.Join(root, "Docs", "2026-10-02_020000")
+	if err := os.CopyFS(next, os.DirFS(full)); err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := os.ReadFile(filepath.Join(full, "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest = bytes.ReplaceAll(bytes.ReplaceAll(manifest, []byte("2026-10-01T"), []byte("2026-10-02T")), []byte(`"full"`), []byte(`"incremental"`))
+	for file, body := range map[string][]byte{
+		filepath.Join(next, "manifest.json"):              manifest,
+		filepath.Join(full, "src", "data.tar"):            bytes.Repeat([]byte("damaged "), 200),
+		filepath.Join(full, "src", "data.tar.index.json"): []byte("{"),
+	} {
+		if err := os.WriteFile(file, body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	out, errOut, err := runRecover(t, "contents", "--path", root, "--point", "Docs/latest", "--item", "src", "--json")
+	var entries []map[string]any
+	if jsonErr := json.Unmarshal([]byte(out), &entries); jsonErr != nil || len(entries) != 2 {
+		t.Errorf("stdout is not the list: %v\n%s", jsonErr, out)
+	}
+	if err == nil || !strings.Contains(err.Error(), "not complete") || !strings.Contains(errOut, "Docs/2026-10-01_020000") {
+		t.Errorf("contents = %v, stderr %s", err, errOut)
+	}
+
+	out, _, err = runRecover(t, "extract", "--path", root, "--point", "Docs/latest", "--to", t.TempDir())
+	if err == nil || !strings.Contains(out, "src: 2 files") || !strings.Contains(out, "INCOMPLETE (1):") || !strings.Contains(out, "read archive") {
+		t.Errorf("extract = %v, stdout %s", err, out)
+	}
+}

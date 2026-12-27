@@ -48,6 +48,10 @@ _Avoid_: kill VM, hard stop timeout
 A configured storage location where Vault keeps backup data.
 _Avoid_: target, repository when referring to the configured location
 
+**Destination Intake**:
+The one place that checks and saves a change to a Destination, whichever interface asks for it.
+_Avoid_: storage handler, destination service
+
 **Primary Destination**:
 The required main Destination assigned to a Job that anchors its backup policy and default restore lookup.
 _Avoid_: main target, default repo

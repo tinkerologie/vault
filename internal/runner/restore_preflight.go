@@ -3,7 +3,6 @@ package runner
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -86,6 +85,9 @@ func (r *Runner) PreflightRestore(ctx context.Context, job db.Job, rp db.Restore
 	}
 
 	if c, ok := r.checkImageFormatPreflight(rp, opts); ok {
+		add(c)
+	}
+	if c, ok := r.checkManifestPreflight(ctx, rp, opts.Items); ok {
 		add(c)
 	}
 	if c, ok := r.checkChainPreflight(rp, opts); ok {
@@ -266,7 +268,7 @@ func selectedStorageKinds(rp db.RestorePoint, names []string) (deduplicated, cla
 	}
 	for _, name := range names {
 		// Unreadable manifest metadata still means a deduplicated item.
-		if _, found, err := lookupItemManifest(rp, name); found || err != nil {
+		if _, found, err := rp.ItemManifest(name); found || err != nil {
 			deduplicated = true
 		} else {
 			classic = true
@@ -338,8 +340,8 @@ func (r *Runner) checkDecryptable(ctx context.Context, adapter storage.Adapter, 
 // classicItemNames lists the items of step that a restore of names reads from
 // classic archives.
 func (r *Runner) classicItemNames(step db.RestorePoint, names []string) []string {
-	members, _ := step.BackedUpItems()
-	if len(names) == 0 {
+	members, complete := step.BackedUpItems()
+	if len(names) == 0 && complete {
 		for name := range members {
 			names = append(names, name)
 		}
@@ -352,7 +354,7 @@ func (r *Runner) classicItemNames(step db.RestorePoint, names []string) []string
 	}
 	classic := make([]string, 0, len(names))
 	for _, name := range names {
-		if _, found, err := lookupItemManifest(step, name); !found && err == nil && rpContainsItem(step, name) {
+		if _, found, err := step.ItemManifest(name); !found && err == nil && rpContainsItem(step, name) {
 			classic = append(classic, name)
 		}
 	}
@@ -390,7 +392,7 @@ func (r *Runner) probePassphrase(ctx context.Context, adapter storage.Adapter, s
 		if err != nil {
 			return fmt.Errorf("listing %s: %w", name, err)
 		}
-		files, _, err = selectRestoreObjects(files, parseItemChecksums(step.Metadata, name))
+		files, _, err = selectRestoreObjects(files, step.ItemChecksums(name))
 		if err != nil {
 			return err
 		}
@@ -424,17 +426,12 @@ type restoreSizeEstimate struct {
 // container, folder and plugin backups can record engine-compressed archives.
 // Per-item manifests distinguish direct dedup restores in mixed restore points.
 func preflightStagingNeeds(rp db.RestorePoint, opts PreflightRestoreOptions) (items []string, staged, archiveSizes bool) {
-	var meta struct {
-		Manifests map[string]string `json:"item_manifests"`
-	}
-	if rp.Metadata != "" {
-		_ = json.Unmarshal([]byte(rp.Metadata), &meta)
-	}
 	if len(opts.Items) == 0 {
-		return nil, len(meta.Manifests) == 0 && len(rp.ManifestID) == 0, false
+		return nil, !mayBeDeduplicated(rp), false
 	}
 	for _, item := range opts.Items {
-		if meta.Manifests[item] != "" || (meta.Manifests == nil && len(rp.ManifestID) != 0) {
+		// An item with an invalid ID was a deduplicated one.
+		if _, found, err := rp.ItemManifest(item); found || err != nil {
 			continue
 		}
 		items = append(items, item)
@@ -444,6 +441,65 @@ func preflightStagingNeeds(rp db.RestorePoint, opts PreflightRestoreOptions) (it
 		}
 	}
 	return items, len(items) > 0, archiveSizes
+}
+
+// mayBeDeduplicated reports whether a Restore Point has a deduplicated item, or
+// a damaged record of one. Metadata that cannot be read at all, with no ID on
+// the row, is restored as a classic point.
+func mayBeDeduplicated(rp db.RestorePoint) bool {
+	ids, err := rp.ManifestIDs()
+	var fault *db.ManifestIDsError
+	return len(ids.All()) > 0 || (errors.As(err, &fault) && !fault.Unreadable)
+}
+
+// checkManifestPreflight reports manifest IDs that cannot be read. It fails
+// where the restore refuses the item, and warns where the restore still goes
+// ahead and treats the point as a classic one.
+func (r *Runner) checkManifestPreflight(ctx context.Context, rp db.RestorePoint, items []string) (PreflightCheck, bool) {
+	c := PreflightCheck{ID: "metadata", Label: "Backup metadata readable", Status: "fail"}
+	_, err := rp.ManifestIDs()
+	if len(items) == 0 {
+		if err != nil && mayBeDeduplicated(rp) {
+			c.Detail = fmt.Sprintf("Vault cannot tell which deduplicated data this backup uses: %v", err)
+			return c, true
+		}
+	} else if refused := r.itemsWithoutManifest(ctx, rp, items); len(refused) > 0 {
+		c.Detail = fmt.Sprintf("Vault cannot tell which deduplicated data belongs to %s: the manifest ID in this backup, or in an earlier one it builds on, is invalid.", db.QuoteItemNames(refused))
+		return c, true
+	}
+	var fault *db.ManifestIDsError
+	if errors.As(err, &fault) && fault.Unreadable {
+		c.Status = "warn"
+		c.Detail = fmt.Sprintf("The metadata of this backup cannot be read, so Vault restores it as a classic backup and cannot check its files: %v", err)
+		return c, true
+	}
+	return PreflightCheck{}, false
+}
+
+// itemsWithoutManifest returns the items that a restore of rp refuses because
+// their manifest ID is invalid. A classic item is also refused when an earlier
+// Backup Chain step has an invalid ID for it.
+func (r *Runner) itemsWithoutManifest(ctx context.Context, rp db.RestorePoint, items []string) []string {
+	var earlier []db.RestorePoint
+	if rp.BackupType == "incremental" || rp.BackupType == "differential" {
+		if chain, failure := walkRestoreChain(ctx, r.db, rp, 0); failure == nil && len(chain) > 0 {
+			earlier = chain[:len(chain)-1]
+		}
+	}
+	var refused []string
+	for _, name := range items {
+		_, chunked, err := rp.ItemManifest(name)
+		if err == nil && !chunked && slices.ContainsFunc(earlier, func(step db.RestorePoint) bool {
+			_, _, stepErr := step.ItemManifest(name)
+			return stepErr != nil && rpContainsItem(step, name)
+		}) {
+			err = db.ErrInvalidItemManifest
+		}
+		if err != nil {
+			refused = append(refused, name)
+		}
+	}
+	return refused
 }
 
 func estimateRestoreSize(rp db.RestorePoint, items []string) restoreSizeEstimate {

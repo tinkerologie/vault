@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/tinkerologie/vault/internal/testutil"
+
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/maintlock"
 	"github.com/tinkerologie/vault/internal/storage"
@@ -27,6 +29,8 @@ func TestEnsureLocalJobRejectsNameCollision(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := db.ReplicationSource{ID: 1, Name: "S", StorageDestID: destA}
+	testutil.AddReplicationSource(t, d, 1)
+	testutil.AddReplicationSource(t, d, 2)
 	if _, err := s.ensureLocalJob(src, src.StorageDestID, RemoteJob{Name: "local"}); err == nil || !strings.Contains(err.Error(), "not replicated from this source") {
 		t.Fatalf("collision with a local job = %v", err)
 	}
@@ -98,6 +102,7 @@ func TestSyncRestorePointRejectsPathOfAnotherJob(t *testing.T) {
 			src := db.ReplicationSource{ID: 1, Name: "S", StorageDestID: destID}
 			rj := RemoteJob{ID: 8, StorageDestID: 3, Name: "J"}
 			s := NewSyncer(d, nil)
+			testutil.AddReplicationSource(t, d, 1)
 			jobID, err := s.ensureLocalJob(src, src.StorageDestID, rj)
 			if err != nil {
 				t.Fatal(err)
@@ -130,6 +135,7 @@ func TestSyncRestorePointRefusesSameSourceOtherJob(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	testutil.AddReplicationSource(t, d, 1)
 	sibling, err := d.CreateReplicatedJob(db.Job{Name: "[S] B", StorageDestID: destID, SourceID: 1})
 	if err != nil {
 		t.Fatal(err)
@@ -241,6 +247,7 @@ func TestSyncRestorePointRefusesPathInProgress(t *testing.T) {
 	src := db.ReplicationSource{ID: 1, Name: "S", StorageDestID: destID}
 	rj := RemoteJob{ID: 8, StorageDestID: 3, Name: "J"}
 	s := NewSyncer(d, nil)
+	testutil.AddReplicationSource(t, d, 1)
 	jobID, err := s.ensureLocalJob(src, destID, rj)
 	if err != nil {
 		t.Fatal(err)
@@ -350,6 +357,7 @@ func TestSyncRestorePointRefusesPathOfOrphanedLocalJob(t *testing.T) {
 	src := db.ReplicationSource{ID: 1, Name: "S", StorageDestID: destID}
 	rj := RemoteJob{ID: 8, StorageDestID: 3, Name: "J"}
 	s := NewSyncer(d, nil)
+	testutil.AddReplicationSource(t, d, 1)
 	jobID, err := s.ensureLocalJob(src, destID, rj)
 	if err != nil {
 		t.Fatal(err)

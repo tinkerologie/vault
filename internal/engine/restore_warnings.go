@@ -25,7 +25,8 @@ type RestoreWarnings struct {
 // maxNamedSkippedLinks is how many left-out links the warning names.
 const maxNamedSkippedLinks = 3
 
-func (w *RestoreWarnings) add(message string) {
+// Add records one warning.
+func (w *RestoreWarnings) Add(message string) {
 	if w == nil {
 		return
 	}

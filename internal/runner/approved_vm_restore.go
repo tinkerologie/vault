@@ -384,14 +384,14 @@ func vmReviewReason(err error) string {
 }
 
 func listVMReviewStep(adapter storage.Adapter, point db.RestorePoint, name string) ([]storage.FileInfo, error) {
-	if _, chunked, err := lookupItemManifest(point, name); chunked || err != nil {
+	if _, chunked, err := point.ItemManifest(name); chunked || err != nil {
 		return nil, errVMManifest
 	}
 	prefix := filepath.Join(point.StoragePath, name)
 	if clean, err := safepath.NormalizeRelative(prefix, false); err != nil || clean != prefix {
 		return nil, engine.ErrVMBackupEvidenceUnknown
 	}
-	checksums := parseItemChecksums(point.Metadata, name)
+	checksums := point.ItemChecksums(name)
 	files, err := adapter.List(prefix)
 	switch {
 	case storage.IsNotExist(err):
@@ -483,7 +483,7 @@ func statRecordedVMObjects(adapter storage.Adapter, prefix string, recorded map[
 }
 
 func readVMReviewSidecars(adapter storage.Adapter, point db.RestorePoint, name, passphrase string, files []storage.FileInfo) ([]byte, []byte, error) {
-	checksums := parseItemChecksums(point.Metadata, name)
+	checksums := point.ItemChecksums(name)
 	byName := make(map[string]storage.FileInfo, len(files))
 	for _, file := range files {
 		byName[localRestoreName(filepath.Base(file.Path))] = file

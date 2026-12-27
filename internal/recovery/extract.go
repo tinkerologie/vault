@@ -8,15 +8,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
-	"github.com/tinkerologie/vault/internal/bounded"
+	"github.com/tinkerologie/vault/internal/contents"
 	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/flash"
@@ -64,7 +66,13 @@ type ItemReport struct {
 	Pruned  int      `json:"pruned,omitempty"`
 	Renamed []Rename `json:"renamed,omitempty"`
 	Skipped []Skip   `json:"skipped,omitempty"`
-	Error   string   `json:"error,omitempty"`
+	// Missing says what could not be read or placed. Everything else was still
+	// recovered, and Error is set too.
+	Missing []string `json:"missing,omitempty"`
+	// Outdated lists files that may be an older version than the one the
+	// recovery point holds, because a run with a newer copy cannot be read.
+	Outdated []string `json:"outdated,omitempty"`
+	Error    string   `json:"error,omitempty"`
 }
 
 // Report summarises an extraction. An item that failed has Error set; the
@@ -180,11 +188,67 @@ type extractor struct {
 	dirTimes map[string]dirMeta
 	checked  map[string]bool // local dirs verified to have no symlink in their path
 
-	// A chain only: the newest step's listing (display path -> is a
-	// directory), the trees it covers, and whether an earlier step is written.
+	// A chain only: what each tree held in the end (display path -> kind), the
+	// trees by prefix and whether a listing covers them, and whether an earlier
+	// step is written.
 	listed  map[string]listedKind
-	covered map[string]treeArchive
+	covered map[string]bool
 	older   bool
+	// listedAt is the step that each tree's listing comes from.
+	listedAt map[string]int
+	trees    *itemTrees // nil when nothing is unpacked, or outside a chain
+	faults   []fault
+
+	// Where in the chain recovery is, and the step that supplied each file, or
+	// that had a reason to leave it out.
+	step      int
+	tree      string
+	from      map[string]origin
+	skippedAt map[string]int
+
+	mounts engine.ContainerMounts // of a container
+	hidden map[string]int         // tree -> its files below another volume's mount point
+	filled map[string]bool        // the trees that something was recovered into
+	// damaged holds, by display path, why a file has no whole copy that is as new
+	// as it should be. A later step that supplies the file clears it.
+	damaged map[string]error
+}
+
+// origin is the step and tree that a recovered file comes from, and what the
+// archive says of it.
+type origin struct {
+	step    int
+	tree    string
+	size    int64
+	modTime time.Time
+}
+
+// fault is a step of a chain that could not give all that it holds of a tree.
+type fault struct {
+	step int
+	tree string
+	held map[string]bool // display paths; nil when it is not known what it holds
+	err  error
+}
+
+// damagedError marks a fault of the backup, not of the recovery destination.
+// Recovery reports it and goes on with the rest.
+type damagedError struct{ error }
+
+func (e damagedError) Unwrap() error { return e.error }
+
+// tolerate records a fault of the backup and returns any other error.
+func (x *extractor) tolerate(where string, err error) error {
+	var damaged damagedError
+	if err == nil || x.ctx.Err() != nil || !errors.As(err, &damaged) {
+		return err
+	}
+	x.miss("%s: %v", where, err)
+	return nil
+}
+
+func (x *extractor) miss(format string, args ...any) {
+	x.report.Missing = append(x.report.Missing, fmt.Sprintf(format, args...))
 }
 
 type dirMeta struct {
@@ -212,6 +276,10 @@ func (s *Session) extractItem(ctx context.Context, p Point, item Item, root stri
 		sizes:    map[string]int64{},
 		dirTimes: map[string]dirMeta{},
 		checked:  map[string]bool{},
+		hidden:   map[string]int{},
+		filled:   map[string]bool{},
+		damaged:  map[string]error{},
+		from:     map[string]origin{}, skippedAt: map[string]int{},
 	}
 	for _, inc := range opts.Include {
 		clean, err := cleanBackupPath(inc)
@@ -222,62 +290,274 @@ func (s *Session) extractItem(ctx context.Context, p Point, item Item, root stri
 	}
 	defer func() { rep.Renamed = x.names.renames }()
 
-	if id, ok := p.manifestID(item.Name); ok {
+	id, deduplicated, err := p.manifestID(item.Name)
+	if err != nil {
+		return err
+	}
+	if deduplicated {
 		if opts.Raw {
 			return errors.New("--raw applies to classic backups only; dedup backups have no archives to copy")
 		}
-		repo, err := s.dedupRepoContext(ctx)
+		repo, err := s.dedupRepo(ctx)
 		if err != nil {
 			return err
 		}
 		x.say("extracting %s (%s, deduplicated) to %s", item.Name, item.Type, root)
-		if err := s.extractDedup(x, repo, id, item); err != nil {
+		return x.finish(x.tolerate(p.StoragePath, s.extractDedup(x, repo, id, item)))
+	}
+
+	chain, err := s.chain(p)
+	if err != nil {
+		return err
+	}
+	rd := s.reader(ctx)
+	var trees *itemTrees
+	if !opts.Raw { // which needs neither volume map nor listing
+		trees, err = s.treeArchives(ctx, rd, chain, item)
+		if errors.Is(err, contents.ErrCorrupt) {
+			x.miss("%s: %v; its volumes are recovered as stored archives", p.StoragePath, err)
+		} else if err != nil {
 			return err
-		}
-	} else {
-		chain, err := s.chain(p)
-		if err != nil {
-			return err
-		}
-		trees, err := s.treeArchives(p, item)
-		if err != nil {
-			return err
-		}
-		if opts.Raw {
-			trees = nil
-		}
-		if len(chain) > 1 && len(trees) > 0 {
-			if err := s.readNewestListing(x, chain[len(chain)-1], item, trees); err != nil {
-				return err
-			}
-		}
-		for i, step := range chain {
-			x.older = i < len(chain)-1
-			if _, ok := step.Item(item.Name); !ok {
-				continue
-			}
-			if len(chain) > 1 {
-				x.say("extracting %s from %s (%d of %d, %s)", item.Name, step.StoragePath, i+1, len(chain), step.BackupType)
-			} else {
-				x.say("extracting %s (%s) to %s", item.Name, item.Type, root)
-			}
-			// Files that are not unpacked keep their stored names, so in a
-			// chain each step gets its own folder. Otherwise a later step
-			// would replace the full backup's data.tar — or, for a VM, its
-			// disk image with the incremental delta.
-			rawDir := ""
-			if (opts.Raw || len(trees) == 0) && len(chain) > 1 {
-				rawDir = path.Base(step.StoragePath)
-			}
-			if err := s.extractClassicStep(x, step, item, trees, opts.Raw, rawDir); err != nil {
-				return err
-			}
-		}
-		if len(chain) > 1 && len(trees) == 0 {
-			x.say("note: %s is %s; each run's files are in their own folder, oldest first, and must be combined with the original tools (for example qemu-img for VM disks)", item.Name, p.BackupType)
 		}
 	}
-	return x.finish()
+	if trees != nil {
+		x.trees = trees
+		x.mounts = trees.mounts
+		if len(chain) > 1 {
+			if err := s.readListings(x, rd, chain, item, trees); err != nil {
+				return err
+			}
+		}
+	}
+	for i, step := range chain {
+		x.step, x.older = i, i < len(chain)-1
+		if _, ok := step.Item(item.Name); !ok {
+			continue
+		}
+		if len(chain) > 1 {
+			x.say("extracting %s from %s (%d of %d, %s)", item.Name, step.StoragePath, i+1, len(chain), step.BackupType)
+		} else {
+			x.say("extracting %s (%s) to %s", item.Name, item.Type, root)
+		}
+		if err := x.tolerate(step.StoragePath, s.extractStep(x, rd, chain, i, item, trees, opts.Raw)); err != nil {
+			return err
+		}
+	}
+	if trees != nil {
+		x.checkComplete()
+	} else if len(chain) > 1 {
+		x.say("note: %s is %s; each run's files are in their own folder, oldest first, and must be combined with the original tools (for example qemu-img for VM disks)", item.Name, p.BackupType)
+	}
+	return x.finish(nil)
+}
+
+// extractStep extracts what one step of a classic item's chain holds.
+func (s *Session) extractStep(x *extractor, rd *contents.Reader, chain []Point, i int, item Item, trees *itemTrees, raw bool) error {
+	step := chain[i]
+	id, deduplicated, err := step.manifestID(item.Name)
+	if err != nil {
+		return x.lose(step, err)
+	}
+	if deduplicated {
+		repo, err := s.dedupRepo(x.ctx)
+		if err != nil {
+			if x.ctx.Err() != nil {
+				return err
+			}
+			return x.lose(step, err)
+		}
+		err = s.extractDedup(x, repo, id, item)
+		if damaged := (damagedError{}); errors.As(err, &damaged) {
+			return x.lose(step, err)
+		}
+		return err
+	}
+	// Files that are not unpacked keep their stored names, so in a chain each
+	// step gets its own folder. Otherwise a later step would replace the full
+	// backup's data.tar, or for a VM its disk image with the incremental delta.
+	place := storedPlace{}
+	run := path.Base(step.StoragePath)
+	if trees != nil {
+		place = storedPlace{trees: trees.steps[i], dir: metadataDir, volumeDir: metadataDir, lost: trees.lostAt(i)}
+		if place.unread = trees.unreadMap(i); place.unread != nil {
+			place.volumeDir = path.Join(metadataDir, run)
+		}
+	} else if len(chain) > 1 {
+		place = storedPlace{dir: run, volumeDir: run}
+	}
+	stored, err := openItem(rd, step, item)
+	if err != nil {
+		return x.lose(step, fmt.Errorf("list the files of %s: %w", item.Name, err))
+	}
+	return s.extractClassicStep(x, stored, step, item, place, raw)
+}
+
+// storedPlace says where the stored files of one step go.
+type storedPlace struct {
+	trees map[string][]treeArchive // the archives to unpack, by archiveKey
+	dir   string                   // for the other files
+	// volumeDir is for volume archives that trees does not have. unread is why
+	// it may lack some: the step's volume map cannot be read.
+	volumeDir string
+	unread    error
+	lost      map[string]error // the trees that the step may have held, but has no archive of
+}
+
+// lose records that a step could not be used. With trees, checkComplete finds
+// out what is missing for that reason. Without, something is.
+func (x *extractor) lose(step Point, err error) error {
+	if x.trees == nil {
+		return damagedError{err}
+	}
+	x.loseTrees(fmt.Errorf("%s: %w", step.StoragePath, err))
+	return nil
+}
+
+// loseTrees records a fault of the current step for every tree.
+func (x *extractor) loseTrees(err error) {
+	for _, tree := range x.trees.all() {
+		x.faults = append(x.faults, fault{step: x.step, tree: tree.prefix, err: err})
+	}
+}
+
+// loseArchive records a fault of the archive that the current step has of trees.
+// The index beside it, if it can be read, says which files that concerns.
+func (x *extractor) loseArchive(stored *contents.Item, key string, trees []treeArchive, err error) {
+	index := archiveIndex(stored, key)
+	for _, tree := range trees {
+		lost := fault{step: x.step, tree: tree.prefix, err: err}
+		if index != nil {
+			lost.held = map[string]bool{}
+			x.eachListed(tree, *index, func(display string, e engine.TarIndexEntry) {
+				if !e.IsDir {
+					lost.held[display] = true
+				}
+			})
+		}
+		x.faults = append(x.faults, lost)
+	}
+}
+
+// supplied records that the current step gave the file or link at display.
+func (x *extractor) supplied(display string, size int64, modTime time.Time) {
+	x.from[display] = origin{step: x.step, tree: x.tree, size: size, modTime: modTime}
+	delete(x.damaged, display)
+}
+
+// checkComplete works out what the faults of the steps cost. A file counts as
+// recovered only when it comes from the last step that holds it, or from a later
+// one. An older copy stays, and is reported as one.
+func (x *extractor) checkComplete() {
+	for _, v := range x.trees.all() {
+		if !x.concerns(v.prefix) {
+			continue
+		}
+		var faults []fault
+		for _, f := range x.faults {
+			if f.tree == v.prefix {
+				faults = append(faults, f)
+			}
+		}
+		if !x.filled[v.prefix] {
+			reasons := reasonsOf(faults)
+			if len(reasons) > 0 { // else nothing says that the volume held anything
+				x.miss("nothing of /%s was recovered (%s)", v.prefix, strings.Join(reasons, "; "))
+			}
+			continue
+		}
+		if len(faults) == 0 {
+			continue
+		}
+		absent, outdated, unsure := x.judge(v, faults)
+		reason := strings.Join(reasonsOf(faults), "; ")
+		if len(outdated) > 0 {
+			x.report.Outdated = append(x.report.Outdated, outdated...)
+			x.miss("%d files of /%s, such as %s, may be an older version, because a run that may hold a newer one cannot be read (%s)", len(outdated), v.prefix, outdated[0], reason)
+		}
+		if len(absent) > 0 {
+			x.miss("%d files of /%s, such as %s, are only in a run that cannot be read (%s)", len(absent), v.prefix, absent[0], reason)
+		}
+		if unsure && !v.isFile {
+			x.miss("/%s may lack files: there is no listing to compare with, and a run cannot be read (%s)", v.prefix, reason)
+		}
+	}
+}
+
+// judge returns the files of a tree that were not recovered because of faults,
+// and those that may be an older version. unsure says that there can be more
+// files, which nothing names.
+func (x *extractor) judge(tree treeArchive, faults []fault) (absent, outdated []string, unsure bool) {
+	lost, old := map[string]bool{}, map[string]bool{}
+	isListed := func(display string) bool {
+		kind, ok := x.listed[display]
+		return ok && !kind.dir
+	}
+	for _, f := range faults {
+		// Only a listing made in or after the lost step knows what it changed.
+		at, known := x.listedAt[tree.prefix]
+		known = known && at >= f.step
+		if f.held == nil {
+			unsure = unsure || !known
+			for display, o := range x.from {
+				if o.tree != tree.prefix || o.step >= f.step || known && (!isListed(display) || x.listed[display].matches(o)) {
+					continue
+				}
+				old[display] = true
+			}
+			continue
+		}
+		for display := range f.held {
+			if !x.wanted(display) || known && !isListed(display) {
+				continue
+			}
+			if at, skipped := x.skippedAt[display]; skipped && at >= f.step {
+				continue
+			}
+			if o, ok := x.from[display]; !ok {
+				lost[display] = true
+			} else if o.step < f.step {
+				old[display] = true
+			}
+		}
+	}
+	for display, kind := range x.listed {
+		if kind.tree != tree.prefix || kind.dir || kind.link || !x.wanted(display) {
+			continue
+		}
+		_, skipped := x.skippedAt[display]
+		if _, ok := x.from[display]; !ok && !skipped {
+			lost[display] = true
+		}
+	}
+	for display := range x.damaged { // reported by itself
+		delete(lost, display)
+	}
+	return slices.Sorted(maps.Keys(lost)), slices.Sorted(maps.Keys(old)), unsure
+}
+
+// reasonsOf returns why the steps failed, without repeats, and only the first few.
+func reasonsOf(faults []fault) []string {
+	const shown = 3
+	var out []string
+	more := 0
+	for _, f := range faults {
+		switch reason := f.err.Error(); {
+		case slices.Contains(out, reason):
+		case len(out) < shown:
+			out = append(out, reason)
+		default:
+			more++
+		}
+	}
+	if more > 0 {
+		out = append(out, fmt.Sprintf("and %d more", more))
+	}
+	return out
+}
+
+// concerns reports whether the --include filter takes anything of a tree.
+func (x *extractor) concerns(tree string) bool {
+	return x.wanted(tree) || slices.ContainsFunc(x.include, func(inc string) bool { return tree == "" || strings.HasPrefix(inc, tree+"/") })
 }
 
 // prepareRoot creates an item's folder, refusing to merge into a non-empty
@@ -335,6 +615,7 @@ func (x *extractor) say(format string, args ...any) {
 
 func (x *extractor) skip(p, reason string) {
 	x.report.Skipped = append(x.report.Skipped, Skip{Path: p, Reason: reason})
+	x.skippedAt[p] = x.step
 }
 
 // wanted applies the --include filter to a display path.
@@ -417,6 +698,13 @@ func (x *extractor) mkdir(display string, mode os.FileMode, modTime time.Time) e
 
 // writeFile creates display with the bytes from r.
 func (x *extractor) writeFile(display string, r io.Reader, mode os.FileMode, modTime time.Time) (int64, error) {
+	return x.writeSized(display, r, -1, mode, modTime)
+}
+
+// writeSized is writeFile for content that must have size bytes, unless size is
+// negative. If the content cannot be read whole, a copy from an earlier step is
+// kept. Without one, what could be read is left in place.
+func (x *extractor) writeSized(display string, r io.Reader, size int64, mode os.FileMode, modTime time.Time) (int64, error) {
 	full, err := x.target(display)
 	if err != nil {
 		return 0, err
@@ -431,20 +719,50 @@ func (x *extractor) writeFile(display string, r io.Reader, mode os.FileMode, mod
 	if info, err := x.handle.Lstat(rel); err == nil && !info.Mode().IsRegular() {
 		return 0, fmt.Errorf("refusing to replace %s, which is not a regular file", full)
 	}
-	f, err := x.handle.OpenFile(rel, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	to, flags := rel, os.O_CREATE|os.O_TRUNC|os.O_WRONLY
+	_, replaces := x.from[display]
+	if replaces {
+		to, flags = filepath.Join(filepath.Dir(rel), fmt.Sprintf(".vault-recover-%d.part", os.Getpid())), os.O_CREATE|os.O_EXCL|os.O_WRONLY
+	}
+	f, err := x.handle.OpenFile(to, flags, 0o600)
 	if err != nil {
 		return 0, err
 	}
-	n, err := io.Copy(f, &ctxReader{ctx: x.ctx, r: r})
+	src := &ctxReader{ctx: x.ctx, r: r}
+	n, err := io.Copy(f, src)
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
-	if err != nil {
+	var damaged error
+	switch {
+	case err != nil && src.err == nil:
+		if replaces {
+			_ = x.handle.Remove(to)
+		}
 		return n, fmt.Errorf("write %s: %w", full, err)
+	case err != nil:
+		damaged = fmt.Errorf("only the first %d bytes could be read: %w", n, err)
+	case size >= 0 && n != size:
+		damaged = fmt.Errorf("rebuilt %d bytes, backup recorded %d", n, size)
+	}
+	if damaged != nil && replaces {
+		_ = x.handle.Remove(to)
+		return n, damagedError{fmt.Errorf("%s: %w", display, damaged)}
+	}
+	if replaces {
+		if err := x.handle.Rename(to, rel); err != nil {
+			_ = x.handle.Remove(to)
+			return n, err
+		}
 	}
 	x.applyMeta(rel, mode, modTime)
 	x.written[display] = full
 	x.sizes[display] = n
+	if damaged != nil {
+		x.damaged[display] = damaged
+		return n, damagedError{fmt.Errorf("%s: %w", display, damaged)}
+	}
+	x.supplied(display, n, modTime)
 	return n, nil
 }
 
@@ -466,8 +784,23 @@ func (x *extractor) applyMeta(rel string, mode os.FileMode, modTime time.Time) {
 
 // finish totals the files left in place (a later chain step may rewrite or
 // prune a file) and applies directory metadata deepest first, once nothing
-// else needs to be written inside them.
-func (x *extractor) finish() error {
+// else needs to be written inside them. It returns err, or else an error that
+// sums up what is missing.
+func (x *extractor) finish(err error) error {
+	if err != nil {
+		return err
+	}
+	for _, display := range slices.Sorted(maps.Keys(x.damaged)) {
+		if _, ok := x.from[display]; ok {
+			x.report.Outdated = append(x.report.Outdated, display)
+			x.miss("%s: %v; it may be an older version", display, x.damaged[display])
+			continue
+		}
+		x.miss("%s: %v", display, x.damaged[display])
+	}
+	for _, tree := range slices.Sorted(maps.Keys(x.hidden)) {
+		x.skip(tree, fmt.Sprintf("%d files below the mount point of another volume, which the container cannot see, were not recovered", x.hidden[tree]))
+	}
 	x.report.Files = len(x.written)
 	x.report.Bytes = 0
 	for _, n := range x.sizes {
@@ -485,19 +818,36 @@ func (x *extractor) finish() error {
 		}
 		x.applyMeta(rel, x.dirTimes[d].mode|0o700, x.dirTimes[d].modTime)
 	}
-	return x.ctx.Err()
+	if err := x.ctx.Err(); err != nil {
+		return err
+	}
+	const shown = 3
+	switch missing := x.report.Missing; {
+	case len(missing) == 0:
+		return nil
+	case len(missing) > shown:
+		return fmt.Errorf("not everything could be recovered: %s; and %d more", strings.Join(missing[:shown], "; "), len(missing)-shown)
+	default:
+		return fmt.Errorf("not everything could be recovered: %s", strings.Join(missing, "; "))
+	}
 }
 
+// ctxReader stops when the context ends, and keeps a failure to read.
 type ctxReader struct {
 	ctx context.Context
 	r   io.Reader
+	err error
 }
 
 func (c *ctxReader) Read(p []byte) (int, error) {
 	if err := c.ctx.Err(); err != nil {
 		return 0, err
 	}
-	return c.r.Read(p)
+	n, err := c.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		c.err = err
+	}
+	return n, err
 }
 
 func parseTime(s string) time.Time {
@@ -509,10 +859,14 @@ func parseTime(s string) time.Time {
 func (s *Session) extractDedup(x *extractor, repo *dedup.Repo, id dedup.ID, item Item) error {
 	m, err := repo.GetManifest(id)
 	if err != nil {
-		return fmt.Errorf("read dedup manifest: %w", err)
+		return damagedError{fmt.Errorf("read dedup manifest: %w", err)}
 	}
-	return walkDedup(repo, item.Type, m, func(display string, e dedup.ManifestEntry) error {
-		if display == "" || !x.wanted(display) {
+	if item.Type == "container" && x.covered == nil { // not a step of a classic chain
+		x.mounts = engine.NewContainerMounts(contents.TreeMounts(m))
+	}
+	err = walkDedup(repo, item.Type, m, dedupVisitor{entry: func(tree, display string, e dedup.ManifestEntry) error {
+		x.filled[tree], x.tree = true, tree
+		if display == "" || !x.wanted(display) || x.hides(tree, display, e.IsDir) || x.stale(tree, display, e.IsDir, false) {
 			return nil
 		}
 		// Same rule as the classic path: one name that cannot be mapped
@@ -524,20 +878,29 @@ func (s *Session) extractDedup(x *extractor, repo *dedup.Repo, id dedup.ID, item
 		if e.IsDir {
 			return x.mkdir(display, os.FileMode(e.Mode).Perm(), parseTime(e.ModTime))
 		}
-		n, err := x.writeFile(display, &chunkReader{repo: repo, chunks: e.Chunks}, os.FileMode(e.Mode).Perm(), parseTime(e.ModTime))
-		if err != nil {
-			return err
+		_, err := x.writeSized(display, &chunkReader{repo: repo, chunks: e.Chunks}, e.Size, os.FileMode(e.Mode).Perm(), parseTime(e.ModTime))
+		if damaged := (damagedError{}); x.ctx.Err() == nil && errors.As(err, &damaged) {
+			x.faults = append(x.faults, fault{step: x.step, tree: tree, held: map[string]bool{display: true}, err: err})
+			return nil
 		}
-		if n != e.Size {
-			return fmt.Errorf("%s: rebuilt %d bytes, backup recorded %d", display, n, e.Size)
-		}
-		return nil
-	}, func(display string, l dedup.ManifestLink) error {
-		if x.wanted(display) {
+		return err
+	}, link: func(tree, display string, l dedup.ManifestLink) error {
+		x.tree = tree
+		if x.wanted(display) && !x.hides(tree, display, false) && !x.stale(tree, display, false, true) {
 			x.recreateLink(display, l.Target)
 		}
 		return x.ctx.Err()
-	})
+	}, unreadable: func(tree string, err error) error {
+		if x.trees != nil { // a later step may hold all of it
+			x.faults = append(x.faults, fault{step: x.step, tree: tree, err: err})
+			return nil
+		}
+		return x.tolerate("deduplicated data", damagedError{err})
+	}})
+	if errors.Is(err, dedup.ErrInvalidLinks) {
+		return damagedError{err}
+	}
+	return err
 }
 
 // chunkReader streams a file's chunks in order.
@@ -554,7 +917,7 @@ func (c *chunkReader) Read(p []byte) (int, error) {
 		}
 		data, err := c.repo.Get(c.chunks[0])
 		if err != nil {
-			return 0, fmt.Errorf("read chunk %s: %w", c.chunks[0], err)
+			return 0, fmt.Errorf("read chunk %x: %w", c.chunks[0], err)
 		}
 		c.buf, c.chunks = data, c.chunks[1:]
 	}
@@ -566,140 +929,245 @@ func (c *chunkReader) Read(p []byte) (int, error) {
 // extractClassicStep unpacks one restore point's stored files for an item.
 // Tree archives are streamed straight from storage into the item folder;
 // other files are copied as-is.
-func (s *Session) extractClassicStep(x *extractor, step Point, item Item, trees map[string]treeArchive, raw bool, rawDir string) error {
-	files, err := s.itemFiles(step, item.Name)
-	if err != nil {
-		return err
-	}
+func (s *Session) extractClassicStep(x *extractor, stored *contents.Item, step Point, item Item, place storedPlace, raw bool) error {
+	files := stored.Files()
 	if len(files) == 0 {
-		x.skip(item.Name, "no data stored for this item in "+step.StoragePath)
+		// Not x.skip, which takes the path of a file.
+		x.report.Skipped = append(x.report.Skipped, Skip{Path: item.Name, Reason: "no data stored for this item in " + step.StoragePath})
+		if place.trees != nil {
+			return x.lose(step, errors.New("no data stored for this item"))
+		} else if place.dir != "" { // one run of a chain, which needs them all
+			x.miss("%s: no data stored for this item", step.StoragePath)
+		}
 		return nil
 	}
 	sums := step.checksums[item.Name]
+	seen, sidecar := map[string]bool{}, map[string]bool{}
+	unplaced := ""
 	for _, f := range files {
 		if err := x.ctx.Err(); err != nil {
 			return err
 		}
 		if !raw && isSidecar(f.Path) {
+			sidecar[archiveKey(f.Path)] = true
 			continue
 		}
-		if err := s.extractStoredFile(x, f, sums[path.Base(f.Path)], trees, rawDir); err != nil {
+		seen[archiveKey(f.Path)] = true
+		err := s.extractStoredFile(x, stored, f, sums[path.Base(f.Path)], place)
+		if err = x.tolerate(f.Path, err); err != nil {
 			return fmt.Errorf("%s: %w", path.Base(f.Path), err)
+		}
+		if key := archiveKey(f.Path); place.unread != nil && place.trees[key] == nil && strings.HasPrefix(key, "volume_") {
+			unplaced = key
+		}
+	}
+	for _, tree := range slices.Sorted(maps.Keys(place.lost)) {
+		err := fmt.Errorf("%s: %w", step.StoragePath, place.lost[tree])
+		if unplaced != "" {
+			err = fmt.Errorf("%w, so archives such as %s are recovered as stored in %s", err, unplaced, place.volumeDir)
+		}
+		x.faults = append(x.faults, fault{step: x.step, tree: tree, err: err})
+	}
+	for _, key := range slices.Sorted(maps.Keys(place.trees)) {
+		// A plugin that has only its installer has no archive (#1025).
+		if !seen[key] && (item.Type != "plugin" || sidecar[key]) {
+			x.loseArchive(stored, key, place.trees[key], fmt.Errorf("%s: %s is not there", step.StoragePath, key))
 		}
 	}
 	return nil
 }
 
-func (s *Session) extractStoredFile(x *extractor, f storage.FileInfo, wantSum string, trees map[string]treeArchive, rawDir string) error {
-	rc, err := s.adapter.Read(f.Path)
+func (s *Session) extractStoredFile(x *extractor, item *contents.Item, f storage.FileInfo, wantSum string, place storedPlace) error {
+	key := archiveKey(f.Path)
+	trees, dir := place.trees[key], place.dir
+	if strings.HasPrefix(key, "volume_") {
+		dir = place.volumeDir
+	}
+	if len(trees) == 0 && !x.wanted(path.Join(dir, rawName(f.Path))) {
+		return nil
+	}
+	x.tree = metadataDir
+	fail := func(err error) error {
+		if x.ctx.Err() != nil {
+			return x.ctx.Err()
+		}
+		if len(trees) > 0 {
+			x.loseArchive(item, key, trees, fmt.Errorf("%s: %w", f.Path, err))
+		} else {
+			x.damaged[path.Join(dir, rawName(f.Path))] = err
+		}
+		return nil
+	}
+	rc, err := item.OpenStored(f)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	defer rc.Close()
 	hasher := sha256.New()
 	stored := io.TeeReader(rc, hasher)
 	plain, closeFn, localName, err := runner.OpenStoredStream(stored, path.Base(f.Path), s.passphrase)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	defer closeFn() //nolint:errcheck // read-only stream
 
-	if tree, ok := trees[archiveKey(localName)]; ok {
-		if err := x.untar(plain, tree); err != nil {
-			return err
-		}
+	if len(trees) > 0 {
+		err = x.untar(plain, trees...)
 	} else {
-		display := localName
-		switch {
-		case rawDir != "":
-			display = path.Join(rawDir, localName)
-		case len(trees) > 0:
-			display = path.Join(metadataDir, localName)
-		}
-		if x.wanted(display) {
-			if _, err := x.writeFile(display, plain, 0o644, f.ModTime); err != nil {
-				return err
-			}
-		}
+		_, err = x.writeFile(path.Join(dir, localName), plain, 0o644, f.ModTime)
+	}
+	if damaged := (damagedError{}); errors.As(err, &damaged) {
+		return fail(damaged.error)
+	}
+	if err != nil {
+		return err
 	}
 	// Drain what the reader did not need (tar padding, a skipped file) so
 	// the checksum covers the whole stored object.
-	if _, err := io.Copy(io.Discard, stored); err != nil {
-		return err
+	if _, err := io.Copy(io.Discard, &ctxReader{ctx: x.ctx, r: stored}); err != nil {
+		return damagedError{err}
 	}
 	if wantSum != "" {
 		if got := hex.EncodeToString(hasher.Sum(nil)); got != wantSum {
-			return fmt.Errorf("checksum mismatch: stored object is %s, backup recorded %s", got, wantSum)
+			return damagedError{fmt.Errorf("checksum mismatch: stored object is %s, backup recorded %s", got, wantSum)}
 		}
 	}
 	return nil
 }
 
-// untar extracts a classic tar archive under its tree prefix.
-func (x *extractor) untar(r io.Reader, tree treeArchive) error {
+// untar extracts a classic tar archive into each of its trees.
+func (x *extractor) untar(r io.Reader, trees ...treeArchive) error {
+	for _, tree := range trees {
+		x.filled[tree.prefix] = true
+	}
 	plain, closeFn, err := engine.DecompressingReader(r)
 	if err != nil {
-		return err
+		return damagedError{err}
 	}
 	defer closeFn() //nolint:errcheck // read-only stream
-	tr := tar.NewReader(plain)
+	end := &tarEnd{r: plain}
+	tr := tar.NewReader(end)
 	for {
+		if err := x.ctx.Err(); err != nil {
+			return err
+		}
+		// Zeros that end the last file are not the trailer. Next repeats an error.
+		_, _ = io.Copy(io.Discard, tr)
+		end.zeros = 0
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
+			if end.zeros < tarTrailer {
+				return damagedError{errors.New("read archive: it is cut off")}
+			}
 			return nil
 		}
 		if err != nil {
-			return fmt.Errorf("read archive: %w", err)
+			return damagedError{fmt.Errorf("read archive: %w", err)}
 		}
 		rel, err := cleanBackupPath(hdr.Name)
 		if err != nil {
 			x.skip(hdr.Name, err.Error())
 			continue
 		}
-		display := path.Join(tree.prefix, rel)
-		if tree.isFile {
-			display = tree.prefix
-		}
-		if display == "" || !x.wanted(display) {
-			continue
-		}
-		if isDir := hdr.Typeflag == tar.TypeDir; x.stale(display, isDir, hdr.Typeflag == tar.TypeSymlink) {
-			if !isDir {
-				x.report.Pruned++
-			}
-			continue
-		}
-		mode := os.FileMode(hdr.Mode).Perm() //nolint:gosec // tar modes are 12-bit
-		switch hdr.Typeflag {
-		case tar.TypeDir:
-			if err := x.mkdir(display, mode, hdr.ModTime); err != nil {
+		first := "" // where the content went that can be read only once
+		for _, tree := range trees {
+			if err := x.untarEntry(tr, hdr, rel, tree, &first); err != nil {
 				return err
 			}
-		case tar.TypeReg, tar.TypeRegA: //nolint:staticcheck // TypeRegA appears in archives written by old tar versions
-			if err := x.removeOwnLink(display); err != nil {
-				return err
-			}
-			if _, err := x.writeFile(display, tr, mode, hdr.ModTime); err != nil {
-				return err
-			}
-		case tar.TypeLink:
-			linkRel, err := cleanBackupPath(hdr.Linkname)
-			if err == nil && !filepath.IsLocal(filepath.FromSlash(linkRel)) {
-				err = fmt.Errorf("target %q is outside the item", hdr.Linkname)
-			}
-			if err != nil {
-				x.skip(display, "hard link: "+err.Error())
-				continue
-			}
-			if err := x.copyHardlink(display, path.Join(tree.prefix, linkRel), mode, hdr.ModTime); err != nil {
-				x.skip(display, "hard link: "+err.Error())
-			}
-		case tar.TypeSymlink:
-			x.recreateLink(display, hdr.Linkname)
-		default:
-			x.skip(display, fmt.Sprintf("special file (tar type %q) not recreated", hdr.Typeflag))
 		}
 	}
+}
+
+// tarTrailer is how many zero bytes end a tar archive.
+const tarTrailer = 1024
+
+// tarEnd counts the zero bytes at the end of what was read. tar.Reader takes an
+// archive that is cut off between two files for a whole one.
+type tarEnd struct {
+	r     io.Reader
+	zeros int
+}
+
+func (e *tarEnd) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	i := n
+	for i > 0 && p[i-1] == 0 {
+		i--
+	}
+	if i > 0 {
+		e.zeros = 0
+	}
+	e.zeros += n - i
+	return n, err
+}
+
+// untarEntry extracts one entry of an archive into one tree. A file's content is
+// copied from first when an earlier tree has it.
+func (x *extractor) untarEntry(tr *tar.Reader, hdr *tar.Header, rel string, tree treeArchive, first *string) error {
+	display := path.Join(tree.prefix, rel)
+	if tree.isFile {
+		display = tree.prefix
+	}
+	x.tree = tree.prefix
+	isDir := hdr.Typeflag == tar.TypeDir
+	if display == "" || !x.wanted(display) || x.hides(tree.prefix, display, isDir) {
+		return nil
+	}
+	if x.stale(tree.prefix, display, isDir, hdr.Typeflag == tar.TypeSymlink) {
+		if !isDir {
+			x.report.Pruned++
+		}
+		return nil
+	}
+	mode := os.FileMode(hdr.Mode).Perm() //nolint:gosec // tar modes are 12-bit
+	switch hdr.Typeflag {
+	case tar.TypeDir:
+		return x.mkdir(display, mode, hdr.ModTime)
+	case tar.TypeReg, tar.TypeRegA: //nolint:staticcheck // TypeRegA appears in archives written by old tar versions
+		if err := x.removeOwnLink(display); err != nil {
+			return err
+		}
+		if *first != "" {
+			return x.copyHardlink(display, *first, mode, hdr.ModTime)
+		}
+		*first = display
+		_, err := x.writeFile(display, tr, mode, hdr.ModTime)
+		return err
+	case tar.TypeLink:
+		linkRel, err := cleanBackupPath(hdr.Linkname)
+		if err == nil && !filepath.IsLocal(filepath.FromSlash(linkRel)) {
+			err = fmt.Errorf("target %q is outside the item", hdr.Linkname)
+		}
+		if err == nil {
+			err = x.copyHardlink(display, path.Join(tree.prefix, linkRel), mode, hdr.ModTime)
+		}
+		if err != nil {
+			x.skip(display, "hard link: "+err.Error())
+		}
+	case tar.TypeSymlink:
+		x.recreateLink(display, hdr.Linkname)
+	default:
+		x.skip(display, fmt.Sprintf("special file (tar type %q) not recreated", hdr.Typeflag))
+	}
+	return nil
+}
+
+// hides reports whether a path of a tree lies below the mount point of another
+// volume. All volumes share the item's folder, so it would replace, or be taken
+// for, a file of that volume.
+func (x *extractor) hides(tree, display string, isDir bool) bool {
+	below := x.mounts.Below("/" + tree)
+	if below == nil || strings.HasPrefix(display, metadataDir+"/") || !below("/"+display, isDir) {
+		return false
+	}
+	switch {
+	case isDir:
+	case !below("/"+display, true):
+		x.skip(display, "another volume of the container is mounted here")
+	default:
+		x.hidden[tree]++
+	}
+	return true
 }
 
 // removeOwnLink removes the link an earlier chain step recreated at display, so
@@ -723,7 +1191,9 @@ func (x *extractor) removeOwnLink(display string) error {
 func (x *extractor) recreateLink(display, linkname string) {
 	if reason := x.symlink(display, linkname); reason != "" {
 		x.skip(display, "symbolic link to "+linkname+": "+reason)
+		return
 	}
+	x.supplied(display, 0, time.Time{})
 }
 
 // symlink recreates a relative symbolic link that stays inside the item
@@ -812,65 +1282,108 @@ func (x *extractor) copyHardlink(display, linkTarget string, mode os.FileMode, m
 	return err
 }
 
-// readNewestListing reads the newest step's effective listing, so that earlier
-// steps do not write what was deleted, or became another type, before that step:
-// the same rule a daemon restore applies. Without a listing every step is
-// written in full.
-func (s *Session) readNewestListing(x *extractor, newest Point, item Item, trees map[string]treeArchive) error {
-	files, err := s.itemFiles(newest, item.Name)
-	if err != nil {
-		return err
-	}
-	x.listed, x.covered = map[string]listedKind{}, map[string]treeArchive{}
-	for _, f := range files {
-		if !isSidecar(f.Path) || !strings.HasSuffix(strings.TrimSuffix(f.Path, ".age"), engine.ListingSuffix) {
+// readListings reads the effective listing of each tree from the last step that
+// holds it, so that earlier steps do not write what was deleted, or became
+// another type, before that step: the same rule a daemon restore applies. A tree
+// without a listing is written in full from every step.
+func (s *Session) readListings(x *extractor, rd *contents.Reader, chain []Point, item Item, trees *itemTrees) error {
+	x.listed, x.covered, x.listedAt = map[string]listedKind{}, map[string]bool{}, map[string]int{}
+	held := map[string]bool{} // the trees that a later step holds
+	for i := len(chain) - 1; i >= 0; i-- {
+		if _, holds := chain[i].Item(item.Name); !holds {
 			continue
 		}
-		tree, ok := trees[archiveKey(f.Path)]
-		if !ok {
-			continue
+		if _, deduplicated, err := chain[i].manifestID(item.Name); deduplicated || err != nil {
+			continue // no lists beside its files
 		}
-		var listing engine.TarIndex
-		if err := s.readJSON(f.Path, bounded.IndexBytes, &listing); err != nil {
-			return fmt.Errorf("read listing %s: %w", f.Path, err)
+		stored, err := openItem(rd, chain[i], item)
+		if err != nil {
+			continue // extracting the step reports it
 		}
-		x.covered[archiveKey(f.Path)] = tree
-		for _, e := range listing.Files {
-			if rel, err := cleanBackupPath(e.Path); err == nil {
-				if tree.isFile {
-					x.listed[tree.prefix] = listedKind{linkKnown: true}
-				} else {
-					x.listed[path.Join(tree.prefix, rel)] = listedKind{dir: e.IsDir, link: e.IsSymlink, linkKnown: e.IsSymlink || listing.LinksMarked}
+		inStep := map[string]bool{}
+		for _, f := range stored.Files() {
+			if err := x.ctx.Err(); err != nil {
+				return err
+			}
+			var into []treeArchive
+			for _, tree := range trees.steps[i][archiveKey(f.Path)] {
+				if !held[tree.prefix] {
+					into = append(into, tree)
+					inStep[tree.prefix] = true
 				}
 			}
+			if len(into) == 0 || !contents.IsSidecar(f.Path, engine.ListingSuffix) {
+				continue
+			}
+			listing, err := stored.Index(path.Base(f.Path))
+			if err != nil {
+				x.miss("%s: read listing: %v; files deleted between backups may reappear", chain[i].StoragePath, err)
+				continue
+			}
+			for _, tree := range into {
+				x.takeListing(tree, listing)
+				x.listedAt[tree.prefix] = i
+			}
 		}
+		maps.Copy(held, inStep)
 	}
 	if len(x.covered) == 0 {
-		x.say("note: %s has no file listing, so files deleted between backups may reappear", newest.StoragePath)
+		x.say("note: %s has no file listing, so files deleted between backups may reappear", chain[len(chain)-1].StoragePath)
 	}
 	return nil
 }
 
+func (x *extractor) takeListing(tree treeArchive, listing engine.TarIndex) {
+	x.covered[tree.prefix] = true
+	x.eachListed(tree, listing, func(display string, e engine.TarIndexEntry) {
+		x.listed[display] = listedKind{
+			tree: tree.prefix, dir: e.IsDir && !tree.isFile, link: e.IsSymlink && !tree.isFile, linkKnown: e.IsSymlink || listing.LinksMarked || tree.isFile,
+			size: e.Size, modTime: parseTime(e.ModTime),
+		}
+	})
+}
+
+// eachListed visits the entries of a tree's list under their display paths,
+// without those that another volume hides.
+func (x *extractor) eachListed(tree treeArchive, list engine.TarIndex, visit func(display string, e engine.TarIndexEntry)) {
+	below := x.mounts.Below("/" + tree.prefix)
+	for _, e := range list.Files {
+		rel, err := cleanBackupPath(e.Path)
+		if err != nil {
+			continue
+		}
+		display := path.Join(tree.prefix, rel)
+		if tree.isFile {
+			display = tree.prefix
+		}
+		if below == nil || !below("/"+display, e.IsDir) {
+			visit(display, e)
+		}
+	}
+}
+
 // listedKind is what the newest listing says an entry is. linkKnown is false
 // for a listing of an earlier release, which does not say which are links.
-type listedKind struct{ dir, link, linkKnown bool }
+type listedKind struct {
+	tree                 string
+	dir, link, linkKnown bool
+	size                 int64
+	modTime              time.Time // zero when not recorded
+}
+
+// matches reports whether a recovered file has the size and time in the listing.
+func (k listedKind) matches(o origin) bool {
+	return !k.link && !k.modTime.IsZero() && k.size == o.size && k.modTime.Equal(o.modTime.Truncate(time.Second))
+}
 
 // stale reports whether an entry of an earlier chain step must not be written.
-func (x *extractor) stale(display string, isDir, isLink bool) bool {
-	if !x.older || !underAnyTree(display, x.covered) {
+// Only the listing of its own tree says so.
+func (x *extractor) stale(tree, display string, isDir, isLink bool) bool {
+	if !x.older || !x.covered[tree] {
 		return false
 	}
 	kind, listed := x.listed[display]
 	return !listed || kind.dir != isDir || kind.linkKnown && kind.link != isLink
-}
-
-func underAnyTree(display string, trees map[string]treeArchive) bool {
-	for _, t := range trees {
-		if t.prefix == "" || display == t.prefix || strings.HasPrefix(display, t.prefix+"/") {
-			return true
-		}
-	}
-	return false
 }
 
 // checkBootDrive applies flash.CheckRestoreTarget to a recovery folder. An

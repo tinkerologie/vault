@@ -193,7 +193,8 @@ func TestReplicatedRunCounts585(t *testing.T) {
 		{`{"items":[1,2]}`, "success", 0, 0, 0},
 		{`not json`, "success", 0, 0, 0},
 	} {
-		run := replicatedRun(7, "peer", rrp, tc.meta, 9, nil)
+		rrp.Metadata = tc.meta
+		run := replicatedRun(7, "peer", rrp, 9, nil)
 		if run.Status != tc.status || run.ItemsTotal != tc.total || run.ItemsDone != tc.done || run.ItemsFailed != tc.failedItems ||
 			run.JobID != 7 || run.BackupType != "incremental" || run.SizeBytes != 9 || !strings.Contains(run.Log, "peer") {
 			t.Errorf("%s: run = %+v", tc.meta, run)
@@ -372,12 +373,12 @@ func TestSyncSourcePeerRunOutcome585(t *testing.T) {
 	}
 
 	for status, wantStatus := range map[string]string{"completed": "success", "success": "success", "partial": "partial", "cancelled": "partial"} {
-		run := replicatedRun(1, "p", RemoteRestorePoint{}, "{}", 0, &RemoteRun{Status: status})
+		run := replicatedRun(1, "p", RemoteRestorePoint{}, 0, &RemoteRun{Status: status})
 		if run.Status != wantStatus {
 			t.Errorf("peer %s -> %s, want %s", status, run.Status, wantStatus)
 		}
 	}
-	if run := replicatedRun(1, "p", RemoteRestorePoint{}, "{}", 0, &RemoteRun{Status: "completed", ItemsFailed: 1}); run.Status != "partial" {
+	if run := replicatedRun(1, "p", RemoteRestorePoint{}, 0, &RemoteRun{Status: "completed", ItemsFailed: 1}); run.Status != "partial" {
 		t.Errorf("completed with failed items -> %s, want partial", run.Status)
 	}
 }
@@ -424,6 +425,8 @@ func TestSyncSourceDedupPoints585(t *testing.T) {
 	}{
 		{"dedup container", RemoteRestorePoint{ID: 1, BackupType: "full", StoragePath: "J/run1", Metadata: `{"items":1,"item_manifests":{"plex":"ab12"}}`}, true},
 		{"manifest id", RemoteRestorePoint{ID: 1, BackupType: "full", StoragePath: "J/run1", ManifestID: []byte{1, 2}}, true},
+		{"invalid manifest id", RemoteRestorePoint{ID: 1, BackupType: "full", StoragePath: "J/run1", Metadata: `{"items":1,"item_manifests":{"plex":null}}`}, true},
+		{"unreadable metadata", RemoteRestorePoint{ID: 1, BackupType: "full", StoragePath: "J/run1", Metadata: `{`}, false},
 		{"classic VM on a dedup destination", RemoteRestorePoint{ID: 1, BackupType: "full", StoragePath: "J/run1", Metadata: `{"items":1,"vm_checkpoints":{"win11":"c1"}}`}, false},
 		{"classic ZFS on a dedup destination", RemoteRestorePoint{ID: 1, BackupType: "full", StoragePath: "J/run1", Metadata: `{"items":1,"zfs_snapshots":{"tank/data":"s1"},"item_manifests":{"tank/data":""}}`}, false},
 	} {

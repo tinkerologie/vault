@@ -57,7 +57,7 @@ func newLegacyFlashFixture(t *testing.T, dedup bool) legacyFlashFixture {
 	if err != nil || len(rps) != 1 {
 		t.Fatalf("restore points = %v, %v", rps, err)
 	}
-	if strings.Contains(rps[0].Metadata, flash.MetadataKey) {
+	if strings.Contains(rps[0].Metadata, "flash_items") {
 		t.Fatalf("fixture point is not legacy: %s", rps[0].Metadata)
 	}
 	// As the real backup recorded it: the source was /boot.

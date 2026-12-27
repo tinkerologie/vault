@@ -224,7 +224,7 @@ func CandidatesFromRunLog(runLog string, rp db.RestorePoint) []Candidate {
 	if json.Unmarshal([]byte(runLog), &entries) != nil {
 		return nil
 	}
-	members, known := rp.BackedUpItems()
+	lacks := rp.Lacks()
 	seen := map[string]bool{}
 	var out []Candidate
 	for _, e := range entries {
@@ -235,10 +235,8 @@ func CandidatesFromRunLog(runLog string, rp db.RestorePoint) []Candidate {
 		if name == "" || kind == "" || seen[name] || (typ != "container" && typ != "folder") {
 			continue
 		}
-		if known {
-			if _, ok := members[name]; !ok {
-				continue
-			}
+		if lacks(name) {
+			continue
 		}
 		captured, _ := dump["captured"].(bool)
 		seen[name] = true

@@ -168,3 +168,30 @@ func TestContainerVolumePath(t *testing.T) {
 		}
 	}
 }
+
+// The listing leaves out exactly the files that picking them would not restore.
+func TestContainerMountsAgreeWithTheSelection(t *testing.T) {
+	t.Parallel()
+	dests := []string{"/config", "/config/cache/", "/config/cache/deep", "/config/app.conf", "/configuration", "/data", ""}
+	mounts := NewContainerMounts(dests)
+	for _, dest := range []string{"/config", "/config/cache", "/data"} {
+		below := mounts.Below(dest)
+		for _, rel := range []string{"a", "app.conf", "app.conf2", "cache", "cache/x", "cached/x", "deep", "deep/x", "cache/deep/x"} {
+			p := ContainerVolumePath(dest, rel)
+			_, restored := containerVolumeIncludes([]string{p}, dest, dests)
+			if covered := below != nil && below(p, false); covered == restored {
+				t.Errorf("%s in %s: covered %v, restored %v", p, dest, covered, restored)
+			}
+		}
+	}
+	if mounts.Below("/data") != nil {
+		t.Error("no mount is below /data")
+	}
+	below := mounts.Below("/config")
+	if below("/config/cache", true) || !below("/config/cache", false) || !below("/config/cache/deep", true) {
+		t.Error("a mount point is a directory of the volume around it, and of no other")
+	}
+	if root := NewContainerMounts([]string{"/", "/config"}).Below("/"); root("/etc/x", false) || !root("/config/x", false) {
+		t.Error("a mount at / has the same rule")
+	}
+}

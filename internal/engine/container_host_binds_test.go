@@ -66,7 +66,7 @@ func TestReviewClassicRestoreToDestinationKeepsProtectedHostBinds(t *testing.T) 
 	h := &ContainerHandler{cli: &fakeDocker458{}}
 	review, err := h.ReviewClassicRestore(trustedCtrcovContext(t), BackupItem{Name: "telegraf"},
 		[]ContainerBackupMetadata{{Inspect: config, Files: []string{"image.tar", volumeArchiveBase("/mnt/user/appdata/telegraf")},
-			Volumes: ctrcovJSON(t, []volumeManifestEntry{
+			Volumes: ctrcovJSON(t, []VolumeManifestEntry{
 				{Index: 0, Source: "/mnt/user/appdata/telegraf", BackedUp: true, Archive: volumeArchiveBase("/mnt/user/appdata/telegraf")},
 				{Index: 1, Source: "/", SkipReason: "host system path"},
 				{Index: 2, Source: "/var/run/docker.sock", SkipReason: "host system path"},

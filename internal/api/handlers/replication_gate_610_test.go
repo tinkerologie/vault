@@ -18,7 +18,7 @@ func TestReplicationUpdateMissingSourceWithSyncer610(t *testing.T) {
 	t.Parallel()
 	_, d := setupReplicationTest(t)
 	syncer := replication.NewSyncer(d, nil)
-	h := NewReplicationHandler(d, func() *replication.Syncer { return syncer }, make([]byte, 32), nil, nil)
+	h := NewReplicationHandler(d, func() *replication.Syncer { return syncer }, make([]byte, 32), replication.NewSources(d, nil, nil, nil))
 	req := httptest.NewRequest(http.MethodPut, "/replication/x", strings.NewReader(`{"schedule":"0 4 * * *"}`))
 	rctx := chi.NewRouteContext()
 	rctx.URLParams.Add("id", "424242")

@@ -278,7 +278,7 @@ func TestStorageUpdateAndDelete(t *testing.T) {
 	if got.Name != "renamed" {
 		t.Errorf("update not persisted: %+v", got)
 	}
-	if err := d.DeleteStorageDestination(id); err != nil {
+	if _, err := d.DeleteStorageDestination(id); err != nil {
 		t.Errorf("delete: %v", err)
 	}
 }

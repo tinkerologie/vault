@@ -18,19 +18,21 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tinkerologie/vault/internal/anomaly"
 	"github.com/tinkerologie/vault/internal/credentials"
 	"github.com/tinkerologie/vault/internal/crypto"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
-	"github.com/tinkerologie/vault/internal/maintlock"
+	destintake "github.com/tinkerologie/vault/internal/destinations"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
 type StorageHandler struct {
-	db             *db.DB
-	runner         *runner.Runner
+	db     *db.DB
+	runner *runner.Runner
+	// intake is Destination Intake, shared with the MCP adapter. Create, Update
+	// and Delete go through it.
+	intake         *destintake.Intake
 	serverKey      []byte
 	schedReload    ScheduleReloader
 	onConfigChange ConfigChangeHook
@@ -83,8 +85,8 @@ func (h *StorageHandler) MaintenanceLock() *sync.Mutex {
 
 // NewStorageHandler creates a storage destinations handler. serverKey is
 // used to re-seal the encryption passphrase after a database restore.
-func NewStorageHandler(database *db.DB, r *runner.Runner, serverKey []byte) *StorageHandler {
-	return &StorageHandler{db: database, runner: r, serverKey: serverKey}
+func NewStorageHandler(database *db.DB, r *runner.Runner, serverKey []byte, intake *destintake.Intake) *StorageHandler {
+	return &StorageHandler{db: database, runner: r, serverKey: serverKey, intake: intake}
 }
 
 // SetScheduleReloadHook installs the scheduler reload used after a DB restore.
@@ -138,61 +140,40 @@ func (h *StorageHandler) Create(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
-	dest.Name = strings.TrimSpace(dest.Name)
-	dest.Type = strings.TrimSpace(dest.Type)
-	if dest.Name == "" {
-		respondError(w, http.StatusBadRequest, "name is required")
-		return
-	}
-	if dest.Type == "" {
-		respondError(w, http.StatusBadRequest, "type is required")
-		return
-	}
-	if dest.StageBesideDestination && dest.Type != "local" {
-		respondError(w, http.StatusBadRequest, "stage_beside_destination is only supported for local storage destinations")
-		return
-	}
-	// Validate the config can construct a working adapter before persisting.
-	// Catches typos like type:"bogus", empty configs, malformed JSON in the
-	// config blob, and other misconfigurations that would otherwise sit in
-	// the dropdown as a permanently-broken destination.
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	saved, err := h.intake.Create(dest)
 	if err != nil {
-		respondError(w, http.StatusBadRequest, err.Error())
+		respondDestinationError(w, err)
 		return
 	}
-	storage.CloseAdapter(adapter)
-
-	if err := runner.CheckDedupLocation(h.db, dest); err != nil {
-		respondDedupLocationError(w, err)
-		return
-	}
-
-	id, err := h.db.CreateStorageDestination(dest)
-	if err != nil {
-		respondWriteError(w, err, "storage destination")
-		return
-	}
-	// Re-fetch the row so the response includes server-assigned timestamps
-	// and the canonical, redacted config blob (never the plaintext one the
-	// caller just sent — would leak passwords and S3 secret keys via the
-	// response body even though Get redacts).
-	saved, err := h.db.GetStorageDestination(id)
-	if err != nil {
-		respondInternalError(w, err)
-		return
-	}
+	// saved carries the server-assigned fields, and the response masks its
+	// config, which the caller sent in plaintext.
 	respondJSON(w, http.StatusCreated, storageResponseWithCapacity(saved))
-	h.broadcastConfigChange("storage")
-	h.notifyConfigChange()
 }
 
-func respondDedupLocationError(w http.ResponseWriter, err error) {
-	if errors.Is(err, runner.ErrDedupLocationShared) {
-		respondError(w, http.StatusConflict, err.Error())
+// respondDestinationError maps a Destination Intake error onto an HTTP status.
+func respondDestinationError(w http.ResponseWriter, err error) {
+	if ve, ok := errors.AsType[*destintake.ValidationError](err); ok {
+		respondError(w, http.StatusBadRequest, ve.Message)
 		return
 	}
-	respondInternalError(w, err)
+	if inUse, ok := errors.AsType[*destintake.InUseError](err); ok {
+		respondStorageInUse(w, inUse)
+		return
+	}
+	switch {
+	case errors.Is(err, destintake.ErrNotFound):
+		respondError(w, http.StatusNotFound, "not found")
+	case errors.Is(err, destintake.ErrReadOnlyLegacy), errors.Is(err, destintake.ErrReadOnlyLegacyDelete),
+		errors.Is(err, destintake.ErrBusy), errors.Is(err, destintake.ErrLocationEmptying),
+		errors.Is(err, runner.ErrDedupLocationShared):
+		respondError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, runner.ErrCleanupUnavailable):
+		respondError(w, http.StatusBadRequest, fmt.Sprintf("cannot delete backup files: %v. Nothing was deleted; delete the destination with \"Keep backup files\" instead", err))
+	case errors.Is(err, destintake.ErrNoRunner):
+		respondError(w, http.StatusServiceUnavailable, err.Error())
+	default:
+		respondWriteError(w, err, "storage destination")
+	}
 }
 
 func (h *StorageHandler) Get(w http.ResponseWriter, r *http.Request) {
@@ -213,23 +194,27 @@ func (h *StorageHandler) Update(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	existing, err := h.db.GetStorageDestination(id)
+	change, err := decodeDestinationChange(r.Body)
 	if err != nil {
-		respondError(w, http.StatusNotFound, "not found")
+		// A missing or read-only Destination is reported before a bad body.
+		if editErr := h.intake.CheckEditable(id); editErr != nil {
+			respondDestinationError(w, editErr)
+			return
+		}
+		respondError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if existing.IsReadOnlyLegacy() {
-		respondError(w, http.StatusConflict, "read-only legacy storage destinations cannot be modified")
+	saved, err := h.intake.Update(id, change)
+	if err != nil {
+		respondDestinationError(w, err)
 		return
 	}
-	// Decode into a partial payload so we can distinguish "field omitted"
-	// from "field explicitly set to empty". Previously the handler decoded
-	// into a zero-valued db.StorageDestination and wrote the whole row,
-	// which silently blanked name/type/dedup_enabled when the caller sent a
-	// partial body (e.g. {config:"..."}) — orphaning every job that pointed
-	// at the destination. dest.Type and dest.DedupEnabled are immutable
-	// after creation; we reject attempts to change them rather than
-	// silently ignore.
+	respondJSON(w, http.StatusOK, storageResponseWithCapacity(saved))
+}
+
+// decodeDestinationChange reads a partial edit, in which an omitted field
+// differs from one sent empty. Its error is safe to show to the caller.
+func decodeDestinationChange(body io.Reader) (destintake.Change, error) {
 	var patch struct {
 		Name                   *string `json:"name"`
 		Type                   *string `json:"type"`
@@ -241,91 +226,26 @@ func (h *StorageHandler) Update(w http.ResponseWriter, r *http.Request) {
 		// Raw so null (clear the override) differs from an omitted field.
 		CountsAsOffsite json.RawMessage `json:"counts_as_offsite"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
-		respondError(w, http.StatusBadRequest, "invalid JSON")
-		return
+	if err := json.NewDecoder(body).Decode(&patch); err != nil {
+		return destintake.Change{}, errors.New("invalid JSON")
 	}
-	if patch.Type != nil && strings.TrimSpace(*patch.Type) != existing.Type {
-		respondError(w, http.StatusBadRequest, "type cannot be changed after creation")
-		return
-	}
-	if patch.DedupEnabled != nil && *patch.DedupEnabled != existing.DedupEnabled {
-		respondError(w, http.StatusBadRequest, "dedup_enabled cannot be changed after creation")
-		return
-	}
-	if patch.Name != nil {
-		name := strings.TrimSpace(*patch.Name)
-		if name == "" {
-			respondError(w, http.StatusBadRequest, "name cannot be empty")
-			return
-		}
-		existing.Name = name
-	}
-	if patch.Config != nil {
-		// Reads never return sealed values, so one in a request is not ours to
-		// keep: it would be stored as if it were already encrypted.
-		if credentials.IsLocked(*patch.Config) {
-			respondError(w, http.StatusBadRequest, "config must not contain sealed values")
-			return
-		}
-		// The edit modal round-trips secrets as the "••••••••" marker. Keep the
-		// stored value for those, unless the edit moves the destination, which
-		// would hand the stored secret to the new server.
-		merged, mErr := credentials.MergeStorageEdit(existing.Type, existing.Type, *patch.Config, existing.Config)
-		if mErr != nil {
-			respondError(w, http.StatusBadRequest, mErr.Error())
-			return
-		}
-		before := existing
-		existing.Config = merged
-		// Re-validate; the user may have broken the config blob. Secrets that
-		// stay locked don't block saving other fields.
-		if err := storage.ValidateConfig(existing.Type, existing.Config); err != nil {
-			respondError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		if !runner.SameStorageLocation(before, existing) {
-			if err := runner.CheckDedupLocation(h.db, existing); err != nil {
-				respondDedupLocationError(w, err)
-				return
-			}
-		}
-	}
-	if patch.BackupDatabaseEnabled != nil {
-		existing.BackupDatabaseEnabled = *patch.BackupDatabaseEnabled
-	}
-	if patch.StageBesideDestination != nil {
-		if *patch.StageBesideDestination && existing.Type != "local" {
-			respondError(w, http.StatusBadRequest, "stage_beside_destination is only supported for local storage destinations")
-			return
-		}
-		existing.StageBesideDestination = *patch.StageBesideDestination
+	change := destintake.Change{
+		Name:                   patch.Name,
+		Type:                   patch.Type,
+		Config:                 patch.Config,
+		DedupEnabled:           patch.DedupEnabled,
+		BackupDatabaseEnabled:  patch.BackupDatabaseEnabled,
+		StageBesideDestination: patch.StageBesideDestination,
+		HealthCheckOnDemand:    patch.HealthCheckOnDemand,
 	}
 	if patch.CountsAsOffsite != nil {
 		override, ok := parseOffsiteOverride(patch.CountsAsOffsite)
 		if !ok {
-			respondError(w, http.StatusBadRequest, "counts_as_offsite must be true, false or null")
-			return
+			return destintake.Change{}, errors.New("counts_as_offsite must be true, false or null")
 		}
-		existing.CountsAsOffsite = override
+		change.CountsAsOffsite = &destintake.OffsiteOverride{Value: override}
 	}
-	if patch.HealthCheckOnDemand != nil {
-		// Switching it on also clears the periodic check's stale failure
-		// and breaker, atomically (#961).
-		existing.HealthCheckOnDemand = *patch.HealthCheckOnDemand
-	}
-	if err := h.db.UpdateStorageDestination(existing); err != nil {
-		respondWriteError(w, err, "storage destination")
-		return
-	}
-	saved, err := h.db.GetStorageDestination(id)
-	if err != nil {
-		respondInternalError(w, err)
-		return
-	}
-	respondJSON(w, http.StatusOK, storageResponseWithCapacity(saved))
-	h.broadcastConfigChange("storage")
-	h.notifyConfigChange()
+	return change, nil
 }
 
 // Delete handles DELETE /api/v1/storage/{id}. With force=true, dependent jobs
@@ -337,138 +257,36 @@ func (h *StorageHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if existing, err := h.db.GetStorageDestination(id); err == nil && existing.IsReadOnlyLegacy() {
-		respondError(w, http.StatusConflict, "read-only legacy storage destinations cannot be deleted")
-		return
-	} else if err != nil && !errors.Is(err, db.ErrNotFound) {
-		respondInternalError(w, err)
-		return
-	}
-
-	// Check for dependent jobs (Primary vs Secondary-only, #803 / ADR 0014).
-	jobCount, err := h.db.CountJobsByStorageDestID(id)
+	query := r.URL.Query()
+	out, err := h.intake.Delete(id, destintake.DeleteOptions{
+		Force: query.Get("force") == "true",
+		Files: query.Get("deleteFiles") == "true",
+	})
 	if err != nil {
-		respondInternalError(w, err)
+		respondDestinationError(w, err)
 		return
 	}
-	secondaryCount, err := h.db.CountSecondaryJobsByStorageDestID(id)
-	if err != nil {
-		respondInternalError(w, err)
-		return
+	body := map[string]any{}
+	if out.OrphanedRestorePoints > 0 {
+		body["orphaned_restore_points"] = out.OrphanedRestorePoints
 	}
-	// Restore Points stored here become unrestorable once the Destination is
-	// gone, even when no Job targets it any more (#857).
-	pointCount, err := h.db.CountRestorePointsByStorageDestID(id)
-	if err != nil {
-		respondInternalError(w, err)
-		return
+	if out.DisabledJobs > 0 {
+		body["disabled_jobs"] = out.DisabledJobs
+		body["disabled_notice"] = "dependent jobs were disabled and must be re-pointed at a storage destination"
 	}
-	// Refuse before the destructive file cleanup below; the delete re-checks
-	// inside its own transaction in any case.
-	force := r.URL.Query().Get("force") == "true"
-	deleteFiles := r.URL.Query().Get("deleteFiles") == "true"
-	if (jobCount > 0 || pointCount > 0) && !force && deleteFiles {
-		respondStorageInUse(w, jobCount, secondaryCount, pointCount)
-		return
+	if out.DetachedJobs > 0 {
+		body["detached_jobs"] = out.DetachedJobs
+		body["detached_notice"] = "secondary destination was detached from affected jobs without disabling them"
 	}
-
-	// Claim the Destination exclusively (ADR 0006) for the whole delete, file
-	// cleanup included, so no Backup Run, import or replication sync can use
-	// it or record a Restore Point on it while it goes away (#857).
-	release, claimed := maintlock.TryExclusiveDestination(h.db, id)
-	if !claimed {
-		respondError(w, http.StatusConflict, "storage destination is in use by a backup, import or maintenance task; try again when it finishes")
-		return
+	if out.CleanupErr != nil {
+		body["cleanup_error"] = out.CleanupErr.Error()
 	}
-	defer release()
-
-	// Optionally delete backup files from storage. The cleanup removes only
-	// Vault-managed restore points (#514). When it cannot run at all (the
-	// destination is missing or its config is invalid, such as an unsafe
-	// local root) the request fails before the record is deleted, so the
-	// user can retry with "Keep backup files". A partial cleanup still
-	// deletes the record and reports cleanup_error instead of success.
-	var cleanupErr error
-	if deleteFiles {
-		dest, err := h.db.GetStorageDestination(id)
-		if err != nil {
-			if errors.Is(err, db.ErrNotFound) {
-				respondError(w, http.StatusNotFound, "not found")
-				return
-			}
-			respondInternalError(w, err)
-			return
-		}
-		if h.runner == nil {
-			respondError(w, http.StatusServiceUnavailable, "runner not configured")
-			return
-		}
-		if err := h.runner.CleanupStorageDestinationHeld(dest); err != nil {
-			if errors.Is(err, runner.ErrCleanupUnavailable) {
-				respondError(w, http.StatusBadRequest, fmt.Sprintf("cannot delete backup files: %v. Nothing was deleted; delete the destination with \"Keep backup files\" instead", err))
-				return
-			}
-			log.Printf("Warning: failed to clean up files for storage %d: %s", id, err.Error()) // #nosec G706 //nolint:gosec // id is int64 from URL param
-			cleanupErr = err
-		}
-	}
-
-	// Forced delete with dependents: disable them and clear the reference
-	// before the destination row disappears. Leaving them enabled pointed a
-	// scheduled job at a destination that no longer exists — the UI showed
-	// "Unknown" and the scheduler kept firing runs that could never write.
-	disabled := 0
-	if force && jobCount > 0 {
-		var disableErr error
-		if disabled, disableErr = h.db.DisableJobsByStorageDestID(id); disableErr != nil {
-			respondInternalError(w, disableErr)
-			return
-		}
-	}
-
-	// Without force, re-check inside the delete's write transaction: a backup
-	// or import may have recorded a Restore Point here since the count above.
-	deleteDest := h.db.DeleteStorageDestinationUnlessInUse
-	if force {
-		deleteDest = h.db.DeleteStorageDestination
-	}
-	if err := deleteDest(id); err != nil {
-		var inUse *db.StorageDestinationInUseError
-		if errors.As(err, &inUse) {
-			respondStorageInUse(w, inUse.PrimaryJobs, secondaryCount, inUse.RestorePoints)
-			return
-		}
-		respondInternalError(w, err)
-		return
-	}
-	if disabled > 0 || secondaryCount > 0 || pointCount > 0 || cleanupErr != nil {
-		body := map[string]any{"deleted": true}
-		if pointCount > 0 {
-			body["orphaned_restore_points"] = pointCount
-		}
-		if disabled > 0 {
-			log.Printf("storage: deleted destination %d and disabled %d dependent job(s)", id, disabled) // #nosec G706 //nolint:gosec // ids are ints, not request-controlled strings
-			body["disabled_jobs"] = disabled
-			body["disabled_notice"] = "dependent jobs were disabled and must be re-pointed at a storage destination"
-		}
-		if secondaryCount > 0 {
-			log.Printf("storage: deleted destination %d and detached %d secondary job reference(s) without disabling jobs", id, secondaryCount) // #nosec G706 //nolint:gosec // ids are ints
-			body["detached_jobs"] = secondaryCount
-			body["detached_notice"] = "secondary destination was detached from affected jobs without disabling them"
-		}
-		if cleanupErr != nil {
-			body["cleanup_error"] = cleanupErr.Error()
-		}
-		respondJSON(w, http.StatusOK, body)
-	} else {
+	if len(body) == 0 {
 		w.WriteHeader(http.StatusNoContent)
+		return
 	}
-	h.broadcastConfigChange("storage")
-	h.notifyConfigChange()
-	h.broadcastConfigChange("jobs")
-	if h.runner != nil {
-		h.runner.Broadcast(anomaly.ScopeDeletedEvent("destination_id", id))
-	}
+	body["deleted"] = true
+	respondJSON(w, http.StatusOK, body)
 }
 
 func (h *StorageHandler) TestConnection(w http.ResponseWriter, r *http.Request) {
@@ -1721,16 +1539,16 @@ func (h *StorageHandler) RefreshCapacity(w http.ResponseWriter, r *http.Request)
 
 // respondStorageInUse answers 409 for a Destination delete refused because
 // Primary Jobs use it or Restore Points are still stored on it.
-func respondStorageInUse(w http.ResponseWriter, primaryJobs, secondaryJobs, restorePoints int) {
+func respondStorageInUse(w http.ResponseWriter, use *destintake.InUseError) {
 	msg := "storage destination has dependent jobs"
-	if primaryJobs == 0 {
+	if use.PrimaryJobs == 0 {
 		msg = "storage destination holds restore points"
 	}
 	respondJSON(w, http.StatusConflict, map[string]any{
 		"error":               msg,
-		"job_count":           primaryJobs,
-		"primary_job_count":   primaryJobs,
-		"secondary_job_count": secondaryJobs,
-		"restore_point_count": restorePoints,
+		"job_count":           use.PrimaryJobs,
+		"primary_job_count":   use.PrimaryJobs,
+		"secondary_job_count": use.SecondaryJobs,
+		"restore_point_count": use.RestorePoints,
 	})
 }

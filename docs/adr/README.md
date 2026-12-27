@@ -43,3 +43,5 @@ See the [glossary](../../GLOSSARY.md), [implementation context](../../CONTEXT.md
 - [0019: One Backup Run pipeline with Stop Unit capture](0019-one-backup-run-pipeline-with-stop-unit-capture.md) (amends 0014)
 
 - [0020: Symbolic links as an additive record in the dedup manifest](0020-symbolic-links-as-an-additive-manifest-record.md)
+
+- [0021: Share Destination mutation policy across REST and MCP](0021-shared-destination-intake.md)

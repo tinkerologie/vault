@@ -48,7 +48,7 @@ import { api } from '../lib/api.js'
 import Jobs from './Jobs.svelte'
 
 // The daemon treats retention_count / retention_days of 0 as "no limit"
-// (internal/runner protectedRestorePointIDs); the Job Editor must keep a
+// (internal/retention); the Job Editor must keep a
 // saved 0 as 0 instead of reopening it as the new-Job defaults (#899).
 const dest = { id: 10, name: 'Local', type: 'local', read_only: false, dedup_enabled: false }
 const noLimitJob = {

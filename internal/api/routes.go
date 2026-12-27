@@ -17,11 +17,13 @@ import (
 	"github.com/go-chi/httprate"
 
 	"github.com/tinkerologie/vault/internal/api/handlers"
+	destintake "github.com/tinkerologie/vault/internal/destinations"
 	jobintake "github.com/tinkerologie/vault/internal/jobs"
 	"github.com/tinkerologie/vault/internal/logx"
 	mcpserver "github.com/tinkerologie/vault/internal/mcp"
 	"github.com/tinkerologie/vault/internal/memlimit"
 	"github.com/tinkerologie/vault/internal/release"
+	"github.com/tinkerologie/vault/internal/replication"
 	"github.com/tinkerologie/vault/internal/restorerequest"
 	"github.com/tinkerologie/vault/web"
 )
@@ -162,15 +164,26 @@ func (s *Server) setupRoutes() *chi.Mux {
 			r.Get("/latest", releaseH.Latest)
 		})
 
-		storageH := handlers.NewStorageHandler(s.db, s.runner, s.config.ServerKey)
-		s.storageHandler = storageH
-		settingsH.SetMaintenanceLock(storageH.MaintenanceLock())
-		storageH.SetScheduleReloadHook(func() error {
+		// The reloader is late-bound because routes are built before the
+		// scheduler exists.
+		reloadScheduler := func() error {
 			if s.schedReload != nil {
 				return s.schedReload()
 			}
 			return nil
-		})
+		}
+		// One Destination Intake, shared by REST and MCP. The hook is
+		// late-bound: the daemon sets it after routes are built.
+		configChanged := func() {
+			if s.configChangeHook != nil {
+				s.configChangeHook()
+			}
+		}
+		destinations := destintake.New(s.db, s.runner, reloadScheduler, configChanged)
+		storageH := handlers.NewStorageHandler(s.db, s.runner, s.config.ServerKey, destinations)
+		s.storageHandler = storageH
+		settingsH.SetMaintenanceLock(storageH.MaintenanceLock())
+		storageH.SetScheduleReloadHook(reloadScheduler)
 		r.Route("/storage", func(r chi.Router) {
 			// Storage CRUD is allowed in replica mode — replicas need
 			// storage destinations configured for replication targets.
@@ -222,15 +235,9 @@ func (s *Server) setupRoutes() *chi.Mux {
 		// One Job Intake module, shared by the REST handlers below and the
 		// MCP adapter further down. Sharing the instance is what makes "REST
 		// and MCP enforce the same policy" structural rather than a
-		// convention a later caller can quietly break. The reloader is
-		// late-bound because routes are built before the scheduler exists.
-		reloadScheduler := func() error {
-			if s.schedReload != nil {
-				return s.schedReload()
-			}
-			return nil
-		}
+		// convention a later caller can quietly break.
 		intake := jobintake.New(s.db, s.runner, reloadScheduler, s.configChangeHook, browseH.ValidatePath)
+		intake.SetEmptyingCheck(destinations.EmptyingFiles)
 		s.jobIntake = intake
 
 		jobH := handlers.NewJobHandler(s.db, s.runner, reloadScheduler, intake)
@@ -490,12 +497,9 @@ func (s *Server) setupRoutes() *chi.Mux {
 		r.Get("/presets/exclusions", presetsH.GetExclusions)
 		r.Get("/presets/flash", presetsH.GetFlash)
 
-		replH := handlers.NewReplicationHandler(s.db, s.Syncer, s.config.ServerKey, func() error {
-			if s.schedReload != nil {
-				return s.schedReload()
-			}
-			return nil
-		}, s.runner)
+		// One path for changes to Replication Sources, shared by REST and MCP.
+		sources := replication.NewSources(s.db, s.runner, reloadScheduler, configChanged)
+		replH := handlers.NewReplicationHandler(s.db, s.Syncer, s.config.ServerKey, sources)
 		s.replicationHandler = replH
 		r.Route("/replication", func(r chi.Router) {
 			r.Get("/", replH.List)
@@ -522,7 +526,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 		r.Get("/jobs/{id}/baseline", anomalyH.GetBaseline)
 		r.Get("/destinations/{id}/capacity-trajectory", anomalyH.GetTrajectory)
 
-		recoveryH := handlers.NewRecoveryHandler(s.db, s.config.Version)
+		recoveryH := handlers.NewRecoveryHandler(s.db, s.config.Version, destinations)
 		s.recoveryHandler = recoveryH
 		// Share the restore lifecycle lock: a path remap must never commit
 		// while restore-db is swapping the database file out from under it.
@@ -573,7 +577,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 			r.With(LocalOnly, ExtendWriteDeadline(handlers.RestoreApprovalWriteTimeout)).Post(restoreRequestRoute+"/approve", requests.Approve)
 			r.With(LocalOnly, ExtendWriteDeadline(handlers.RestoreApprovalWriteTimeout)).Post(restoreRequestRoute+"/review", requests.ReviewMetadata)
 			r.With(LocalOnly).Post("/restore-runs/{runID}/stop", requests.StopRun)
-			s.mcp = mcpserver.New(s.db, s.runner, intake, mcpserver.Config{
+			s.mcp = mcpserver.New(s.db, s.runner, intake, destinations, sources, mcpserver.Config{
 				Version: s.config.Version, ReadOnly: s.config.ReadOnly, RestoreRequests: s.restoreRequests,
 			})
 			assistantKeys.SetRevokeHook(s.mcp.CloseAssistant)

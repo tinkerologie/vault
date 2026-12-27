@@ -11,6 +11,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/engine"
+	"github.com/tinkerologie/vault/internal/retention"
 )
 
 func TestCaptureZFSResultB458(t *testing.T) {
@@ -75,23 +76,23 @@ func TestEnforceRetentionAdapterErrorAndCancelB458(t *testing.T) {
 		t.Fatal(err)
 	}
 	b458SeedRPs(t, d, jobID, 3)
-	bad := db.StorageDestination{Type: "bogus-type", Config: "{}"}
+	bad := db.StorageDestination{ID: dest.ID, Type: "bogus-type", Config: "{}"}
 
 	// Cancelled context: sweep stops before deleting anything.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	r.enforceRetention(ctx, bad, jobID, 1, 0)
-	r.enforceRetentionLTR(ctx, bad, jobID, LTRPolicy{KeepLatest: 1})
+	enforcePolicy(ctx, r, bad, jobID, retention.Policy{Count: 1})
+	enforcePolicy(ctx, r, bad, jobID, retention.Policy{Latest: 1})
 	if rps, _ := d.ListRestorePoints(jobID); len(rps) != 3 {
 		t.Fatalf("cancelled sweep deleted rows: %d left", len(rps))
 	}
 
 	// Adapter failure: rows are still pruned in the database.
-	r.enforceRetention(context.Background(), bad, jobID, 2, 0)
+	enforcePolicy(context.Background(), r, bad, jobID, retention.Policy{Count: 2})
 	if rps, _ := d.ListRestorePoints(jobID); len(rps) != 2 {
 		t.Fatalf("retention kept %d, want 2", len(rps))
 	}
-	r.enforceRetentionLTR(context.Background(), bad, jobID, LTRPolicy{KeepLatest: 1})
+	enforcePolicy(context.Background(), r, bad, jobID, retention.Policy{Latest: 1})
 	if rps, _ := d.ListRestorePoints(jobID); len(rps) != 1 {
 		t.Fatalf("LTR retention kept %d, want 1", len(rps))
 	}
@@ -99,33 +100,28 @@ func TestEnforceRetentionAdapterErrorAndCancelB458(t *testing.T) {
 
 func TestReadItemSidecarBranchesB458(t *testing.T) {
 	r, d, storageDir := setupTestRunner(t)
-	dest := createLocalDest(t, d, storageDir)
 	adapter := b458LocalAdapter(t, storageDir)
 	idx := `{"version":1,"archive":"data.tar","files":[{"path":"a","size":1,"mode":"0644","modtime":"2026-01-01T00:00:00Z"}]}`
 
 	// Missing item directory: list error.
-	if _, ok := r.ReadItemSidecar(dest, db.RestorePoint{StoragePath: "nope"}, "item", engine.IndexSuffix); ok {
+	if _, ok := r.readItemSidecar(adapter, db.RestorePoint{StoragePath: "nope"}, "item", engine.IndexSuffix, ""); ok {
 		t.Fatal("missing directory should not yield a sidecar")
-	}
-	// Adapter construction failure.
-	if _, ok := r.ReadItemSidecar(db.StorageDestination{Type: "bogus-type"}, db.RestorePoint{}, "item", engine.IndexSuffix); ok {
-		t.Fatal("bogus adapter should not yield a sidecar")
 	}
 
 	// Plain sidecar next to a subdirectory.
 	b458WriteFile(t, filepath.Join(storageDir, "rp1", "item", "sub", "x"), "x")
 	b458WriteFile(t, filepath.Join(storageDir, "rp1", "item", "data.tar"+engine.IndexSuffix), idx)
-	if got, ok := r.ReadItemSidecar(dest, db.RestorePoint{StoragePath: "rp1"}, "item", engine.IndexSuffix); !ok || len(got.Files) != 1 {
+	if got, ok := r.readItemSidecar(adapter, db.RestorePoint{StoragePath: "rp1"}, "item", engine.IndexSuffix, ""); !ok || len(got.Files) != 1 {
 		t.Fatalf("plain sidecar: ok=%v idx=%+v", ok, got)
 	}
 	// No candidate for a different suffix.
-	if _, ok := r.ReadItemSidecar(dest, db.RestorePoint{StoragePath: "rp1"}, "item", engine.ListingSuffix); ok {
+	if _, ok := r.readItemSidecar(adapter, db.RestorePoint{StoragePath: "rp1"}, "item", engine.ListingSuffix, ""); ok {
 		t.Fatal("no listing sidecar expected")
 	}
 
 	// Corrupt sidecar fails to decode.
 	b458WriteFile(t, filepath.Join(storageDir, "rp2", "item", "data.tar"+engine.IndexSuffix), "{bad")
-	if _, ok := r.ReadItemSidecar(dest, db.RestorePoint{StoragePath: "rp2"}, "item", engine.IndexSuffix); ok {
+	if _, ok := r.readItemSidecar(adapter, db.RestorePoint{StoragePath: "rp2"}, "item", engine.IndexSuffix, ""); ok {
 		t.Fatal("corrupt sidecar should fail")
 	}
 
@@ -154,15 +150,15 @@ func TestWriteManifestFailuresB458(t *testing.T) {
 	ctx := context.Background()
 
 	// Adapter construction failure.
-	r.writeManifest(ctx, db.StorageDestination{Type: "bogus-type"}, "wm/r0", job, nil, 1, "full", 0, 0, 0, nil, nil, "ts", "")
+	r.writeManifest(ctx, db.StorageDestination{Type: "bogus-type"}, "wm/r0", job, nil, 1, db.RestorePointRecord{BackupType: "full"}, "ts", "")
 	// Write failure: path escapes the destination root.
-	r.writeManifest(ctx, dest, "../escape", job, nil, 1, "full", 0, 0, 0, nil, nil, "ts", "pw")
+	r.writeManifest(ctx, dest, "../escape", job, nil, 1, db.RestorePointRecord{BackupType: "full"}, "ts", "pw")
 	if _, err := os.Stat(filepath.Join(filepath.Dir(storageDir), "escape")); !os.IsNotExist(err) {
 		t.Fatalf("manifest must not be written outside the root: %v", err)
 	}
 	// Age-encrypted manifest with checksums and item manifests.
 	r.writeManifest(ctx, dest, "wm/r1", job, []db.JobItem{{ItemName: "a", ItemType: "folder", Settings: `{"path":"/x"}`}},
-		1, "full", 1, 0, 10, map[string]map[string]string{"a": {"f": "h"}}, map[string]string{"a": strings.Repeat("00", 32)}, "ts", "pw")
+		1, db.RestorePointRecord{BackupType: "full", ItemsDone: 1, SizeBytes: 10, Checksums: map[string]map[string]string{"a": {"f": "h"}}, ItemManifests: map[string]string{"a": strings.Repeat("00", 32)}}, "ts", "pw")
 	raw, err := os.ReadFile(filepath.Join(storageDir, "wm", "r1", "manifest.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -176,7 +172,7 @@ func TestWriteManifestFailuresB458(t *testing.T) {
 	dedupDir := t.TempDir()
 	dd := makeDedupDest(t, d, dedupDir)
 	b458WriteFile(t, filepath.Join(dedupDir, "_vault", "repo.json"), "garbage")
-	r.writeManifest(ctx, dd, "wm/r2", job, nil, 1, "full", 0, 0, 0, nil, nil, "ts", "")
+	r.writeManifest(ctx, dd, "wm/r2", job, nil, 1, db.RestorePointRecord{BackupType: "full"}, "ts", "")
 	if _, err := os.Stat(filepath.Join(dedupDir, "wm", "r2", "manifest.json")); !os.IsNotExist(err) {
 		t.Fatalf("manifest should not be written when dedup repo cannot open: %v", err)
 	}
@@ -208,7 +204,7 @@ func TestRunDedupGCBranchesB458(t *testing.T) {
 		t.Fatalf("list rps: %v", err)
 	}
 	var existing string
-	if id, ok := ResolveItemManifestID(rps[0], "src"); ok {
+	if id, ok, _ := rps[0].ItemManifest("src"); ok {
 		existing = hex.EncodeToString(id[:])
 	}
 	runID, _ := d.CreateJobRun(db.JobRun{JobID: jobID, Status: "completed", BackupType: "full"})

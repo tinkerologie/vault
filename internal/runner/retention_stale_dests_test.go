@@ -2,13 +2,16 @@ package runner
 
 import (
 	"context"
+	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/maintlock"
 )
 
 // Retention on Destinations that still hold a Job's Restore Points but are no
@@ -188,7 +191,7 @@ func TestStaleDestinationRetentionSkipsUnusableDestination(t *testing.T) {
 		{
 			name: "deleted",
 			spoil: func(t *testing.T, f *staleDestFixture) {
-				if err := f.d.DeleteStorageDestination(f.destA.ID); err != nil {
+				if _, err := f.d.DeleteStorageDestination(f.destA.ID); err != nil {
 					t.Fatalf("DeleteStorageDestination: %v", err)
 				}
 			},
@@ -421,7 +424,7 @@ func TestStaleDestinationRetentionRechecksUnderLock(t *testing.T) {
 		{
 			name: "deleted keeping its files",
 			change: func(t *testing.T, f *staleDestFixture) {
-				if err := f.d.DeleteStorageDestination(f.destA.ID); err != nil {
+				if _, err := f.d.DeleteStorageDestination(f.destA.ID); err != nil {
 					t.Fatalf("DeleteStorageDestination: %v", err)
 				}
 			},
@@ -551,4 +554,128 @@ func TestDeleteRestorePointsHeldStopsWhenProceedRefuses(t *testing.T) {
 		t.Fatalf("result = %+v, want stopped after 1 deleted", res)
 	}
 	assertPointIDs(t, "A after a stopped sweep", f.pointIDsOn(t, f.destA.ID), f.onA[1].ID)
+}
+
+// Points on a Destination no sweep deletes from stay, so the sweep of another
+// Destination leaves their ancestors, files included (#1079).
+func TestRetentionKeepsAncestorsOfPointsOnReadOnlyDestination(t *testing.T) {
+	f := newStaleDestFixture(t, db.Job{RetentionCount: 1}, 0)
+	dirB := t.TempDir()
+	full := f.seedPoint(t, f.destB.ID, dirB, 5*24*time.Hour)
+	expired := f.seedPoint(t, f.destB.ID, dirB, 4*24*time.Hour)
+	f.seedChainPoint(t, f.destA.ID, f.dirA, 3*24*time.Hour, full.ID)
+	f.seedPoint(t, f.destA.ID, f.dirA, 2*24*time.Hour)
+	newest := f.seedPoint(t, f.destB.ID, dirB, 24*time.Hour)
+	job, err := f.d.GetJob(f.jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []struct {
+		readOnly bool
+		left     []int64
+	}{
+		{true, []int64{newest.ID, full.ID}},
+		{false, []int64{newest.ID}},
+	} {
+		if _, err := f.d.Exec(`UPDATE storage_destinations SET read_only = ? WHERE id = ?`, want.readOnly, f.destA.ID); err != nil {
+			t.Fatal(err)
+		}
+		// Once A can be swept, its points go first and the ancestor after them.
+		f.r.enforceStaleDestinationRetention(t.Context(), f.jobID, 0, []int64{f.destB.ID})
+		f.r.enforceRetention(t.Context(), f.destB, job)
+		if got := f.pointIDsOn(t, f.destB.ID); !slices.Equal(got, want.left) {
+			t.Errorf("points left = %v, want %v (full %d, expired %d)", got, want.left, full.ID, expired.ID)
+		}
+	}
+}
+
+// A former Destination that does not answer keeps its points, so the sweep of
+// the Primary leaves what they need. It goes once they are gone (#1079).
+func TestRetentionWaitsForPointsOnSkippedDestination(t *testing.T) {
+	f := newStaleDestFixture(t, db.Job{KeepLatest: 1}, 0)
+	dirB := t.TempDir()
+	const day = 24 * time.Hour
+	full1 := f.seedPoint(t, f.destB.ID, dirB, 4*day)
+	f.seedChainPoint(t, f.destA.ID, f.dirA, 3*day, full1.ID)
+	full3 := f.seedPoint(t, f.destA.ID, f.dirA, 2*day)
+	full4 := f.seedPoint(t, f.destB.ID, dirB, day)
+	job, err := f.d.GetJob(f.jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sweep := func() {
+		t.Helper()
+		f.r.enforceRetention(t.Context(), f.destB, job)
+		f.r.enforceStaleDestinationRetention(t.Context(), f.jobID, 0, []int64{f.destB.ID})
+	}
+
+	away := f.dirA + "-away"
+	if err := os.Rename(f.dirA, away); err != nil {
+		t.Fatal(err)
+	}
+	sweep()
+	assertPointIDs(t, "Primary while the former Destination is away", f.pointIDsOn(t, f.destB.ID), full4.ID, full1.ID)
+
+	if err := os.Rename(away, f.dirA); err != nil {
+		t.Fatal(err)
+	}
+	sweep()
+	assertPointIDs(t, "former Destination once it is back", f.pointIDsOn(t, f.destA.ID), full3.ID)
+	sweep()
+	assertPointIDs(t, "Primary after the next sweep", f.pointIDsOn(t, f.destB.ID), full4.ID)
+}
+
+// The Restore Point list marks what the sweep keeps for others, also for points
+// on a Destination that no sweep deletes from (#1079).
+func TestRetainedForChainAgreesWithTheSweep(t *testing.T) {
+	f := newStaleDestFixture(t, db.Job{RetentionCount: 1}, 0)
+	dirB := t.TempDir()
+	const day = 24 * time.Hour
+	full := f.seedPoint(t, f.destB.ID, dirB, 5*day)
+	f.seedChainPoint(t, f.destA.ID, f.dirA, 3*day, full.ID)
+	f.seedPoint(t, f.destA.ID, f.dirA, 2*day)
+	f.seedPoint(t, f.destB.ID, dirB, day)
+	if _, err := f.d.Exec(`UPDATE storage_destinations SET read_only = 1 WHERE id = ?`, f.destA.ID); err != nil {
+		t.Fatal(err)
+	}
+	job, err := f.d.GetJob(f.jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	points, err := f.d.ListRestorePoints(f.jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	annotated, err := AnnotateRestorePoints(t.Context(), f.d, job, points)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range annotated {
+		if want := a.ID == full.ID; a.RetentionPreserved != want || (want && a.RetentionPreservedFor != 1) {
+			t.Errorf("point %d is marked retained: %v, for %d; want %v", a.ID, a.RetentionPreserved, a.RetentionPreservedFor, want)
+		}
+	}
+}
+
+// Points are judged only once the Destination is claimed, because the holder may
+// still add or delete some.
+func TestRetentionEvaluatesUnderTheClaim(t *testing.T) {
+	f := newStaleDestFixture(t, db.Job{RetentionCount: 1}, 2)
+	job, err := f.d.GetJob(f.jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs strings.Builder
+	prev := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	release, claimed := maintlock.TryExclusiveDestination(f.d, f.destA.ID)
+	if !claimed {
+		t.Fatal("could not claim the Destination")
+	}
+	f.r.enforceRetention(t.Context(), f.destA, job)
+	release()
+	if out := logs.String(); !strings.Contains(out, "deferring retention sweep") || strings.Contains(out, "keeping ") {
+		t.Errorf("a held Destination was evaluated:\n%s", out)
+	}
 }

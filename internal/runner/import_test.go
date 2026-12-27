@@ -17,7 +17,7 @@ import (
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
-func setupTestRunner(t *testing.T) (*Runner, *db.DB, string) {
+func setupTestRunner(t testing.TB) (*Runner, *db.DB, string) {
 	t.Helper()
 	dbPath := filepath.Join(t.TempDir(), "test.db")
 	database, err := db.Open(dbPath)
@@ -680,7 +680,7 @@ func TestCleanupJobStorage(t *testing.T) {
 }
 
 // TestImportBackupsRejectsNewerManifestVersion — a manifest written by a
-// newer Vault (version > manifestVersionCurrent) must be skipped with a
+// newer Vault (version > db.ManifestVersionCurrent) must be skipped with a
 // clear log line instead of being silently mis-parsed as a legacy manifest,
 // while current-version manifests continue to import.
 func TestImportBackupsRejectsNewerManifestVersion(t *testing.T) {
@@ -690,13 +690,13 @@ func TestImportBackupsRejectsNewerManifestVersion(t *testing.T) {
 
 	backups := []map[string]any{
 		{
-			"version":      float64(manifestVersionCurrent + 1),
+			"version":      float64(db.ManifestVersionCurrent + 1),
 			"job_name":     "future-job",
 			"storage_path": "future-job/1_2026-01-15_020000",
 			"backup_type":  "full",
 		},
 		{
-			"version":      float64(manifestVersionCurrent),
+			"version":      float64(db.ManifestVersionCurrent),
 			"job_name":     "current-job",
 			"storage_path": "current-job/1_2026-01-15_020000",
 			"backup_type":  "full",
@@ -729,7 +729,7 @@ func TestScanAndImportAgeEncryptedManifest(t *testing.T) {
 	}
 
 	manifest := map[string]any{
-		"version":           float64(manifestVersionCurrent),
+		"version":           float64(db.ManifestVersionCurrent),
 		"job_name":          "age-job",
 		"run_id":            float64(1),
 		"items_done":        float64(1),
@@ -862,7 +862,7 @@ func TestScanAndImportDedupEncryptedManifest(t *testing.T) {
 	}
 
 	manifest := map[string]any{
-		"version":           float64(manifestVersionCurrent),
+		"version":           float64(db.ManifestVersionCurrent),
 		"job_name":          "dedup-job",
 		"run_id":            float64(1),
 		"items_done":        float64(1),
@@ -946,7 +946,7 @@ func TestWriteManifestEncrypted(t *testing.T) {
 		{ItemID: "c1", ItemName: "app1", ItemType: "container"},
 	}
 	runAgeDir := "age-write-job/2026-04-01_100000"
-	r.writeManifest(ctx, destAge, runAgeDir, jobAge, items, 1, "full", 1, 0, 100, nil, nil, "2026-04-01_100000", "mysecret")
+	r.writeManifest(ctx, destAge, runAgeDir, jobAge, items, 1, db.RestorePointRecord{BackupType: "full", ItemsDone: 1, SizeBytes: 100}, "2026-04-01_100000", "mysecret")
 
 	// Read written manifest file from disk
 	writtenAge, err := os.ReadFile(filepath.Join(storageDir, "dest_age", runAgeDir, "manifest.json"))
@@ -996,7 +996,7 @@ func TestWriteManifestEncrypted(t *testing.T) {
 		Compression: "zstd",
 	}
 	runDedupDir := "dedup-write-job/2026-04-01_110000"
-	r.writeManifest(ctx, destDedup, runDedupDir, jobDedup, items, 2, "full", 1, 0, 200, nil, nil, "2026-04-01_110000", "")
+	r.writeManifest(ctx, destDedup, runDedupDir, jobDedup, items, 2, db.RestorePointRecord{BackupType: "full", ItemsDone: 1, SizeBytes: 200}, "2026-04-01_110000", "")
 
 	writtenDedup, err := os.ReadFile(filepath.Join(storageDir, "dest_dedup", runDedupDir, "manifest.json"))
 	if err != nil {

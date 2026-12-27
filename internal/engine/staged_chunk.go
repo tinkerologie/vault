@@ -278,7 +278,7 @@ func chunkStagedContainer(
 	}
 
 	// 5. Volumes from volumes.json.
-	var vols []volumeManifestEntry
+	var vols []VolumeManifestEntry
 	if vf, vErr := root.Open("volumes.json"); vErr == nil {
 		jErr := bounded.DecodeJSON(vf, bounded.ManifestBytes, &vols)
 		_ = vf.Close()
@@ -787,7 +787,7 @@ func chunkRootSmallFile(root *os.Root, name string, repo *dedup.Repo) (dedup.Man
 // volumes.json while the container was stopped, avoiding a post-restart
 // os.Stat race against vol.Source. Falls back to volumePointerEntry only for
 // legacy captures where RootMode was not recorded (zero).
-func volumePointerEntryFromManifest(vol volumeManifestEntry, sub dedup.ID) dedup.ManifestEntry {
+func volumePointerEntryFromManifest(vol VolumeManifestEntry, sub dedup.ID) dedup.ManifestEntry {
 	if vol.RootMode != 0 {
 		entry := dedup.ManifestEntry{
 			Size:   0,

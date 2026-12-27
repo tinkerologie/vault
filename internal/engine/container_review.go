@@ -122,14 +122,15 @@ func (h *ContainerHandler) ReviewClassicRestore(ctx context.Context, item Backup
 	default:
 		return ContainerRestoreReview{}, errors.New("backup has no container image archive")
 	}
-	manifest, err := decodeContainerVolumes(volumes)
-	if err != nil {
-		return ContainerRestoreReview{}, err
-	}
 	if volumes != nil {
+		var err error
 		if volumes, err = completeVolumeRoots(volumes, volumeSteps); err != nil {
 			return ContainerRestoreReview{}, err
 		}
+	}
+	manifest, err := decodeContainerVolumes(volumes)
+	if err != nil {
+		return ContainerRestoreReview{}, err
 	}
 	// A chain restores the newest step's Database Dump and replay marker
 	// only (MergeContainerChainStaging carries them together).
@@ -146,7 +147,7 @@ func (h *ContainerHandler) ReviewClassicRestore(ctx context.Context, item Backup
 			if deliberatelySkipped(manifest, mount.Source, mount.Destination) {
 				return "configuration_only", nil
 			}
-			for _, base := range volumeArchiveCandidates(entry.Archive, mount.Source, legacyVolumeIndex(entry, found, volumes != nil, i)) {
+			for _, base := range VolumeArchiveCandidates(entry.Archive, mount.Source, legacyVolumeIndex(entry, found, volumes != nil, i)) {
 				if files[base] {
 					if entry.IsFile {
 						return "overwrite_file", nil
@@ -155,7 +156,7 @@ func (h *ContainerHandler) ReviewClassicRestore(ctx context.Context, item Backup
 				}
 			}
 			if restorableVolume(mount.Type, mount.Name) &&
-				(!found || entry.BackedUp || entry.SkipReason == "" || entry.SkipReason == SkipReasonUnchanged) {
+				(!found || !entry.LeftOut()) {
 				return "", errors.New("required container volume archive is missing")
 			}
 			return "configuration_only", nil
@@ -335,8 +336,8 @@ func (h *ContainerHandler) reviewContainerRestore(ctx context.Context, item Back
 	return result, trustErr
 }
 
-func decodeContainerVolumes(body []byte) ([]volumeManifestEntry, error) {
-	var manifest []volumeManifestEntry
+func decodeContainerVolumes(body []byte) ([]VolumeManifestEntry, error) {
+	var manifest []VolumeManifestEntry
 	if body != nil {
 		if err := json.Unmarshal(body, &manifest); err != nil {
 			return nil, err
@@ -376,7 +377,7 @@ func reviewedContainerArchives(step ContainerBackupMetadata, merged bool) (map[s
 			continue
 		}
 		available := false
-		for _, base := range volumeArchiveCandidates(entry.Archive, entry.Source, entry.Index) {
+		for _, base := range VolumeArchiveCandidates(entry.Archive, entry.Source, entry.Index) {
 			key := base
 			if source := sources[base]; merged && source != "" {
 				key = volumeArchiveBase(source)

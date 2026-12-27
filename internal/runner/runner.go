@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/bounded"
+	"github.com/tinkerologie/vault/internal/contents"
 	"github.com/tinkerologie/vault/internal/crypto"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
@@ -40,6 +41,7 @@ import (
 	"github.com/tinkerologie/vault/internal/maintlock"
 	"github.com/tinkerologie/vault/internal/memlimit"
 	"github.com/tinkerologie/vault/internal/notify"
+	"github.com/tinkerologie/vault/internal/retention"
 	"github.com/tinkerologie/vault/internal/safepath"
 	"github.com/tinkerologie/vault/internal/snapresume"
 	"github.com/tinkerologie/vault/internal/storage"
@@ -1644,14 +1646,6 @@ func skippedFilesMessage(itemName, itemType string, skipped []string) string {
 		len(skipped), itemName, itemType, strings.Join(shown, ", "), suffix)
 }
 
-// ResolveItemManifestID is the public counterpart of the private
-// resolveManifestID helper. Used by API handlers that need to detect
-// whether a (rp, item) pair is a dedup restore point and, if so, fetch its
-// manifest ID without duplicating the metadata-parsing logic.
-func ResolveItemManifestID(rp db.RestorePoint, itemName string) (dedup.ID, bool) {
-	return resolveManifestID(rp, itemName)
-}
-
 // RunDedupGC runs a mark-and-sweep GC for the given destination. Intended
 // to be invoked from an HTTP handler in a goroutine — broadcasts the
 // result over the WebSocket hub as `dedup_gc_complete` and logs progress
@@ -1867,25 +1861,18 @@ func CollectLiveManifestIDs(repo *dedup.Repo, d *db.DB, destID int64) ([]dedup.I
 	}
 	for rows.Next() {
 		var (
-			rpID     int64
-			mID      []byte
+			rp       db.RestorePoint
 			metadata sql.NullString
 		)
-		if err := rows.Scan(&rpID, &mID, &metadata); err != nil {
+		if err := rows.Scan(&rp.ID, &rp.ManifestID, &metadata); err != nil {
 			return nil, err
 		}
-		switch len(mID) {
-		case 0:
-		case len(dedup.ID{}):
-			addTop(dedup.ID(mID))
-		default:
-			return nil, fmt.Errorf("restore point %d: manifest_id has %d bytes", rpID, len(mID))
-		}
-		ids, err := itemManifestIDs(metadata.String)
+		rp.Metadata = metadata.String
+		ids, err := rp.ManifestIDs()
 		if err != nil {
-			return nil, fmt.Errorf("restore point %d: %w", rpID, err)
+			return nil, fmt.Errorf("restore point %d: %w", rp.ID, err)
 		}
-		for _, id := range ids {
+		for _, id := range ids.All() {
 			addTop(id)
 		}
 	}
@@ -1926,43 +1913,6 @@ func CollectLiveManifestIDs(repo *dedup.Repo, d *db.DB, destID int64) ([]dedup.I
 		}
 	}
 	return out, nil
-}
-
-// itemManifestIDs parses a restore point's metadata for its item_manifests.
-// Empty metadata has none; malformed metadata, or a malformed ID, may be hiding
-// live manifests and is an error.
-func itemManifestIDs(metadata string) ([]dedup.ID, error) {
-	if metadata == "" {
-		return nil, nil
-	}
-	var meta map[string]any
-	if err := json.Unmarshal([]byte(metadata), &meta); err != nil {
-		return nil, fmt.Errorf("unreadable metadata: %w", err)
-	}
-	if meta == nil { // "null": no writer emits it, so it may hide item_manifests
-		return nil, errors.New("metadata is null")
-	}
-	raw, present := meta["item_manifests"]
-	if !present {
-		return nil, nil
-	}
-	im, ok := raw.(map[string]any)
-	if !ok {
-		return nil, errors.New("item_manifests is not an object")
-	}
-	ids := make([]dedup.ID, 0, len(im))
-	for item, v := range im {
-		hexStr, isString := v.(string)
-		if isString && hexStr == "" {
-			continue
-		}
-		decoded, err := hex.DecodeString(hexStr)
-		if !isString || err != nil || len(decoded) != len(dedup.ID{}) {
-			return nil, fmt.Errorf("invalid manifest ID for item %q", item)
-		}
-		ids = append(ids, dedup.ID(decoded))
-	}
-	return ids, nil
 }
 
 // backupItemChunked runs a single item backup via the dedup path. It opens
@@ -2014,7 +1964,7 @@ func (r *Runner) backupItemChunked(ctx context.Context, runID int64, item engine
 	// parent costs extra work but never drops files or fails the backup.
 	var parent *dedup.Manifest
 	if parentRP != nil {
-		if pid, ok := resolveManifestID(*parentRP, item.Name); ok {
+		if pid, ok, _ := parentRP.ItemManifest(item.Name); ok {
 			if pm, gErr := repo.GetManifest(pid); gErr == nil {
 				parent = &pm
 			} else {
@@ -3545,15 +3495,7 @@ func isUnrepairedAppdataRestorePoint(rp db.RestorePoint) bool {
 	if isAppdataArchivePath(rp.StoragePath) {
 		return true
 	}
-	if rp.Metadata != "" {
-		var meta map[string]any
-		if err := json.Unmarshal([]byte(rp.Metadata), &meta); err == nil {
-			if src, _ := meta["source"].(string); strings.EqualFold(strings.TrimSpace(src), "appdata.backup") {
-				return true
-			}
-		}
-	}
-	return false
+	return rp.FromAppdataBackup()
 }
 
 // acquireUntrackedRestore gives an untracked restore the same exclusion as a
@@ -3767,7 +3709,7 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 	trust.ArtifactTrusted = r.restorePointVouched(restorePoint, itemName)
 	ctx = engine.WithRestoreTrust(ctx, trust)
 
-	_, chunked, err := lookupItemManifest(restorePoint, itemName)
+	_, chunked, err := restorePoint.ItemManifest(itemName)
 	if err != nil {
 		return err
 	}
@@ -3803,7 +3745,7 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 		}
 		for _, step := range chain[:len(chain)-1] {
 			if rpContainsItem(step, itemName) {
-				if _, _, err := lookupItemManifest(step, itemName); err != nil {
+				if _, _, err := step.ItemManifest(itemName); err != nil {
 					return fmt.Errorf("restore point %d: %w", step.ID, err)
 				}
 			}
@@ -4319,83 +4261,33 @@ func readLocalSidecar(stepDir, archive, suffix string) (engine.TarIndex, bool) {
 	return engine.TarIndex{}, false
 }
 
-// ReadItemSidecar exposes sidecar reading for API handlers (the restore
-// wizard's file picker filters merged chain contents by the listing).
-func (r *Runner) ReadItemSidecar(dest db.StorageDestination, rp db.RestorePoint, itemName, suffix string) (engine.TarIndex, bool) {
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
-	if err != nil {
-		return engine.TarIndex{}, false
-	}
-	defer storage.CloseAdapter(adapter)
-	return r.readItemSidecar(adapter, rp, itemName, suffix, "")
-}
-
-// isSidecarBase reports whether base is a valid per-item sidecar name for the
-// given suffix: it must end in suffix (or suffix+".age") AND the part before
-// the suffix must itself be an archive base name — every engine archive
-// (data.tar[.gz|.zst], volume_N.tar[.gz|.zst], image.tar, config.tar) carries
-// ".tar". This rejects unrelated files that merely end in the suffix, which
-// the previous bare HasSuffix match would have accepted (issue #320 review
-// feedback).
-func isSidecarBase(base, suffix string) bool {
-	rest, ok := strings.CutSuffix(base, suffix+".age")
-	if !ok {
-		rest, ok = strings.CutSuffix(base, suffix)
-		if !ok {
-			return false
-		}
-	}
-	return strings.Contains(rest, ".tar")
-}
-
 // readItemSidecar reads a per-item JSON sidecar (tar index or effective
 // listing) for a restore point, decrypting .age variants with the supplied
 // passphrase (falling back to the configured one when empty).
 func (r *Runner) readItemSidecar(adapter storage.Adapter, rp db.RestorePoint, itemName, suffix, passphrase string) (engine.TarIndex, bool) {
-	itemPrefix := path.Join(rp.StoragePath, itemName)
-	entries, err := adapter.List(itemPrefix)
+	stored, err := r.openStoredItem(adapter, rp, itemName, passphrase)
 	if err != nil {
 		return engine.TarIndex{}, false
 	}
-	var candidate string
-	for _, e := range entries {
-		if e.IsDir {
-			continue
-		}
-		if isSidecarBase(path.Base(e.Path), suffix) {
-			candidate = e.Path
-			break
-		}
-	}
-	if candidate == "" {
+	names := stored.Sidecars(suffix)
+	if len(names) == 0 {
 		return engine.TarIndex{}, false
 	}
-	rc, err := adapter.Read(candidate)
+	idx, err := stored.Index(names[0])
 	if err != nil {
-		return engine.TarIndex{}, false
-	}
-	defer rc.Close()
-	var src io.Reader = rc
-	if strings.HasSuffix(candidate, ".age") {
-		pass := passphrase
-		if pass == "" {
-			pass = r.ResolvePassphrase()
-		}
-		if pass == "" {
-			return engine.TarIndex{}, false
-		}
-		dec, decErr := crypto.DecryptReader(pass, rc)
-		if decErr != nil {
-			return engine.TarIndex{}, false
-		}
-		defer dec.Close()
-		src = dec
-	}
-	idx, err := engine.ReadTarIndex(src)
-	if err != nil {
+		log.Printf("runner: restore point %d: file list: %v", rp.ID, err)
 		return engine.TarIndex{}, false
 	}
 	return idx, true
+}
+
+// openStoredItem lists what rp stores for an item, to be read with passphrase,
+// or with the configured one when that is empty.
+func (r *Runner) openStoredItem(adapter storage.Adapter, rp db.RestorePoint, itemName, passphrase string) (*contents.Item, error) {
+	if passphrase == "" {
+		passphrase = r.ResolvePassphrase()
+	}
+	return contents.OpenItem(adapter, path.Join(rp.StoragePath, itemName), passphrase)
 }
 
 // loadParentListingPaths returns the item-relative path set recorded in the
@@ -4416,18 +4308,6 @@ func (r *Runner) loadParentListingPaths(parentRP *db.RestorePoint, dest db.Stora
 		return nil
 	}
 	return engine.ListingPaths(listing)
-}
-
-// closeChainReader pairs a decoded reader with its underlying storage reader
-// so closing the returned ReadCloser releases both.
-type closeChainReader struct {
-	io.Reader
-	outer io.Closer
-	inner io.Closer
-}
-
-func (r closeChainReader) Close() error {
-	return errors.Join(r.outer.Close(), r.inner.Close())
 }
 
 // loadParentVolumeListingPaths reads the parent restore point's volumes.json
@@ -4483,82 +4363,14 @@ func (r *Runner) loadParentVolumeListingPathsWithAdapter(adapter storage.Adapter
 // must be accounted for. It also returns the volumes the point left out as
 // unchanged. A nil first result means a listing is missing or unreadable.
 func (r *Runner) readVolumeListingPaths(adapter storage.Adapter, parentRP *db.RestorePoint, itemName, passphrase string, wanted map[string]bool) (map[string][]string, map[string]string, map[string]bool) {
-	itemPrefix := path.Join(parentRP.StoragePath, itemName)
-	entries, err := adapter.List(itemPrefix)
+	stored, err := r.openStoredItem(adapter, *parentRP, itemName, passphrase)
 	if err != nil {
 		return nil, nil, nil
 	}
-
-	// Index files by base name so the manifest's archive names resolve to
-	// their listing sidecars (encrypted variants included).
-	byName := make(map[string]storage.FileInfo, len(entries))
-	for _, e := range entries {
-		if !e.IsDir {
-			byName[path.Base(e.Path)] = e
-		}
-	}
-
-	resolvePass := func() string {
-		if passphrase != "" {
-			return passphrase
-		}
-		return r.ResolvePassphrase()
-	}
-
-	// openSidecar locates a file by base name (or its .age variant), opens it,
-	// and decrypts it when needed. ok=false on any failure.
-	openSidecar := func(name string) (io.ReadCloser, bool) {
-		info, ok := byName[name]
-		if !ok {
-			info, ok = byName[name+".age"]
-			if !ok {
-				return nil, false
-			}
-		}
-		rc, err := adapter.Read(info.Path)
-		if err != nil {
-			return nil, false
-		}
-		if !strings.HasSuffix(info.Path, ".age") {
-			return rc, true
-		}
-		pass := resolvePass()
-		if pass == "" {
-			_ = rc.Close()
-			return nil, false
-		}
-		dec, decErr := crypto.DecryptReader(pass, rc)
-		if decErr != nil {
-			_ = rc.Close()
-			return nil, false
-		}
-		return closeChainReader{Reader: dec, outer: dec, inner: rc}, true
-	}
-
-	// volumes.json maps each backed-up volume's source host path to its
-	// archive base name (e.g. volume_0.tar.gz). The mount source is the stable
-	// correlation key — the volume_N index can shift when mounts are reordered.
-	manifestRC, ok := openSidecar("volumes.json")
-	if !ok {
-		return nil, nil, nil
-	}
-	var vols []struct {
-		Source string `json:"source"`
-		// ResolvedSource is the symlink-resolved path the listing's relative
-		// paths are keyed to (issue #353). Absent in backups taken before it
-		// was recorded; the engine then trusts the listing only for a source
-		// that resolves to itself.
-		ResolvedSource string `json:"resolved_source,omitempty"`
-		Archive        string `json:"archive,omitempty"`
-		IsFile         bool   `json:"is_file,omitempty"`
-		SkipReason     string `json:"skip_reason,omitempty"`
-		RootMode       uint32 `json:"root_mode,omitempty"`
-		RootUID        int    `json:"root_uid,omitempty"`
-		RootGID        int    `json:"root_gid,omitempty"`
-	}
-	decodeErr := bounded.DecodeJSON(manifestRC, bounded.ManifestBytes, &vols)
-	_ = manifestRC.Close()
-	if decodeErr != nil {
+	// The mount source is the stable correlation key: the volume_N index can
+	// shift when mounts are reordered.
+	vols, err := stored.Volumes()
+	if err != nil {
 		return nil, nil, nil
 	}
 
@@ -4581,18 +4393,13 @@ func (r *Runner) readVolumeListingPaths(adapter storage.Adapter, parentRP *db.Re
 		if wanted != nil && v.IsFile {
 			continue // a single file has no listing and needs none
 		}
-		listingRC, ok := openSidecar(v.Archive + engine.ListingSuffix)
-		if !ok {
+		idx, err := stored.Index(v.Archive + engine.ListingSuffix)
+		if err != nil {
 			// All-or-nothing (issue #320 review follow-up): a single
 			// missing listing would leave that volume on mtime-only
 			// filtering in the engine — silently dropping a NEW
 			// stale-mtime file. Returning nil makes the caller clear
 			// changed_since and degrade to a full archive instead.
-			return nil, nil, nil
-		}
-		idx, err := engine.ReadTarIndex(listingRC)
-		_ = listingRC.Close()
-		if err != nil {
 			return nil, nil, nil
 		}
 		paths := engine.ListingPaths(idx)
@@ -4829,6 +4636,14 @@ func (r *Runner) stageContainerChainMerged(ctx context.Context, chain []db.Resto
 		if err := os.MkdirAll(stepDir, 0o755); err != nil {
 			return "", nil, fmt.Errorf("creating chain step dir: %w", err)
 		}
+		if _, deduplicated, err := rp.ItemManifest(itemName); err != nil {
+			return "", nil, fmt.Errorf("reading chain step %d (id=%d): %w", i+1, rp.ID, err)
+		} else if deduplicated {
+			// It has no archives to merge. Vault starts a new chain after a
+			// deduplicated run, so the later steps normally hold everything.
+			engine.RestoreWarningsFrom(ctx).Add(fmt.Sprintf(
+				"Restore point %d in the chain of %s is deduplicated, and nothing was restored from it. Files that only it holds are missing. `vault recover extract` can read them.", rp.ID, itemName))
+		}
 		phaseStart := (i * 40) / len(chain)
 		phaseEnd := ((i + 1) * 40) / len(chain)
 		if err := r.stageRestorePointItem(ctx, rp, itemName, stepDir, passphrase, phaseStart, phaseEnd, reporter); err != nil {
@@ -4875,7 +4690,7 @@ func (r *Runner) restoreSinglePoint(ctx context.Context, restorePoint db.Restore
 	if err := checkRestorePointImageFormatSupported(restorePoint, itemName); err != nil {
 		return err
 	}
-	manifestID, chunked, err := lookupItemManifest(restorePoint, itemName)
+	manifestID, chunked, err := restorePoint.ItemManifest(itemName)
 	if err != nil {
 		return err
 	}
@@ -4908,65 +4723,6 @@ func (r *Runner) restoreSinglePoint(ctx context.Context, restorePoint db.Restore
 	tally := engine.RestoreTallyFrom(ctx)
 	extract.end(err, map[string]any{"files_restored": tally.Files(), "bytes_restored": tally.Bytes()})
 	return err
-}
-
-// resolveManifestID finds the selected item's manifest for callers that can
-// continue without it, such as an incremental backup's carry-forward lookup.
-func resolveManifestID(rp db.RestorePoint, itemName string) (dedup.ID, bool) {
-	id, found, err := lookupItemManifest(rp, itemName)
-	return id, found && err == nil
-}
-
-var errInvalidItemManifest = errors.New("invalid deduplicated manifest metadata for the selected item")
-
-// lookupItemManifest treats the per-item map as authoritative whenever it is
-// present. A row-level ID is also stored when a mixed Restore Point has one
-// deduplicated item, so it cannot identify an item omitted by that map.
-func lookupItemManifest(rp db.RestorePoint, itemName string) (dedup.ID, bool, error) {
-	var metadata map[string]json.RawMessage
-	if rp.Metadata != "" && json.Unmarshal([]byte(rp.Metadata), &metadata) != nil {
-		if len(rp.ManifestID) != 0 {
-			return dedup.ID{}, false, errInvalidItemManifest
-		}
-		return dedup.ID{}, false, nil
-	}
-	if rawMap, present := metadata["item_manifests"]; present {
-		var entries map[string]json.RawMessage
-		if err := json.Unmarshal(rawMap, &entries); err != nil || entries == nil {
-			return dedup.ID{}, false, errInvalidItemManifest
-		}
-		rawID, exists := entries[itemName]
-		if !exists {
-			return dedup.ID{}, false, nil
-		}
-		var hexID *string
-		if err := json.Unmarshal(rawID, &hexID); err != nil || hexID == nil {
-			return dedup.ID{}, false, errInvalidItemManifest
-		}
-		if *hexID == "" {
-			// Some classic entries use an empty placeholder in a mixed point.
-			return dedup.ID{}, false, nil
-		}
-		decoded, err := hex.DecodeString(*hexID)
-		if err != nil || len(decoded) != len(dedup.ID{}) {
-			return dedup.ID{}, false, errInvalidItemManifest
-		}
-		return dedup.ID(decoded), true, nil
-	}
-	if len(rp.ManifestID) == 0 {
-		return dedup.ID{}, false, nil
-	}
-	if len(rp.ManifestID) != len(dedup.ID{}) {
-		return dedup.ID{}, false, errInvalidItemManifest
-	}
-	// Older single-item points may carry only the row-level ID. When a
-	// membership record is available it must identify exactly this item.
-	if items, known := rp.BackedUpItems(); known {
-		if _, contains := items[itemName]; len(items) != 1 || !contains {
-			return dedup.ID{}, false, errInvalidItemManifest
-		}
-	}
-	return dedup.ID(rp.ManifestID), true, nil
 }
 
 // restoreSinglePointChunked restores one item from a dedup restore point.
@@ -5104,7 +4860,7 @@ func (r *Runner) stageRestorePointItemFrom(ctx context.Context, job db.Job, dest
 	itemStoragePath := filepath.Join(restorePoint.StoragePath, itemName)
 
 	// Parse checksums from restore point metadata for verification.
-	expectedChecksums := parseItemChecksums(restorePoint.Metadata, itemName)
+	expectedChecksums := restorePoint.ItemChecksums(itemName)
 	requireImageRef := restorePoint.ItemImageFormats()[itemName] == db.ImageFormatDigest
 
 	if files == nil {
@@ -5717,78 +5473,9 @@ func (r *Runner) ResolvePassphrase() string {
 // enabled, the manifest body is encrypted before writing and wrapped in an
 // envelope (issue #325).
 //
-// itemManifests carries per-item dedup manifest IDs (hex-encoded) when the
-// destination has dedup enabled; pass nil/empty for non-dedup jobs. Without
-// it, restoring an imported dedup backup on another instance can't resolve
-// chunks because the manifest-ID linkage lives only in the local DB.
-func (r *Runner) writeManifest(ctx context.Context, dest db.StorageDestination, basePath string, job db.Job, items []db.JobItem, runID int64, backupType string, itemsDone, itemsFailed int, totalSize int64, itemChecksums map[string]map[string]string, itemManifests map[string]string, timestamp string, encryptPassphrase string, extra ...manifestImageMeta) {
-	// Serialize items so a future import can recreate JobItems with the
-	// correct type, name, and per-item settings (e.g. folder path,
-	// container exclude_paths, ZFS dataset). Without this, importing a
-	// backup from a different Vault installation produces an empty job
-	// with no restorable items.
-	manifestItems := make([]map[string]any, 0, len(items))
-	for _, it := range items {
-		entry := map[string]any{
-			"name": it.ItemName,
-			"type": it.ItemType,
-			"id":   it.ItemID,
-		}
-		if it.Settings != "" {
-			entry["settings"] = json.RawMessage(it.Settings)
-		}
-		manifestItems = append(manifestItems, entry)
-	}
-
-	var imageMeta manifestImageMeta
-	if len(extra) > 0 {
-		imageMeta = extra[0]
-	}
-	manifestVersion := manifestVersionForRun(dest.DedupEnabled, imageMeta.formats)
-
-	manifest := map[string]any{
-		"version":                     manifestVersion,
-		"job_name":                    job.Name,
-		"job_id":                      job.ID,
-		"run_id":                      runID,
-		"backup_type":                 backupType,
-		"backup_type_chain":           job.BackupTypeChain,
-		"encryption":                  job.Encryption,
-		"compression":                 job.Compression,
-		"retention_count":             job.RetentionCount,
-		"retention_days":              job.RetentionDays,
-		"container_mode":              job.ContainerMode,
-		"container_image_digest_only": job.ContainerImageDigestOnly,
-		"vm_mode":                     job.VMMode,
-		"notify_on":                   job.NotifyOn,
-		"verify_backup":               job.VerifyBackup,
-		"items":                       manifestItems,
-		"items_done":                  itemsDone,
-		"items_failed":                itemsFailed,
-		"size_bytes":                  totalSize,
-		"verified":                    job.VerifyBackup,
-		"timestamp":                   timestamp,
-		"created_at":                  time.Now().UTC().Format(time.RFC3339),
-	}
-	if len(itemChecksums) > 0 {
-		manifest["checksums"] = itemChecksums
-	}
-	if len(itemManifests) > 0 {
-		manifest["item_manifests"] = itemManifests
-	}
-	if !dest.DedupEnabled {
-		if len(imageMeta.formats) > 0 {
-			manifest["item_image_formats"] = imageMeta.formats
-		}
-		if len(imageMeta.digests) > 0 {
-			manifest["item_image_digests"] = imageMeta.digests
-		}
-	}
-	if backupType != "full" && imageMeta.parentStoragePath != "" && (!dest.DedupEnabled || manifestHasClassicItems(items, itemManifests)) {
-		manifest["parent_storage_path"] = imageMeta.parentStoragePath
-	}
-
-	data, err := json.MarshalIndent(manifest, "", "  ")
+// items are the Job Items that the manifest lists.
+func (r *Runner) writeManifest(ctx context.Context, dest db.StorageDestination, basePath string, job db.Job, items []db.JobItem, runID int64, record db.RestorePointRecord, timestamp, encryptPassphrase string) {
+	data, err := record.Manifest(job, items, runID, timestamp)
 	if err != nil {
 		log.Printf("runner: failed to marshal manifest: %v", err)
 		return
@@ -5849,104 +5536,40 @@ func (r *Runner) writeManifest(ctx context.Context, dest db.StorageDestination, 
 	}
 }
 
-// enforceRetentionLTR deletes restore points that are not protected by the
-// long-term retention policy. Chain-ancestor protection mirrors the
-// classic enforceRetention path: any parent restore point still required by
-// a kept incremental/differential survives the sweep.
-func (r *Runner) enforceRetentionLTR(ctx context.Context, dest db.StorageDestination, jobID int64, policy LTRPolicy) {
-	if dest.IsReadOnlyLegacy() {
-		log.Printf("runner: skipping LTR retention for read-only legacy destination %d (%q)", dest.ID, dest.Name)
-		return
-	}
-	if job, err := r.db.GetJob(jobID); err == nil && job.IsLegacyHistory() {
-		log.Printf("runner: skipping LTR retention for legacy history job %d (%q)", job.ID, job.Name)
-		return
-	}
-
-	var (
-		allRestorePoints []db.RestorePoint
-		err              error
-	)
-	if dest.ID > 0 {
-		allRestorePoints, err = r.db.ListRestorePointsForDest(ctx, jobID, dest.ID)
-	} else {
-		allRestorePoints, err = r.db.ListRestorePoints(jobID)
-	}
-	if err != nil {
-		log.Printf("runner: failed to list restore points for job %d dest %d: %v", jobID, dest.ID, err)
-		return
-	}
-
-	protected := ltrProtectedRestorePointIDs(allRestorePoints, policy, time.Local)
-	log.Printf("runner: LTR retention for job %d dest %d (%q): keeping %d of %d restore points (policy: latest=%d, daily=%d, weekly=%d, monthly=%d, yearly=%d)",
-		jobID, dest.ID, dest.Name, len(protected), len(allRestorePoints),
-		policy.KeepLatest, policy.KeepDaily, policy.KeepWeekly, policy.KeepMonthly, policy.KeepYearly)
-	r.deleteExpiredRestorePoints(ctx, dest, jobID, "LTR retention", allRestorePoints, protected)
-}
-
-// enforceRetention deletes old restore points and their storage files.
-// It handles both count-based and time-based (days) retention. Count-based
-// retention runs first, then time-based cleanup removes any remaining
-// restore points older than the specified days.
-func (r *Runner) enforceRetention(ctx context.Context, dest db.StorageDestination, jobID int64, keepCount, keepDays int) {
+// enforceRetention deletes the Restore Points on dest that the Retention Policy
+// for that Destination expires, with their storage files. job is the Job as the
+// Backup Run started with it.
+func (r *Runner) enforceRetention(ctx context.Context, dest db.StorageDestination, job db.Job) {
 	if dest.IsReadOnlyLegacy() {
 		log.Printf("runner: skipping retention for read-only legacy destination %d (%q)", dest.ID, dest.Name)
 		return
 	}
-	if job, err := r.db.GetJob(jobID); err == nil && job.IsLegacyHistory() {
+	if stored, err := r.db.GetJob(job.ID); err == nil && stored.IsLegacyHistory() {
 		log.Printf("runner: skipping retention for legacy history job %d (%q)", job.ID, job.Name)
 		return
 	}
-
-	var (
-		allRestorePoints []db.RestorePoint
-		err              error
-	)
-	if dest.ID > 0 {
-		allRestorePoints, err = r.db.ListRestorePointsForDest(ctx, jobID, dest.ID)
-	} else {
-		allRestorePoints, err = r.db.ListRestorePoints(jobID)
-	}
-	if err != nil {
-		log.Printf("runner: failed to list restore points for job %d dest %d: %v", jobID, dest.ID, err)
-		return
-	}
-
-	protected := protectedRestorePointIDs(allRestorePoints, keepCount, keepDays, time.Now())
-	r.deleteExpiredRestorePoints(ctx, dest, jobID, "retention", allRestorePoints, protected)
-}
-
-// deleteExpiredRestorePoints removes every non-legacy Restore Point outside
-// protected under the Destination's exclusive maintenance lock (#850). When a
-// Restore Drill, import or replication sync holds the Destination, the sweep is
-// deferred to the next run rather than stalling the Backup Run or deleting a
-// point mid-drill.
-func (r *Runner) deleteExpiredRestorePoints(ctx context.Context, dest db.StorageDestination, jobID int64, label string, allRestorePoints []db.RestorePoint, protected map[int64]struct{}) {
-	expired := expiredRestorePoints(allRestorePoints, protected)
-	if len(expired) == 0 {
-		return
-	}
-
+	// A Restore Drill, import or replication sync may hold the Destination
+	// (#850). Leave the points to the next run rather than stall this Backup
+	// Run or delete a point mid-drill. The evaluation comes after the claim, so
+	// that it sees every point the last holder recorded or deleted.
 	releaseDest, claimed := maintlock.TryExclusiveDestination(r.db, dest.ID)
 	if !claimed {
-		log.Printf("runner: deferring %s sweep for job %d on destination %d (%q): destination is held by another operation (%d restore point(s) left for next sweep)",
-			label, jobID, dest.ID, dest.Name, len(expired))
+		log.Printf("runner: deferring retention sweep for job %d on destination %d (%q): destination is held by another operation",
+			job.ID, dest.ID, dest.Name)
 		return
 	}
 	defer releaseDest()
-	r.deleteRestorePointsHeld(ctx, dest, jobID, label, expired, heldDeleteOptions{})
-}
-
-// expiredRestorePoints returns the non-legacy points outside protected.
-func expiredRestorePoints(all []db.RestorePoint, protected map[int64]struct{}) []db.RestorePoint {
-	var expired []db.RestorePoint
-	for _, rp := range all {
-		if _, ok := protected[rp.ID]; ok || rp.IsLegacy() {
-			continue
-		}
-		expired = append(expired, rp)
+	expired, held, err := r.expiredRestorePoints(ctx, job, dest.ID)
+	if err != nil {
+		log.Printf("runner: retention for job %d dest %d: %v", job.ID, dest.ID, err)
+		return
 	}
-	return expired
+	log.Printf("runner: retention for job %d dest %d (%q): keeping %d of %d restore points (policy: %+v)",
+		job.ID, dest.ID, dest.Name, held-len(expired), held, retention.ForDestination(job, dest.ID))
+	if len(expired) == 0 {
+		return
+	}
+	r.deleteRestorePointsHeld(ctx, dest, job.ID, "retention", expired, heldDeleteOptions{})
 }
 
 // heldDeleteOptions tunes deleteRestorePointsHeld. The zero value is the
@@ -5969,7 +5592,8 @@ type heldDeleteResult struct {
 }
 
 // deleteRestorePointsHeld deletes expired points, files first, while the
-// caller holds dest's exclusive maintenance lock.
+// caller holds dest's exclusive maintenance lock. It reads each point in full
+// just before it deletes it, so expired needs only IDs.
 func (r *Runner) deleteRestorePointsHeld(ctx context.Context, dest db.StorageDestination, jobID int64, label string, expired []db.RestorePoint, opts heldDeleteOptions) (res heldDeleteResult) {
 	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
 	if err != nil {
@@ -5983,7 +5607,7 @@ func (r *Runner) deleteRestorePointsHeld(ctx context.Context, dest db.StorageDes
 	stopOnCancel := context.AfterFunc(ctx, func() { storage.CloseAdapter(adapter) })
 	defer stopOnCancel()
 
-	for _, rp := range expired {
+	for _, listed := range expired {
 		if ctx.Err() != nil {
 			log.Printf("runner: %s sweep for job %d cancelled; remaining restore points untouched until the next run", label, jobID)
 			return res
@@ -5991,6 +5615,16 @@ func (r *Runner) deleteRestorePointsHeld(ctx context.Context, dest db.StorageDes
 		if opts.proceed != nil && !opts.proceed() {
 			res.stopped = true
 			return res
+		}
+		rp, err := r.db.GetRestorePointContext(ctx, listed.ID)
+		if errors.Is(err, db.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			// Without the record, its files could not be found again.
+			log.Printf("runner: failed to read restore point %d for job %d, so it stays: %v", listed.ID, jobID, err)
+			res.kept++
+			continue
 		}
 		// Best-effort cleanup of libvirt checkpoints associated with VM
 		// items in this restore point. Failures are logged and ignored
@@ -6016,15 +5650,8 @@ func (r *Runner) deleteRestorePointsHeld(ctx context.Context, dest db.StorageDes
 // given restore point's metadata. It is safe to call for non-VM restore
 // points and on systems without libvirt — both result in no-ops.
 func (r *Runner) deleteVMCheckpointsForRP(rp db.RestorePoint) {
-	if rp.Metadata == "" {
-		return
-	}
-	var meta map[string]any
-	if err := json.Unmarshal([]byte(rp.Metadata), &meta); err != nil {
-		return
-	}
-	raw, ok := meta["vm_checkpoints"].(map[string]any)
-	if !ok || len(raw) == 0 {
+	checkpoints := rp.LocalVMCheckpoints()
+	if len(checkpoints) == 0 {
 		return
 	}
 	handler, err := engine.NewVMHandler()
@@ -6033,11 +5660,7 @@ func (r *Runner) deleteVMCheckpointsForRP(rp db.RestorePoint) {
 		return
 	}
 	defer handler.Close()
-	for domainName, v := range raw {
-		cp, _ := v.(string)
-		if cp == "" {
-			continue
-		}
+	for domainName, cp := range checkpoints {
 		if err := handler.DeleteCheckpoint(domainName, cp); err != nil {
 			log.Printf("runner: failed to delete checkpoint %s for VM %s (RP %d): %v", cp, domainName, rp.ID, err)
 		}
@@ -6568,26 +6191,6 @@ func (r *Runner) CleanupStorageDestinationHeld(dest db.StorageDestination) error
 	return nil
 }
 
-// Manifest schema versions written by writeManifest and supported on import.
-// Archive-only and deduplicated Backup Runs stay on manifestVersionArchive (2)
-// for downgrade compatibility; classic runs containing at least one
-// Digest-Only Container Backup write manifestVersionDigestOnly (3) (#665, #876).
-// Manifests with a higher version (written by a newer Vault) are skipped with
-// an actionable upgrade warning instead of being silently mis-parsed as legacy.
-const (
-	manifestVersionArchive    = 2
-	manifestVersionDigestOnly = 3
-	manifestVersionCurrent    = manifestVersionDigestOnly
-)
-
-// manifestVersionTooNew reports whether a discovered manifest declares a
-// schema version newer than this daemon supports. A missing or non-numeric
-// version means a legacy (v1) manifest and is always accepted.
-func manifestVersionTooNew(m map[string]any) (int, bool) {
-	v, ok := m["version"].(float64)
-	return int(v), ok && int(v) > manifestVersionCurrent
-}
-
 // ScanStorageManifests scans a storage destination for backup manifests
 // and returns metadata about each discovered backup run. Optional passphrase
 // allows decrypting age-encrypted manifests during discovery (issue #325).
@@ -6780,8 +6383,8 @@ func ScanManifestsContext(ctx context.Context, adapter storage.Adapter, d *db.DB
 				scan.skip(runDir.Path, jobName, errManifestUnsupported)
 				continue
 			}
-			if v, tooNew := manifestVersionTooNew(manifest); tooNew {
-				log.Printf("runner: scan: skipping %s: manifest version %d is newer than this daemon supports (max %d) — upgrade Vault to import this backup", manifestPath, v, manifestVersionCurrent)
+			if v, tooNew := db.ManifestVersionTooNew(manifest); tooNew {
+				log.Printf("runner: scan: skipping %s: manifest version %d is newer than this daemon supports (max %d) — upgrade Vault to import this backup", manifestPath, v, db.ManifestVersionCurrent)
 				scan.skip(runDir.Path, jobName, errManifestUnsupported)
 				continue
 			}
@@ -6989,8 +6592,8 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			outcome.failManifest(errManifestInvalid, false)
 			continue
 		}
-		if v, tooNew := manifestVersionTooNew(b); tooNew {
-			log.Printf("runner: import: skipping %q (%s): manifest version %d is newer than this daemon supports (max %d) — upgrade Vault to import this backup", jobName, storagePath, v, manifestVersionCurrent)
+		if v, tooNew := db.ManifestVersionTooNew(b); tooNew {
+			log.Printf("runner: import: skipping %q (%s): manifest version %d is newer than this daemon supports (max %d) — upgrade Vault to import this backup", jobName, storagePath, v, db.ManifestVersionCurrent)
 			outcome.failUnsupported()
 			continue
 		}
@@ -7199,9 +6802,9 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 				log.Printf("runner: import: skipping %q: list restore points of job %q: %v", storagePath, jobName, listErr)
 				continue
 			}
-			var earlier []importedPoint
+			var earlier []db.ImportNote
 			for _, erp := range existingRPs {
-				if p := importedPointFrom(erp); p.Imported {
+				if p := erp.ImportNote(); p.Imported {
 					earlier = append(earlier, p)
 					importedPoints[erp.ID] = true
 					parentPath := p.ParentPath
@@ -7234,7 +6837,7 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		}
 		if existing, duplicate := pathToRP[importRPKey{jobID: job.ID, storagePath: storagePath}]; duplicate {
 			// An import by an earlier release did not note the parent.
-			if importedPoints[existing] && parentByRPID[existing] == 0 && cand.parentStoragePath != "" && importedManifestHasClassicItems(b, importedItemManifests(b)) {
+			if importedPoints[existing] && parentByRPID[existing] == 0 && cand.parentStoragePath != "" && db.ManifestHasClassicItems(b) {
 				pendingLinks = append(pendingLinks, pendingImportParent{rpID: existing, jobID: job.ID, parentStoragePath: cand.parentStoragePath})
 			}
 			cand.outcome.succeed(ImportStatusAlreadyImported)
@@ -7283,20 +6886,13 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			continue
 		}
 
-		// For dedup backups the manifest carries item_manifests: a map of
-		// item name -> hex-encoded dedup manifest ID. Propagate it so the
-		// restore path's resolveManifestID lookup succeeds for imported
-		// dedup restore points. Without this, the row would appear in the
-		// UI but restore would fail (chunks unreachable, IDs lost).
-		itemManifests := importedItemManifests(b)
-
 		// Reconnect parent links when this manifest contains at least one
 		// classic (non-dedup) item (for example classic containers, folders,
 		// or VMs on a deduplicated Destination). Purely deduplicated snapshots
 		// carry complete per-item manifests for every item and stay parentless
 		// on import so arbitrarily long imported dedup histories never hit
 		// ancestor chain limits (#665).
-		hasClassicItems := importedManifestHasClassicItems(b, itemManifests)
+		hasClassicItems := db.ManifestHasClassicItems(b)
 		var parentID int64
 		if hasClassicItems && cand.parentStoragePath != "" {
 			if pid, ok := pathToRP[importRPKey{jobID: job.ID, storagePath: cand.parentStoragePath}]; ok && pid > 0 {
@@ -7304,77 +6900,20 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			}
 		}
 
-		// Build metadata JSON from manifest. The native runner stores
-		// `items` as a count (int) on restore points, but Vault
-		// manifests carry `items` as an array of {name,type,id,...}
-		// objects. Normalize to the runner's restore-point shape so
-		// the restore wizard's `meta.items` rendering doesn't end up
-		// stringifying an array of objects.
-		rpMeta := map[string]any{
-			"items":       itemsTotal,
-			"job_name":    jobName,
-			"backup_type": backupType,
-			"imported":    true,
+		imported := db.ImportedRun{
+			JobName:     jobName,
+			BackupType:  backupType,
+			SizeBytes:   runSizeBytes,
+			ItemsTotal:  itemsTotal,
+			ItemsFailed: itemsFailed,
+			ParentID:    parentID,
 		}
-		if itemsFailed > 0 {
-			rpMeta["items_failed"] = itemsFailed
+		if hasClassicItems {
+			imported.ParentStoragePath = cand.parentStoragePath
 		}
-		if parentID > 0 {
-			rpMeta["parent_restore_point_id"] = parentID
-		}
-		if hasClassicItems && cand.parentStoragePath != "" {
-			rpMeta[importMetaParentPath] = cand.parentStoragePath
-		}
-		if _, ok := knownItems[job.ID]; ok {
-			rpMeta[importMetaCreatedJob] = true
-		}
-		if v, ok := b["encryption"].(string); ok && v != "" {
-			rpMeta["encryption"] = v
-		}
-		if v, ok := b["item_sizes"].(map[string]any); ok && len(v) > 0 {
-			rpMeta["item_sizes"] = v
-		}
-		if v, ok := b["checksums"].(map[string]any); ok && len(v) > 0 {
-			rpMeta["checksums"] = v
-		}
-		if v, ok := b["verified"].(bool); ok {
-			rpMeta["verified"] = v
-		}
-		if rawItems, ok := b["items"].([]any); ok {
-			// Keep the original manifest items under a non-conflicting
-			// key for diagnostics / future use without breaking the UI.
-			rpMeta["manifest_items"] = rawItems
-		}
-		if len(itemManifests) > 0 {
-			rpMeta["item_manifests"] = itemManifests
-		}
-		if itemFormats := extractManifestStringMap(b, "item_image_formats"); len(itemFormats) > 0 {
-			rpMeta["item_image_formats"] = itemFormats
-		}
-		if itemDigests := extractManifestStringMap(b, "item_image_digests"); len(itemDigests) > 0 {
-			rpMeta["item_image_digests"] = itemDigests
-		}
-		metaBytes, _ := json.Marshal(rpMeta)
-
-		rp := db.RestorePoint{
-			JobRunID:             runID,
-			JobID:                job.ID,
-			StorageDestID:        storageDestID,
-			BackupType:           backupType,
-			StoragePath:          storagePath,
-			Metadata:             string(metaBytes),
-			SizeBytes:            int64(sizeBytes),
-			ParentRestorePointID: parentID,
-		}
-		// Mirror a single dedup ID onto the row for legacy readers. The
-		// item map stays authoritative for item-specific restore dispatch.
-		if len(itemManifests) == 1 {
-			for _, hexID := range itemManifests {
-				if decoded, err := hex.DecodeString(hexID); err == nil && len(decoded) == 32 {
-					rp.ManifestID = decoded
-				}
-			}
-		}
+		_, imported.CreatedJob = knownItems[job.ID]
+		rp := db.ImportedRestorePoint(b, imported)
+		rp.JobRunID, rp.JobID, rp.StorageDestID, rp.StoragePath = runID, job.ID, storageDestID, storagePath
 		rpID, err := r.db.CreateRestorePoint(rp)
 		if err != nil {
 			log.Printf("runner: import: failed to create restore point for %q: %v", jobName, err)
@@ -7438,20 +6977,6 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 	}
 
 	return result, nil
-}
-
-// importedItemManifests returns the dedup manifest ID of each item that an
-// import manifest names.
-func importedItemManifests(b map[string]any) map[string]string {
-	out := map[string]string{}
-	if v, ok := b["item_manifests"].(map[string]any); ok {
-		for name, raw := range v {
-			if hexID, ok := raw.(string); ok && hexID != "" {
-				out[name] = hexID
-			}
-		}
-	}
-	return out
 }
 
 // buildImportJobItems extracts JobItem rows from an import manifest. It
@@ -7566,56 +7091,11 @@ func captureZFSResult(settings map[string]any, result *engine.BackupResult, item
 	}
 }
 
-// zfsSnapshotFromRPMeta returns the ZFS snapshot name recorded for the given
-// item in a restore point's metadata JSON (the zfs_snapshots map written on
-// successful ZFS backups). Returns "" when the metadata does not include a
-// snapshot for that item — e.g. restore points created before issue #180 was
-// fixed — in which case the engine downgrades the run to a full backup.
-func zfsSnapshotFromRPMeta(metadata, itemName string) string {
-	if metadata == "" || itemName == "" {
-		return ""
-	}
-	var meta map[string]any
-	if err := json.Unmarshal([]byte(metadata), &meta); err != nil {
-		return ""
-	}
-	raw, ok := meta["zfs_snapshots"].(map[string]any)
-	if !ok {
-		return ""
-	}
-	snap, _ := raw[itemName].(string)
-	return snap
-}
-
-// vmCheckpointFromRPMeta returns the libvirt checkpoint name recorded for the
-// given VM item in a restore point's metadata JSON. Returns "" when the
-// metadata does not include a checkpoint for that item.
-func vmCheckpointFromRPMeta(metadata, itemName string) string {
-	if metadata == "" || itemName == "" {
-		return ""
-	}
-	var meta map[string]any
-	if err := json.Unmarshal([]byte(metadata), &meta); err != nil {
-		return ""
-	}
-	raw, ok := meta["vm_checkpoints"].(map[string]any)
-	if !ok {
-		return ""
-	}
-	cp, _ := raw[itemName].(string)
-	return cp
-}
-
 // rpContainsItem reports whether rp captured itemName. If membership cannot be
 // determined (e.g. legacy restore points without per-item metadata), it fails
 // open (returns true) so existing restore chains continue without disruption.
 func rpContainsItem(rp db.RestorePoint, itemName string) bool {
-	members, known := rp.BackedUpItems()
-	if !known {
-		return true
-	}
-	_, ok := members[itemName]
-	return ok
+	return !rp.Lacks()(itemName)
 }
 
 // itemCapturedInParentRP reports whether the item was captured in the parent
@@ -7625,43 +7105,6 @@ func itemCapturedInParentRP(parentRP *db.RestorePoint, itemName string) bool {
 		return false
 	}
 	return rpContainsItem(*parentRP, itemName)
-}
-
-// parseItemChecksums extracts the SHA-256 checksums for a specific item from
-// restore point metadata JSON. Returns filename→hash map, or empty if unavailable.
-func parseItemChecksums(metadata, itemName string) map[string]string {
-	var meta map[string]any
-	if err := json.Unmarshal([]byte(metadata), &meta); err != nil {
-		return nil
-	}
-
-	checksums, ok := meta["checksums"]
-	if !ok {
-		return nil
-	}
-
-	allChecksums, ok := checksums.(map[string]any)
-	if !ok {
-		return nil
-	}
-
-	itemChecksums, ok := allChecksums[itemName]
-	if !ok {
-		return nil
-	}
-
-	fileChecksums, ok := itemChecksums.(map[string]any)
-	if !ok {
-		return nil
-	}
-
-	result := make(map[string]string, len(fileChecksums))
-	for fileName, hash := range fileChecksums {
-		if h, ok := hash.(string); ok {
-			result[fileName] = h
-		}
-	}
-	return result
 }
 
 // structuredDetails marshals data to a JSON string for activity log details.
@@ -7755,53 +7198,6 @@ func (r *Runner) buildRestoreChain(rp db.RestorePoint) ([]db.RestorePoint, error
 		return nil, failure
 	}
 	return chain, nil
-}
-
-func protectedRestorePointIDs(all []db.RestorePoint, keepCount, keepDays int, now time.Time) map[int64]struct{} {
-	protected := make(map[int64]struct{}, len(all))
-	if len(all) == 0 {
-		return protected
-	}
-
-	candidates := all
-	if keepCount > 0 && keepCount < len(candidates) {
-		candidates = candidates[:keepCount]
-	}
-	if keepDays > 0 {
-		cutoff := now.AddDate(0, 0, -keepDays)
-		filtered := make([]db.RestorePoint, 0, len(candidates))
-		for _, rp := range candidates {
-			if !rp.CreatedAt.Before(cutoff) {
-				filtered = append(filtered, rp)
-			}
-		}
-		candidates = filtered
-	}
-
-	byID := make(map[int64]db.RestorePoint, len(all))
-	for _, rp := range all {
-		byID[rp.ID] = rp
-	}
-
-	for _, rp := range candidates {
-		current := rp
-		for {
-			if _, ok := protected[current.ID]; ok {
-				break
-			}
-			protected[current.ID] = struct{}{}
-			if current.ParentRestorePointID <= 0 {
-				break
-			}
-			parent, ok := byID[current.ParentRestorePointID]
-			if !ok {
-				break
-			}
-			current = parent
-		}
-	}
-
-	return protected
 }
 
 // hasContainerItems returns true if any item in the list is a container.

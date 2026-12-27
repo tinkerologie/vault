@@ -96,7 +96,7 @@ func TestRestoreKeepsExactNames(t *testing.T) {
 				t.Skipf("this filesystem does not take %q: %v", name, err)
 			}
 			if err := os.WriteFile(filepath.Join(j.src, name), []byte("body of "+name), 0o644); err != nil {
-				t.Skipf("this filesystem does not take %q: %v", name, err)
+				t.Skipf("this filesystem does not take %q: %q", name, err.Error())
 			}
 		}
 		mustSymlink(t, "same.txt", filepath.Join(j.src, " link"))

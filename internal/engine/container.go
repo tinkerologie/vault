@@ -112,8 +112,11 @@ func effectiveAppdataPrefixes(customPath string) []string {
 	return prefixes
 }
 
-// volumeManifestEntry describes a single bind mount for the volumes.json manifest.
-type volumeManifestEntry struct {
+// VolumeManifestEntry describes a single bind mount for the volumes.json
+// manifest. BackedUp is false for a mount left out on purpose, and in an
+// incremental or differential backup for one that had not changed
+// (SkipReasonUnchanged), whose data is in an earlier step of the Backup Chain.
+type VolumeManifestEntry struct {
 	Index       int    `json:"index"`
 	Source      string `json:"source"`
 	Destination string `json:"destination"`
@@ -124,9 +127,10 @@ type volumeManifestEntry struct {
 	// the tar filter and the effective listing were actually keyed to. The
 	// next differential compares it against its own resolution to prove the
 	// parent listing still describes the same tree (issue #353).
-	ResolvedSource string   `json:"resolved_source,omitempty"`
-	IsFile         bool     `json:"is_file,omitempty"`
-	ExcludedPaths  []string `json:"excluded_paths,omitempty"`
+	ResolvedSource string `json:"resolved_source,omitempty"`
+	// IsFile marks a single-file bind mount: Destination is the file itself.
+	IsFile        bool     `json:"is_file,omitempty"`
+	ExcludedPaths []string `json:"excluded_paths,omitempty"`
 
 	// Metadata of the mount's own root directory. A tar archive records
 	// nothing about the directory it was made from — the walk starts at its
@@ -139,9 +143,10 @@ type volumeManifestEntry struct {
 	RootGID  int    `json:"root_gid,omitempty"`
 }
 
-// leftOut reports whether the backup skipped the mount on purpose, rather than
-// because nothing in it had changed.
-func (me volumeManifestEntry) leftOut() bool {
+// LeftOut reports whether the backup skipped the mount on purpose, rather than
+// because nothing in it had changed. A restore then does not bring back an
+// earlier step's data (#742).
+func (me VolumeManifestEntry) LeftOut() bool {
 	return !me.BackedUp && me.SkipReason != "" && me.SkipReason != SkipReasonUnchanged
 }
 
@@ -192,7 +197,7 @@ func safeVolumeArchiveName(name string) bool {
 // fallback in legacyVolumeIndex is only safe when we KNOW no manifest was
 // written. Treating a corrupt manifest as absent would re-enable the
 // loop-position fallback and hand mounts each other's archives (issue #352).
-func readVolumeManifest(dir string) ([]volumeManifestEntry, bool, error) {
+func readVolumeManifest(dir string) ([]VolumeManifestEntry, bool, error) {
 	data, err := os.ReadFile(filepath.Join(dir, "volumes.json")) // #nosec G304 — dir is a vault-controlled staging directory
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -200,7 +205,7 @@ func readVolumeManifest(dir string) ([]volumeManifestEntry, bool, error) {
 		}
 		return nil, false, fmt.Errorf("reading volumes.json: %w", err)
 	}
-	var manifest []volumeManifestEntry
+	var manifest []VolumeManifestEntry
 	if err := json.Unmarshal(data, &manifest); err != nil {
 		return nil, true, fmt.Errorf("parsing volumes.json: %w", err)
 	}
@@ -217,7 +222,7 @@ func readVolumeManifest(dir string) ([]volumeManifestEntry, bool, error) {
 // guess. A manifest that exists but does NOT list this mount means the mount
 // is new or changed since the backup — probing an index there would hand it
 // another volume's archive, which is the mis-pairing issue #352 is about.
-func legacyVolumeIndex(entry volumeManifestEntry, entryFound, manifestPresent bool, loopIndex int) int {
+func legacyVolumeIndex(entry VolumeManifestEntry, entryFound, manifestPresent bool, loopIndex int) int {
 	switch {
 	case entryFound:
 		return entry.Index
@@ -228,16 +233,17 @@ func legacyVolumeIndex(entry volumeManifestEntry, entryFound, manifestPresent bo
 	}
 }
 
-// resolveVolumeArchive locates a volume's archive on disk, preferring the name
-// the manifest recorded, then the stable-key name, then the legacy index name
-// so restore points written before #352 keep restoring.
+// VolumeArchiveCandidates returns the names, up to ".tar", that a restore looks
+// for a volume's archive under: the one the manifest recorded, then the
+// stable-key name, then the legacy index name, so restore points written before
+// #352 keep restoring.
 //
 // legacyIndex is the index the legacy name is built from, or a negative value
 // to disable that fallback entirely. It must be the index the BACKUP recorded,
 // never the current loop position: falling back to the loop position would
 // reintroduce the very mis-pairing #352 fixes, since that position is exactly
 // what a container recreate can shift.
-func volumeArchiveCandidates(manifestArchive, source string, legacyIndex int) []string {
+func VolumeArchiveCandidates(manifestArchive, source string, legacyIndex int) []string {
 	bases := make([]string, 0, 3)
 	if safeVolumeArchiveName(manifestArchive) {
 		// Normalise away the compression suffix: a chain merge re-tars the
@@ -254,11 +260,13 @@ func volumeArchiveCandidates(manifestArchive, source string, legacyIndex int) []
 	return bases
 }
 
+// resolveVolumeArchive locates a volume's archive on disk under the first of
+// its VolumeArchiveCandidates that is there.
 func resolveVolumeArchive(sourceDir, manifestArchive, source string, legacyIndex int) (string, error) {
 	if manifestArchive != "" && !safeVolumeArchiveName(manifestArchive) {
 		log.Printf("engine: restore: ignoring unsafe volume archive name in volumes.json")
 	}
-	bases := volumeArchiveCandidates(manifestArchive, source, legacyIndex)
+	bases := VolumeArchiveCandidates(manifestArchive, source, legacyIndex)
 	if len(bases) == 0 {
 		return "", fmt.Errorf("no archive name could be resolved for volume %s in %s", source, sourceDir)
 	}
@@ -293,11 +301,11 @@ const SkipReasonUnchanged = "unchanged since reference"
 // source can be bound at two destinations with only one excluded, and the
 // other must still restore. An entry that recorded no destination is never
 // taken as proof of a skip.
-func deliberatelySkipped(manifest []volumeManifestEntry, source, destination string) bool {
+func deliberatelySkipped(manifest []VolumeManifestEntry, source, destination string) bool {
 	dest := filepath.Clean(destination)
 	for _, me := range manifest {
 		if me.Source == source && me.Destination != "" && filepath.Clean(me.Destination) == dest {
-			return me.leftOut()
+			return me.LeftOut()
 		}
 	}
 	return false
@@ -308,13 +316,13 @@ func deliberatelySkipped(manifest []volumeManifestEntry, source, destination str
 // before #352 still resolve. One host folder can be mounted twice with only one
 // of the mounts excluded, so an entry that was left out on purpose is returned
 // only when the source has no other.
-func findVolumeManifestEntry(manifest []volumeManifestEntry, source string, index int) (volumeManifestEntry, bool) {
+func findVolumeManifestEntry(manifest []VolumeManifestEntry, source string, index int) (VolumeManifestEntry, bool) {
 	if source != "" {
 		leftOut := -1
 		for i, me := range manifest {
 			switch {
 			case me.Source != source:
-			case !me.leftOut():
+			case !me.LeftOut():
 				return me, true
 			case leftOut < 0:
 				leftOut = i
@@ -333,7 +341,7 @@ func findVolumeManifestEntry(manifest []volumeManifestEntry, source string, inde
 			return me, true
 		}
 	}
-	return volumeManifestEntry{}, false
+	return VolumeManifestEntry{}, false
 }
 
 // devicePrefixes are virtual / system filesystem paths that must never be
@@ -1485,7 +1493,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				"check the job's exclusions, the global exclusion list, and any %s label on the container",
 				item.Name, excluded, eligible, VaultExcludeLabel)
 		}
-		var manifest []volumeManifestEntry
+		var manifest []VolumeManifestEntry
 		for i, mount := range inspect.Mounts {
 			if !backupableMount(string(mount.Type)) {
 				continue
@@ -1494,7 +1502,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				continue
 			}
 
-			entry := volumeManifestEntry{
+			entry := VolumeManifestEntry{
 				Index:       i,
 				Source:      mount.Source,
 				Destination: mount.Destination,

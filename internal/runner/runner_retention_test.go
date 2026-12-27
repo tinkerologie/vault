@@ -1,12 +1,14 @@
 package runner
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/retention"
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
@@ -35,6 +37,13 @@ func createRestorePointWithAge(t *testing.T, database *db.DB, jobID int64, backu
 		t.Fatalf("back-date created_at: %v", err)
 	}
 	return rpID
+}
+
+// enforcePolicy sweeps dest as if policy were the Job's own.
+func enforcePolicy(ctx context.Context, r *Runner, dest db.StorageDestination, jobID int64, policy retention.Policy) {
+	r.enforceRetention(ctx, dest, db.Job{
+		ID: jobID, StorageDestID: dest.ID, RetentionCount: policy.Count, RetentionDays: policy.Days, KeepLatest: policy.Latest,
+	})
 }
 
 // TestEnforceRetentionKeepCountTrimsOlder confirms the count-based retention
@@ -67,7 +76,7 @@ func TestEnforceRetentionKeepCountTrimsOlder(t *testing.T) {
 		}
 	}
 
-	r.enforceRetention(t.Context(), dest, jobID, 2, 0)
+	enforcePolicy(t.Context(), r, dest, jobID, retention.Policy{Count: 2})
 
 	remaining, err := database.ListRestorePoints(jobID)
 	if err != nil {
@@ -94,7 +103,7 @@ func TestEnforceRetentionKeepDaysCutoff(t *testing.T) {
 	createRestorePointWithAge(t, database, jobID, "full", "ret-days-job/old1", 0, 30*24*time.Hour)
 	createRestorePointWithAge(t, database, jobID, "full", "ret-days-job/old2", 0, 60*24*time.Hour)
 
-	r.enforceRetention(t.Context(), dest, jobID, 0, 7) // keep 7 days
+	enforcePolicy(t.Context(), r, dest, jobID, retention.Policy{Days: 7}) // keep 7 days
 
 	remaining, _ := database.ListRestorePoints(jobID)
 	if len(remaining) != 1 {
@@ -118,7 +127,7 @@ func TestEnforceRetentionProtectsChainAncestors(t *testing.T) {
 
 	// keepCount=1 → only the incremental is directly protected, but the full
 	// is its ancestor so should survive.
-	r.enforceRetention(t.Context(), dest, jobID, 1, 0)
+	enforcePolicy(t.Context(), r, dest, jobID, retention.Policy{Count: 1})
 
 	remaining, _ := database.ListRestorePoints(jobID)
 	if len(remaining) != 2 {
@@ -144,7 +153,7 @@ func TestEnforceRetentionLTRKeepsLatest(t *testing.T) {
 			"ltr-job/run_"+time.Now().Add(-ago).Format("20060102"), 0, ago)
 	}
 
-	r.enforceRetentionLTR(t.Context(), dest, jobID, LTRPolicy{KeepLatest: 2})
+	enforcePolicy(t.Context(), r, dest, jobID, retention.Policy{Latest: 2})
 
 	remaining, _ := database.ListRestorePoints(jobID)
 	if len(remaining) != 2 {

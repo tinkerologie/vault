@@ -1,0 +1,412 @@
+// Package destinations implements Destination Intake, the policy REST and MCP
+// share for changing a Destination (ADR 0021). Each change is validated, saved
+// and then followed by its effects. Migration, recovery sessions and database
+// restores write Destinations through separate paths.
+package destinations
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+
+	"github.com/tinkerologie/vault/internal/credentials"
+	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/runner"
+	"github.com/tinkerologie/vault/internal/safepath"
+	"github.com/tinkerologie/vault/internal/storage"
+)
+
+// ScheduleReloader reloads the scheduler, which never reloads on its own.
+type ScheduleReloader = func() error
+
+// ConfigChangeHook schedules a configuration flush after a change.
+type ConfigChangeHook = func()
+
+// Runner is the slice of *runner.Runner that Destination Intake needs.
+type Runner interface {
+	Broadcast(data map[string]any)
+	// CleanupStorageDestinationHeld deletes the Destination's backup files for
+	// a caller that holds its exclusive claim.
+	CleanupStorageDestinationHeld(dest db.StorageDestination) error
+}
+
+// Intake is the Destination Intake module. Construct one per process with New
+// and share it between every adapter, so that all of them apply one policy.
+type Intake struct {
+	db       *db.DB
+	runner   Runner
+	reload   ScheduleReloader
+	onChange ConfigChangeHook
+
+	// mu makes a change's checks and its write one step, so two simultaneous
+	// changes cannot both find a location free. It is never held while backup
+	// files are deleted, effects run or a path is resolved (see probes).
+	mu sync.Mutex
+	// emptying holds, by ID, the location of each Destination whose backup files
+	// are being deleted. It is written with mu held too. Its own lock is never
+	// held across a database call, so Job Intake can ask from inside a
+	// transaction (see EmptyingFiles).
+	emptyingMu sync.Mutex
+	emptying   map[int64]string
+}
+
+// New builds the Destination Intake module. r, reload and onChange may each be
+// nil, in which case that effect is skipped. Without r, backup files cannot be
+// deleted.
+func New(database *db.DB, r Runner, reload ScheduleReloader, onChange ConfigChangeHook) *Intake {
+	return &Intake{db: database, runner: r, reload: reload, onChange: onChange, emptying: map[int64]string{}}
+}
+
+// Change is a partial edit of a Destination: a nil field keeps the saved value.
+type Change struct {
+	Name *string
+	// Type and DedupEnabled are fixed at creation. A caller may send the saved
+	// value back; any other value is refused.
+	Type         *string
+	DedupEnabled *bool
+	// Config may hold the redaction marker where a read masked a secret. The
+	// saved secret is kept, unless the edit sends it to another server.
+	Config                 *string
+	BackupDatabaseEnabled  *bool
+	StageBesideDestination *bool
+	HealthCheckOnDemand    *bool
+	CountsAsOffsite        *OffsiteOverride
+}
+
+// OffsiteOverride is a new counts_as_offsite setting. A nil Value clears the
+// override, so the backend default applies again.
+type OffsiteOverride struct {
+	Value *bool
+}
+
+// Create validates and saves a new Destination, runs the effects and returns
+// it as saved.
+func (i *Intake) Create(dest db.StorageDestination) (db.StorageDestination, error) {
+	dest.Name = strings.TrimSpace(dest.Name)
+	dest.Type = strings.TrimSpace(dest.Type)
+	if dest.Name == "" {
+		return db.StorageDestination{}, invalid("name", "name is required")
+	}
+	if dest.Type == "" {
+		return db.StorageDestination{}, invalid("type", "type is required")
+	}
+	if err := checkStaging(dest); err != nil {
+		return db.StorageDestination{}, err
+	}
+	// Building the adapter catches an unknown type, a malformed config and an
+	// unsafe local root (#514) before the Destination is saved.
+	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	if err != nil {
+		return db.StorageDestination{}, invalidCause("config", err)
+	}
+	storage.CloseAdapter(adapter)
+	var id int64
+	err = i.locked(func(p *probes) error {
+		if err := i.checkLocation(p, dest); err != nil {
+			return err
+		}
+		id, err = i.db.CreateStorageDestination(dest)
+		return err
+	})
+	if err != nil {
+		return db.StorageDestination{}, err
+	}
+	i.applyEffects()
+	return i.db.GetStorageDestination(id)
+}
+
+// CheckEditable returns the error Update gives for a Destination that takes no
+// change at all: ErrNotFound or ErrReadOnlyLegacy.
+func (i *Intake) CheckEditable(id int64) error {
+	_, err := i.editable(id)
+	return err
+}
+
+// Update applies change to the Destination at id, runs the effects and returns
+// it as saved.
+func (i *Intake) Update(id int64, change Change) (db.StorageDestination, error) {
+	err := i.locked(func(p *probes) error {
+		dest, err := i.editable(id)
+		if err != nil {
+			return err
+		}
+		if err := i.apply(p, &dest, change); err != nil {
+			return err
+		}
+		return i.db.UpdateStorageDestination(dest)
+	})
+	if err != nil {
+		return db.StorageDestination{}, err
+	}
+	i.applyEffects()
+	return i.db.GetStorageDestination(id)
+}
+
+// Remap points a local Destination at newPath, for a server whose disks differ
+// from the ones the configuration was saved on, and runs the effects. Unlike
+// Update it accepts a read-only legacy Destination: recovery needs to find the
+// imported history too.
+func (i *Intake) Remap(id int64, newPath string) error {
+	local := func() (db.StorageDestination, error) {
+		dest, err := i.find(id)
+		if err == nil && dest.Type != "local" {
+			err = invalid("type", "only local destinations can be remapped")
+		}
+		return dest, err
+	}
+	if _, err := local(); err != nil {
+		return err
+	}
+	cleaned, err := safepath.ValidateLocalStorageRoot(newPath) // follows links, so not in locked
+	if err != nil {
+		return invalidCause("path", err)
+	}
+	err = i.locked(func(p *probes) error {
+		dest, err := local()
+		if err != nil {
+			return err
+		}
+		var cfg map[string]any
+		if err := json.Unmarshal([]byte(dest.Config), &cfg); err != nil || cfg == nil {
+			return &ValidationError{Field: "config", Message: "could not read destination config", Err: err}
+		}
+		cfg["path"] = cleaned
+		raw, err := json.Marshal(cfg)
+		if err != nil {
+			return fmt.Errorf("encode destination config: %w", err)
+		}
+		before := dest
+		dest.Config = string(raw)
+		if err := i.checkMove(p, before, dest); err != nil {
+			return err
+		}
+		return i.db.UpdateStorageDestination(dest)
+	})
+	if err != nil {
+		return err
+	}
+	i.applyEffects()
+	return nil
+}
+
+// locate is a variable only so that a test can stand in for a hung mount.
+var locate = runner.StorageLocation
+
+// probes answers questions about a Destination's settings that need the file
+// system, which can hang. A change asks them with mu held. When an answer is not
+// known yet the change stops with errProbe, and locked finds the answer without
+// mu and starts the change again. So a hung mount delays only the changes that
+// ask about it.
+type probes struct {
+	locations map[string]string
+	faults    map[string]error
+	pending   []func()
+}
+
+// errProbe stops a change that needs an answer from probes. It never leaves
+// locked.
+var errProbe = errors.New("a storage path has to be checked first")
+
+// settingsKey identifies what the answers depend on.
+func settingsKey(dest db.StorageDestination) string { return dest.Type + "\x00" + dest.Config }
+
+// location is runner.StorageLocation. While it is not known, waiting reports
+// true.
+func (p *probes) location(dest db.StorageDestination) string {
+	key := settingsKey(dest)
+	at, known := p.locations[key]
+	if !known {
+		p.pending = append(p.pending, func() { p.locations[key] = locate(dest) })
+	}
+	return at
+}
+
+// waiting reports whether an answer is missing.
+func (p *probes) waiting() bool { return len(p.pending) > 0 }
+
+// validate is storage.ValidateConfig, or errProbe.
+func (p *probes) validate(dest db.StorageDestination) error {
+	key := settingsKey(dest)
+	fault, known := p.faults[key]
+	if !known {
+		p.pending = append(p.pending, func() { p.faults[key] = storage.ValidateConfig(dest.Type, dest.Config) })
+		return errProbe
+	}
+	return fault
+}
+
+// locked runs change with mu held, and again each time it needed an answer from
+// probes. So change must read what it checks itself, and write last.
+func (i *Intake) locked(change func(p *probes) error) error {
+	p := &probes{locations: map[string]string{}, faults: map[string]error{}}
+	for {
+		err := func() error {
+			i.mu.Lock()
+			defer i.mu.Unlock()
+			return change(p)
+		}()
+		if !errors.Is(err, errProbe) {
+			return err
+		}
+		for _, probe := range p.pending {
+			probe()
+		}
+		p.pending = nil
+	}
+}
+
+func (i *Intake) editable(id int64) (db.StorageDestination, error) {
+	dest, err := i.find(id)
+	if err != nil {
+		return db.StorageDestination{}, err
+	}
+	if dest.IsReadOnlyLegacy() {
+		return db.StorageDestination{}, ErrReadOnlyLegacy
+	}
+	return dest, nil
+}
+
+func (i *Intake) find(id int64) (db.StorageDestination, error) {
+	dest, err := i.db.GetStorageDestination(id)
+	if errors.Is(err, db.ErrNotFound) {
+		return db.StorageDestination{}, ErrNotFound
+	}
+	if err != nil {
+		// REST has always answered 404 when the read itself fails.
+		return db.StorageDestination{}, fmt.Errorf("%w: %w", ErrNotFound, err)
+	}
+	return dest, nil
+}
+
+// apply checks change against the saved dest and merges it in.
+func (i *Intake) apply(p *probes, dest *db.StorageDestination, change Change) error {
+	if change.Type != nil && strings.TrimSpace(*change.Type) != dest.Type {
+		return invalid("type", "type cannot be changed after creation")
+	}
+	if change.DedupEnabled != nil && *change.DedupEnabled != dest.DedupEnabled {
+		return invalid("dedup_enabled", "dedup_enabled cannot be changed after creation")
+	}
+	if change.Name != nil {
+		name := strings.TrimSpace(*change.Name)
+		if name == "" {
+			return invalid("name", "name cannot be empty")
+		}
+		dest.Name = name
+	}
+	if change.Config != nil {
+		if err := i.applyConfig(p, dest, *change.Config); err != nil {
+			return err
+		}
+	}
+	if change.BackupDatabaseEnabled != nil {
+		dest.BackupDatabaseEnabled = *change.BackupDatabaseEnabled
+	}
+	if change.StageBesideDestination != nil {
+		dest.StageBesideDestination = *change.StageBesideDestination
+		if err := checkStaging(*dest); err != nil {
+			return err
+		}
+	}
+	if change.CountsAsOffsite != nil {
+		dest.CountsAsOffsite = change.CountsAsOffsite.Value
+	}
+	if change.HealthCheckOnDemand != nil {
+		// Saving a switch to on also clears the periodic check's stale
+		// failure and breaker (#961).
+		dest.HealthCheckOnDemand = *change.HealthCheckOnDemand
+	}
+	return nil
+}
+
+func (i *Intake) applyConfig(p *probes, dest *db.StorageDestination, config string) error {
+	// Reads never return sealed values, so one in a request is not ours to
+	// keep: it would be stored as if it were already encrypted.
+	if credentials.IsLocked(config) {
+		return invalid("config", "config must not contain sealed values")
+	}
+	merged, err := credentials.MergeStorageEdit(dest.Type, dest.Type, config, dest.Config)
+	if err != nil {
+		return invalidCause("config", err)
+	}
+	before := *dest
+	dest.Config = merged
+	// Secrets that stay locked don't block saving the other fields.
+	if err := p.validate(*dest); errors.Is(err, errProbe) {
+		return err
+	} else if err != nil {
+		return invalidCause("config", err)
+	}
+	return i.checkMove(p, before, *dest)
+}
+
+// checkMove checks the new location of a changed Destination. One that already
+// shares its location can still be edited in place. The old location is looked
+// at only then, because a move away from a hung mount must work.
+func (i *Intake) checkMove(p *probes, before, after db.StorageDestination) error {
+	if before.Config == after.Config {
+		return nil
+	}
+	err := i.checkLocation(p, after)
+	if err == nil || errors.Is(err, errProbe) {
+		return err
+	}
+	from, to := p.location(before), p.location(after)
+	if p.waiting() {
+		return errProbe
+	}
+	if from != "" && from == to {
+		return nil
+	}
+	return err
+}
+
+// checkLocation refuses a location that dest must not use. The caller holds mu
+// until dest is saved.
+func (i *Intake) checkLocation(p *probes, dest db.StorageDestination) error {
+	if len(i.emptying) > 0 { // needs no emptyingMu: mu keeps writers out
+		at := p.location(dest)
+		for _, going := range i.emptying {
+			if at != "" && at == going {
+				return ErrLocationEmptying
+			}
+		}
+	}
+	if dest.DedupEnabled {
+		all, err := i.db.ListStorageDestinations()
+		if err != nil {
+			return fmt.Errorf("list storage destinations: %w", err)
+		}
+		if err := runner.CheckDedupLocationAmong(dest, all, p.location); err != nil {
+			return err
+		}
+	}
+	if p.waiting() {
+		return errProbe
+	}
+	return nil
+}
+
+func checkStaging(dest db.StorageDestination) error {
+	if dest.StageBesideDestination && dest.Type != "local" {
+		return invalid("stage_beside_destination", "stage_beside_destination is only supported for local storage destinations")
+	}
+	return nil
+}
+
+// applyEffects runs after the change is saved, in Job Intake's order: the
+// configuration flush is scheduled, then open pages are told to refresh. also
+// holds the further events of this change.
+func (i *Intake) applyEffects(also ...map[string]any) {
+	if i.onChange != nil {
+		i.onChange()
+	}
+	if i.runner == nil {
+		return
+	}
+	i.runner.Broadcast(map[string]any{"type": "config_changed", "entity": "storage"})
+	for _, event := range also {
+		i.runner.Broadcast(event)
+	}
+}

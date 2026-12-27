@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/tinkerologie/vault/internal/bounded"
+	"github.com/tinkerologie/vault/internal/contents"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/drill"
@@ -30,15 +31,14 @@ var errDrillDumpMissing = errors.New("the Restore Point holds no Database Dump f
 
 // drillDumpRecord returns what rp recorded about a container item's dump, or
 // nil when it holds none.
-func (r *Runner) drillDumpRecord(ctx context.Context, rp db.RestorePoint, itemName string) (*drill.DumpRecord, error) {
-	src, err := r.openDrillDump(ctx, rp, itemName)
+func (d *itemReader) drillDumpRecord(ctx context.Context, rp db.RestorePoint, itemName string) (*drill.DumpRecord, error) {
+	src, err := d.openDrillDump(ctx, rp, itemName)
 	if err != nil {
 		if errors.Is(err, errDrillDumpMissing) {
 			return nil, nil
 		}
 		return nil, err
 	}
-	defer src.close()
 	rec := &drill.DumpRecord{Kind: string(src.info.Meta.Kind), Bytes: src.info.StoredBytes, Oplog: src.info.Meta.Oplog, Image: src.info.Image}
 	if src.info.HasMeta {
 		rec.Bytes = src.info.Meta.UncompressedBytes
@@ -50,11 +50,15 @@ func (r *Runner) drillDumpRecord(ctx context.Context, rp db.RestorePoint, itemNa
 // uncompressed, into a new file in dir. It reads from the Destination only,
 // under the hold HoldDestinationForDrill took (or its own).
 func (r *Runner) ExtractDumpForDrill(ctx context.Context, rp db.RestorePoint, itemName, dir string) (string, error) {
-	src, err := r.openDrillDump(ctx, rp, itemName)
+	d, ctx, err := r.openForDrill(ctx, rp)
 	if err != nil {
 		return "", err
 	}
-	defer src.close()
+	defer d.close()
+	src, err := d.openDrillDump(ctx, rp, itemName)
+	if err != nil {
+		return "", err
+	}
 	if !src.info.HasMeta {
 		return "", errors.New("the Database Dump has no metadata, so its engine is unknown")
 	}
@@ -65,47 +69,33 @@ func (r *Runner) ExtractDumpForDrill(ctx context.Context, rp db.RestorePoint, it
 type drillDumpSource struct {
 	info  DrillDumpInfo
 	write func(ctx context.Context, dir string) (string, error)
-	close func()
 }
 
 // DrillDumpInfo aliases the engine's record so the runner's callers read one
 // type.
 type DrillDumpInfo = engine.DrillDumpInfo
 
-func (r *Runner) openDrillDump(ctx context.Context, rp db.RestorePoint, itemName string) (drillDumpSource, error) {
+func (d *itemReader) openDrillDump(ctx context.Context, rp db.RestorePoint, itemName string) (drillDumpSource, error) {
 	if err := ctx.Err(); err != nil {
 		return drillDumpSource{}, err
 	}
-	job, err := r.db.GetJob(rp.JobID)
+	mID, isDedup, err := rp.ItemManifest(itemName)
 	if err != nil {
-		return drillDumpSource{}, fmt.Errorf("getting job: %w", err)
+		return drillDumpSource{}, err
 	}
-	dest, err := r.db.GetStorageDestination(db.EffectiveStorageDestID(rp, job))
-	if err != nil {
-		return drillDumpSource{}, fmt.Errorf("getting destination: %w", err)
+	if isDedup {
+		return d.openDedupDrillDump(ctx, mID)
 	}
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
-	if err != nil {
-		return drillDumpSource{}, fmt.Errorf("adapter: %w", err)
+	if err := d.connect(); err != nil {
+		return drillDumpSource{}, err
 	}
-	if mID, isDedup := resolveManifestID(rp, itemName); isDedup {
-		src, err := r.openDedupDrillDump(withReadOnlyDestination(ctx), adapter, dest, mID)
-		if err != nil {
-			storage.CloseAdapter(adapter)
-		}
-		return src, err
-	}
-	src, err := r.openClassicDrillDump(adapter, rp, itemName)
-	if err != nil {
-		storage.CloseAdapter(adapter)
-	}
-	return src, err
+	return d.openClassicDrillDump(rp, itemName)
 }
 
-func (r *Runner) openDedupDrillDump(ctx context.Context, adapter storage.Adapter, dest db.StorageDestination, mID dedup.ID) (drillDumpSource, error) {
-	repo, err := r.openExistingDedupRepoContext(ctx, adapter, dest)
+func (d *itemReader) openDedupDrillDump(ctx context.Context, mID dedup.ID) (drillDumpSource, error) {
+	repo, err := d.repository(ctx)
 	if err != nil {
-		return drillDumpSource{}, fmt.Errorf("open dedup repo: %w", err)
+		return drillDumpSource{}, err
 	}
 	m, err := repo.GetManifest(mID)
 	if err != nil {
@@ -123,15 +113,14 @@ func (r *Runner) openDedupDrillDump(ctx context.Context, adapter storage.Adapter
 		write: func(ctx context.Context, dir string) (string, error) {
 			return engine.WriteDrillDumpFromManifest(ctx, repo, m, info.Meta.Kind, dir)
 		},
-		close: func() { storage.CloseAdapter(adapter) },
 	}, nil
 }
 
-func (r *Runner) openClassicDrillDump(adapter storage.Adapter, rp db.RestorePoint, itemName string) (drillDumpSource, error) {
+func (d *itemReader) openClassicDrillDump(rp db.RestorePoint, itemName string) (drillDumpSource, error) {
 	if err := checkRestorePointImageFormatSupported(rp, itemName); err != nil {
 		return drillDumpSource{}, err
 	}
-	entries, err := adapter.List(path.Join(rp.StoragePath, itemName))
+	stored, err := d.Open(path.Join(rp.StoragePath, itemName))
 	if errors.Is(err, fs.ErrNotExist) {
 		// No directory for the item: it holds no dump either.
 		return drillDumpSource{}, errDrillDumpMissing
@@ -141,10 +130,7 @@ func (r *Runner) openClassicDrillDump(adapter storage.Adapter, rp db.RestorePoin
 	}
 	byName := map[string]storage.FileInfo{}
 	var dumps []string
-	for _, e := range entries {
-		if e.IsDir {
-			continue
-		}
+	for _, e := range stored.Files() {
 		base := path.Base(e.Path)
 		byName[base] = e
 		if engine.ClassicDrillDumpFile(base) {
@@ -158,17 +144,13 @@ func (r *Runner) openClassicDrillDump(adapter storage.Adapter, rp db.RestorePoin
 		sort.Strings(dumps)
 		return drillDumpSource{}, fmt.Errorf("the item holds %d Database Dump files (%s); a drill cannot tell which one is current", len(dumps), strings.Join(dumps, ", "))
 	}
-	pass := r.ResolvePassphrase()
 	read := func(name string, limit int64) ([]byte, error) {
-		f, ok := byName[name]
-		if !ok {
-			if f, ok = byName[name+".age"]; !ok {
-				return nil, nil
-			}
+		rc, err := stored.Open(name)
+		if errors.Is(err, contents.ErrMissing) {
+			return nil, nil
 		}
-		rc, err := openDrillSidecar(adapter, f.Path, pass)
 		if err != nil {
-			return nil, fmt.Errorf("reading %s: %w", name, err)
+			return nil, err
 		}
 		defer rc.Close()
 		return bounded.ReadAll(rc, limit)
@@ -196,7 +178,7 @@ func (r *Runner) openClassicDrillDump(adapter storage.Adapter, rp db.RestorePoin
 		imageMeta, _ = read("image_meta.json", 1<<20)
 	}
 	if isDigestOnly || len(imageMeta) == 0 {
-		refMeta, imgRefErr := loadClassicDrillImageRefMeta(adapter, rp, itemName, byName, pass, isDigestOnly)
+		refMeta, imgRefErr := loadClassicDrillImageRefMeta(d.Adapter, rp, itemName, byName, d.Passphrase, isDigestOnly)
 		if imgRefErr != nil {
 			return drillDumpSource{}, imgRefErr
 		}
@@ -208,14 +190,13 @@ func (r *Runner) openClassicDrillDump(adapter storage.Adapter, rp db.RestorePoin
 	return drillDumpSource{
 		info: info,
 		write: func(ctx context.Context, dir string) (string, error) {
-			rc, err := openDrillSidecar(adapter, dump.Path, pass)
+			rc, err := stored.Open(dumps[0])
 			if err != nil {
 				return "", fmt.Errorf("reading the Database Dump: %w", err)
 			}
 			defer rc.Close()
 			return engine.WriteDrillDump(ctx, io.Reader(rc), info.Meta.Kind, dir, info.Meta.UncompressedBytes)
 		},
-		close: func() { storage.CloseAdapter(adapter) },
 	}, nil
 }
 
@@ -261,7 +242,7 @@ func loadClassicDrillImageRefMeta(adapter storage.Adapter, rp db.RestorePoint, i
 		return nil, fmt.Errorf("%s exceeds %d-byte limit", storedName, maxEncryptedImageRefBytes)
 	}
 
-	if expected := parseItemChecksums(rp.Metadata, itemName); len(expected) > 0 {
+	if expected := rp.ItemChecksums(itemName); len(expected) > 0 {
 		wantHash, ok := expected[storedName]
 		if !ok {
 			return nil, fmt.Errorf("missing recorded checksum for %s", storedName)

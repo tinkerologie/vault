@@ -1,12 +1,15 @@
 package runner
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/tinkerologie/vault/internal/testutil"
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
@@ -108,6 +111,7 @@ func TestOrphanScanFailsClosed(t *testing.T) {
 	t.Parallel()
 	r, database, root := setupTestRunner(t)
 	dest := createNamedLocalDest(t, database, "orphan-scan", root)
+	testutil.AddReplicationSource(t, database, 9)
 	jobID, err := database.CreateReplicatedJob(db.Job{Name: "[S] J", SourceID: 9})
 	if err != nil {
 		t.Fatal(err)
@@ -138,31 +142,6 @@ func TestOrphanScanFailsClosed(t *testing.T) {
 // item manifest ID, and a nested manifest that cannot be read.
 func TestCollectLiveManifestIDsFailsClosed(t *testing.T) {
 	t.Parallel()
-	for name, meta := range map[string]string{
-		"bad json":      "{",
-		"bad hex":       `{"item_manifests":{"a":"zz"}}`,
-		"short id":      `{"item_manifests":{"a":"abcd"}}`,
-		"not text":      `{"item_manifests":{"a":5}}`,
-		"array":         `{"item_manifests":["ab"]}`,
-		"null":          `{"item_manifests":null}`,
-		"metadata null": `null`,
-		"string":        `{"item_manifests":"ab"}`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			if _, err := itemManifestIDs(meta); err == nil {
-				t.Fatal("malformed metadata accepted")
-			}
-		})
-	}
-	ids, err := itemManifestIDs(`{"item_manifests":{"a":"","b":"` + strings.Repeat("ab", 32) + `"},"other":1}`)
-	if err != nil || len(ids) != 1 {
-		t.Fatalf("ids = %x, %v", ids, err)
-	}
-	if ids, err := itemManifestIDs(`{}`); err != nil || len(ids) != 0 {
-		t.Fatalf("no item_manifests = %x, %v", ids, err)
-	}
-
 	r, database, storageDir := setupTestRunner(t)
 	r.serverKey = testServerKey()
 	dest := makeDedupDest(t, database, storageDir)
@@ -198,17 +177,60 @@ func TestCollectLiveManifestIDsFailsClosed(t *testing.T) {
 	if ids, err := r.collectLiveManifestIDs(repo, dest.ID); err == nil {
 		t.Fatalf("live = %x, want an error from the unreadable nested manifest", ids)
 	}
-	if err := database.SetRestorePointManifestID(rpID, []byte{1, 2, 3}); err != nil {
+	leaf, err := repo.PutManifest("leaf", dedup.Manifest{Item: "leaf"})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.collectLiveManifestIDs(repo, dest.ID); err == nil {
-		t.Fatal("a manifest_id of the wrong length did not stop GC")
-	}
-	if _, err := database.Exec(`UPDATE restore_points SET metadata = '{', manifest_id = NULL WHERE id = ?`, rpID); err != nil {
+	if err := repo.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.collectLiveManifestIDs(repo, dest.ID); err == nil {
-		t.Fatal("malformed metadata did not stop GC")
+	valid := hex.EncodeToString(leaf[:])
+	set := func(metadata any, row []byte) {
+		t.Helper()
+		if _, err := database.Exec(`UPDATE restore_points SET metadata = ?, manifest_id = ? WHERE id = ?`, metadata, row, rpID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, tc := range map[string]struct {
+		metadata any
+		row      []byte
+	}{
+		"row of the wrong length": {"{}", []byte{1, 2, 3}},
+		"bad json":                {"{", nil},
+		"bad json with a row ID":  {"{", leaf[:]},
+		"blank":                   {" ", nil},
+		"metadata null":           {"null", nil},
+		"metadata array":          {"[]", nil},
+		"number does not fit":     {`{"x":1e999}`, nil},
+		"map null":                {`{"item_manifests":null}`, nil},
+		"map array":               {`{"item_manifests":["ab"]}`, nil},
+		"map text":                {`{"item_manifests":"ab"}`, nil},
+		"bad hex":                 {`{"item_manifests":{"a":"zz"}}`, nil},
+		"short ID":                {`{"item_manifests":{"a":"abcd"}}`, nil},
+		"number ID":               {`{"item_manifests":{"a":5}}`, nil},
+		"null ID":                 {`{"item_manifests":{"a":null}}`, nil},
+		"one of two bad":          {`{"item_manifests":{"a":"` + valid + `","b":"zz"}}`, leaf[:]},
+	} {
+		set(tc.metadata, tc.row)
+		if ids, err := r.collectLiveManifestIDs(repo, dest.ID); err == nil {
+			t.Errorf("%s: live = %x, want GC stopped", name, ids)
+		}
+	}
+	for name, tc := range map[string]struct {
+		metadata any
+		row      []byte
+		live     int
+	}{
+		"no metadata":     {nil, nil, 0},
+		"classic":         {`{"other":1}`, nil, 0},
+		"placeholder":     {`{"item_manifests":{"a":"","b":"` + valid + `"}}`, nil, 1},
+		"row ID and item": {`{"item_manifests":{"b":"` + valid + `"}}`, leaf[:], 1},
+		"row ID only":     {"", leaf[:], 1},
+	} {
+		set(tc.metadata, tc.row)
+		if ids, err := r.collectLiveManifestIDs(repo, dest.ID); err != nil || len(ids) != tc.live {
+			t.Errorf("%s: live = %x, %v; want %d", name, ids, err, tc.live)
+		}
 	}
 }
 

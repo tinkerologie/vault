@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/tinkerologie/vault/internal/contents"
 	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/docsmeta"
 	"github.com/tinkerologie/vault/internal/engine"
@@ -59,7 +60,7 @@ func (work FolderRestoreWork) restore(ctx context.Context, r *Runner, approved *
 	}
 	steps := make([]preparedFolderStep, 0, len(plan.Steps))
 	for i, step := range plan.Steps {
-		manifestID, chunked, err := lookupItemManifest(step.Point, plan.Item.ItemName)
+		manifestID, chunked, err := step.Point.ItemManifest(plan.Item.ItemName)
 		if err != nil {
 			return changedApprovedRestore(err)
 		}
@@ -211,7 +212,7 @@ func stagedFolderIndex(dir, suffix string) (engine.TarIndex, bool) {
 		return engine.TarIndex{}, false
 	}
 	for _, file := range files {
-		if file.IsDir() || !isSidecarBase(file.Name(), suffix) {
+		if file.IsDir() || !contents.IsSidecar(file.Name(), suffix) {
 			continue
 		}
 		body, err := os.Open(filepath.Join(dir, file.Name())) // #nosec G304 -- entries are enumerated in private staging

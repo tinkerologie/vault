@@ -693,21 +693,14 @@ func peerRunFor(client *Client, rj RemoteJob, runID int64, page map[int64]Remote
 var errDedupUnsupported = errors.New("replication of deduplicated backups isn't supported yet: their data is in the peer's _vault/packs, which replication doesn't copy")
 
 // dedupUnsupported returns errDedupUnsupported for a restore point whose
-// data is in the dedup chunk store: one whose metadata maps an item to a dedup
-// manifest ID, or whose row carries a manifest ID, the same signals restore
-// uses to choose the dedup reader. A dedup destination alone says nothing:
-// VM and ZFS backups are written the classic way there and replicate fine.
+// data is in the dedup chunk store: one that records a manifest ID, valid or
+// not. A dedup destination alone says nothing: VM and ZFS backups are written
+// the classic way there and replicate fine. Metadata that cannot be read at
+// all does not refuse the point; db.ReplicaMetadata replaces it.
 func dedupUnsupported(rrp RemoteRestorePoint) error {
-	var meta struct {
-		ItemManifests map[string]any `json:"item_manifests"`
-	}
-	_ = json.Unmarshal([]byte(rrp.Metadata), &meta)
-	for _, id := range meta.ItemManifests {
-		if hexID, ok := id.(string); ok && hexID != "" {
-			return errDedupUnsupported
-		}
-	}
-	if len(rrp.ManifestID) > 0 {
+	ids, err := db.RestorePoint{Metadata: rrp.Metadata, ManifestID: rrp.ManifestID}.ManifestIDs()
+	var fault *db.ManifestIDsError
+	if len(ids.All()) > 0 || (errors.As(err, &fault) && !fault.Unreadable) {
 		return errDedupUnsupported
 	}
 	return nil
@@ -803,14 +796,7 @@ func (s *Syncer) verifiedLegacyBareMatch(lrp db.RestorePoint, rj RemoteJob, rrp 
 	if lrp.BackupType != rrp.BackupType {
 		return false
 	}
-	if strings.TrimSpace(rrp.Metadata) == "" || strings.TrimSpace(lrp.Metadata) == "" {
-		return false
-	}
-	var remoteObj map[string]any
-	if err := json.Unmarshal([]byte(rrp.Metadata), &remoteObj); err != nil || len(remoteObj) == 0 {
-		return false
-	}
-	if lrp.Metadata != s.rewriteMetadata(rrp.Metadata, sourceName) {
+	if !db.IsReplicaMetadata(lrp.Metadata, rrp.Metadata, sourceName) {
 		return false
 	}
 	if ts, err := time.Parse(time.RFC3339, strings.TrimSpace(rrp.CreatedAt)); err == nil {
@@ -944,8 +930,11 @@ func (s *Syncer) syncRestorePoint(
 	// finished run of the local job, then the restore point, in one
 	// transaction. If that fails, the downloaded files stay unrecorded and
 	// the next sync downloads them again to the same path.
-	metadata := s.rewriteMetadata(rrp.Metadata, src.Name)
-	run := replicatedRun(localJobID, src.Name, rrp, metadata, totalBytes, peerRun)
+	metadata, err := db.ReplicaMetadata(rrp.Metadata, src.Name)
+	if err != nil {
+		log.Printf("replication: %v; keeping only the origin of restore point %q from %q", err, rrp.StoragePath, src.Name)
+	}
+	run := replicatedRun(localJobID, src.Name, rrp, totalBytes, peerRun)
 	createdAt, skew := peerTime(rrp.CreatedAt, time.Now())
 	if skew != "" {
 		logx.Warnf("replication: restore point %q from %q: %s", rrp.StoragePath, src.Name, skew)
@@ -974,7 +963,7 @@ func (s *Syncer) syncRestorePoint(
 // metadata, where only failed items are recorded. A run the peer keeps
 // history for but could not describe is unconfirmed, so it is recorded as
 // partial, not as a success it may not have been.
-func replicatedRun(localJobID int64, sourceName string, rrp RemoteRestorePoint, metadata string, sizeBytes int64, peerRun *RemoteRun) db.JobRun {
+func replicatedRun(localJobID int64, sourceName string, rrp RemoteRestorePoint, sizeBytes int64, peerRun *RemoteRun) db.JobRun {
 	run := db.JobRun{
 		JobID:      localJobID,
 		Status:     "success",
@@ -994,13 +983,7 @@ func replicatedRun(localJobID int64, sourceName string, rrp RemoteRestorePoint, 
 		}
 		return run
 	}
-	var meta struct {
-		Items       int `json:"items"`
-		ItemsFailed int `json:"items_failed"`
-	}
-	// Older peers may store other shapes here; the counts are then unknown.
-	_ = json.Unmarshal([]byte(metadata), &meta)
-	run.ItemsDone, run.ItemsFailed = max(meta.Items, 0), max(meta.ItemsFailed, 0)
+	run.ItemsDone, run.ItemsFailed = db.RestorePoint{Metadata: rrp.Metadata}.ItemCounts()
 	run.ItemsTotal = run.ItemsDone + run.ItemsFailed
 	if run.ItemsFailed > 0 {
 		run.Status = "partial"
@@ -1031,33 +1014,6 @@ func peerTime(s string, now time.Time) (time.Time, string) {
 		return time.Time{}, fmt.Sprintf("The peer dated this backup %s, more than %s ahead of this server's clock, so the time it was copied is used instead.", s, maxPeerClockSkew)
 	}
 	return t, ""
-}
-
-// rewriteMetadata adds replication origin info to the metadata. The result
-// is built via encoding/json (never string concatenation): a source name
-// containing quotes/backslashes, or originals like "{ }", previously produced
-// invalid JSON — silently stripping checksums and item_manifests from every
-// replicated restore point for consumers like GC and restore (issue #176).
-// Whenever the original does not parse as a JSON object, the origin marker
-// alone is returned so downstream parsers always receive valid JSON.
-func (s *Syncer) rewriteMetadata(original, sourceName string) string {
-	meta := map[string]any{}
-	if trimmed := strings.TrimSpace(original); trimmed != "" {
-		if err := json.Unmarshal([]byte(trimmed), &meta); err != nil {
-			log.Printf("replication: metadata from source %q is not valid JSON (%v); keeping origin marker only", sourceName, err)
-			meta = map[string]any{}
-		}
-		// A JSON null decodes without error and leaves the map nil.
-		if meta == nil {
-			meta = map[string]any{}
-		}
-	}
-	meta["replicated_from"] = sourceName
-	out, err := json.Marshal(meta)
-	if err != nil {
-		return `{"replicated_from":"unknown"}`
-	}
-	return string(out)
 }
 
 // SetServerKey sets the AES-256 key used to unseal storage credentials.

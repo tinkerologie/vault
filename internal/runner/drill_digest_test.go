@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/tinkerologie/vault/internal/contents"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/storage"
@@ -30,7 +31,7 @@ func TestDrillStaging_ImageRefSidecarBudget(t *testing.T) {
 		{Path: "rp/app/" + engine.ContainerImageRefFile, Size: 180},
 		{Path: "rp/app/volume_0.tar", Size: 1000},
 	}
-	vols := []classicVolumeEntry{{Destination: "/config", BackedUp: true, Archive: "volume_0.tar"}}
+	vols := []contents.Volume{{Destination: "/config", BackedUp: true, Archive: "volume_0.tar"}}
 	sd := buildContainerStepDownload(entries, nil, vols)
 	if sd.BaseBytes != 380 || sd.MergeBytes != 380 {
 		t.Fatalf("StepDownload = %+v, want BaseBytes=380 MergeBytes=380", sd)
@@ -611,7 +612,7 @@ func TestSQLiteRestoreDrillOfClassicDigestOnlyContainer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(parseItemChecksums(rp.Metadata, "plex")) != 0 {
+		if len(rp.ItemChecksums("plex")) != 0 {
 			t.Fatalf("expected no checksums when verify_backup=false, got metadata=%s", rp.Metadata)
 		}
 		if err := os.Remove(filepath.Join(storageRoot, rp.StoragePath, "plex", engine.ContainerImageRefFile)); err != nil {

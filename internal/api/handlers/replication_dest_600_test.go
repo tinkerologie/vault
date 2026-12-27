@@ -91,7 +91,7 @@ func TestReplicationUpdateRefusesDestinationDuringSync600(t *testing.T) {
 		t.Fatal(err)
 	}
 	syncer := replication.NewSyncer(d, nil)
-	h := NewReplicationHandler(d, func() *replication.Syncer { return syncer }, make([]byte, 32), nil, nil)
+	h := NewReplicationHandler(d, func() *replication.Syncer { return syncer }, make([]byte, 32), replication.NewSources(d, nil, nil, nil))
 	put := func(body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPut, "/replication/x", strings.NewReader(body))
 		rctx := chi.NewRouteContext()
@@ -134,7 +134,7 @@ func TestReplicationUpdateReadsSourceUnderLock600(t *testing.T) {
 		t.Fatal(err)
 	}
 	syncer := replication.NewSyncer(d, nil)
-	h := NewReplicationHandler(d, func() *replication.Syncer { return syncer }, make([]byte, 32), nil, nil)
+	h := NewReplicationHandler(d, func() *replication.Syncer { return syncer }, make([]byte, 32), replication.NewSources(d, nil, nil, nil))
 
 	moving, finish, moved := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 	go func() {

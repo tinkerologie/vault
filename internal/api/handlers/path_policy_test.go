@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/tinkerologie/vault/internal/db"
+	destintake "github.com/tinkerologie/vault/internal/destinations"
 )
 
 // Issue #543: the newline would forge an extra vault.cfg record.
@@ -78,7 +79,7 @@ func TestRecoveryRemapRejectsSystemFolderSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := NewRecoveryHandler(d, "v")
+	h := NewRecoveryHandler(d, "v", destintake.New(d, nil, nil, nil))
 	link := filepath.Join(t.TempDir(), "share")
 	if err := os.Symlink("/etc", link); err != nil {
 		t.Fatal(err)

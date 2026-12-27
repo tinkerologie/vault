@@ -78,8 +78,8 @@ const onOff = (v) => (v ? 'On' : 'Off')
 
 /**
  * A Keep Last / Keep For value as the daemon stores it. 0 is no limit (the
- * runner skips that dimension; both at 0 keep every backup, see internal/runner
- * protectedRestorePointIDs), so an emptied or invalid field becomes 0 (#899).
+ * runner skips that dimension; both at 0 keep every backup, see
+ * internal/retention), so an emptied or invalid field becomes 0 (#899).
  *
  * @param {unknown} value
  * @returns {number}

@@ -225,9 +225,6 @@ func (s *Server) SetConfigChangeHook(fn handlers.ConfigChangeHook) {
 	if s.storageHandler != nil {
 		s.storageHandler.SetConfigChangeHook(fn)
 	}
-	if s.replicationHandler != nil {
-		s.replicationHandler.SetConfigChangeHook(fn)
-	}
 	if s.recoveryHandler != nil {
 		s.recoveryHandler.SetConfigChangeHook(fn)
 	}

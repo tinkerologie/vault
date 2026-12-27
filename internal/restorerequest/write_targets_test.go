@@ -306,6 +306,27 @@ func TestPreviewWriteTargetsVMHostUnavailable(t *testing.T) {
 	}
 }
 
+// An item whose manifest ID is invalid may be deduplicated, so it is refused
+// before anything is reviewed as a classic backup.
+func TestPreviewWriteTargetsInvalidManifestID(t *testing.T) {
+	for _, itemType := range []string{"container", "vm"} {
+		for _, id := range []string{`"zz"`, `null`, `5`} {
+			f := newWriteTargetFixture(t, `{"item_sizes":{"app":20},"item_types":{"app":"`+itemType+`"},"item_manifests":{"app":`+id+`}}`)
+			reviewed := false
+			execution := runner.New(f.database, nil, []byte("server-key"), func() (runner.VMRestoreHost, error) {
+				reviewed = true
+				return nil, os.ErrNotExist
+			})
+			got := PreviewWriteTargets(t.Context(), f.database, execution, Input{
+				JobID: f.job.ID, RestorePointID: f.point.ID, ItemName: "app", ItemType: itemType,
+			}, "")
+			if got.Status != "unavailable" || got.Reason != "required_data_unusable" || len(got.WriteTargets) != 0 || reviewed {
+				t.Errorf("%s with manifest ID %s: preview = %+v, reviewed %v, want unavailable with required_data_unusable", itemType, id, got, reviewed)
+			}
+		}
+	}
+}
+
 func TestPreviewErrorReason(t *testing.T) {
 	cases := []struct {
 		err  error

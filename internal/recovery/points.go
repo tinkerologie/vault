@@ -1,15 +1,16 @@
 package recovery
 
 import (
-	"encoding/hex"
+	"errors"
 	"fmt"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
-	"github.com/tinkerologie/vault/internal/bounded"
+	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/runner"
 )
@@ -35,12 +36,13 @@ type Point struct {
 	LockedBy string `json:"locked_by,omitempty"`
 	Items    []Item `json:"items,omitempty"`
 
-	itemManifests map[string]string
+	manifestIDs   db.ManifestIDs
+	manifestFault error // why some manifest IDs could not be read
 	checksums     map[string]map[string]string
 }
 
 // IsDedup reports whether the point's items are stored as dedup manifests.
-func (p Point) IsDedup() bool { return len(p.itemManifests) > 0 }
+func (p Point) IsDedup() bool { return len(p.manifestIDs.Items) > 0 || p.manifestFault != nil }
 
 // Item returns the named item, or false when the point does not contain it.
 func (p Point) Item(name string) (Item, bool) {
@@ -52,18 +54,20 @@ func (p Point) Item(name string) (Item, bool) {
 	return Item{}, false
 }
 
-func (p Point) manifestID(item string) (dedup.ID, bool) {
-	raw, ok := p.itemManifests[item]
-	if !ok {
-		return dedup.ID{}, false
+// manifestID returns the manifest of a deduplicated item. ok is false for a
+// classic one. It is an error when the item's ID cannot be read.
+func (p Point) manifestID(item string) (id dedup.ID, ok bool, err error) {
+	if id, ok := p.manifestIDs.Items[item]; ok {
+		return id, true, nil
 	}
-	decoded, err := hex.DecodeString(raw)
-	if err != nil || len(decoded) != len(dedup.ID{}) {
-		return dedup.ID{}, false
+	var fault *db.ManifestIDsError
+	if errors.As(p.manifestFault, &fault) && len(fault.Items) > 0 && !slices.Contains(fault.Items, item) {
+		return dedup.ID{}, false, nil
 	}
-	var id dedup.ID
-	copy(id[:], decoded)
-	return id, true
+	if p.manifestFault != nil {
+		return dedup.ID{}, false, fmt.Errorf("%s: %w", p.StoragePath, p.manifestFault)
+	}
+	return dedup.ID{}, false, nil
 }
 
 // Points lists every backup run on the destination, oldest first within each
@@ -129,14 +133,7 @@ func pointFromManifest(m map[string]any) Point {
 			}
 		}
 	}
-	if im, ok := m["item_manifests"].(map[string]any); ok {
-		p.itemManifests = make(map[string]string, len(im))
-		for k, v := range im {
-			if s := str(v); s != "" {
-				p.itemManifests[k] = s
-			}
-		}
-	}
+	p.manifestIDs, p.manifestFault = db.SidecarManifestIDs(m)
 	if cs, ok := m["checksums"].(map[string]any); ok {
 		p.checksums = make(map[string]map[string]string, len(cs))
 		for item, files := range cs {
@@ -297,20 +294,4 @@ func (s *Session) chain(p Point) ([]Point, error) {
 		return []Point{job[base], p}, nil
 	}
 	return append([]Point(nil), job[base:target+1]...), nil
-}
-
-// readJSON reads one storage object, undoing encryption and transport
-// compression, and decodes it into v, up to limit bytes.
-func (s *Session) readJSON(name string, limit int64, v any) error {
-	rc, err := s.adapter.Read(name)
-	if err != nil {
-		return err
-	}
-	defer rc.Close()
-	plain, closeFn, _, err := runner.OpenStoredStream(rc, path.Base(name), s.passphrase)
-	if err != nil {
-		return err
-	}
-	defer closeFn() //nolint:errcheck // read-only stream
-	return bounded.DecodeJSON(plain, limit, v)
 }

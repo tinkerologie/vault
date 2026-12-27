@@ -59,9 +59,13 @@ func PreviewWriteTargets(ctx context.Context, database *db.DB, execution *runner
 	// whether the depth rule lets clearing apply at each volume.
 	in.WriteMode = "replace"
 	service := &Service{db: database, runner: execution}
+	passphrases, err := previewPassphrases(ctx, database, execution, in, passphrase)
+	if err != nil {
+		result.Reason = "required_data_unusable"
+		return result
+	}
 	var op Operation
-	var err error
-	for _, p := range previewPassphrases(ctx, database, execution, in, passphrase) {
+	for _, p := range passphrases {
 		op, err = service.capture(ctx, in, p)
 		if !errors.Is(err, runner.ErrRestorePassphrase) {
 			break
@@ -88,23 +92,29 @@ func PreviewWriteTargets(ctx context.Context, database *db.DB, execution *runner
 }
 
 // previewPassphrases lists the passphrases the restore itself would try: the
-// saved one opens only a Deduplicated Destination, after the supplied one.
-func previewPassphrases(ctx context.Context, database *db.DB, execution *runner.Runner, in Input, supplied string) []string {
+// saved one opens only a Deduplicated Destination, after the supplied one. The
+// error is db.ErrInvalidItemManifest when it cannot tell which of the two holds
+// the item.
+func previewPassphrases(ctx context.Context, database *db.DB, execution *runner.Runner, in Input, supplied string) ([]string, error) {
 	point, err := database.GetRestorePointContext(ctx, in.RestorePointID)
 	if err != nil {
-		return []string{supplied} // the capture reports it
+		return []string{supplied}, nil // the capture reports it
 	}
-	if _, deduplicated := runner.ResolveItemManifestID(point, in.ItemName); !deduplicated {
-		return []string{supplied}
+	_, deduplicated, err := point.ItemManifest(in.ItemName)
+	if err != nil {
+		return nil, err
+	}
+	if !deduplicated {
+		return []string{supplied}, nil
 	}
 	saved := execution.ResolvePassphrase()
 	switch {
 	case supplied == "":
-		return []string{saved}
+		return []string{saved}, nil
 	case saved == "" || saved == supplied:
-		return []string{supplied}
+		return []string{supplied}, nil
 	default:
-		return []string{supplied, saved}
+		return []string{supplied, saved}, nil
 	}
 }
 

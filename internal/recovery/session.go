@@ -117,11 +117,7 @@ func (s *Session) IsDedup() bool {
 // rebuilds the chunk index from the index blobs kept on storage. The
 // repository is opened first: unsealing its master key is cheap and proves
 // --key is right before scanning a possibly large index.
-func (s *Session) dedupRepo() (*dedup.Repo, error) {
-	return s.dedupRepoContext(context.Background())
-}
-
-func (s *Session) dedupRepoContext(ctx context.Context) (*dedup.Repo, error) {
+func (s *Session) dedupRepo(ctx context.Context) (*dedup.Repo, error) {
 	if s.repo != nil {
 		return s.repo, nil
 	}

@@ -3,7 +3,6 @@ package runner
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tinkerologie/vault/internal/bounded"
+	"github.com/tinkerologie/vault/internal/contents"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/drill"
 	"github.com/tinkerologie/vault/internal/engine"
@@ -327,7 +326,7 @@ func TestClassifyContainerDrillFileAndStepDownload(t *testing.T) {
 		{Path: "p/app/volume_0.tar.gz", Size: 400}, // clashes with volume_0.tar -> triggers fallback branch
 		{Path: "p/app/volume_unmapped.tar", Size: 300},
 	}
-	vols := []classicVolumeEntry{
+	vols := []contents.Volume{
 		{Destination: "", Archive: "ignored.tar"},
 		{Destination: "/config", Archive: "volume_0.tar.zst"},
 	}
@@ -430,39 +429,24 @@ func TestListForDrillContainerEffectiveListingMissingEarlierStep(t *testing.T) {
 	if l.DownloadBytes != want || l.DownloadBytesFor([]string{"/config/app.db"}) != want {
 		t.Fatalf("DownloadBytes=%d DownloadBytesFor=%d, want %d", l.DownloadBytes, l.DownloadBytesFor([]string{"/config/app.db"}), want)
 	}
-
-	// Cancelled context during populateContainerDownloadSteps returns context.Canceled.
-	cancelled, cancel := context.WithCancel(context.Background())
-	cancel()
-	var out drill.Listing
-	if err := f.r.populateContainerDownloadSteps(cancelled, storage.NewLocalAdapter(f.root), []db.RestorePoint{inc}, "plex", "", nil, &out); err != context.Canceled {
-		t.Fatalf("cancelled populateContainerDownloadSteps = %v, want context.Canceled", err)
-	}
 }
 
-func TestReadStagedVolumesJSON_OversizedReturnsBoundedError(t *testing.T) {
-	dir := t.TempDir()
-	volPath := filepath.Join(dir, "volumes.json")
-	payload := `[{"destination":"/config","backed_up":true,"archive":"volume_0.tar"}]`
-	if err := os.WriteFile(volPath, []byte(payload), 0o600); err != nil {
+func TestReadStagedVolumesJSON(t *testing.T) {
+	volPath := filepath.Join(t.TempDir(), "volumes.json")
+	if _, err := readStagedVolumesJSON(volPath); err == nil || !strings.Contains(err.Error(), "reading volumes.json") {
+		t.Fatalf("missing volumes.json err = %v, want reading volumes.json", err)
+	}
+	if err := os.WriteFile(volPath, []byte(`[{"destination":"/config","backed_up":true,"archive":"volume_0.tar"}]`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-
-	if _, err := readStagedVolumesJSON(volPath, 16); !errors.Is(err, bounded.ErrTooLarge) {
-		t.Fatalf("oversized volumes.json err = %v, want bounded.ErrTooLarge", err)
-	}
-	vols, err := readStagedVolumesJSON(volPath, int64(len(payload)))
-	if err != nil || len(vols) != 1 || vols[0].Destination != "/config" {
-		t.Fatalf("at-limit volumes.json = (%+v, %v), want 1 entry", vols, err)
-	}
-	if _, err := readStagedVolumesJSON(filepath.Join(dir, "missing.json"), bounded.ManifestBytes); err == nil || !strings.Contains(err.Error(), "reading volumes.json") {
-		t.Fatalf("missing volumes.json err = %v, want reading volumes.json", err)
+	if vols, err := readStagedVolumesJSON(volPath); err != nil || len(vols) != 1 || vols[0].Destination != "/config" {
+		t.Fatalf("volumes.json = (%+v, %v), want 1 entry", vols, err)
 	}
 }
 
 func TestBuildContainerStepDownloadExcludesDatabaseDumpsFromMergeBytes(t *testing.T) {
 	const giB = 1024 * 1024 * 1024
-	vols := []classicVolumeEntry{
+	vols := []contents.Volume{
 		{Destination: "/config", BackedUp: true, Archive: "volume_0.tar"},
 	}
 	entries := []storage.FileInfo{

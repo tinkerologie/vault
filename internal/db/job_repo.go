@@ -1173,6 +1173,35 @@ func (d *DB) ListRestorePointsPage(ctx context.Context, jobID int64, limit int) 
 	return rps, rows.Err()
 }
 
+// ListRestorePointsForRetention returns what retention evaluation needs of a
+// Job's Restore Points, in no particular order: identity, time, parent,
+// Destination and import fields. The other fields are empty. Metadata can be
+// large, and a sweep usually deletes nothing.
+func (d *DB) ListRestorePointsForRetention(ctx context.Context, jobID int64) ([]RestorePoint, error) {
+	rows, err := d.QueryContext(ctx, `SELECT rp.id, rp.job_id, COALESCE(rp.parent_restore_point_id, 0),
+			COALESCE(rp.legacy_source, ''), COALESCE(rp.legacy_set_id, 0),
+			COALESCE(NULLIF(rp.storage_dest_id, 0), j.storage_dest_id, 0), rp.created_at
+		FROM restore_points rp
+		LEFT JOIN jobs j ON j.id = rp.job_id
+		WHERE rp.job_id = ?`, jobID)
+	if err != nil {
+		return nil, fmt.Errorf("list restore points of job %d for retention: %w", jobID, err)
+	}
+	defer rows.Close()
+	var rps []RestorePoint
+	for rows.Next() {
+		var rp RestorePoint
+		if err := rows.Scan(&rp.ID, &rp.JobID, &rp.ParentRestorePointID, &rp.LegacySource, &rp.LegacySetID, &rp.StorageDestID, &rp.CreatedAt); err != nil {
+			return nil, fmt.Errorf("list restore points of job %d for retention: %w", jobID, err)
+		}
+		rps = append(rps, rp)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list restore points of job %d for retention: %w", jobID, err)
+	}
+	return rps, nil
+}
+
 func (d *DB) DeleteRestorePoint(id int64) error {
 	_, err := d.Exec("DELETE FROM restore_points WHERE id = ?", id)
 	return err

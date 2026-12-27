@@ -27,9 +27,13 @@ export function parsePointMetadata(meta) {
  * Extract item membership and recorded item types from restore point metadata.
  * Mirrors the wizard and backend rule: item_sizes or item_manifests define membership.
  * If neither exists or both are empty, membership is unknown (legacy point).
+ * It is also unknown for a point imported from a manifest without item_sizes
+ * that names more items than it has manifest IDs for: Vault before 2027.1 did
+ * not say whether the others were backed up. An item that the manifest does not
+ * name either was added to the Job later, so `lacks` is still certain about it.
  *
  * @param {object} point
- * @returns {{ known: boolean, itemNames: Set<string>, itemTypes: Record<string, string> }}
+ * @returns {{ known: boolean, itemNames: Set<string>, itemTypes: Record<string, string>, lacks: (name: string) => boolean }}
  */
 export function getPointMembership(point) {
   const meta = parsePointMetadata(point?.metadata)
@@ -38,10 +42,17 @@ export function getPointMembership(point) {
   const itemNames = new Set([...sizes, ...manifests])
   const itemTypes = meta.item_types && typeof meta.item_types === 'object' ? meta.item_types : {}
 
+  const listed = sizes.length === 0 && Array.isArray(meta.manifest_items) ? meta.manifest_items : []
+  const incomplete = listed.some((item) => item?.name && !itemNames.has(item.name))
+  const known = itemNames.size > 0 && !incomplete
+  const possible = new Set([...itemNames, ...listed.map((item) => item?.name)])
+  const bounded = known || (listed.length > 0 && listed.every((item) => item?.name))
+
   return {
-    known: itemNames.size > 0,
+    known,
     itemNames,
     itemTypes,
+    lacks: (name) => bounded && !possible.has(name),
   }
 }
 
@@ -75,7 +86,7 @@ function recordedTypeFor(item) {
  */
 export function getPointCoverage(point, selectedItems = []) {
   const pointJobId = point?.jobId ?? point?.job_id
-  const { known, itemNames, itemTypes } = getPointMembership(point)
+  const { known, itemNames, itemTypes, lacks } = getPointMembership(point)
   const isLegacy = !known
 
   const coveredItems = []
@@ -97,7 +108,7 @@ export function getPointCoverage(point, selectedItems = []) {
       continue
     }
 
-    if (isLegacy) {
+    if (isLegacy && !lacks(itemName)) {
       // Legacy restore point with unknown membership: permissive fallback for items in its job
       coveredItems.push(item)
       coveredNames.push(itemName)

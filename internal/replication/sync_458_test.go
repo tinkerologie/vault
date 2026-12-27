@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tinkerologie/vault/internal/testutil"
+
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/storage"
 )
@@ -152,6 +154,7 @@ func TestReplication458_SyncJobLocalFailuresAndSkips(t *testing.T) {
 	local := storage.NewLocalAdapter(t.TempDir())
 
 	// A remote point whose storage path already exists locally is skipped.
+	testutil.AddReplicationSource(t, d, 1)
 	jobID, err := s.ensureLocalJob(src, src.StorageDestID, rj)
 	if err != nil {
 		t.Fatal(err)

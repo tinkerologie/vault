@@ -3,6 +3,7 @@ package db
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -21,37 +22,107 @@ func IsSupportedImageFormat(format string) bool {
 	return format == "" || format == ImageFormatArchive || format == ImageFormatDigest
 }
 
-// BackedUpItems reports which item names a restore point actually contains,
-// derived from the per-item membership recorded in its metadata when the
-// backup ran (item_sizes for classic backups, item_manifests for dedup).
+// decodeMetadata reads the metadata keys that v names. Like json.Unmarshal, it
+// fills in what it can when it fails.
+func (rp RestorePoint) decodeMetadata(v any) error {
+	return json.Unmarshal([]byte(rp.Metadata), v)
+}
+
+// BackedUpItems returns the names of the items that a Restore Point is known to
+// contain, from its item_sizes and item_manifests.
 //
-// The second return value reports whether membership is *known*: legacy
-// restore points produced before this metadata existed (and malformed or
-// empty metadata) return (nil, false). Callers should treat unknown
-// membership permissively — e.g. fall back to whole-archive behaviour —
-// rather than assuming the restore point is empty.
-func (rp RestorePoint) BackedUpItems() (map[string]struct{}, bool) {
-	if rp.Metadata == "" {
-		return nil, false
-	}
+// complete is false when it may contain others, or its metadata cannot be read.
+// An item that is not listed is then not certain to be absent: ask Lacks. Points
+// made before
+// 2026.03.00 record no items. Before 2027.1, a manifest.json did not say which
+// classic items were backed up, so a point imported from one lists only the
+// deduplicated items.
+func (rp RestorePoint) BackedUpItems() (items map[string]struct{}, complete bool) {
 	var meta struct {
 		ItemSizes     map[string]json.RawMessage `json:"item_sizes"`
 		ItemManifests map[string]json.RawMessage `json:"item_manifests"`
+		ManifestItems json.RawMessage            `json:"manifest_items"`
 	}
-	if err := json.Unmarshal([]byte(rp.Metadata), &meta); err != nil {
+	if rp.decodeMetadata(&meta) != nil || (len(meta.ItemSizes) == 0 && len(meta.ItemManifests) == 0) {
 		return nil, false
 	}
-	if len(meta.ItemSizes) == 0 && len(meta.ItemManifests) == 0 {
-		return nil, false
-	}
-	items := make(map[string]struct{}, len(meta.ItemSizes)+len(meta.ItemManifests))
+	items = make(map[string]struct{}, len(meta.ItemSizes)+len(meta.ItemManifests))
 	for name := range meta.ItemSizes {
 		items[name] = struct{}{}
 	}
 	for name := range meta.ItemManifests {
 		items[name] = struct{}{}
 	}
+	if len(meta.ItemSizes) == 0 && meta.ManifestItems != nil {
+		var listed []struct {
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal(meta.ManifestItems, &listed)
+		for _, item := range listed {
+			if _, member := items[item.Name]; item.Name != "" && !member {
+				return items, false
+			}
+		}
+	}
 	return items, true
+}
+
+// UnconfirmedItems returns, sorted, the names that an imported point's
+// manifest_items has and BackedUpItems does not know: the Backup Run could have
+// captured them, and no more is recorded.
+func (rp RestorePoint) UnconfirmedItems() []string {
+	known, complete := rp.BackedUpItems()
+	if complete {
+		return nil
+	}
+	var meta struct {
+		ManifestItems []struct {
+			Name string `json:"name"`
+		} `json:"manifest_items"`
+	}
+	_ = rp.decodeMetadata(&meta)
+	var names []string
+	for _, item := range meta.ManifestItems {
+		if _, member := known[item.Name]; item.Name != "" && !member {
+			names = append(names, item.Name)
+		}
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+// Lacks returns a function that reports whether an item is certain not to be in
+// the Restore Point. Callers must be permissive about any other item, for
+// example by using the whole archive.
+//
+// Where BackedUpItems is not complete, the manifest_items of an imported point
+// still name every item that its Backup Run could have captured. An item that is
+// in neither was added to the Job later.
+func (rp RestorePoint) Lacks() func(itemName string) bool {
+	possible, complete := rp.BackedUpItems()
+	if !complete {
+		var meta struct {
+			ManifestItems []struct {
+				Name string `json:"name"`
+			} `json:"manifest_items"`
+		}
+		if rp.decodeMetadata(&meta) != nil || len(meta.ManifestItems) == 0 {
+			return func(string) bool { return false }
+		}
+		if possible == nil {
+			possible = make(map[string]struct{}, len(meta.ManifestItems))
+		}
+		for _, item := range meta.ManifestItems {
+			if item.Name == "" { // a list that cannot be read in full proves nothing
+				return func(string) bool { return false }
+			}
+			possible[item.Name] = struct{}{}
+		}
+	}
+	return func(itemName string) bool {
+		_, found := possible[itemName]
+		return !found
+	}
 }
 
 // ItemSizes returns the per-item byte sizes recorded when the backup ran, and
@@ -155,6 +226,35 @@ func (rp RestorePoint) RecordedItemTypes() map[string]string {
 		}
 	}
 	return types
+}
+
+// RecordsItemType reports whether an item was backed up as the given type.
+// known is false when the Restore Point does not say. Unlike RecordedItemTypes,
+// it matches any of the types that an imported manifest gives the name.
+func (rp RestorePoint) RecordsItemType(itemName, itemType string) (matches, known bool) {
+	var meta struct {
+		ItemTypes     map[string]string `json:"item_types"`
+		VMCheckpoints map[string]string `json:"vm_checkpoints"`
+		ManifestItems []struct {
+			Name string `json:"name"`
+			Type string `json:"type"`
+		} `json:"manifest_items"`
+	}
+	if rp.decodeMetadata(&meta) != nil {
+		return false, false
+	}
+	if recorded := meta.ItemTypes[itemName]; recorded != "" {
+		return recorded == itemType, true
+	}
+	if meta.VMCheckpoints[itemName] != "" {
+		return itemType == "vm", true
+	}
+	for _, item := range meta.ManifestItems {
+		if item.Name == itemName && item.Type != "" {
+			matches, known = matches || item.Type == itemType, true
+		}
+	}
+	return matches, known
 }
 
 // ItemImageFormats returns the per-item classic container image format
@@ -299,4 +399,135 @@ func (rp RestorePoint) ValidateImageFormats(itemName string) (badItem, badFormat
 		}
 	}
 	return "", "", nil
+}
+
+// Checksums returns the SHA-256 of each stored file, by item and file name. It
+// is an error when any of them cannot be read.
+func (rp RestorePoint) Checksums() (map[string]map[string]string, error) {
+	if rp.Metadata == "" {
+		return nil, nil
+	}
+	var meta struct {
+		Checksums map[string]map[string]string `json:"checksums"`
+	}
+	if err := rp.decodeMetadata(&meta); err != nil {
+		return nil, err
+	}
+	return meta.Checksums, nil
+}
+
+// ItemChecksums returns the SHA-256 of each stored file of one item, by file
+// name, or nil when none are recorded. It leaves out those it cannot read.
+func (rp RestorePoint) ItemChecksums(itemName string) map[string]string {
+	var meta struct {
+		Checksums map[string]any `json:"checksums"`
+	}
+	if rp.decodeMetadata(&meta) != nil {
+		return nil
+	}
+	if _, ok := meta.Checksums[itemName].(map[string]any); !ok {
+		return nil
+	}
+	return textEntries(meta.Checksums[itemName], true)
+}
+
+// FlashItem returns what a Flash Drive Backup covers. found is false when the
+// Restore Point does not record it, as for one made before flash scopes.
+func (rp RestorePoint) FlashItem(itemName string) (item FlashItem, found bool, err error) {
+	if rp.Metadata == "" {
+		return FlashItem{}, false, nil
+	}
+	var meta struct {
+		Items map[string]FlashItem `json:"flash_items"`
+	}
+	if err := rp.decodeMetadata(&meta); err != nil {
+		return FlashItem{}, false, err
+	}
+	item, found = meta.Items[itemName]
+	return item, found, nil
+}
+
+// LocalVMCheckpoints returns the libvirt checkpoint of each VM. It is empty for
+// a point that another server made, or may have made: checkpoints are named
+// after the run, so this server can have another one of the same name.
+func (rp RestorePoint) LocalVMCheckpoints() map[string]string {
+	return rp.localNames("vm_checkpoints")
+}
+
+// LocalZFSSnapshots returns the snapshot of each ZFS item. It is empty for a
+// point that another server made, or may have made.
+func (rp RestorePoint) LocalZFSSnapshots() map[string]string {
+	return rp.localNames("zfs_snapshots")
+}
+
+func (rp RestorePoint) localNames(key string) map[string]string {
+	var meta map[string]any
+	if rp.decodeMetadata(&meta) != nil || rp.SourceID != 0 || meta["imported"] == true || meta["replicated_from"] != nil {
+		return nil
+	}
+	return textEntries(meta[key], false)
+}
+
+// Imported reports whether the Restore Point was imported from storage. known
+// is false when its metadata cannot be read.
+func (rp RestorePoint) Imported() (imported, known bool) {
+	var meta struct {
+		Imported bool `json:"imported"`
+	}
+	err := rp.decodeMetadata(&meta)
+	return err == nil && meta.Imported, err == nil
+}
+
+// ImportNote is what an import noted on a Restore Point for later imports of
+// the same Job, which may complete it (#1014).
+type ImportNote struct {
+	Imported bool `json:"imported"`
+	// ParentPath is the storage path of the parent the Restore Point needs.
+	ParentPath string `json:"parent_storage_path"`
+	// CreatedJob is true when an import created the Job.
+	CreatedJob bool `json:"import_created_job"`
+	// ManifestItems and ItemSizes are as in the manifest.json.
+	ManifestItems []any          `json:"manifest_items"`
+	ItemSizes     map[string]any `json:"item_sizes"`
+}
+
+// ImportNote returns the zero value for a Restore Point that was not imported.
+func (rp RestorePoint) ImportNote() ImportNote {
+	var note ImportNote
+	if rp.decodeMetadata(&note) != nil || !note.Imported {
+		return ImportNote{}
+	}
+	return note
+}
+
+// VerifiedDuringBackup returns whether the backup passed the check that a Job
+// can make after it, or nil when that is not recorded.
+func (rp RestorePoint) VerifiedDuringBackup() *bool {
+	var meta struct {
+		Verified *bool `json:"verified"`
+	}
+	if rp.decodeMetadata(&meta) != nil {
+		return nil
+	}
+	return meta.Verified
+}
+
+// ItemCounts returns how many items were backed up and how many failed. A count
+// that is not recorded, or not as a number, is 0.
+func (rp RestorePoint) ItemCounts() (done, failed int) {
+	var meta struct {
+		Items       int `json:"items"`
+		ItemsFailed int `json:"items_failed"`
+	}
+	_ = rp.decodeMetadata(&meta)
+	return max(meta.Items, 0), max(meta.ItemsFailed, 0)
+}
+
+// FromAppdataBackup reports whether the metadata names the AppData Backup
+// plugin as the source. Early imports recorded it nowhere else.
+func (rp RestorePoint) FromAppdataBackup() bool {
+	var meta map[string]any
+	_ = rp.decodeMetadata(&meta)
+	source, _ := meta["source"].(string)
+	return strings.EqualFold(strings.TrimSpace(source), LegacySourceAppdataBackup)
 }

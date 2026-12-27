@@ -98,38 +98,11 @@ func (s *Service) RemoveImportedHistory(ctx context.Context, jobID int64) (Remov
 // LegacyRestorePointMetadata is stored in restore_points.metadata for each
 // imported legacy ab_* set. It explicitly records the legacy source and typed
 // artifact inventory rather than native Vault container item directories.
-type LegacyRestorePointMetadata struct {
-	Source               string                   `json:"source"`
-	MigrationSessionID   int64                    `json:"migration_session_id"`
-	ScheduleKey          string                   `json:"schedule_key"`
-	SetID                int64                    `json:"set_id"`
-	SetName              string                   `json:"set_name"`
-	SetState             string                   `json:"set_state"`
-	FlashOnly            bool                     `json:"flash_only"`
-	Imported             bool                     `json:"imported"`
-	LegacyHistory        bool                     `json:"legacy_history"`
-	ValidArtifactCount   int                      `json:"valid_artifact_count"`
-	WarningArtifactCount int                      `json:"warning_artifact_count"`
-	Warnings             []Warning                `json:"warnings"`
-	Artifacts            []LegacyArtifactMetadata `json:"artifacts"`
-}
+type LegacyRestorePointMetadata = db.LegacySetRecord[Warning]
 
 // LegacyArtifactMetadata describes one typed artifact inside an imported legacy
 // Restore Point.
-type LegacyArtifactMetadata struct {
-	ArtifactID      int64     `json:"artifact_id"`
-	Name            string    `json:"name"`
-	Type            string    `json:"type"`
-	ContainerName   string    `json:"container_name,omitempty"`
-	Compression     string    `json:"compression,omitempty"`
-	SizeBytes       int64     `json:"size_bytes"`
-	IntegrityStatus string    `json:"integrity_status"`
-	IntegrityError  string    `json:"integrity_error,omitempty"`
-	Available       bool      `json:"available"`
-	Supported       bool      `json:"supported"`
-	Valid           bool      `json:"valid"`
-	Warnings        []Warning `json:"warnings"`
-}
+type LegacyArtifactMetadata = db.LegacyArtifactRecord[Warning]
 
 type resolvedSchedulePlan struct {
 	schedule        db.MigrationSchedule
@@ -380,7 +353,7 @@ func (s *Service) ImportSets(ctx context.Context, sessionID int64, req ImportReq
 			}
 
 			meta, setWarnings, validCount, warnCount := buildLegacyRestorePointMetadata(sessionID, ms, arts)
-			metaBytes, err := json.Marshal(meta)
+			metadata, err := meta.Metadata()
 			if err != nil {
 				return ImportResult{}, fmt.Errorf("marshal legacy restore point metadata: %w", err)
 			}
@@ -391,7 +364,7 @@ func (s *Service) ImportSets(ctx context.Context, sessionID int64, req ImportReq
 			if rpID != 0 {
 				existingRP, rpErr := s.db.GetRestorePointContext(ctx, rpID)
 				if rpErr == nil && existingRP.JobID == legacyJobID && existingRP.LegacySetID == ms.ID {
-					if err := s.db.UpdateRestorePointLegacyMetadata(ctx, rpID, string(metaBytes), ms.SizeBytes, ms.Available); err != nil {
+					if err := s.db.UpdateRestorePointLegacyMetadata(ctx, rpID, metadata, ms.SizeBytes, ms.Available); err != nil {
 						return ImportResult{}, err
 					}
 					reused = true
@@ -419,7 +392,7 @@ func (s *Service) ImportSets(ctx context.Context, sessionID int64, req ImportReq
 					JobID:           legacyJobID,
 					BackupType:      "full",
 					StoragePath:     ms.SetName,
-					Metadata:        string(metaBytes),
+					Metadata:        metadata,
 					SizeBytes:       ms.SizeBytes,
 					LegacySource:    SourceKindAppdataBackup,
 					LegacySetID:     ms.ID,

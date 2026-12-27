@@ -61,13 +61,13 @@ func TestWalkDedupContainer(t *testing.T) {
 	}
 
 	var got, gotLinks []string
-	if err := walkDedup(repo, "container", m, func(p string, _ dedup.ManifestEntry) error {
+	if err := walkDedup(repo, "container", m, dedupVisitor{entry: func(_, p string, _ dedup.ManifestEntry) error {
 		got = append(got, p)
 		return nil
-	}, func(p string, l dedup.ManifestLink) error {
+	}, link: func(_, p string, l dedup.ManifestLink) error {
 		gotLinks = append(gotLinks, p+" -> "+l.Target)
 		return nil
-	}); err != nil {
+	}}); err != nil {
 		t.Fatal(err)
 	}
 	sort.Strings(got)
@@ -89,10 +89,10 @@ func TestWalkDedupContainer(t *testing.T) {
 
 	// The same keys in a folder manifest are ordinary file names.
 	var folder []string
-	_ = walkDedup(repo, "folder", dedup.Manifest{Files: map[string]dedup.ManifestEntry{"__inspect": {}}}, func(p string, _ dedup.ManifestEntry) error {
+	_ = walkDedup(repo, "folder", dedup.Manifest{Files: map[string]dedup.ManifestEntry{"__inspect": {}}}, dedupVisitor{entry: func(_, p string, _ dedup.ManifestEntry) error {
 		folder = append(folder, p)
 		return nil
-	}, nil)
+	}})
 	if !reflect.DeepEqual(folder, []string{"__inspect"}) {
 		t.Fatalf("folder walk = %v, want the key passed through", folder)
 	}
