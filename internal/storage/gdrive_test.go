@@ -856,6 +856,7 @@ func TestGDriveConfig(t *testing.T) {
 		"half a client":     `{"client_id":"i","refresh_token":"r"}`,
 		"not connected":     `{"client_id":"i","client_secret":"s"}`,
 		"folder outside":    `{"client_id":"i","client_secret":"s","refresh_token":"r","base_path":"../x"}`,
+		"backslash":         `{"client_id":"i","client_secret":"s","refresh_token":"r","base_path":"a\\\\b"}`,
 		"config of no type": `[]`,
 	} {
 		if _, err := NewAdapter("gdrive", cfg); err == nil {

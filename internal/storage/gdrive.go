@@ -156,6 +156,11 @@ func gdriveSegments(p string) ([]string, error) {
 }
 
 func gdriveBase(basePath string) ([]string, error) {
+	// Windows would read it as a separator, so `vault recover` there would open
+	// another folder.
+	if strings.Contains(basePath, `\`) {
+		return nil, fmt.Errorf("google drive: the folder %q contains a backslash; separate folders with /", basePath)
+	}
 	base, err := gdriveSegments(basePath)
 	if err == nil && len(base) == 0 {
 		base = []string{DefaultGDriveFolder}
