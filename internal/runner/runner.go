@@ -4917,7 +4917,7 @@ func (r *Runner) stageRestorePointItemFrom(ctx context.Context, job db.Job, dest
 	concurrency := max(job.EffectiveUploadConcurrency(), 1)
 	preDownloaded := 0
 	if engine.IsIsolatedDrill(ctx) && (isDrillContainer(ctx) || looksLikeContainerRestoreFiles(restoreFiles)) {
-		restoreFiles, preDownloaded, err = r.stageContainerDrillFilter(ctx, adapter, restoreFiles, tmpDir, passphrase, job.Compression, expectedChecksums, requireImageRef, concurrency)
+		restoreFiles, preDownloaded, err = r.stageContainerDrillFilter(ctx, adapter, restorePoint.ID, restoreFiles, tmpDir, passphrase, job.Compression, expectedChecksums, requireImageRef, concurrency)
 		if err != nil {
 			return err
 		}

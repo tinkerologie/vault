@@ -105,7 +105,7 @@ func (d *itemReader) listFilesForDrill(ctx context.Context, rp db.RestorePoint, 
 			return drill.Listing{}, err
 		}
 	}
-	return listing, d.addDrillDownload(ctx, chain, itemName, itemType, &listing)
+	return listing, d.addDrillDownload(ctx, chain, q, &listing)
 }
 
 // checkArchives fails when an archive that a restore of the container needs is
@@ -134,7 +134,8 @@ func (d *itemReader) checkArchives(ctx context.Context, chain []db.RestorePoint,
 
 // addDrillDownload records what a classic restore of the item downloads from
 // each step of the chain that holds it.
-func (d *itemReader) addDrillDownload(ctx context.Context, chain []db.RestorePoint, itemName, itemType string, listing *drill.Listing) error {
+func (d *itemReader) addDrillDownload(ctx context.Context, chain []db.RestorePoint, q contents.Query, listing *drill.Listing) error {
+	itemName, itemType := q.Name, q.Type
 	var steps []db.RestorePoint
 	for _, step := range chain {
 		if !rpContainsItem(step, itemName) {
@@ -158,6 +159,10 @@ func (d *itemReader) addDrillDownload(ctx context.Context, chain []db.RestorePoi
 			}
 		}
 	}
+	deciding, err := decidingListings(ctx, &d.Reader, q, chain)
+	if err != nil {
+		return err
+	}
 	for _, step := range steps {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -170,7 +175,7 @@ func (d *itemReader) addDrillDownload(ctx context.Context, chain []db.RestorePoi
 			return fmt.Errorf("listing step %d files: %w", step.ID, err)
 		}
 		vols, _ := stored.Volumes() // without them every archive counts
-		sd := buildContainerStepDownload(stored.Files(), step.ItemChecksums(itemName), vols, newest)
+		sd := buildContainerStepDownload(stored.Files(), step.ItemChecksums(itemName), vols, newest, deciding[step.ID])
 		listing.DownloadSteps = append(listing.DownloadSteps, sd)
 		listing.DownloadBytes += sd.TotalBytes()
 	}

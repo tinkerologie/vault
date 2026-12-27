@@ -54,16 +54,7 @@ func (c *chain) lostVolumes(selection []string) ([]LostArchive, error) {
 	if last.err != nil {
 		return nil, last.err
 	}
-	steps := make([]*engine.VolumeStep, len(c.q.Chain))
-	for i, st := range c.q.Chain {
-		if st.Manifest != nil {
-			steps[i] = &engine.VolumeStep{Unsure: true} // it has no archives
-			continue
-		}
-		s := c.step(i)
-		steps[i] = s.chainStep()
-		steps[i].Unsure = steps[i].Unsure || s.fault(last) != nil
-	}
+	steps := c.volumeSteps(last)
 	found, err := engine.LostVolumes(c.ctx, steps, func(step, entry int) bool { return c.steps[step].volumes[entry].stored })
 	if err != nil {
 		return nil, err
@@ -103,6 +94,63 @@ func (c *chain) lostVolumes(selection []string) ([]LostArchive, error) {
 		}
 	}
 	return lost, c.ctx.Err()
+}
+
+// volumeSteps returns the steps of a container's chain as the rules in engine take
+// them.
+func (c *chain) volumeSteps(last *step) []*engine.VolumeStep {
+	steps := make([]*engine.VolumeStep, len(c.q.Chain))
+	for i, st := range c.q.Chain {
+		if st.Manifest != nil {
+			steps[i] = &engine.VolumeStep{Unsure: true} // it has no archives
+			continue
+		}
+		s := c.step(i)
+		steps[i] = s.chainStep()
+		steps[i].Unsure = steps[i].Unsure || s.fault(last) != nil
+	}
+	return steps
+}
+
+// DecidingListings returns, for each step of a container's chain, the names up to
+// ".tar" of the volume archives whose listing says what a merge keeps of the older
+// archives of the same volume (#1090). That is the newest archive of each volume,
+// which the last step need not hold. A volume with one archive has nothing to merge.
+func (r *Reader) DecidingListings(ctx context.Context, q Query) ([]map[string]bool, error) {
+	if len(q.Chain) < 2 {
+		return nil, ctx.Err()
+	}
+	c := newChain(ctx, r, q)
+	c.unmapped = true
+	last := c.step(len(q.Chain) - 1)
+	if last.err != nil {
+		return nil, last.err
+	}
+	steps := c.volumeSteps(last)
+	out := make([]map[string]bool, len(q.Chain))
+	for _, v := range last.chainStep().Volumes {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if v.LeftOut() {
+			continue
+		}
+		newest, archives := -1, 0
+		read := engine.ArchivesRead(steps, v)
+		for i, at := range read {
+			if at >= 0 {
+				newest, archives = i, archives+1
+			}
+		}
+		if archives < 2 {
+			continue
+		}
+		if out[newest] == nil {
+			out[newest] = map[string]bool{}
+		}
+		out[newest][engine.TarBaseName(steps[newest].Volumes[read[newest]].Archive)] = true
+	}
+	return out, ctx.Err()
 }
 
 // UnpickedArchives returns, for each step of a container's chain, the names up to
