@@ -46,6 +46,7 @@ var publicFields = map[string][]string{
 	"smb":    {"host", "port", "user", "share", "base_path", "path"},
 	"nfs":    {"host", "export", "base_path", "version", "options"},
 	"webdav": {"url", "username", "base_path", "insecure_skip_verify"},
+	"gdrive": {"client_id", "base_path"},
 }
 
 // secretFields lists, per backend, the secret fields the recover CLI reads.
@@ -56,6 +57,7 @@ var secretFields = map[string][]string{
 	"sftp":   {"password", "key_file"},
 	"smb":    {"password"},
 	"webdav": {"password"},
+	"gdrive": {"client_secret"},
 }
 
 // ignoredFields lists, per backend, adapter config fields that are deliberately
@@ -69,6 +71,8 @@ var ignoredFields = map[string][]string{
 	"*":      {"bandwidth_limit_mbps"},
 	"s3":     {"upload_timeout_minutes", "part_size_mb"},
 	"webdav": {"timeout_seconds", "stall_timeout_seconds", "chunk_size_mb"},
+	// A secret nobody can write down: vault recover signs in to Google instead.
+	"gdrive": {"refresh_token"},
 }
 
 var alwaysSecret = map[string]bool{"s3/access_key": true, "s3/secret_key": true}
@@ -147,7 +151,7 @@ func describeDestination(d db.StorageDestination, passphrase bool) Destination {
 	case "nfs":
 		out.RecoverCommand = "mount -t nfs " + quote(stringDetail(out.Details, "host")+":"+stringDetail(out.Details, "export")) + " /mnt/vault-recovery && " +
 			"vault recover list --path " + quote(joinPath("/mnt/vault-recovery", stringDetail(out.Details, "base_path"))) + flags
-	case "s3", "sftp", "smb", "webdav":
+	case "s3", "sftp", "smb", "webdav", "gdrive":
 		tmpl := map[string]any{}
 		for k, v := range out.Details {
 			tmpl[k] = v

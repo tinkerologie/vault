@@ -274,3 +274,24 @@ test.describe('Storage Management & Target Setup Wizard', () => {
     });
   });
 });
+
+test('Google Drive connects with a code and saves (#1091)', async ({ page }) => {
+  await setupVaultMockApi(page);
+  const created: Record<string, unknown>[] = [];
+  await page.route('**/api/v1/storage', (route) => {
+    if (route.request().method() === 'POST') created.push(route.request().postDataJSON());
+    return route.fallback();
+  });
+  await page.goto('/#/storage');
+  await page.getByRole('button', { name: /add storage/i }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByLabel('Name', { exact: true }).fill('My Drive');
+  await dialog.getByRole('button', { name: 'Google Drive', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Connect Google Drive' }).click();
+  await expect(dialog.getByText('ABCD-EFGH')).toBeVisible();
+  await expect(dialog.getByText('Connected to Google Drive.')).toBeVisible();
+  await dialog.locator('button[type="submit"]').click();
+  await expect.poll(() => created.length).toBe(1);
+  expect(created[0].type).toBe('gdrive');
+  expect(JSON.parse(String(created[0].config))).toMatchObject({ refresh_token: 'mock-refresh-token', base_path: 'Vault' });
+});

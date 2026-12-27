@@ -5,6 +5,7 @@
   import { localStoragePathProblem } from '../lib/storagePath.js'
   import Tooltip from './Tooltip.svelte'
   import PasswordInput from './PasswordInput.svelte'
+  import GDriveFields from './GDriveFields.svelte'
   import { tick } from 'svelte'
   import { SvelteSet } from 'svelte/reactivity'
   import { nameFieldError } from '../lib/jobForm.js'
@@ -18,7 +19,7 @@
   // The value the API returns in place of a stored secret
   // (internal/credentials RedactionMarker). Sending it back keeps the secret.
   const REDACTED = '••••••••'
-  const SECRET_KEYS = ['password', 'secret_key']
+  const SECRET_KEYS = ['password', 'secret_key', 'client_secret', 'refresh_token']
 
   let {
     initial = null, // existing destination object when editing, null when adding
@@ -66,7 +67,7 @@
 
   // "Counts as offsite copy" (#785): auto follows the backend (local no,
   // remote yes); yes or no is an explicit override for the No Offsite Copy check.
-  const REMOTE_TYPES = new Set(['s3', 'sftp', 'webdav', 'smb', 'nfs'])
+  const REMOTE_TYPES = new Set(['s3', 'sftp', 'webdav', 'smb', 'nfs', 'gdrive'])
   const offsiteChoice = (v) => (v === true ? 'yes' : v === false ? 'no' : 'auto')
   const offsiteValue = (choice) => (choice === 'yes' ? true : choice === 'no' ? false : null)
 
@@ -136,9 +137,10 @@
     nfs: [['host', 'nfs_host', 'host'], ['export', 'nfs_export', 'export path']],
     webdav: [['url', 'dav_url', 'server URL']],
     s3: [['bucket', 's3_bucket', 'bucket'], ['region', 's3_region', 'region']],
+    gdrive: [['refresh_token', 'gd_connect', 'Google sign-in']],
   }
   let requiredTried = $state(false)
-  let missing = $derived((REQUIRED[form.type] || []).filter(([key]) => !String(form.config[key] ?? '').trim()))
+  let missing = $derived((REQUIRED[form.type] || []).filter(([key]) => !String(form.config[key] ?? '').trim() && !keepsSecret(key)))
 
   const requiredProps = (id) => (requiredTried && missing.some((m) => m[1] === id)
     ? { 'aria-invalid': 'true', 'aria-describedby': `${uid}-missing` }
@@ -146,7 +148,7 @@
 
   // Vault looks for the Restore Points of a destination where it points now, so
   // moving it leaves them behind (#1051).
-  const LOCATION_KEYS = ['path', 'host', 'share', 'export', 'url', 'bucket', 'endpoint', 'base_path']
+  const LOCATION_KEYS = ['path', 'host', 'share', 'export', 'url', 'bucket', 'endpoint', 'client_id', 'base_path']
   const locationOf = (config) => JSON.stringify(LOCATION_KEYS.map((key) => config[key] ?? ''))
   // svelte-ignore state_referenced_locally
   const openedLocation = locationOf(form.config)
@@ -309,6 +311,7 @@
       nfs: { host: '', export: '', base_path: '', version: '4', options: '', bandwidth_limit_mbps: 0 },
       webdav: { url: '', username: '', password: '', base_path: '', insecure_skip_verify: false, timeout_seconds: 0, stall_timeout_seconds: 300, chunk_size_mb: 0, bandwidth_limit_mbps: 0 },
       s3: { bucket: '', region: '', access_key: '', secret_key: '', endpoint: '', base_path: '', force_path_style: false, upload_timeout_minutes: 0, part_size_mb: 0, bandwidth_limit_mbps: 0 },
+      gdrive: { client_id: '', client_secret: '', refresh_token: '', base_path: 'Vault', bandwidth_limit_mbps: 0 },
     }
     // Reassign the full form object so Svelte always re-renders the keyed
     // config block when switching destination type.
@@ -330,6 +333,7 @@
     { value: 'nfs', label: 'NFS' },
     { value: 'webdav', label: 'WebDAV' },
     { value: 's3', label: 'S3', srLabel: ' / S3-Compatible' },
+    { value: 'gdrive', label: 'Google Drive' },
   ]
 
   // Quick-select S3 providers — prefill endpoint/region hints. Placeholders with
@@ -758,10 +762,13 @@
         </div>
       </div>
     </details>
+  {:else if form.type === 'gdrive'}
+    <GDriveFields bind:config={form.config} {savedSecrets} destinationId={init?.id} {configForServer}
+      invalid={requiredTried && missing.length > 0} describedby="{uid}-missing" />
   {/if}
   {/key}
   {#if requiredTried && missing.length > 0}
-    <p id="{uid}-missing" class="text-xs text-danger" role="alert">Enter the {missing.map(([, , label]) => label).join(' and the ')}.</p>
+    <p id="{uid}-missing" class="text-xs text-danger" role="alert">{#if form.type === 'gdrive'}Connect Google Drive first.{:else}Enter the {missing.map(([, , label]) => label).join(' and the ')}.{/if}</p>
   {/if}
   {#if moved && restorePoints}
     <InlineNotice role="status">

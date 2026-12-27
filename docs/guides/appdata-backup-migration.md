@@ -13,7 +13,7 @@ Open the wizard from the Dashboard discovery banner or from **Storage → Migrat
 Vault separates your historical AppData Backup archives from future Vault backups (see [ADR 0013](../adr/0013-native-appdata-job-conversion-and-imported-history-retirement.md)):
 
 - **Imported History Job:** A permanently disabled Job backed by a **read-only** Storage Destination pointing at your `ab_*` folder. It is hidden from the **Jobs** page and lives exclusively on Vault's **Restore** page, where you can browse and restore its Restore Points, convert it into a standard Vault Job, or retire its database records via **Remove Imported History**. It is excluded from scheduling, Retention Policy, orphan cleanup, Garbage Collection, Replication, daily storage health checks, ordinary deletion, and protection status.
-- **Future Vault Job:** An ordinary `standard` Vault Job writing native backups to an explicit writable Storage Destination (local, SFTP, SMB, NFS, WebDAV, or S3) that does not overlap the original AppData Backup folder. Newly created Jobs start **disabled (unlocked)** so they do not overlap your old plugin schedule and support full standard Job editing, scheduling, duplication, and deletion.
+- **Future Vault Job:** An ordinary `standard` Vault Job writing native backups to an explicit writable Storage Destination (local, SFTP, SMB, NFS, WebDAV, S3, or Google Drive) that does not overlap the original AppData Backup folder. Newly created Jobs start **disabled (unlocked)** so they do not overlap your old plugin schedule and support full standard Job editing, scheduling, duplication, and deletion.
 
 Imported Restore Points never count as current protection. Vault never copies `ab_*` archives into native Vault backups.
 

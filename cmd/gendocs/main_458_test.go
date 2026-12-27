@@ -19,7 +19,7 @@ func TestGenerate_WritesAllPages(t *testing.T) {
 	want := []string{
 		"app-settings.md", "notifications.md", "job-config.md",
 		"storage-sftp.md", "storage-smb.md", "storage-nfs.md",
-		"storage-webdav.md", "storage-s3.md", "storage-local.md",
+		"storage-webdav.md", "storage-gdrive.md", "storage-s3.md", "storage-local.md",
 	}
 	for _, name := range want {
 		info, err := os.Stat(filepath.Join(outDir, name))
@@ -30,7 +30,7 @@ func TestGenerate_WritesAllPages(t *testing.T) {
 			t.Errorf("%s is empty", name)
 		}
 	}
-	if got := buf.String(); !strings.Contains(got, "wrote 9 pages to "+outDir) {
+	if got := buf.String(); !strings.Contains(got, "wrote 10 pages to "+outDir) {
 		t.Errorf("unexpected output %q", got)
 	}
 }

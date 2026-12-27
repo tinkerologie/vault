@@ -780,6 +780,8 @@
               <p>Bucket: {cfg.bucket || '–'}</p>
               <p>Region: {cfg.region || '–'}</p>
               {#if cfg.endpoint}<p class="truncate">Endpoint: {cfg.endpoint}</p>{/if}
+            {:else if dest.type === 'gdrive'}
+              <p class="truncate">Folder: My Drive/{cfg.base_path || 'Vault'}</p>
             {/if}
           </div>
 

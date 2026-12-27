@@ -74,6 +74,7 @@ nav:
       - "Storage: SMB": reference/storage-smb.md
       - "Storage: NFS": reference/storage-nfs.md
       - "Storage: WebDAV": reference/storage-webdav.md
+      - "Storage: Google Drive": reference/storage-gdrive.md
       - "Storage: S3": reference/storage-s3.md
       - "Storage: Local": reference/storage-local.md
   - Architecture: architecture.md

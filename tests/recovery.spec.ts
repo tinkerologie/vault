@@ -35,7 +35,7 @@ test.describe('Cold Disaster Recovery Wizard (#/recover)', () => {
     // No empty-path warning before any input (F15).
     await expect(main.getByText('Choose a directory for this destination.')).toHaveCount(0);
 
-    for (const type of ['Local Path', 'SFTP', 'SMB / CIFS', 'NFS', 'WebDAV', 'S3 / S3-Compatible']) {
+    for (const type of ['Local Path', 'SFTP', 'SMB / CIFS', 'NFS', 'WebDAV', 'S3 / S3-Compatible', 'Google Drive']) {
       await main.getByRole('button', { name: type, exact: true }).click();
       await expect(main.getByText('Stage temporary backups beside this destination')).toHaveCount(0);
       await expect(main.getByLabel(/Disk write speed limit|Bandwidth limit/)).toHaveCount(0);

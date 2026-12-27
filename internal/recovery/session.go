@@ -28,7 +28,7 @@ const repoConfigPath = "_vault/repo.json"
 // Options configures a recovery session.
 type Options struct {
 	// StorageType and StorageConfig are the destination's type ("local",
-	// "s3", "sftp", "smb", "webdav") and its JSON config, in the same form
+	// "s3", "sftp", "smb", "webdav", "gdrive") and its JSON config, in the same form
 	// Vault stores for a storage destination.
 	StorageType   string
 	StorageConfig string

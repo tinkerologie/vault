@@ -34,6 +34,13 @@ LDFLAGS := -s -w \
 	-X main.buildDate=$(DATE) \
 	-X main.commit=$(HASH)
 
+# Vault's Google OAuth client, for Google Drive sign-in without a client of the
+# user. It comes from the environment and must not be committed (ADR 0022).
+ifneq ($(VAULT_GDRIVE_CLIENT_ID),)
+LDFLAGS += -X github.com/tinkerologie/vault/internal/storage.gdriveClientID=$(VAULT_GDRIVE_CLIENT_ID) \
+	-X github.com/tinkerologie/vault/internal/storage.gdriveClientSecret=$(VAULT_GDRIVE_CLIENT_SECRET)
+endif
+
 ANSIBLE_CMD := cd ansible && ansible-playbook -i inventory.yml ansible.yml
 
 .PHONY: all build build-local build-windows build-web test test-pkg test-third-party test-race-nfs test-short test-coverage coverage-patch coverage-patch-go coverage-patch-web test-ansible clean lint tools goimports-path security-check gosec govulncheck mod-verify deploy verify redeploy deps pre-commit-install pre-commit-run package docker-build docker-push

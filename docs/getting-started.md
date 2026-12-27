@@ -5,7 +5,7 @@ Use this guide to install Vault and make your first backup.
 ## Prerequisites
 
 - Unraid 7.0 or later.
-- One storage destination. Vault supports local paths, SFTP, SMB, NFS, WebDAV, and S3-compatible object storage.
+- One storage destination. Vault supports local paths, SFTP, SMB, NFS, WebDAV, S3-compatible object storage, and Google Drive.
 
 ## 1. Install the Plugin
 
@@ -59,14 +59,15 @@ Add a storage destination before you create a backup job.
 3. Enter a name for the destination (for example, "NAS Backups").
 4. Select a destination type.
 
-   | Type       | Destination                                                                   |
-   | ---------- | ----------------------------------------------------------------------------- |
-   | **Local**  | A path on the Unraid array or an attached drive                               |
-   | **SFTP**   | A server that supports SSH                                                    |
-   | **SMB**    | A Windows share or a Samba server                                             |
-   | **NFS**    | An NFS export                                                                 |
-   | **WebDAV** | A WebDAV server such as Nextcloud, ownCloud, or Synology WebDAV               |
-   | **S3**     | AWS S3 or compatible storage such as Backblaze B2, MinIO, R2, Wasabi, or MEGA |
+   | Type             | Destination                                                                   |
+   | ---------------- | ----------------------------------------------------------------------------- |
+   | **Local**        | A path on the Unraid array or an attached drive                               |
+   | **SFTP**         | A server that supports SSH                                                    |
+   | **SMB**          | A Windows share or a Samba server                                             |
+   | **NFS**          | An NFS export                                                                 |
+   | **WebDAV**       | A WebDAV server such as Nextcloud, ownCloud, or Synology WebDAV               |
+   | **S3**           | AWS S3 or compatible storage such as Backblaze B2, MinIO, R2, Wasabi, or MEGA |
+   | **Google Drive** | The My Drive of a Google account                                              |
 
 5. Enter the connection settings. See [Storage Destinations](guides/storage-destinations.md) for the settings for each type.
 6. Click **Test connection**.

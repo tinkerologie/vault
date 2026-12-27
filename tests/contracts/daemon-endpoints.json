@@ -1608,6 +1608,13 @@
       "status": 200,
       "url": "/api/v1/storage"
     },
+    "GET /api/v1/storage/gdrive": {
+      "shape": {
+        "built_in_client": "boolean"
+      },
+      "status": 200,
+      "url": "/api/v1/storage/gdrive"
+    },
     "GET /api/v1/storage/{id}": {
       "shape": {
         "backup_database_enabled": "boolean",
@@ -2089,6 +2096,17 @@
       },
       "status": 200,
       "url": "/api/v1/runs/ack"
+    },
+    "POST /api/v1/storage/gdrive/poll [no code]": {
+      "body": {
+        "config": "{}",
+        "type": "gdrive"
+      },
+      "shape": {
+        "error": "string"
+      },
+      "status": 400,
+      "url": "/api/v1/storage/gdrive/poll"
     },
     "POST /api/v1/storage/test [unreachable]": {
       "body": {

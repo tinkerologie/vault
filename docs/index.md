@@ -2,7 +2,7 @@
 
 Vault is a backup and restore daemon for [Unraid](https://unraid.net/) servers.
 It can back up Docker containers, libvirt virtual machines (VMs), ZFS datasets, folders, and Unraid plugins.
-Vault supports local disk, SFTP, SMB, NFS, WebDAV, and S3-compatible storage.
+Vault supports local disk, SFTP, SMB, NFS, WebDAV, S3-compatible storage, and Google Drive.
 
 ![Vault Dashboard](screenshots/01-dashboard.png)
 

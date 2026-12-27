@@ -139,7 +139,7 @@ var ErrDedupLocationShared = errors.New("another Deduplicated Destination alread
 
 // locationKeys are the settings that say where a Destination is. "path" is the
 // folder of a local Destination and the old name of base_path elsewhere.
-var locationKeys = []string{"host", "share", "export", "bucket", "endpoint", "url", "base_path"}
+var locationKeys = []string{"host", "share", "export", "bucket", "endpoint", "url", "client_id", "base_path"}
 
 // SameStorageLocation reports whether two Destinations store in the same place,
 // as far as their settings show.
@@ -184,6 +184,9 @@ func locationOf(destType, config string) (string, bool) {
 		value := text(key)
 		if key == "base_path" && value == "" {
 			value = text("path")
+		}
+		if key == "base_path" && value == "" && destType == "gdrive" {
+			value = storage.DefaultGDriveFolder
 		}
 		if key == "host" || key == "share" || key == "url" || key == "endpoint" {
 			value = strings.ToLower(value)

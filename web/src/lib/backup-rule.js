@@ -37,7 +37,7 @@ function criteriaFor(goal, { copies, hasLocal, hasOffsite, media }) {
     case 'offsite':
       return [
         { key: 'local', label: 'A local copy', met: hasLocal, gap: 'no local copy', hint: 'Add a local storage destination and assign it to a job.' },
-        { ...offsite, label: 'An offsite copy', hint: 'Add a remote destination (SFTP, SMB, NFS, WebDAV, S3) or set up replication.' },
+        { ...offsite, label: 'An offsite copy', hint: 'Add a remote destination (SFTP, SMB, NFS, WebDAV, S3, Google Drive) or set up replication.' },
       ]
     default:
       return [

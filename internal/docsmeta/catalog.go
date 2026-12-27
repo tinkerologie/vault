@@ -210,7 +210,7 @@ var FieldDocs = map[string]string{ // #nosec G101 -- values are human-readable d
 	// db.StorageDestination
 	"StorageDestination.ID":                     "Unique identifier for the storage destination.",
 	"StorageDestination.Name":                   "Name of the storage destination.",
-	"StorageDestination.Type":                   "Storage backend type (local, sftp, smb, nfs, webdav, s3).",
+	"StorageDestination.Type":                   "Storage backend type (local, sftp, smb, nfs, webdav, s3, gdrive).",
 	"StorageDestination.Config":                 "Backend-specific configuration stored as a JSON blob.",
 	"StorageDestination.DedupEnabled":           "Whether content-addressed deduplication is enabled for this destination.",
 	"StorageDestination.LastHealthCheckAt":      "Timestamp of the most recent health check.",
@@ -222,7 +222,7 @@ var FieldDocs = map[string]string{ // #nosec G101 -- values are human-readable d
 	"StorageDestination.BackupDatabaseEnabled":  "If true, Vault sends a database backup here after jobs that use other destinations. Vault always sends a database backup to the destination for the job.",
 	"StorageDestination.StageBesideDestination": "If true, a Job whose Primary Destination is this local destination stages its captures next to it. The setting is not used when the destination is a Secondary Destination.",
 	"StorageDestination.HealthCheckOnDemand":    "If true, Vault skips the periodic background health check of this destination and checks it only when a Backup Run starts or you select Test on the Storage page. Use it for storage that is powered off between backup windows.",
-	"StorageDestination.CountsAsOffsite":        "Whether Restore Points on this destination count as an offsite copy. Null uses the default for the backend: local is not offsite; s3, sftp, webdav, smb, and nfs are offsite.",
+	"StorageDestination.CountsAsOffsite":        "Whether Restore Points on this destination count as an offsite copy. Null uses the default for the backend: local is not offsite; s3, sftp, webdav, smb, nfs, and gdrive are offsite.",
 	"StorageDestination.CapacityTotalBytes":     "Total capacity of the destination in bytes, if probed.",
 	"StorageDestination.CapacityUsedBytes":      "Used capacity of the destination in bytes, if probed.",
 	"StorageDestination.CapacityFreeBytes":      "Free capacity of the destination in bytes, if probed.",
@@ -261,6 +261,12 @@ var FieldDocs = map[string]string{ // #nosec G101 -- values are human-readable d
 	"NFSConfig.BasePath": "Directory in the export for the backups.",
 	"NFSConfig.Version":  "NFS protocol version (3 or 4). The default is 4.",
 	"NFSConfig.Options":  "Additional mount options (for example, nolock,soft).",
+
+	// storage.GDriveConfig
+	"GDriveConfig.ClientID":     "Optional. Client ID of your own Google OAuth client, of the type TVs and Limited Input devices. Empty uses the client of Vault.",
+	"GDriveConfig.ClientSecret": "Optional. Client secret of your own OAuth client.",
+	"GDriveConfig.RefreshToken": "Set by the sign-in to Google. Vault stores it encrypted and never shows it.",
+	"GDriveConfig.BasePath":     "Folder in My Drive that Vault creates. The default is `Vault`.",
 
 	// storage.WebDAVConfig
 	"WebDAVConfig.URL":                 "Full URL of the WebDAV server (for example, https://webdav.example.com/).",

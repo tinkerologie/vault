@@ -45,3 +45,5 @@ See the [glossary](../../GLOSSARY.md), [implementation context](../../CONTEXT.md
 - [0020: Symbolic links as an additive record in the dedup manifest](0020-symbolic-links-as-an-additive-manifest-record.md)
 
 - [0021: Share Destination mutation policy across REST and MCP](0021-shared-destination-intake.md)
+
+- [0022: Google Drive sign-in with a device code](0022-google-drive-sign-in.md)

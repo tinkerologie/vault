@@ -59,6 +59,7 @@ func generate(outDir string, out io.Writer) error {
 		"storage-smb.md":    docsmeta.RenderStruct("Storage: SMB", storage.SMBConfig{}),
 		"storage-nfs.md":    docsmeta.RenderStruct("Storage: NFS", storage.NFSConfig{}),
 		"storage-webdav.md": docsmeta.RenderStruct("Storage: WebDAV", storage.WebDAVConfig{}),
+		"storage-gdrive.md": docsmeta.RenderStruct("Storage: Google Drive", storage.GDriveConfig{}),
 		"storage-s3.md":     docsmeta.RenderStruct("Storage: S3", storage.S3Config{}),
 		"storage-local.md":  docsmeta.RenderLocal(),
 	}

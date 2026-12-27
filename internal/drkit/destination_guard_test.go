@@ -27,6 +27,7 @@ var storageConfigTypes = map[string]reflect.Type{
 	"smb":    reflect.TypeOf(storage.SMBConfig{}),
 	"nfs":    reflect.TypeOf(storage.NFSConfig{}),
 	"webdav": reflect.TypeOf(storage.WebDAVConfig{}),
+	"gdrive": reflect.TypeOf(storage.GDriveConfig{}),
 }
 
 // TestStorageAdapterFieldsClassified fails whenever a storage backend or any

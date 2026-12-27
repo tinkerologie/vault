@@ -62,7 +62,11 @@
           -ldflags "-s -w
           -X main.version={{ version }}
           -X main.buildDate={{ ansible_date_time.date | default(lookup('pipe', 'date +%Y.%m.%d')) }}
-          -X main.commit={{ lookup('pipe', 'git -C ' + playbook_dir + '/.. rev-parse --short HEAD 2>/dev/null || echo dev') }}"
+          -X main.commit={{ lookup('pipe', 'git -C ' + playbook_dir + '/.. rev-parse --short HEAD 2>/dev/null || echo dev') }}
+          {% if lookup('env', 'VAULT_GDRIVE_CLIENT_ID') %}
+          -X github.com/tinkerologie/vault/internal/storage.gdriveClientID={{ lookup('env', 'VAULT_GDRIVE_CLIENT_ID') }}
+          -X github.com/tinkerologie/vault/internal/storage.gdriveClientSecret={{ lookup('env', 'VAULT_GDRIVE_CLIENT_SECRET') }}
+          {% endif %}"
           -o {{ build_dir }}/vault-linux-amd64
           ./cmd/vault/
         chdir: "{{ playbook_dir }}/.."
