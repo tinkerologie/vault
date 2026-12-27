@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -327,10 +328,10 @@ func TestClassifyContainerDrillFileAndStepDownload(t *testing.T) {
 		{Path: "p/app/volume_unmapped.tar", Size: 300},
 	}
 	vols := []contents.Volume{
-		{Destination: "", Archive: "ignored.tar"},
-		{Destination: "/config", Archive: "volume_0.tar.zst"},
+		{Destination: "", BackedUp: true, Archive: "ignored.tar"},
+		{Destination: "/config", BackedUp: true, Archive: "volume_0.tar.zst"},
 	}
-	sd := buildContainerStepDownload(entries, nil, vols)
+	sd := buildContainerStepDownload(entries, nil, vols, nil)
 	if sd.BaseBytes != 400 { // config.json (100) + volume_unmapped.tar (300)
 		t.Fatalf("sd.BaseBytes = %d, want 400", sd.BaseBytes)
 	}
@@ -459,7 +460,7 @@ func TestBuildContainerStepDownloadExcludesDatabaseDumpsFromMergeBytes(t *testin
 		{Path: "job/run/app/volume_0.tar.zst", Size: 5000},
 		{Path: "job/run/app/volume_unmapped.tar.zst", Size: 700},
 	}
-	sd := buildContainerStepDownload(entries, nil, vols)
+	sd := buildContainerStepDownload(entries, nil, vols, nil)
 	wantBase := int64(200 + 150 + 100 + 16*giB + 80 + 700)
 	if sd.BaseBytes != wantBase {
 		t.Fatalf("BaseBytes = %d, want %d", sd.BaseBytes, wantBase)
@@ -470,7 +471,7 @@ func TestBuildContainerStepDownloadExcludesDatabaseDumpsFromMergeBytes(t *testin
 	if sd.MergeBytes != wantMerge {
 		t.Fatalf("MergeBytes = %d, want %d (must exclude 16 GiB database.sql)", sd.MergeBytes, wantMerge)
 	}
-	if len(sd.Volumes) != 1 || sd.Volumes[0].Destination != "/config" || sd.Volumes[0].Size != 5000 {
+	if len(sd.Volumes) != 1 || !slices.Equal(sd.Volumes[0].Destinations, []string{"/config"}) || sd.Volumes[0].Size != 5000 {
 		t.Fatalf("Volumes = %+v, want 1 /config entry of 5000", sd.Volumes)
 	}
 }

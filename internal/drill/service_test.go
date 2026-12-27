@@ -597,8 +597,8 @@ func TestDrillDiskAndSizeBounds(t *testing.T) {
 					BaseBytes:       512,
 					AllDestinations: []string{"/config", "/media"},
 					Volumes: []VolumeDownload{
-						{Destination: "/config", Size: 8192},
-						{Destination: "/media", Size: 10 << 30},
+						{Destinations: []string{"/config"}, Size: 8192},
+						{Destinations: []string{"/media"}, Size: 10 << 30},
 					},
 				}},
 			}, nil
@@ -635,8 +635,8 @@ func TestDrillDiskAndSizeBounds(t *testing.T) {
 					MergeBytes:      512,
 					AllDestinations: []string{"/config", "/media"},
 					Volumes: []VolumeDownload{
-						{Destination: "/config", Size: 20 << 20},
-						{Destination: "/media", Size: 10 << 30},
+						{Destinations: []string{"/config"}, Size: 20 << 20},
+						{Destinations: []string{"/media"}, Size: 10 << 30},
 					},
 				},
 				{
@@ -644,8 +644,8 @@ func TestDrillDiskAndSizeBounds(t *testing.T) {
 					MergeBytes:      512,
 					AllDestinations: []string{"/config", "/media"},
 					Volumes: []VolumeDownload{
-						{Destination: "/config", Size: 10 << 20},
-						{Destination: "/media", Size: 5 << 30},
+						{Destinations: []string{"/config"}, Size: 10 << 20},
+						{Destinations: []string{"/media"}, Size: 5 << 30},
 					},
 				},
 			},

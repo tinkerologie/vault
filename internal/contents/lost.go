@@ -2,7 +2,7 @@ package contents
 
 import (
 	"context"
-	"errors"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -12,11 +12,12 @@ import (
 // LostArchive is an archive that a step of a Backup Chain made and that is not
 // stored any more.
 type LostArchive struct {
+	Loss   engine.VolumeLoss
 	Step   int    // position in the chain
-	Volume string // container path, or empty when the item is not a container
-	// Name is as the step recorded it, without the encryption suffix. It is empty
-	// for a volume that the last step left out as unchanged although no earlier
-	// step stored it, so that no archive of it is known.
+	Volume string // container path, or empty when it is not about one volume
+	// Name is as the step recorded it, without the encryption suffix. For
+	// engine.MapLost it is volumes.json. For engine.ArchiveUnknown it is the name
+	// that Vault gives such an archive now, and for engine.NeverStored it is empty.
 	Name string
 	// Needed says that a restore of the last step takes something from it. It is
 	// false only when the backup's own file lists show that it does not.
@@ -30,142 +31,186 @@ type LostArchive struct {
 // A folder always has an archive. A plugin can have none (#1025), so a missing
 // one is reported whenever a step holds the plugin, and the caller has to know
 // whether there was one. For a container the volumes.json of each step says which
-// archives there were; a step without a readable one is left out. ErrMissing means
-// that the last step of a container has none, so that nothing is known.
+// archives there were, and without one its config.json, the names of its files and
+// the other steps do; see engine.LostVolumes. ErrMissing means that the last step
+// of a container has neither file, so that nothing is known.
 func (r *Reader) LostArchives(ctx context.Context, q Query, selection []string) ([]LostArchive, error) {
 	if len(q.Chain) == 0 {
 		return nil, nil
 	}
 	c := newChain(ctx, r, q)
-	var lost []LostArchive
 	switch q.Type {
 	case "container":
-		volumes, err := c.chainVolumes()
+		c.unmapped = true
+		return c.lostVolumes(selection)
+	case "folder", "plugin":
+		return c.lostTrees(selection)
+	}
+	return nil, nil
+}
+
+func (c *chain) lostVolumes(selection []string) ([]LostArchive, error) {
+	last := c.step(len(c.q.Chain) - 1)
+	if last.err != nil {
+		return nil, last.err
+	}
+	steps := make([]*engine.VolumeStep, len(c.q.Chain))
+	for i, st := range c.q.Chain {
+		if st.Manifest != nil {
+			steps[i] = &engine.VolumeStep{Unsure: true} // it has no archives
+			continue
+		}
+		s := c.step(i)
+		steps[i] = s.chainStep()
+		steps[i].Unsure = steps[i].Unsure || s.fault(last) != nil
+	}
+	found, err := engine.LostVolumes(c.ctx, steps, func(step, entry int) bool { return c.steps[step].volumes[entry].stored })
+	if err != nil {
+		return nil, err
+	}
+	mounts := last.chainStep().Destinations()
+	lost := make([]LostArchive, len(found))
+	later := map[int]*laterFiles{} // by volume
+	// The losses of a volume are in the order of the steps. From the last one
+	// back, the lists of the later steps are read once.
+	for n, l := range slices.Backward(found) {
+		lost[n] = LostArchive{Loss: l.Loss, Step: l.Step}
+		if l.Loss == engine.MapLost {
+			lost[n].Name, lost[n].Needed = volumesFile, true
+			continue
+		}
+		v := last.volumes[l.Volume].Volume
+		paths, wanted := engine.ContainerVolumeSelection(selection, v.Destination, mounts)
+		lost[n].Volume, lost[n].Needed = v.Destination, wanted
+		switch l.Loss {
+		case engine.ArchiveUnknown:
+			lost[n].Name = engine.VolumeArchiveCandidates("", v.Source, -1)[0]
+		case engine.ArchiveLost:
+			held := c.steps[l.Step].volumes[l.Entry]
+			if lost[n].Name = held.Archive; held.Archive == "" {
+				lost[n].Name = fmt.Sprintf("volume_%d.tar", held.Index)
+			}
+			if !wanted {
+				continue
+			}
+			if later[l.Volume] == nil {
+				later[l.Volume] = c.laterFiles(paths, func(s *step) (stepVolume, bool) { return s.holds(v) })
+			}
+			lost[n].Needed = later[l.Volume].needs(l.Step)
+		}
+	}
+	return lost, c.ctx.Err()
+}
+
+func (c *chain) lostTrees(selection []string) ([]LostArchive, error) {
+	base := "data.tar"
+	if c.q.Type == "plugin" {
+		base = "config.tar"
+	}
+	var lost []LostArchive
+	for i, st := range c.q.Chain {
+		if st.Absent || st.Unused || st.Manifest != nil || st.Err != nil {
+			continue
+		}
+		if s := c.step(i); s.err != nil {
+			return nil, s.err
+		}
+		it, err := c.Open(st.Dir)
 		if err != nil {
 			return nil, err
 		}
-		last := c.step(len(q.Chain) - 1)
-		for _, g := range volumes.Gaps {
-			if g.Volume == "" {
-				continue
-			}
-			at := slices.IndexFunc(last.volumes, func(v stepVolume) bool { return v.Destination == g.Volume })
-			v := last.volumes[at].Volume
-			paths, wanted := engine.ContainerVolumeSelection(selection, v.Destination, volumes.Mounts)
-			if errors.Is(g.Err, errNotHeld) {
-				lost = append(lost, LostArchive{Step: g.Step, Volume: v.Destination, Needed: wanted})
-				continue
-			}
-			held, _ := c.step(g.Step).holds(v)
-			lost = append(lost, LostArchive{
-				Step: g.Step, Volume: v.Destination, Name: held.Archive,
-				Needed: wanted && !c.replacedFile(g.Step, v) && c.needs(g.Step, paths, func(s *step) (stepVolume, bool) { return s.holds(v) }),
-			})
-		}
-	case "folder", "plugin":
-		base := "data.tar"
-		if q.Type == "plugin" {
-			base = "config.tar"
-		}
-		for i, st := range q.Chain {
-			if st.Absent || st.Unused || st.Manifest != nil || st.Err != nil {
-				continue
-			}
-			if s := c.step(i); s.err != nil {
-				return nil, s.err
-			}
-			it, err := c.Open(st.Dir)
-			if err != nil {
-				return nil, err
-			}
-			if it.named("", base) != "" {
-				continue
-			}
-			lost = append(lost, LostArchive{Step: i, Name: base, Needed: c.needs(i, selection, func(s *step) (stepVolume, bool) {
-				if s.err != nil {
-					return stepVolume{}, false
-				}
-				return s.whole(), true
-			})})
+		if it.named("", base) == "" {
+			lost = append(lost, LostArchive{Step: i, Name: base})
 		}
 	}
-	return lost, ctx.Err()
-}
-
-// replacedFile reports whether step at stored v as a single file and a later step
-// stored it again. A single file has no baseline, so whatever took its place is
-// stored in full (#1084).
-func (c *chain) replacedFile(at int, v Volume) bool {
-	held, _ := c.step(at).holds(v)
-	return held.IsFile && slices.ContainsFunc(c.steps[at+1:], func(s *step) bool {
-		if s == nil {
-			return false
+	later := c.laterFiles(selection, func(s *step) (stepVolume, bool) {
+		if s.err != nil {
+			return stepVolume{}, false
 		}
-		_, ok := s.holds(v)
-		return ok
+		return s.whole(), true
 	})
+	for n := range slices.Backward(lost) {
+		lost[n].Needed = later.needs(lost[n].Step)
+	}
+	return lost, c.ctx.Err()
 }
 
-// needs reports whether a restore takes something from the lost archive of step
-// at. volume returns what a step holds of the same tree, and paths are the picked
-// ones in it, nil for all.
+// laterFiles is what the steps after one hold of a tree. It reads each list once,
+// so ask for the last step first.
+type laterFiles struct {
+	c      *chain
+	volume func(*step) (stepVolume, bool) // what a step holds of the tree
+	next   int                            // the steps after it are read
+	picked func(string) bool
+	some   bool            // only some paths are picked
+	left   map[string]bool // the picked paths that no later step stores as a file
+	stored map[string]bool // what later steps store
+	// listing is what the last step that stores the tree says a restore keeps of
+	// the earlier ones, nil when it does not say.
+	listing map[string]bool
+	held    bool // a later step stores the tree
+}
+
+// laterFiles starts at the end of the chain. paths are the picked ones in the tree,
+// nil for all.
+func (c *chain) laterFiles(paths []string, volume func(*step) (stepVolume, bool)) *laterFiles {
+	l := &laterFiles{
+		c: c, volume: volume, next: len(c.q.Chain) - 1, picked: engine.SelectedEntries(paths),
+		some: len(paths) > 0, left: map[string]bool{}, stored: map[string]bool{},
+	}
+	for _, p := range paths {
+		l.left[strings.Trim(p, "/")] = true
+	}
+	return l
+}
+
+// needs reports whether a restore takes something from the lost archive of step at.
 //
 // The archive is needed unless the lists show that it is not: a later step stored
 // each of its picked files again, or the tree no longer had them. Without the
 // archive's own list, only later steps with every picked path show that.
-func (c *chain) needs(at int, paths []string, volume func(*step) (stepVolume, bool)) bool {
-	picked := engine.SelectedEntries(paths)
-	pending := map[string]bool{} // picked paths that no later step stores as a file
-	for _, p := range paths {
-		pending[strings.Trim(p, "/")] = true
+func (l *laterFiles) needs(at int) bool {
+	for ; l.next > at; l.next-- {
+		l.add(l.next)
 	}
-	newer := map[string]bool{} // what later steps store
-	var listing map[string]bool
-	read := func(i int, kind string) ([]engine.TarIndexEntry, bool) {
-		held, ok := volume(c.step(i))
-		if !ok {
-			return nil, false
-		}
-		idx, err := held.read(kind)
-		return idx.Files, err == nil
-	}
-	for i := len(c.q.Chain) - 1; i > at; i-- {
-		if _, ok := volume(c.step(i)); !ok {
-			continue
-		}
-		// The listing of the last step that stores the tree says what a restore
-		// keeps of the earlier ones.
-		if files, ok := read(i, engine.ListingSuffix); ok {
-			listing = map[string]bool{}
-			for _, f := range files {
-				listing[trimmed(f)] = true
-			}
-		}
-		break
-	}
-	for i := at + 1; i < len(c.q.Chain); i++ {
-		files, ok := read(i, engine.IndexSuffix)
-		if !ok {
-			continue
-		}
-		for _, f := range files {
-			newer[trimmed(f)] = true
-			if !f.IsDir {
-				delete(pending, engine.ListedName(trimmed(f)))
-			}
-		}
-	}
-	if len(paths) > 0 && len(pending) == 0 {
+	if l.some && len(l.left) == 0 {
 		return false
 	}
-	files, ok := read(at, engine.IndexSuffix)
+	held, ok := l.volume(l.c.step(at))
 	if !ok {
 		return true
 	}
-	return slices.ContainsFunc(files, func(f engine.TarIndexEntry) bool {
+	idx, err := held.read(engine.IndexSuffix)
+	return err != nil || slices.ContainsFunc(idx.Files, func(f engine.TarIndexEntry) bool {
 		name := trimmed(f)
-		return picked(name) && !newer[name] && (listing == nil || listing[name])
+		return l.picked(name) && !l.stored[name] && (l.listing == nil || l.listing[name])
 	})
+}
+
+func (l *laterFiles) add(i int) {
+	held, ok := l.volume(l.c.step(i))
+	if !ok {
+		return
+	}
+	if !l.held {
+		l.held = true
+		if idx, err := held.read(engine.ListingSuffix); err == nil {
+			l.listing = make(map[string]bool, len(idx.Files))
+			for _, f := range idx.Files {
+				l.listing[trimmed(f)] = true
+			}
+		}
+	}
+	idx, err := held.read(engine.IndexSuffix)
+	if err != nil {
+		return
+	}
+	for _, f := range idx.Files {
+		l.stored[trimmed(f)] = true
+		if !f.IsDir {
+			delete(l.left, engine.ListedName(trimmed(f)))
+		}
+	}
 }
 
 func trimmed(f engine.TarIndexEntry) string { return strings.Trim(f.Path, "/") }

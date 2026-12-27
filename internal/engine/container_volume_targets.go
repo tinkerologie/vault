@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -39,7 +38,7 @@ type ContainerVolumeTarget struct {
 // #345) without duplicating the destination logic; duplicating it would mean
 // the prune could operate on paths the restore never wrote.
 func ContainerVolumeTargets(sourceDir, restoreDestination string) ([]ContainerVolumeTarget, error) {
-	configData, err := os.ReadFile(filepath.Join(sourceDir, "config.json")) // #nosec G304 — sourceDir is a vault-controlled staging directory
+	configData, err := readStagedMeta(sourceDir, "config.json")
 	if err != nil {
 		return nil, fmt.Errorf("reading config: %w", err)
 	}
@@ -125,10 +124,18 @@ func ContainerVolumeArchives(stepDir string) (map[string]string, error) {
 	}
 	out := make(map[string]string, len(manifest))
 	for _, me := range manifest {
-		if !me.BackedUp || me.Source == "" || !safeVolumeArchiveName(me.Archive) {
+		if !me.BackedUp || me.Source == "" {
 			continue
 		}
-		out[me.Source] = me.Archive
+		name := me.Archive
+		if name == "" { // a backup that did not record it
+			if archive, err := resolveVolumeArchive(stepDir, "", me.Source, me.Index); err == nil {
+				name = filepath.Base(archive)
+			}
+		}
+		if safeVolumeArchiveName(name) {
+			out[me.Source] = name
+		}
 	}
 	return out, nil
 }

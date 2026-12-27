@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -130,6 +131,9 @@ func newIncompleteFixture(t *testing.T, f incompleteFormat, name, itemType strin
 	raw, _ := json.Marshal(settings)
 	if _, err := d.AddJobItem(db.JobItem{JobID: jobID, ItemType: itemType, ItemName: name, ItemID: name, Settings: string(raw)}); err != nil {
 		t.Fatal(err)
+	}
+	r.containerHealth = func(string, string, time.Duration) (*engine.HealthCheckResult, error) {
+		return &engine.HealthCheckResult{ContainerName: name}, nil // the real check polls for seconds
 	}
 	return &incompleteFixture{t: t, r: r, d: d, storage: storageDir, jobID: jobID, name: name, itemType: itemType}
 }
@@ -495,6 +499,13 @@ func TestOlderContainerBackupsStillRestore(t *testing.T) {
 				"volumes.json": volumes(entry(0, config, "/config", `"backed_up":true`), entry(1, data, "/data", unchanged))},
 		},
 		{
+			name: "a volume map without archive names, then archives named by source",
+			full: map[string]string{"config.json": inspect, "image.tar": image, "volume_0.tar.gz": gzipped(base), "volume_1.tar.gz": gzipped(library),
+				"volumes.json": volumes(entry(0, config, "/config", `"backed_up":true`), entry(1, data, "/data", `"backed_up":true`))},
+			inc: map[string]string{"config.json": inspect, volumePrefix(config) + ".tar": added,
+				"volumes.json": volumes(entry(0, config, "/config", archived(volumePrefix(config)+".tar")), entry(1, data, "/data", unchanged))},
+		},
+		{
 			name: "archives compressed twice",
 			full: map[string]string{"config.json.gz": gzipped(inspect), "image.tar.gz": gzipped(image), "volume_0.tar.gz.gz": gzipped(gzipped(base)), "volume_1.tar.gz.gz": gzipped(gzipped(library)),
 				"volumes.json.gz": gzipped(volumes(entry(0, config, "/config", archived("volume_0.tar.gz")), entry(1, data, "/data", archived("volume_1.tar.gz"))))},
@@ -550,6 +561,13 @@ func TestOlderContainerBackupsStillRestore(t *testing.T) {
 				}
 				if got := strings.Contains(strings.Join(warnings.List(), "\n"), "/data"); got != tc.warns {
 					t.Errorf("warnings = %q", warnings.List())
+				}
+				drilled := t.TempDir()
+				if err := x.r.restoreItemChain(engine.WithIsolatedDrill(t.Context()), inc, "app", "container", drilled, "", nil, false, restoreProgressReporter{}); err != nil {
+					t.Fatalf("a drill of a whole backup failed: %v", err)
+				}
+				if got, want := restoredFiles(t, drilled), restoredFiles(t, dest); !maps.Equal(got, want) {
+					t.Errorf("the drill restored %v, and the restore %v", got, want)
 				}
 			})
 		}
@@ -632,6 +650,12 @@ func TestLostFilesOfOtherItems(t *testing.T) {
 		{name: "plugin installer", itemType: "plugin", full: map[string]string{"x.plg": "p", "plugin_meta.json": "{}"}, lostFull: "x.plg", refused: "x.plg"},
 		{name: "plugin without a configuration (#1025)", itemType: "plugin", full: map[string]string{"x.plg": "p", "plugin_meta.json": "{}"}},
 		{name: "plugin without a configuration and checksums", itemType: "plugin", full: map[string]string{"x.plg": "p", "plugin_meta.json": "{}"}, noChecksums: true},
+		{name: "plugin details", itemType: "plugin", full: map[string]string{"x.plg": "p", "plugin_meta.json": "{}"}, inc: map[string]string{"x.plg": "p", "plugin_meta.json": "{}"}, lostInc: "plugin_meta.json"},
+		{name: "plugin installer of a later step, no checksums", itemType: "plugin", full: map[string]string{"x.plg": "p", "plugin_meta.json": "{}"}, inc: map[string]string{"x.plg": "p", "plugin_meta.json": "{}"}, noChecksums: true, lostInc: "x.plg", refused: ".plg"},
+		{name: "encrypted plugin without checksums", itemType: "plugin", full: map[string]string{"x.plg.age": "p", "plugin_meta.json.age": "{}"}, noChecksums: true},
+		{name: "ZFS stream of a later step, no checksums", itemType: "zfs", full: map[string]string{"send.zfs": "s", "zfs_meta.json": "{}"}, inc: map[string]string{"send.zfs": "s", "zfs_meta.json": "{}"}, noChecksums: true, lostInc: "send.zfs", refused: "send.zfs"},
+		{name: "ZFS details, no checksums", itemType: "zfs", full: map[string]string{"send.zfs": "s", "zfs_meta.json": "{}"}, inc: map[string]string{"send.zfs": "s", "zfs_meta.json": "{}"}, noChecksums: true, lostFull: "zfs_meta.json", refused: "zfs_meta.json"},
+		{name: "whole ZFS dataset without checksums", itemType: "zfs", full: map[string]string{"send.zfs.gz": "s", "zfs_meta.json.gz": "{}"}, inc: map[string]string{"send.zfs.age": "s", "zfs_meta.json.age": "{}"}, noChecksums: true},
 		{name: "whole VM", itemType: "vm", full: map[string]string{"vdisk0.qcow2": "d", "vm_meta.json": "{}"}, inc: map[string]string{"vdisk0.qcow2": "d", "vm_meta.json": "{}"}},
 		{name: "VM disk below", itemType: "vm", full: map[string]string{"vdisk0.qcow2": "d", "vm_meta.json": "{}"}, inc: map[string]string{"vdisk0.qcow2": "d", "vm_meta.json": "{}"}, lostFull: "vdisk0.qcow2", refused: "vdisk0.qcow2"},
 		{name: "VM disk that was removed later", itemType: "vm", full: map[string]string{"vdisk0.qcow2": "d", "vdisk1.qcow2": "d"}, inc: map[string]string{"vdisk0.qcow2": "d"}, lostFull: "vdisk1.qcow2"},

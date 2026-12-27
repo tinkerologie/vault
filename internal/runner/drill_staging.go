@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/tinkerologie/vault/internal/contents"
@@ -73,19 +74,24 @@ func classifyContainerDrillFile(base string) (drillFileKind, string) {
 	return drillFileBase, ""
 }
 
-func mapVolumeDestinations(vols []contents.Volume) (map[string]string, []string) {
-	byArchive := make(map[string]string, len(vols))
-	allDests := make([]string, 0, len(vols))
-	for _, v := range vols {
-		if v.Destination == "" {
-			continue
-		}
-		allDests = append(allDests, v.Destination)
-		if v.Archive != "" {
-			byArchive[engine.TarBaseName(v.Archive)] = v.Destination
-		}
+func volumeStep(vols []contents.Volume) *engine.VolumeStep {
+	s := &engine.VolumeStep{Volumes: make([]engine.VolumeManifestEntry, len(vols))}
+	for i, v := range vols {
+		s.Volumes[i] = engine.VolumeManifestEntry(v)
 	}
-	return byArchive, allDests
+	return s
+}
+
+// drillArchives returns which volumes of the chain's last step a restore reads from
+// each archive that a step's volumes.json names, and the paths of all volumes of the
+// last step. That step finds a volume by its source, because the path in the
+// container can have changed (#1088). newest is nil when nothing is known of it.
+func drillArchives(vols []contents.Volume, newest *engine.VolumeStep) (map[string][]string, []string) {
+	step := volumeStep(vols)
+	if newest == nil {
+		newest = step
+	}
+	return step.Readers(newest), newest.Destinations()
 }
 
 // isChainMergeSidecar reports whether base is one of the plain metadata
@@ -105,7 +111,7 @@ func isChainMergeSidecar(base string) bool {
 // buildContainerStepDownload computes the drill download breakdown for one
 // classic container chain step (#858), matching stageContainerDrillFilter's
 // exact selection rules so the staging budget reflects what will be fetched.
-func buildContainerStepDownload(entries []storage.FileInfo, expected map[string]string, vols []contents.Volume) drill.StepDownload {
+func buildContainerStepDownload(entries []storage.FileInfo, expected map[string]string, vols []contents.Volume, newest *engine.VolumeStep) drill.StepDownload {
 	restoreFiles, _, err := selectRestoreObjects(entries, expected)
 	if err != nil {
 		restoreFiles = make([]storage.FileInfo, 0, len(entries))
@@ -115,7 +121,7 @@ func buildContainerStepDownload(entries []storage.FileInfo, expected map[string]
 			}
 		}
 	}
-	byArchive, allDests := mapVolumeDestinations(vols)
+	byArchive, allDests := drillArchives(vols, newest)
 	sd := drill.StepDownload{AllDestinations: allDests}
 	for _, fi := range restoreFiles {
 		if fi.Size <= 0 {
@@ -127,8 +133,8 @@ func buildContainerStepDownload(entries []storage.FileInfo, expected map[string]
 		case drillFileSkip:
 			continue
 		case drillFileVolume:
-			if dest, ok := byArchive[tarBase]; ok {
-				sd.Volumes = append(sd.Volumes, drill.VolumeDownload{Destination: dest, Size: fi.Size})
+			if dests, ok := byArchive[tarBase]; ok {
+				sd.Volumes = append(sd.Volumes, drill.VolumeDownload{Destinations: dests, Size: fi.Size})
 				continue
 			}
 			// Unmapped volume archive: conservatively always fetched and overlaid
@@ -173,7 +179,7 @@ func (r *Runner) stageContainerDrillFilter(
 	concurrency int,
 ) ([]storage.FileInfo, int, error) {
 	selection := engine.RestoreSelection(ctx)
-	var byArchive map[string]string
+	var byArchive map[string][]string
 	var allDests []string
 	volManifestIdx := -1
 	for i, fi := range restoreFiles {
@@ -193,7 +199,7 @@ func (r *Runner) stageContainerDrillFilter(
 		if err != nil {
 			return nil, 0, err
 		}
-		byArchive, allDests = mapVolumeDestinations(vols)
+		byArchive, allDests = drillArchives(vols, storedFilesFrom(ctx).newest)
 	}
 
 	if requireImageRef {
@@ -235,7 +241,7 @@ func (r *Runner) stageContainerDrillFilter(
 			continue
 		case drillFileVolume:
 			if len(selection) > 0 {
-				if dest, ok := byArchive[tarBase]; ok && !drill.VolumeSelected(selection, dest, allDests) {
+				if dests, ok := byArchive[tarBase]; ok && !slices.ContainsFunc(dests, func(dest string) bool { return drill.VolumeSelected(selection, dest, allDests) }) {
 					continue
 				}
 			}

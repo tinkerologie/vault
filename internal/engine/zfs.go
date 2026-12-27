@@ -17,11 +17,7 @@ import (
 	"github.com/alchemillahq/gzfs"
 )
 
-const (
-	snapshotPrefix = "vault_backup_"
-	zfsMetaFile    = "zfs_meta.json"
-	zfsSendFile    = "send.zfs"
-)
+const snapshotPrefix = "vault_backup_"
 
 // zfsMeta stores backup metadata alongside the ZFS send stream file.
 type zfsMeta struct {
@@ -173,7 +169,7 @@ func (h *ZFSHandler) Backup(ctx context.Context, item BackupItem, destDir string
 
 	progress(item.Name, 10, "sending ZFS stream")
 
-	sendPath := filepath.Join(destDir, zfsSendFile)
+	sendPath := filepath.Join(destDir, ZFSSendFile)
 	f, err := os.Create(sendPath) // #nosec G304 — sendPath is destDir + fixed filename
 	if err != nil {
 		return nil, fmt.Errorf("creating send file: %w", err)
@@ -238,7 +234,7 @@ func (h *ZFSHandler) Backup(ctx context.Context, item BackupItem, destDir string
 		return nil, fmt.Errorf("marshalling metadata: %w", err)
 	}
 
-	metaPath := filepath.Join(destDir, zfsMetaFile)
+	metaPath := filepath.Join(destDir, ZFSMetaFile)
 	if err := os.WriteFile(metaPath, metaJSON, 0600); err != nil {
 		return nil, fmt.Errorf("writing metadata: %w", err)
 	}
@@ -272,7 +268,7 @@ func (h *ZFSHandler) Backup(ctx context.Context, item BackupItem, destDir string
 func (h *ZFSHandler) Restore(ctx context.Context, item BackupItem, sourceDir string, progress ProgressFunc) error {
 	progress(item.Name, 5, "reading metadata")
 
-	metaPath := filepath.Join(sourceDir, zfsMetaFile)
+	metaPath := filepath.Join(sourceDir, ZFSMetaFile)
 	metaBytes, err := os.ReadFile(metaPath) // #nosec G304 — metaPath is sourceDir + fixed filename
 	if err != nil {
 		return fmt.Errorf("reading zfs metadata: %w", err)
@@ -313,7 +309,7 @@ func (h *ZFSHandler) Restore(ctx context.Context, item BackupItem, sourceDir str
 
 	progress(item.Name, 10, "receiving ZFS stream")
 
-	sendPath := filepath.Join(sourceDir, zfsSendFile)
+	sendPath := filepath.Join(sourceDir, ZFSSendFile)
 	f, err := os.Open(sendPath) // #nosec G304 — sendPath is sourceDir + fixed filename
 	if err != nil {
 		return fmt.Errorf("opening send file: %w", err)

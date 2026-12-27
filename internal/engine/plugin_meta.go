@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 )
 
@@ -30,7 +29,7 @@ var ErrPluginConfigMissing = errors.New("the plugin's configuration archive is m
 // there are none that can be read: a restore does without them.
 func readPluginMeta(dir string) PluginMeta {
 	var meta PluginMeta
-	data, err := os.ReadFile(filepath.Join(dir, PluginMetaFile)) // #nosec G304 — dir is a vault-controlled staging directory
+	data, err := readStagedMeta(dir, PluginMetaFile)
 	if err != nil || json.Unmarshal(data, &meta) != nil {
 		return PluginMeta{}
 	}

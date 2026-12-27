@@ -1280,7 +1280,7 @@ func newHandler(itemType string) (engine.Handler, error) {
 	case "container":
 		return engine.NewContainerHandler()
 	case "vm":
-		return newVMHandler()
+		return vmHandler, nil
 	case "folder":
 		return engine.NewFolderHandler()
 	case "plugin":
@@ -2215,7 +2215,7 @@ func (r *Runner) stageItemLocally(ctx context.Context, runID int64, item engine.
 	case "container":
 		handler, err = r.newContainerBackupHandler()
 	case "vm":
-		handler, err = newVMHandler()
+		handler = vmHandler
 	case "folder":
 		handler, err = engine.NewFolderHandler()
 	case "plugin":
@@ -3754,11 +3754,11 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 		// to be this server's own, not just the one selected.
 		trust.ArtifactTrusted = trust.ArtifactTrusted && r.chainProvenanceLocal(chain, itemName)
 		ctx = engine.WithRestoreTrust(ctx, trust)
-		unneeded, err := r.checkStoredFiles(ctx, chain, itemName, itemType, passphrase, filePaths)
+		found, err := r.checkStoredFiles(ctx, chain, itemName, itemType, passphrase, filePaths)
 		if err != nil {
 			return err
 		}
-		ctx = context.WithValue(ctx, unneededArchivesKey{}, unneeded)
+		ctx = context.WithValue(ctx, storedFilesKey{}, found)
 		settleApprovalsIfNoneApply(ctx, itemType)
 		if usesMergedRestoreChain(itemType) {
 			return r.restoreMergedChain(ctx, chain, itemName, itemType, destination, passphrase, filePaths, cleanDestination, reporter)
@@ -3782,7 +3782,7 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 				continue
 			}
 			// Its archive is gone, and the restore takes nothing from it (#1085).
-			if itemType == "folder" && len(unneeded[rp.ID]) > 0 {
+			if itemType == "folder" && len(found.unneeded[rp.ID]) > 0 {
 				continue
 			}
 			r.runLog(reporter.RunID, runLogLevelInfo,
@@ -3813,11 +3813,11 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 		return nil
 	}
 	if !chunked {
-		unneeded, err := r.checkStoredFiles(ctx, []db.RestorePoint{restorePoint}, itemName, itemType, passphrase, filePaths)
+		found, err := r.checkStoredFiles(ctx, []db.RestorePoint{restorePoint}, itemName, itemType, passphrase, filePaths)
 		if err != nil {
 			return err
 		}
-		ctx = context.WithValue(ctx, unneededArchivesKey{}, unneeded)
+		ctx = context.WithValue(ctx, storedFilesKey{}, found)
 	}
 	settleApprovalsIfNoneApply(ctx, itemType)
 	return r.restoreSinglePoint(ctx, restorePoint, itemName, itemType, destination, passphrase, filePaths, cleanDestination, reporter)
@@ -4632,7 +4632,6 @@ func (r *Runner) stageContainerChainMerged(ctx context.Context, chain []db.Resto
 		ctx = withDrillContainer(ctx)
 	}
 	stepDirs := make([]string, 0, len(chain))
-	unneeded, _ := ctx.Value(unneededArchivesKey{}).(unneededArchives)
 	missing := map[string]bool{} // what the merge may find missing
 	for i, rp := range chain {
 		if !rpContainsItem(rp, itemName) {
@@ -4643,9 +4642,7 @@ func (r *Runner) stageContainerChainMerged(ctx context.Context, chain []db.Resto
 			map[string]any{"step": i + 1, "steps": len(chain), "backup_type": rp.BackupType, "restore_point_id": rp.ID})
 		log.Printf("runner: staging chain step %d/%d (type=%s, id=%d)", i+1, len(chain), rp.BackupType, rp.ID)
 		stepDir := filepath.Join(tmpDir, fmt.Sprintf("step_%d", i))
-		for _, base := range unneeded[rp.ID] {
-			missing[filepath.Join(stepDir, base)] = true
-		}
+		storedFilesFrom(ctx).unneededIn(stepDir, rp.ID, missing)
 		if err := os.MkdirAll(stepDir, 0o755); err != nil {
 			return "", nil, fmt.Errorf("creating chain step dir: %w", err)
 		}
@@ -4731,13 +4728,9 @@ func (r *Runner) restoreSinglePoint(ctx context.Context, restorePoint db.Restore
 
 	engine.ReportDetail(ctx, itemName, engine.ProgressDetail{Phase: engine.PhaseProcessing})
 	extract := r.beginPhase(reporter.RunID, itemName, "extract")
-	if unneeded, _ := ctx.Value(unneededArchivesKey{}).(unneededArchives); len(unneeded[restorePoint.ID]) > 0 {
-		missing := map[string]bool{}
-		for _, base := range unneeded[restorePoint.ID] {
-			missing[filepath.Join(tmpDir, base)] = true
-		}
-		ctx = engine.WithUnneededArchives(ctx, missing)
-	}
+	missing := map[string]bool{}
+	storedFilesFrom(ctx).unneededIn(tmpDir, restorePoint.ID, missing)
+	ctx = engine.WithUnneededArchives(ctx, missing)
 	digestOnly := itemType == "container" && restorePoint.ItemImageFormats()[itemName] == db.ImageFormatDigest
 	err = r.restoreStagedItem(ctx, restorePoint.JobID, itemName, itemType, destination, tmpDir, filePaths, cleanDestination, digestOnly, reporter, 40, 100)
 	tally := engine.RestoreTallyFrom(ctx)
@@ -5191,7 +5184,7 @@ func (r *Runner) restoreStagedItem(ctx context.Context, jobID int64, itemName, i
 	case "container":
 		handler, err = engine.NewContainerHandler()
 	case "vm":
-		handler, err = newVMHandler()
+		handler = vmHandler
 	case "folder":
 		handler, err = engine.NewFolderHandler()
 	case "plugin":

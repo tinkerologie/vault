@@ -33,6 +33,8 @@ func TestApprovedRestoreFailureClassification(t *testing.T) {
 		engine.ErrArchiveCutOff:               "incomplete or invalid",
 		syscall.ENOSPC:                        "ran out of space",
 		fs.ErrPermission:                      "permissions",
+		engine.ErrVolumeArchiveMissing:        "missing",
+		engine.ErrVolumeUnknown:               "incomplete or invalid",
 		fs.ErrNotExist:                        "missing",
 		io.ErrUnexpectedEOF:                   "incomplete or invalid",
 		tar.ErrHeader:                         "incomplete or invalid",

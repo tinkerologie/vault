@@ -738,10 +738,13 @@ func TestMergeContainerChainStagingKeepsVolumeRoots(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(dir, "volumes.json"), data, 0o600); err != nil {
-			t.Fatal(err)
+		files := map[string]string{"volumes.json": string(data)}
+		for _, e := range entries {
+			if e.BackedUp {
+				files[volumeArchiveBase(e.Source)] = "x"
+			}
 		}
-		dirs = append(dirs, dir)
+		dirs = append(dirs, stageStep(t, dir, files))
 	}
 	out := t.TempDir()
 	if err := MergeContainerChainStaging(t.Context(), dirs, out); err != nil {

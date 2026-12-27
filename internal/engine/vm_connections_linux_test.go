@@ -152,6 +152,22 @@ func TestVMRequestWhenLibvirtStopsAnswering(t *testing.T) {
 	host.CheckReleased(t, 1)
 }
 
+// The idle check runs before a backup and the deletion of a checkpoint after one.
+// Neither may hold up the next backup when libvirt stops answering (#1088).
+func TestVMProbeAndCheckpointEndWhenLibvirtStopsAnswering(t *testing.T) {
+	host := &engine.FakeHypervisor{MuteList: true, MuteCheck: true}
+	host.Install(t)
+	if sample := (engine.LocalVMs{}).ProbeActivity(t.Context(), "vm1"); sample != (engine.ActivitySample{}) {
+		t.Errorf("probe = %+v", sample)
+	}
+	host.CheckReleased(t, 1)
+	err := engine.WithVMHandler(func(h *engine.VMHandler) error { return h.DeleteCheckpoint("vm1", "cp1") })
+	if err == nil || !strings.Contains(err.Error(), "did not answer") {
+		t.Errorf("deleting a checkpoint = %v", err)
+	}
+	host.CheckReleased(t, 2)
+}
+
 func TestVMReviewAndProbeReleaseTheirConnections(t *testing.T) {
 	host := &engine.FakeHypervisor{}
 	host.Install(t)

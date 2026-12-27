@@ -311,11 +311,11 @@ func TestZFSBackupFull458(t *testing.T) {
 	if _, ok := res.Meta["zfs_parent_snapshot"]; ok {
 		t.Fatal("full backup reported a parent")
 	}
-	if data, _ := os.ReadFile(filepath.Join(dest, zfsSendFile)); string(data) != "zfs-stream-bytes" {
+	if data, _ := os.ReadFile(filepath.Join(dest, ZFSSendFile)); string(data) != "zfs-stream-bytes" {
 		t.Fatalf("send file = %q", data)
 	}
 	var meta zfsMeta
-	raw, _ := os.ReadFile(filepath.Join(dest, zfsMetaFile))
+	raw, _ := os.ReadFile(filepath.Join(dest, ZFSMetaFile))
 	if err := json.Unmarshal(raw, &meta); err != nil || meta.Dataset != "tank/data" || meta.Snapshot != snap || meta.BackupType != "full" {
 		t.Fatalf("meta = %+v (%v)", meta, err)
 	}
@@ -414,7 +414,7 @@ func TestZFSBackupErrors458(t *testing.T) {
 	t.Run("send file cannot be created", func(t *testing.T) {
 		t.Parallel()
 		dest := t.TempDir()
-		if err := os.Mkdir(filepath.Join(dest, zfsSendFile), 0o755); err != nil {
+		if err := os.Mkdir(filepath.Join(dest, ZFSSendFile), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		_, err := newFakeZFSHandler(fakeZFSWorld()).Backup(context.Background(), BackupItem{Name: "tank/data"}, dest, noProgress)
@@ -432,7 +432,7 @@ func TestZFSBackupErrors458(t *testing.T) {
 		if err == nil || !strings.HasPrefix(err.Error(), "zfs send (tank/data@vault_backup_") || !strings.HasSuffix(err.Error(), "cannot send") {
 			t.Fatalf("err = %v", err)
 		}
-		if _, statErr := os.Stat(filepath.Join(dest, zfsSendFile)); !os.IsNotExist(statErr) {
+		if _, statErr := os.Stat(filepath.Join(dest, ZFSSendFile)); !os.IsNotExist(statErr) {
 			t.Fatal("partial send file left behind")
 		}
 		if len(f.destroyed) != 1 || !strings.HasPrefix(f.destroyed[0], "tank/data@vault_backup_2") || f.destroyed[0] == oldVaultSnap {
@@ -443,7 +443,7 @@ func TestZFSBackupErrors458(t *testing.T) {
 	t.Run("metadata cannot be written", func(t *testing.T) {
 		t.Parallel()
 		dest := t.TempDir()
-		if err := os.Mkdir(filepath.Join(dest, zfsMetaFile), 0o755); err != nil {
+		if err := os.Mkdir(filepath.Join(dest, ZFSMetaFile), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		_, err := newFakeZFSHandler(fakeZFSWorld()).Backup(context.Background(), BackupItem{Name: "tank/data"}, dest, noProgress)
@@ -457,8 +457,8 @@ func writeZFSBackup(t *testing.T, dataset string) string {
 	t.Helper()
 	dir := t.TempDir()
 	meta, _ := json.Marshal(zfsMeta{Dataset: dataset, Snapshot: dataset + "@vault_backup_x", BackupType: "full"})
-	writeTestFile(t, filepath.Join(dir, zfsMetaFile), string(meta))
-	writeTestFile(t, filepath.Join(dir, zfsSendFile), "stream-to-receive")
+	writeTestFile(t, filepath.Join(dir, ZFSMetaFile), string(meta))
+	writeTestFile(t, filepath.Join(dir, ZFSSendFile), "stream-to-receive")
 	return dir
 }
 
@@ -537,7 +537,7 @@ func TestZFSRestoreErrors458(t *testing.T) {
 			name: "bad metadata",
 			setup: func(t *testing.T, _ *fakeZFS) string {
 				dir := t.TempDir()
-				writeTestFile(t, filepath.Join(dir, zfsMetaFile), "{")
+				writeTestFile(t, filepath.Join(dir, ZFSMetaFile), "{")
 				return dir
 			},
 			want: "parsing zfs metadata",
@@ -560,7 +560,7 @@ func TestZFSRestoreErrors458(t *testing.T) {
 			name: "send file missing",
 			setup: func(t *testing.T, _ *fakeZFS) string {
 				dir := writeZFSBackup(t, "tank/data")
-				if err := os.Remove(filepath.Join(dir, zfsSendFile)); err != nil {
+				if err := os.Remove(filepath.Join(dir, ZFSSendFile)); err != nil {
 					t.Fatal(err)
 				}
 				return dir

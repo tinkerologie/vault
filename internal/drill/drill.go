@@ -97,8 +97,10 @@ type StepDownload struct {
 
 // VolumeDownload is one mapped volume archive in a classic container step.
 type VolumeDownload struct {
-	Destination string
-	Size        int64
+	// Destinations are the mounts that the backup restores from the archive: more
+	// than one when a source is mounted twice, and none for one that no mount needs.
+	Destinations []string
+	Size         int64
 }
 
 // DumpRecord is what the backup recorded about an item's Database Dump: the
