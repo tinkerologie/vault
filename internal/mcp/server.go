@@ -946,13 +946,8 @@ func (s *MCPServer) addListVMsTool() {
 		Name:        "list_vms",
 		Description: "List all libvirt virtual machines available for backup",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, _ listVMsInput) (*mcp.CallToolResult, any, error) {
-		handler, err := engine.NewVMHandler() //nolint:staticcheck // platform-dependent
-		if err != nil {                       //nolint:staticcheck // platform-dependent: stub always returns error on non-Linux
-			r, _ := textResult(map[string]any{"items": []any{}, "available": false, "error": err.Error()})
-			return r, nil, nil
-		}
-		items, err := handler.ListItems() //nolint:staticcheck // platform-dependent
-		if err != nil {                   //nolint:staticcheck // platform-dependent: stub always returns error on non-Linux
+		items, err := engine.LocalVMs{}.ListItems()
+		if err != nil {
 			r, _ := textResult(map[string]any{"items": []any{}, "available": false, "error": err.Error()})
 			return r, nil, nil
 		}

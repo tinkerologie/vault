@@ -32,14 +32,13 @@ const maxVMReviewObjects = 128
 type VMRestoreHost interface {
 	ReviewVMRestore(ctx context.Context, in engine.VMRestoreReviewInput) (engine.VMRestoreEffects, string, error)
 	Restore(context.Context, engine.BackupItem, string, engine.ProgressFunc) error
-	Close() error
 }
 
 func (r *Runner) openVMRestoreHost() (VMRestoreHost, error) {
 	if r.vmRestoreHost != nil {
 		return r.vmRestoreHost()
 	}
-	return engine.NewVMHandler()
+	return engine.LocalVMs{}, nil
 }
 
 // VMRestoreReview contains the required VM chain and the operator's preview.
@@ -160,7 +159,6 @@ func (r *Runner) inspectVMRestore(ctx context.Context, result *VMRestoreReview, 
 		result.Reasons = append(result.Reasons, "vm_host_unavailable")
 		return nil
 	}
-	defer handler.Close()
 	effects, expectation, err := handler.ReviewVMRestore(ctx, engine.VMRestoreReviewInput{
 		Name: plan.Item.ItemName, Destination: destination, XML: xmlData, Metadata: metadata, Artifacts: files, Key: r.serverKey,
 	})
@@ -625,7 +623,6 @@ func (work vmRestoreWork) restore(ctx context.Context, r *Runner, approved *Appr
 	if err != nil {
 		return fmt.Errorf("opening VM restore host: %w", err)
 	}
-	defer handler.Close()
 
 	item := engine.BackupItem{Name: plan.Item.ItemName, Type: "vm", Settings: map[string]any{"restore_destination": work.destination}}
 	ctx = engine.WithVMRestoreExpectation(ctx, r.serverKey, work.expectation)

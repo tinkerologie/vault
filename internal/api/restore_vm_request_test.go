@@ -141,8 +141,6 @@ func (fixture vmRestoreHostFixture) Restore(ctx context.Context, _ engine.Backup
 	return os.WriteFile(fixture.target, data, 0o600)
 }
 
-func (vmRestoreHostFixture) Close() error { return nil }
-
 func TestVMRestoreRequestTracksOutcomeAfterApproval(t *testing.T) {
 	for _, tt := range []struct {
 		name              string

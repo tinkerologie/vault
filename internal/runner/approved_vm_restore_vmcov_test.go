@@ -60,7 +60,6 @@ type vmcovHost struct {
 	sources     [][]string
 	restoreItem engine.BackupItem
 	progress    []int
-	closed      int
 }
 
 func (h *vmcovHost) open() (VMRestoreHost, error) {
@@ -95,13 +94,6 @@ func (h *vmcovHost) Restore(_ context.Context, item engine.BackupItem, dir strin
 	h.sources = append(h.sources, names)
 	h.restoreItem = item
 	return h.restoreErr
-}
-
-func (h *vmcovHost) Close() error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.closed++
-	return nil
 }
 
 type vmcovRunner struct {
@@ -191,8 +183,8 @@ func TestVMCovInspectConfirmsFullBackupAndBindsReview(t *testing.T) {
 		!slices.Equal(review.Chain.Steps[0].VMTargets, []string{"vda"}) {
 		t.Fatalf("chain = %+v", review.Chain)
 	}
-	if len(f.host.reviews) != 1 || f.host.closed != 1 {
-		t.Fatalf("host reviews = %d, closed = %d", len(f.host.reviews), f.host.closed)
+	if len(f.host.reviews) != 1 {
+		t.Fatalf("host reviews = %d", len(f.host.reviews))
 	}
 	in := f.host.reviews[0]
 	if in.Name != "test-vm" || in.Destination != "/mnt/user/restored" || string(in.XML) != vmcovDomainXML ||
@@ -265,7 +257,7 @@ func TestVMCovInspectStopsBeforeTheHost(t *testing.T) {
 		f.host.reviewErr = fmt.Errorf("reviewing: %w", engine.ErrVMRestoreTargetInUse)
 		point := f.record(t, "full", vmcovFiles("full", "base", ""), "", 0)
 		review, err := f.inspect(t, point, "")
-		if err != nil || review.Effects != nil || !slices.Equal(review.Reasons, []string{"vm_target_in_use"}) || review.Plan.Work != nil || f.host.closed != 1 {
+		if err != nil || review.Effects != nil || !slices.Equal(review.Reasons, []string{"vm_target_in_use"}) || review.Plan.Work != nil {
 			t.Fatalf("review = %+v, err = %v", review, err)
 		}
 	})
@@ -471,8 +463,8 @@ func TestVMCovRestoreExecutesTheReviewedPoint(t *testing.T) {
 	if item.Name != "test-vm" || item.Type != "vm" || item.Settings["restore_destination"] != "/mnt/user/restored" {
 		t.Fatalf("restored item = %+v", item)
 	}
-	if !slices.Equal(approved.checks, []string{FolderDataStaged, FolderReviewRevalidated}) || f.host.closed != 2 {
-		t.Fatalf("checks = %v, host closed %d times", approved.checks, f.host.closed)
+	if !slices.Equal(approved.checks, []string{FolderDataStaged, FolderReviewRevalidated}) {
+		t.Fatalf("checks = %v", approved.checks)
 	}
 }
 

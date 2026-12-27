@@ -28,7 +28,7 @@ func TestStageItem_UnknownType(t *testing.T) {
 }
 
 // TestStageItem_VMHandlerError exercises the stageItemLocally error
-// branch on non-Linux hosts where NewVMHandler always errors.
+// branch on non-Linux hosts where the VM handler always errors.
 func TestStageItem_VMHandlerError(t *testing.T) {
 	t.Parallel()
 	r, _ := newTestRunner(t)

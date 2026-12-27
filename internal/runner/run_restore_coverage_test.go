@@ -148,10 +148,8 @@ func TestStageItemLocally_UnknownType(t *testing.T) {
 	}
 }
 
-// TestStageItemLocally_VMHandlerError drives the "creating handler"
-// error branch on a non-Linux host. NewVMHandler is a stub on macOS
-// and returns an error immediately, so the function unwinds via the
-// "creating %s handler" error wrap.
+// TestStageItemLocally_VMHandlerError drives the backup-error branch on
+// a non-Linux host, where the VM handler is a stub that always errors.
 func TestStageItemLocally_VMHandlerError(t *testing.T) {
 	t.Parallel()
 	r, _ := newTestRunner(t)
