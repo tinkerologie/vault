@@ -229,6 +229,7 @@ Vault keeps its backups in one folder of your My Drive. It cannot see your other
 - Do not move or rename files in the folder.
 - Google limits how fast an app can call Drive, and how much an account can upload in a day (750 GB for Workspace). A deduplicated destination makes fewer, larger files, but the first backup of a large server can take several days.
 - Shared drives are not supported.
+- Vault cannot tell two Google accounts apart. If you add two deduplicated destinations in different accounts, give their folders different names.
 - **Encrypt the backups.** Google can read files that are not encrypted. Set a Backup Passphrase and turn on encryption for the Job.
 
 **If access stops.** Google ends a sign-in when you remove Vault from your Google account, sometimes when you change your password, or after six months without use. Edit the destination and click **Reconnect**. Your backups stay where they are.
