@@ -2286,10 +2286,6 @@ func TestJobUpdate_ClampsParallelUploads(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// sortRestorePointsNewestFirst
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
 // DeleteJobItem
 // ---------------------------------------------------------------------------
 
@@ -2660,33 +2656,6 @@ func TestRemoveStaleItems_InvalidJobID(t *testing.T) {
 	h.RemoveStaleItems(w, r)
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400; body: %s", w.Code, w.Body.String())
-	}
-}
-
-// ---------------------------------------------------------------------------
-// sortRestorePointsNewestFirst
-// ---------------------------------------------------------------------------
-
-func TestSortRestorePointsNewestFirst_Empty(t *testing.T) {
-	out := sortRestorePointsNewestFirst(nil)
-	if len(out) != 0 {
-		t.Errorf("expected empty, got %d", len(out))
-	}
-}
-
-func TestSortRestorePointsNewestFirst_Ordering(t *testing.T) {
-	now := time.Now()
-	points := []db.RestorePoint{
-		{ID: 1, CreatedAt: now.Add(-2 * time.Hour)},
-		{ID: 2, CreatedAt: now},
-		{ID: 3, CreatedAt: now.Add(-1 * time.Hour)},
-	}
-	sorted := sortRestorePointsNewestFirst(points)
-	if sorted[0].ID != 2 {
-		t.Errorf("first = %d, want 2 (newest)", sorted[0].ID)
-	}
-	if sorted[2].ID != 1 {
-		t.Errorf("last = %d, want 1 (oldest)", sorted[2].ID)
 	}
 }
 

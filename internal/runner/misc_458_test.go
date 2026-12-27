@@ -291,31 +291,6 @@ func TestUniqueRunPathBranchesA458(t *testing.T) {
 	}
 }
 
-func TestLTRProtectedSharedAndMissingParentsA458(t *testing.T) {
-	now := time.Date(2026, 3, 10, 12, 0, 0, 0, time.UTC)
-	points := []db.RestorePoint{
-		{ID: 4, CreatedAt: now, ParentRestorePointID: 99}, // parent not in set
-		{ID: 3, CreatedAt: now.Add(-time.Hour), ParentRestorePointID: 1},
-		{ID: 2, CreatedAt: now.Add(-2 * time.Hour), ParentRestorePointID: 1},
-		{ID: 1, CreatedAt: now.Add(-3 * time.Hour)},
-	}
-	got := ltrProtectedRestorePointIDs(points, LTRPolicy{KeepLatest: 10}, time.UTC)
-	if len(got) != 4 {
-		t.Fatalf("protected %v, want all 4", got)
-	}
-}
-
-func TestRetainedDependencyCountsCycleA458(t *testing.T) {
-	points := []db.RestorePoint{
-		{ID: 1, ParentRestorePointID: 2},
-		{ID: 2, ParentRestorePointID: 1},
-	}
-	counts := retainedDependencyCounts(points, map[int64]struct{}{1: {}})
-	if counts[2] != 1 {
-		t.Fatalf("counts %v, want parent 2 counted once", counts)
-	}
-}
-
 func TestRunScriptTimeoutsA458(t *testing.T) {
 	dir := t.TempDir()
 	quick := filepath.Join(dir, "quick.sh")

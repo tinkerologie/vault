@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/retention"
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
@@ -112,9 +113,9 @@ func TestLegacyHistoryGuards_RunnerProtectsLegacyData(t *testing.T) {
 		t.Fatalf("expected only the 1 imported run after refused executions, got %d", len(runs))
 	}
 
-	// 2. Retention guards: enforceRetention & enforceRetentionLTR must keep RP and files intact
-	r.enforceRetention(context.Background(), dest, job.ID, 0, 1)
-	r.enforceRetentionLTR(context.Background(), dest, job.ID, LTRPolicy{KeepLatest: 0})
+	// 2. Retention guards: count, days and long-term policies must keep RP and files intact
+	enforcePolicy(context.Background(), r, dest, job.ID, retention.Policy{Days: 1})
+	enforcePolicy(context.Background(), r, dest, job.ID, retention.Policy{Latest: 1})
 	if _, err := database.GetRestorePoint(rp.ID); err != nil {
 		t.Fatalf("legacy RP was deleted by retention: %v", err)
 	}

@@ -11,6 +11,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/engine"
+	"github.com/tinkerologie/vault/internal/retention"
 )
 
 func TestCaptureZFSResultB458(t *testing.T) {
@@ -75,23 +76,23 @@ func TestEnforceRetentionAdapterErrorAndCancelB458(t *testing.T) {
 		t.Fatal(err)
 	}
 	b458SeedRPs(t, d, jobID, 3)
-	bad := db.StorageDestination{Type: "bogus-type", Config: "{}"}
+	bad := db.StorageDestination{ID: dest.ID, Type: "bogus-type", Config: "{}"}
 
 	// Cancelled context: sweep stops before deleting anything.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	r.enforceRetention(ctx, bad, jobID, 1, 0)
-	r.enforceRetentionLTR(ctx, bad, jobID, LTRPolicy{KeepLatest: 1})
+	enforcePolicy(ctx, r, bad, jobID, retention.Policy{Count: 1})
+	enforcePolicy(ctx, r, bad, jobID, retention.Policy{Latest: 1})
 	if rps, _ := d.ListRestorePoints(jobID); len(rps) != 3 {
 		t.Fatalf("cancelled sweep deleted rows: %d left", len(rps))
 	}
 
 	// Adapter failure: rows are still pruned in the database.
-	r.enforceRetention(context.Background(), bad, jobID, 2, 0)
+	enforcePolicy(context.Background(), r, bad, jobID, retention.Policy{Count: 2})
 	if rps, _ := d.ListRestorePoints(jobID); len(rps) != 2 {
 		t.Fatalf("retention kept %d, want 2", len(rps))
 	}
-	r.enforceRetentionLTR(context.Background(), bad, jobID, LTRPolicy{KeepLatest: 1})
+	enforcePolicy(context.Background(), r, bad, jobID, retention.Policy{Latest: 1})
 	if rps, _ := d.ListRestorePoints(jobID); len(rps) != 1 {
 		t.Fatalf("LTR retention kept %d, want 1", len(rps))
 	}

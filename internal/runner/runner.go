@@ -40,6 +40,7 @@ import (
 	"github.com/tinkerologie/vault/internal/maintlock"
 	"github.com/tinkerologie/vault/internal/memlimit"
 	"github.com/tinkerologie/vault/internal/notify"
+	"github.com/tinkerologie/vault/internal/retention"
 	"github.com/tinkerologie/vault/internal/safepath"
 	"github.com/tinkerologie/vault/internal/snapresume"
 	"github.com/tinkerologie/vault/internal/storage"
@@ -5849,104 +5850,41 @@ func (r *Runner) writeManifest(ctx context.Context, dest db.StorageDestination, 
 	}
 }
 
-// enforceRetentionLTR deletes restore points that are not protected by the
-// long-term retention policy. Chain-ancestor protection mirrors the
-// classic enforceRetention path: any parent restore point still required by
-// a kept incremental/differential survives the sweep.
-func (r *Runner) enforceRetentionLTR(ctx context.Context, dest db.StorageDestination, jobID int64, policy LTRPolicy) {
-	if dest.IsReadOnlyLegacy() {
-		log.Printf("runner: skipping LTR retention for read-only legacy destination %d (%q)", dest.ID, dest.Name)
-		return
-	}
-	if job, err := r.db.GetJob(jobID); err == nil && job.IsLegacyHistory() {
-		log.Printf("runner: skipping LTR retention for legacy history job %d (%q)", job.ID, job.Name)
-		return
-	}
-
-	var (
-		allRestorePoints []db.RestorePoint
-		err              error
-	)
-	if dest.ID > 0 {
-		allRestorePoints, err = r.db.ListRestorePointsForDest(ctx, jobID, dest.ID)
-	} else {
-		allRestorePoints, err = r.db.ListRestorePoints(jobID)
-	}
-	if err != nil {
-		log.Printf("runner: failed to list restore points for job %d dest %d: %v", jobID, dest.ID, err)
-		return
-	}
-
-	protected := ltrProtectedRestorePointIDs(allRestorePoints, policy, time.Local)
-	log.Printf("runner: LTR retention for job %d dest %d (%q): keeping %d of %d restore points (policy: latest=%d, daily=%d, weekly=%d, monthly=%d, yearly=%d)",
-		jobID, dest.ID, dest.Name, len(protected), len(allRestorePoints),
-		policy.KeepLatest, policy.KeepDaily, policy.KeepWeekly, policy.KeepMonthly, policy.KeepYearly)
-	r.deleteExpiredRestorePoints(ctx, dest, jobID, "LTR retention", allRestorePoints, protected)
-}
-
-// enforceRetention deletes old restore points and their storage files.
-// It handles both count-based and time-based (days) retention. Count-based
-// retention runs first, then time-based cleanup removes any remaining
-// restore points older than the specified days.
-func (r *Runner) enforceRetention(ctx context.Context, dest db.StorageDestination, jobID int64, keepCount, keepDays int) {
+// enforceRetention deletes the Restore Points on dest that the Retention Policy
+// for that Destination expires, with their storage files. job is the Job as the
+// Backup Run started with it.
+func (r *Runner) enforceRetention(ctx context.Context, dest db.StorageDestination, job db.Job) {
 	if dest.IsReadOnlyLegacy() {
 		log.Printf("runner: skipping retention for read-only legacy destination %d (%q)", dest.ID, dest.Name)
 		return
 	}
-	if job, err := r.db.GetJob(jobID); err == nil && job.IsLegacyHistory() {
+	if stored, err := r.db.GetJob(job.ID); err == nil && stored.IsLegacyHistory() {
 		log.Printf("runner: skipping retention for legacy history job %d (%q)", job.ID, job.Name)
 		return
 	}
-
-	var (
-		allRestorePoints []db.RestorePoint
-		err              error
-	)
-	if dest.ID > 0 {
-		allRestorePoints, err = r.db.ListRestorePointsForDest(ctx, jobID, dest.ID)
-	} else {
-		allRestorePoints, err = r.db.ListRestorePoints(jobID)
-	}
+	points, err := r.db.ListRestorePointsForDest(ctx, job.ID, dest.ID)
 	if err != nil {
-		log.Printf("runner: failed to list restore points for job %d dest %d: %v", jobID, dest.ID, err)
+		log.Printf("runner: failed to list restore points for job %d dest %d: %v", job.ID, dest.ID, err)
 		return
 	}
-
-	protected := protectedRestorePointIDs(allRestorePoints, keepCount, keepDays, time.Now())
-	r.deleteExpiredRestorePoints(ctx, dest, jobID, "retention", allRestorePoints, protected)
-}
-
-// deleteExpiredRestorePoints removes every non-legacy Restore Point outside
-// protected under the Destination's exclusive maintenance lock (#850). When a
-// Restore Drill, import or replication sync holds the Destination, the sweep is
-// deferred to the next run rather than stalling the Backup Run or deleting a
-// point mid-drill.
-func (r *Runner) deleteExpiredRestorePoints(ctx context.Context, dest db.StorageDestination, jobID int64, label string, allRestorePoints []db.RestorePoint, protected map[int64]struct{}) {
-	expired := expiredRestorePoints(allRestorePoints, protected)
+	expired := retention.Evaluate(retention.Input{Job: job, Points: points, Now: time.Now()}).Expired(dest.ID)
+	log.Printf("runner: retention for job %d dest %d (%q): keeping %d of %d restore points (policy: %+v)",
+		job.ID, dest.ID, dest.Name, len(points)-len(expired), len(points), retention.ForDestination(job, dest.ID))
 	if len(expired) == 0 {
 		return
 	}
 
+	// A Restore Drill, import or replication sync may hold the Destination
+	// (#850). Leave the points to the next run rather than stall this Backup
+	// Run or delete a point mid-drill.
 	releaseDest, claimed := maintlock.TryExclusiveDestination(r.db, dest.ID)
 	if !claimed {
-		log.Printf("runner: deferring %s sweep for job %d on destination %d (%q): destination is held by another operation (%d restore point(s) left for next sweep)",
-			label, jobID, dest.ID, dest.Name, len(expired))
+		log.Printf("runner: deferring retention sweep for job %d on destination %d (%q): destination is held by another operation (%d restore point(s) left for next sweep)",
+			job.ID, dest.ID, dest.Name, len(expired))
 		return
 	}
 	defer releaseDest()
-	r.deleteRestorePointsHeld(ctx, dest, jobID, label, expired, heldDeleteOptions{})
-}
-
-// expiredRestorePoints returns the non-legacy points outside protected.
-func expiredRestorePoints(all []db.RestorePoint, protected map[int64]struct{}) []db.RestorePoint {
-	var expired []db.RestorePoint
-	for _, rp := range all {
-		if _, ok := protected[rp.ID]; ok || rp.IsLegacy() {
-			continue
-		}
-		expired = append(expired, rp)
-	}
-	return expired
+	r.deleteRestorePointsHeld(ctx, dest, job.ID, "retention", expired, heldDeleteOptions{})
 }
 
 // heldDeleteOptions tunes deleteRestorePointsHeld. The zero value is the
@@ -7755,53 +7693,6 @@ func (r *Runner) buildRestoreChain(rp db.RestorePoint) ([]db.RestorePoint, error
 		return nil, failure
 	}
 	return chain, nil
-}
-
-func protectedRestorePointIDs(all []db.RestorePoint, keepCount, keepDays int, now time.Time) map[int64]struct{} {
-	protected := make(map[int64]struct{}, len(all))
-	if len(all) == 0 {
-		return protected
-	}
-
-	candidates := all
-	if keepCount > 0 && keepCount < len(candidates) {
-		candidates = candidates[:keepCount]
-	}
-	if keepDays > 0 {
-		cutoff := now.AddDate(0, 0, -keepDays)
-		filtered := make([]db.RestorePoint, 0, len(candidates))
-		for _, rp := range candidates {
-			if !rp.CreatedAt.Before(cutoff) {
-				filtered = append(filtered, rp)
-			}
-		}
-		candidates = filtered
-	}
-
-	byID := make(map[int64]db.RestorePoint, len(all))
-	for _, rp := range all {
-		byID[rp.ID] = rp
-	}
-
-	for _, rp := range candidates {
-		current := rp
-		for {
-			if _, ok := protected[current.ID]; ok {
-				break
-			}
-			protected[current.ID] = struct{}{}
-			if current.ParentRestorePointID <= 0 {
-				break
-			}
-			parent, ok := byID[current.ParentRestorePointID]
-			if !ok {
-				break
-			}
-			current = parent
-		}
-	}
-
-	return protected
 }
 
 // hasContainerItems returns true if any item in the list is a container.
