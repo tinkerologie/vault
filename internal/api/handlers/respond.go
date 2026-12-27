@@ -60,3 +60,9 @@ func parseID(w http.ResponseWriter, r *http.Request, param string) (int64, bool)
 // (jobs, storage destinations, settings). It triggers an immediate USB flash
 // backup so the flash copy always has fresh data.
 type ConfigChangeHook func()
+
+// Broadcaster is what a handler needs to send WebSocket events.
+// *runner.Runner satisfies it.
+type Broadcaster interface {
+	Broadcast(map[string]any)
+}

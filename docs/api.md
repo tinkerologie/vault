@@ -923,7 +923,7 @@ Responses never contain a source's API key: `config` shows `••••••�
 | DELETE | `/recovery/drill-targets/{id}`             | Remove a Drill Target (#856)                                                                                     |
 | GET    | `/recovery/drill-targets/candidates`       | List database containers with whether each can be a Drill Target, and why not (#856)                             |
 | GET    | `/recovery/path-audit`                     | Find job and item paths that do not exist on this server. The Recover Vault wizard uses this operation           |
-| POST   | `/recovery/path-remap`                     | Rewrite audited paths to new locations (e.g. after a share or disk was renamed)                                  |
+| POST   | `/recovery/path-remap`                     | Rewrite audited paths to new locations; refuses a folder that another Deduplicated Destination uses              |
 | POST   | `/recovery/kit`                            | Download the Disaster Recovery Kit ZIP. See [Disaster Recovery Kit](#disaster-recovery-kit)                      |
 
 ### Disaster Recovery Kit

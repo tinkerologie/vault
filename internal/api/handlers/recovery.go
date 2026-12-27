@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -12,13 +13,17 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	destintake "github.com/tinkerologie/vault/internal/destinations"
 	"github.com/tinkerologie/vault/internal/health"
+	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/safepath"
 )
 
 // RecoveryHandler serves the disaster recovery plan.
 type RecoveryHandler struct {
-	db             *db.DB
+	db *db.DB
+	// intake is Destination Intake. PathRemap moves a Destination through it.
+	intake         *destintake.Intake
 	version        string
 	onConfigChange ConfigChangeHook
 
@@ -37,8 +42,8 @@ func (h *RecoveryHandler) SetHost(host Host) {
 }
 
 // NewRecoveryHandler creates a RecoveryHandler.
-func NewRecoveryHandler(database *db.DB, version string) *RecoveryHandler {
-	return &RecoveryHandler{db: database, version: version, maintMu: &sync.Mutex{}}
+func NewRecoveryHandler(database *db.DB, version string, intake *destintake.Intake) *RecoveryHandler {
+	return &RecoveryHandler{db: database, intake: intake, version: version, maintMu: &sync.Mutex{}}
 }
 
 // SetMaintenanceLock shares StorageHandler's restore lifecycle lock so
@@ -421,61 +426,48 @@ func (h *RecoveryHandler) PathRemap(w http.ResponseWriter, r *http.Request) {
 		Error   string `json:"error,omitempty"`
 	}
 	results := make([]remapResult, 0, len(req.Updates))
-	anyApplied := false
+	itemApplied := false
 	for _, u := range req.Updates {
 		res := remapResult{Kind: u.Kind, ID: u.ID}
 		switch {
 		case !dirExists(u.NewPath):
 			res.Error = "that path doesn't exist on this system — pick one of the suggested mounts or create it first"
 		case u.Kind == "storage":
-			res.Applied, res.Error = h.remapStorage(u.ID, u.NewPath)
+			res.Error = h.remapStorage(u.ID, u.NewPath)
+			res.Applied = res.Error == ""
 		case u.Kind == "job_item":
 			res.Applied, res.Error = h.remapJobItem(u.JobID, u.ID, u.NewPath)
+			itemApplied = itemApplied || res.Applied
 		default:
 			res.Error = "unknown kind"
 		}
-		anyApplied = anyApplied || res.Applied
 		results = append(results, res)
 	}
-	if anyApplied && h.onConfigChange != nil {
+	// Destination Intake has already flushed a moved Destination.
+	if itemApplied && h.onConfigChange != nil {
 		h.onConfigChange()
 	}
 	respondJSON(w, http.StatusOK, map[string]any{"results": results})
 }
 
-// remapStorage points a local destination at newPath after a recovery onto
-// different disks. newPath must pass the local storage root policy (#514).
-// It returns whether the change was applied and a user-facing error.
-func (h *RecoveryHandler) remapStorage(id int64, newPath string) (bool, string) {
-	dest, err := h.db.GetStorageDestination(id)
-	if err != nil {
-		return false, "storage destination not found"
+// remapStorage moves a local Destination to newPath and returns a user-facing
+// error, or "" when it moved.
+func (h *RecoveryHandler) remapStorage(id int64, newPath string) string {
+	err := h.intake.Remap(id, newPath)
+	if err == nil {
+		return ""
 	}
-	if dest.Type != "local" {
-		return false, "only local destinations can be remapped"
+	if ve, ok := errors.AsType[*destintake.ValidationError](err); ok {
+		return ve.Message
 	}
-	cleaned, err := safepath.ValidateLocalStorageRoot(newPath)
-	if err != nil {
-		return false, err.Error()
+	switch {
+	case errors.Is(err, destintake.ErrNotFound):
+		return destintake.ErrNotFound.Error()
+	case errors.Is(err, runner.ErrDedupLocationShared), errors.Is(err, destintake.ErrLocationEmptying):
+		return err.Error()
 	}
-	newPath = cleaned
-	var cfg map[string]any
-	if err := json.Unmarshal([]byte(dest.Config), &cfg); err != nil {
-		log.Printf("path-remap: storage %d: malformed config: %v", id, err)
-		return false, "could not read destination config"
-	}
-	cfg["path"] = newPath
-	raw, err := json.Marshal(cfg)
-	if err != nil {
-		log.Printf("path-remap: storage %d: marshal config: %v", id, err)
-		return false, "could not update destination config"
-	}
-	dest.Config = string(raw)
-	if err := h.db.UpdateStorageDestination(dest); err != nil {
-		log.Printf("path-remap: storage %d: save: %v", id, err)
-		return false, "saving destination failed"
-	}
-	return true, ""
+	log.Printf("path-remap: storage %d: %v", id, err)
+	return "saving destination failed"
 }
 
 func (h *RecoveryHandler) remapJobItem(jobID, itemID int64, newPath string) (bool, string) {

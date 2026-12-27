@@ -5,16 +5,13 @@ package mcpserver
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/tinkerologie/vault/internal/anomaly"
 	"github.com/tinkerologie/vault/internal/api/handlers"
 	"github.com/tinkerologie/vault/internal/credentials"
 	"github.com/tinkerologie/vault/internal/db"
@@ -22,8 +19,8 @@ import (
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/health"
 	jobintake "github.com/tinkerologie/vault/internal/jobs"
-	"github.com/tinkerologie/vault/internal/maintlock"
 	"github.com/tinkerologie/vault/internal/notify"
+	"github.com/tinkerologie/vault/internal/replication"
 	"github.com/tinkerologie/vault/internal/restorerequest"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/storage"
@@ -39,8 +36,10 @@ type MCPServer struct {
 	// and so silently never ran.
 	intake *jobintake.Intake
 	// destinations is Destination Intake, shared with the REST adapter in the
-	// same way. Creating and updating a Destination go through it.
-	destinations      *destintake.Intake
+	// same way. Creating, updating and deleting a Destination go through it.
+	destinations *destintake.Intake
+	// sources deletes Replication Sources, shared with the REST adapter.
+	sources           *replication.Sources
 	server            *mcp.Server
 	config            Config
 	notifyEnv         notify.Env
@@ -61,7 +60,7 @@ type Config struct {
 }
 
 // New creates a new MCP server with all Vault tools registered.
-func New(database *db.DB, r *runner.Runner, intake *jobintake.Intake, destinations *destintake.Intake, configs ...Config) *MCPServer {
+func New(database *db.DB, r *runner.Runner, intake *jobintake.Intake, destinations *destintake.Intake, sources *replication.Sources, configs ...Config) *MCPServer {
 	cfg := Config{Version: "dev"}
 	if len(configs) > 0 {
 		cfg = configs[0]
@@ -75,6 +74,7 @@ func New(database *db.DB, r *runner.Runner, intake *jobintake.Intake, destinatio
 		runner:            r,
 		intake:            intake,
 		destinations:      destinations,
+		sources:           sources,
 		config:            cfg,
 		notifyEnv:         cfg.NotifyEnv,
 		notifyTestLimiter: newSlidingWindowLimiter(handlers.ChannelTestRatePerMinute, time.Minute),
@@ -868,36 +868,15 @@ type deleteStorageInput struct {
 func (s *MCPServer) addDeleteStorageTool() {
 	mcp.AddTool(s.server, &mcp.Tool{
 		Name:        "delete_storage",
-		Description: "Delete a storage destination. Fails if jobs still use it as Primary or it still holds Restore Points.",
+		Description: "Delete a storage destination. Fails if jobs still use it as Primary or it still holds Restore Points. Read-only legacy destinations cannot be deleted.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, input deleteStorageInput) (*mcp.CallToolResult, any, error) {
-		secondaryCount, err := s.db.CountSecondaryJobsByStorageDestID(input.ID)
+		out, err := s.destinations.Delete(input.ID, destintake.DeleteOptions{})
 		if err != nil {
-			return nil, nil, fmt.Errorf("checking secondary dependent jobs: %w", err)
-		}
-		// Claim the Destination (ADR 0006) so no run, import or sync holding it
-		// records a Restore Point while it goes away, and count inside the delete
-		// transaction so a point recorded just before still blocks it (#857).
-		release, claimed := maintlock.TryExclusiveDestination(s.db, input.ID)
-		if !claimed {
-			return nil, nil, fmt.Errorf("cannot delete storage %d: it is in use by a backup, import or maintenance task; try again when it finishes", input.ID)
-		}
-		defer release()
-		if err := s.db.DeleteStorageDestinationUnlessInUse(input.ID); err != nil {
-			var inUse *db.StorageDestinationInUseError
-			if errors.As(err, &inUse) {
-				if inUse.PrimaryJobs > 0 {
-					return nil, nil, fmt.Errorf("cannot delete storage %d: %d jobs still reference it", input.ID, inUse.PrimaryJobs)
-				}
-				return nil, nil, fmt.Errorf("cannot delete storage %d: it still holds %d restore points", input.ID, inUse.RestorePoints)
-			}
-			return nil, nil, fmt.Errorf("deleting storage %d: %w", input.ID, err)
-		}
-		if s.runner != nil {
-			s.runner.Broadcast(anomaly.ScopeDeletedEvent("destination_id", input.ID))
+			return nil, nil, fmt.Errorf("cannot delete storage %d: %w", input.ID, err)
 		}
 		resp := map[string]any{"message": "storage deleted"}
-		if secondaryCount > 0 {
-			resp["detached_jobs"] = secondaryCount
+		if out.DetachedJobs > 0 {
+			resp["detached_jobs"] = out.DetachedJobs
 		}
 		r, _ := textResult(resp)
 		return r, nil, nil
@@ -1103,14 +1082,8 @@ func (s *MCPServer) addDeleteReplicationTool() {
 		Name:        "delete_replication",
 		Description: "Delete a replication source and its replicated jobs",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, input deleteReplicationInput) (*mcp.CallToolResult, any, error) {
-		if err := s.db.DeleteReplicatedJobs(input.ID); err != nil {
-			log.Printf("mcp: warning: failed to delete replicated jobs for source %d: %v", input.ID, err)
-		}
-		if err := s.db.DeleteReplicationSource(input.ID); err != nil {
+		if err := s.sources.Delete(input.ID); err != nil {
 			return nil, nil, fmt.Errorf("deleting replication source %d: %w", input.ID, err)
-		}
-		if s.runner != nil {
-			s.runner.Broadcast(anomaly.ScopeDeletedEvent("replication_source_id", input.ID))
 		}
 		r, _ := textResult(map[string]any{"message": "replication source deleted"})
 		return r, nil, nil

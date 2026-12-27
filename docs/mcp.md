@@ -138,7 +138,7 @@ Vault offers 37 tools to host-local and administrator clients. Assistant Keys ex
 | `get_storage`        | Get a storage destination                                                                                                                                                                                                                                                                                                                                                                |
 | `create_storage`     | Create a storage destination. Refuses a blank name. Optional `counts_as_offsite` overrides the offsite default; `health_check_on_demand: true` skips the daily background health check                                                                                                                                                                                                   |
 | `update_storage`     | Update a storage destination. Refuses a changed `type` (the current type is accepted) and any change to a read-only legacy destination. Optional `counts_as_offsite` sets the offsite override; set `reset_counts_as_offsite: true` to clear it back to the backend default. Optional `health_check_on_demand` turns the daily background health check off (`true`) or back on (`false`) |
-| `delete_storage`     | Delete a storage destination. Refuses when Primary jobs reference it or it still holds Restore Points; detaches Secondary-only references without disabling those jobs and reports `detached_jobs`                                                                                                                                                                                       |
+| `delete_storage`     | Delete a storage destination. Refuses when Primary jobs reference it or it still holds Restore Points, or when it is a read-only legacy destination; detaches Secondary-only references without disabling those jobs and reports `detached_jobs`                                                                                                                                         |
 | `test_storage`       | Test a storage connection                                                                                                                                                                                                                                                                                                                                                                |
 | `list_storage_files` | List files in storage                                                                                                                                                                                                                                                                                                                                                                    |
 
@@ -186,11 +186,11 @@ Follow legacy requests in Unraid through the review link or **History**. To foll
 
 ### Replication
 
-| Tool                 | Description                 |
-| -------------------- | --------------------------- |
-| `list_replication`   | List replication sources    |
-| `get_replication`    | Get a replication source    |
-| `delete_replication` | Delete a replication source |
+| Tool                 | Description                                                                |
+| -------------------- | -------------------------------------------------------------------------- |
+| `list_replication`   | List replication sources                                                   |
+| `get_replication`    | Get a replication source                                                   |
+| `delete_replication` | Delete a replication source and its replicated jobs, and stop its schedule |
 
 ### Anomalies
 
