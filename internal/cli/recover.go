@@ -387,9 +387,9 @@ func reportMissing(w io.Writer, listing recovery.Listing) error {
 	if len(listing.Missing) == 0 {
 		return nil
 	}
-	_, _ = fmt.Fprintln(w, "\nThis list may lack files:")
+	_, _ = fmt.Fprintln(w, "\nThis list may lack files, or name files that cannot be recovered as they were:")
 	printLimited(w, "  could not be read", len(listing.Missing), func(i int) string { return listing.Missing[i].Error() })
-	return errors.New("the list is not complete; extract still recovers what it can")
+	return errors.New("the backup is not complete; extract still recovers what it can")
 }
 
 func runRecoverExtract(cmd *cobra.Command, _ []string) error {
@@ -439,6 +439,7 @@ func runRecoverExtract(cmd *cobra.Command, _ []string) error {
 		}
 		fmt.Fprintf(out, "%s: %d files, %s -> %s\n", format.Terminal(it.Item), it.Files, format.Bytes(float64(it.Bytes)), format.Terminal(it.Dir))
 		printLimited(out, "  INCOMPLETE", len(it.Missing), func(i int) string { return it.Missing[i] })
+		printLimited(out, "  may be an older version", len(it.Outdated), func(i int) string { return it.Outdated[i] })
 		printLimited(out, "  renamed", len(it.Renamed), func(i int) string {
 			return it.Renamed[i].From + " -> " + it.Renamed[i].To
 		})

@@ -3,6 +3,7 @@ package db
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -64,6 +65,30 @@ func (rp RestorePoint) BackedUpItems() (items map[string]struct{}, complete bool
 		}
 	}
 	return items, true
+}
+
+// UnconfirmedItems returns, sorted, the names that an imported point's
+// manifest_items has and BackedUpItems does not know: the Backup Run could have
+// captured them, and no more is recorded.
+func (rp RestorePoint) UnconfirmedItems() []string {
+	known, complete := rp.BackedUpItems()
+	if complete {
+		return nil
+	}
+	var meta struct {
+		ManifestItems []struct {
+			Name string `json:"name"`
+		} `json:"manifest_items"`
+	}
+	_ = rp.decodeMetadata(&meta)
+	var names []string
+	for _, item := range meta.ManifestItems {
+		if _, member := known[item.Name]; item.Name != "" && !member {
+			names = append(names, item.Name)
+		}
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
 }
 
 // Lacks returns a function that reports whether an item is certain not to be in
