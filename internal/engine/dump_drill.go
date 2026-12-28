@@ -574,8 +574,10 @@ func coveredByVolume(volumes map[string]struct{}, dir string) bool {
 // drillMounts creates one directory under serverDir for every volume the
 // image declares (plus extra container paths), so the server writes only
 // into the drill's staging. Ownership follows the image's user: root-run
-// images get root-owned 0700 directories their entrypoint hands to the
-// database user; an image with a numeric user gets them owned by it; an
+// images get root-owned directories, whose data directory their entrypoint
+// hands to the database user. They are 0711, because that user has to pass
+// through one to a data directory further down, as in the PostgreSQL images
+// from version 18 (#1095). An image with a numeric user gets them owned by it; an
 // image with a named non-root user gets 0777 (the drill directory around
 // them is 0700, so nothing else on the host can reach them).
 func drillMounts(serverDir string, volumes map[string]struct{}, extra []string, user string) ([]drillMount, error) {
@@ -609,7 +611,11 @@ func drillMounts(serverDir string, volumes map[string]struct{}, extra []string, 
 			if err := os.Chown(dir, uid, gid); err != nil {
 				return nil, fmt.Errorf("handing the drill server's data directory to user %d: %w", uid, err)
 			}
-		case !numeric && !rootImageUser(user):
+		case rootImageUser(user):
+			if err := os.Chmod(dir, 0o711); err != nil { // #nosec G302 -- inside the 0700 drill directory
+				return nil, fmt.Errorf("opening the drill server's data directory: %w", err)
+			}
+		case !numeric:
 			if err := os.Chmod(dir, 0o777); err != nil { // #nosec G302 -- inside the 0700 drill directory; the image runs as a named user Vault cannot map
 				return nil, fmt.Errorf("opening the drill server's data directory: %w", err)
 			}
