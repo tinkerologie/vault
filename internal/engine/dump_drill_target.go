@@ -1525,6 +1525,8 @@ type pgBootstrapFilter struct {
 	tag      string
 	inSingle bool
 	err      error
+	// statement, when set, sees each line that can start a statement.
+	statement func(line string)
 }
 
 // pgDollarTag matches a dollar-quote delimiter: $$ or $tag$.
@@ -1588,6 +1590,23 @@ func newPGBootstrapFilter(r io.Reader, user, database string) *pgBootstrapFilter
 	return f
 }
 
+// newPGReloadFilter drops what a restored cluster already has from a pg_dumpall
+// script: CREATE ROLE and CREATE TABLESPACE for the given names.
+func newPGReloadFilter(r io.Reader, roles, tablespaces []string) *pgBootstrapFilter {
+	f := &pgBootstrapFilter{src: bufio.NewReaderSize(r, 64<<10)}
+	for _, role := range roles {
+		for _, form := range pgIdentForms(role) {
+			f.lines = append(f.lines, []byte("CREATE ROLE "+form+";"))
+		}
+	}
+	for _, space := range tablespaces {
+		for _, form := range pgIdentForms(space) {
+			f.prefixes = append(f.prefixes, []byte("CREATE TABLESPACE "+form+" "))
+		}
+	}
+	return f
+}
+
 func (f *pgBootstrapFilter) Read(p []byte) (int, error) {
 	for len(f.pending) == 0 {
 		if f.err != nil {
@@ -1636,6 +1655,9 @@ func (f *pgBootstrapFilter) drop(chunk []byte) bool {
 	if bytes.HasPrefix(line, []byte("COPY ")) && bytes.HasSuffix(line, []byte(" FROM stdin;")) {
 		f.inCopy = true
 		return false
+	}
+	if f.statement != nil {
+		f.statement(string(line))
 	}
 	for _, l := range f.lines {
 		if bytes.Equal(line, l) {

@@ -224,9 +224,8 @@ func dumpCommand(kind DatabaseKind, creds dbCredentials) (cmd []string, env []st
 	case DatabasePostgres:
 		// Deliberately NOT --clean: its DROP ROLE targets the very role the
 		// reload connects as, which PostgreSQL refuses ("current user cannot be
-		// dropped") — observed aborting a real restore. Reloading into a
-		// cluster the entrypoint has already initialised means some objects
-		// exist; those conflicts are benign and expected.
+		// dropped") — observed aborting a real restore. reloadPostgres makes
+		// room for the dump instead.
 		cmd = []string{"pg_dumpall", "-U", creds.User}
 		if creds.Password != "" {
 			env = append(env, "PGPASSWORD="+creds.Password)
@@ -254,12 +253,9 @@ func dumpCommand(kind DatabaseKind, creds dbCredentials) (cmd []string, env []st
 func restoreCommand(kind DatabaseKind, creds dbCredentials) (cmd []string, env []string) {
 	switch kind {
 	case DatabasePostgres:
-		// NOT ON_ERROR_STOP. Reloading a cluster-wide dump into a server the
-		// image entrypoint has already initialised always hits "role already
-		// exists" style conflicts; aborting on the first one leaves the reload
-		// half-applied, which is worse than completing it. psql's exit status
-		// plus captured stderr still surface a genuinely fatal failure.
-		cmd = []string{"psql", "-U", creds.User, "-d", "postgres"}
+		// Stops at the first error: reloadPostgres removes the expected
+		// conflicts first, so an error is a real one, and it can undo the load.
+		cmd = []string{"psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-U", creds.User, "-d", "postgres"}
 		if creds.Password != "" {
 			env = append(env, "PGPASSWORD="+creds.Password)
 		}
@@ -293,10 +289,8 @@ func databaseDumpEnabled(settings map[string]any) bool {
 
 // restoreDatabase reloads a dump into a running container.
 //
-// Best-effort by design: the volume data has already been restored by the time
-// this runs, so a failure here leaves the container in the state the file-level
-// restore produced rather than losing anything. The error is returned so the
-// caller can surface it as a warning.
+// A failed PostgreSQL reload is undone (reloadUndoneError). For MySQL and MariaDB
+// a failure leaves the databases partly reloaded.
 func (h *ContainerHandler) restoreDatabase(ctx context.Context, containerID, itemName, image string, env []string, dumpPath string) error {
 	kind := DetectDatabase(image, env)
 	if kind == DatabaseNone {
@@ -308,20 +302,12 @@ func (h *ContainerHandler) restoreDatabase(ctx context.Context, containerID, ite
 		return nil
 	}
 
-	f, err := os.Open(dumpPath) // #nosec G304 — path derived from the restore staging directory
+	open := func() (io.Reader, func(), error) { return openDatabaseDump(dumpPath) }
+	reader, closeReader, err := open()
 	if err != nil {
-		return fmt.Errorf("opening database dump: %w", err)
+		return err
 	}
-	defer f.Close()
-
-	// Sniffed by magic bytes rather than derived from the filename, so a dump
-	// restored from a backup taken under a different compression setting still
-	// decodes — the same reason the archive path uses it.
-	reader, closeReader, err := detectingReader(f)
-	if err != nil {
-		return fmt.Errorf("decompressing database dump: %w", err)
-	}
-	defer func() { _ = closeReader() }()
+	defer closeReader()
 
 	// Hard-bounded. The reload is supplementary to the file-level restore that
 	// has already completed, so it must never be able to hold a restore open —
@@ -331,10 +317,36 @@ func (h *ContainerHandler) restoreDatabase(ctx context.Context, containerID, ite
 	defer cancel()
 
 	log.Printf("engine: %s: reloading %s dump", itemName, kind)
+	if kind == DatabasePostgres {
+		if err := h.reloadPostgres(ctx, containerID, itemName, creds, open); err != nil {
+			return fmt.Errorf("reloading %s dump for %s: %w", kind, itemName, err)
+		}
+		return nil
+	}
 	if err := h.execInContainer(ctx, containerID, cmd, cmdEnv, reader, io.Discard); err != nil {
 		return fmt.Errorf("reloading %s dump for %s: %w", kind, itemName, err)
 	}
 	return nil
+}
+
+// openDatabaseDump opens a dump for reading, uncompressed.
+func openDatabaseDump(dumpPath string) (io.Reader, func(), error) {
+	f, err := os.Open(dumpPath) // #nosec G304 — path derived from the restore staging directory
+	if err != nil {
+		return nil, nil, fmt.Errorf("opening database dump: %w", err)
+	}
+	// Sniffed by magic bytes rather than derived from the filename, so a dump
+	// restored from a backup taken under a different compression setting still
+	// decodes — the same reason the archive path uses it.
+	reader, closeReader, err := detectingReader(f)
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("decompressing database dump: %w", err)
+	}
+	return reader, func() {
+		_ = closeReader()
+		_ = f.Close()
+	}, nil
 }
 
 // chunkFileIntoRepo splits a file into the dedup repo and returns the manifest

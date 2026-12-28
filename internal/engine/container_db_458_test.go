@@ -138,7 +138,7 @@ func TestRestoreDatabase458(t *testing.T) {
 		{name: "not a database", image: "redis"},
 		{name: "missing dump", image: "postgres", wantErr: "opening database dump"},
 		{name: "truncated gzip", image: "postgres", dump: []byte{0x1f, 0x8b}, wantErr: "decompressing database dump"},
-		{name: "gzip dump reloaded via stdin", image: "postgres", gzipped: "INSERT 1;\n", script: execScript{halfClose: true}, wantStdin: "INSERT 1;\n"},
+		{name: "gzip dump reloaded via stdin", image: "mysql:8", gzipped: "INSERT 1;\n", script: execScript{halfClose: true}, wantStdin: "INSERT 1;\n"},
 		{name: "plain dump into mariadb", image: "mariadb:11", dump: []byte("INSERT 2;\n"), script: execScript{halfClose: true}, wantStdin: "INSERT 2;\n"},
 		{name: "reload failure", image: "mysql:8", dump: []byte("x"), script: execScript{exitCode: 1, output: muxFrame(2, "syntax")}, wantErr: "reloading mysql dump for db"},
 	}

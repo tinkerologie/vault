@@ -98,8 +98,8 @@ func TestContainerChunkedDatabaseRoundTrip458(t *testing.T) {
 	if got := readFile458(t, filepath.Join(vol, "PG_VERSION")); got != "16" {
 		t.Errorf("volume file = %q", got)
 	}
-	if rrec.createCount() != 2 {
-		t.Errorf("restore execs = %d, want probe + reload", rrec.createCount())
+	if rrec.createCount() < 2 {
+		t.Errorf("restore execs = %d, want a probe and a reload", rrec.createCount())
 	}
 	if got := rrec.lastConn().stdinString(); got != "CREATE TABLE t();\n" {
 		t.Errorf("replayed dump = %q", got)
