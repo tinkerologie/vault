@@ -508,8 +508,8 @@ func TestContainerRestoreReplaysDatabaseDump458(t *testing.T) {
 			fx := newRestoreFixture458(t, true)
 			rewriteConfig458(t, fx.sourceDir, func(m map[string]any) {
 				cfg := m["Config"].(map[string]any)
-				cfg["Image"] = "postgres:16"
-				cfg["Env"] = []string{"POSTGRES_PASSWORD=pw"}
+				cfg["Image"] = "mysql:8"
+				cfg["Env"] = []string{"MYSQL_ROOT_PASSWORD=pw"}
 			})
 			writeFile458(t, filepath.Join(fx.sourceDir, DatabaseDumpFile), "CREATE TABLE t();\n")
 			writeFile458(t, filepath.Join(fx.sourceDir, DatabaseReplayMarker), "")
@@ -527,7 +527,7 @@ func TestContainerRestoreReplaysDatabaseDump458(t *testing.T) {
 			}
 			if tt.wantErr == "" {
 				if got := rec.lastConn().stdinString(); got != "CREATE TABLE t();\n" {
-					t.Errorf("dump fed to psql = %q", got)
+					t.Errorf("dump fed to mysql = %q", got)
 				}
 			}
 		})

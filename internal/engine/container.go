@@ -2769,7 +2769,7 @@ func (h *ContainerHandler) recreateAndStartContainerID(ctx context.Context, item
 	// Redis/Valkey load dump.rdb at start-up, so their snapshot is placed
 	// into the restored data directory before the container starts — and
 	// only when no AOF files would make the server ignore it (#792).
-	dataMissing := false // the restore wrote no mount that holds the data
+	dataMissing := false // the restored data is missing, or may be damaged
 	if pendingDump != "" && replay.beforeStart() && !partialFileRestore(item) {
 		hostMounts := restoredHostMounts(mounts, inspect, restoreDest)
 		layout, unknown := redisPlacementLayout(replay, binds, hostMounts)
@@ -2806,7 +2806,9 @@ func (h *ContainerHandler) recreateAndStartContainerID(ctx context.Context, item
 
 		// Step 7: reload a logical database dump, if the backup requested it.
 		//
-		// A failure here is NOT swallowed. The reload replays into the server
+		// PostgreSQL undoes a failed reload, so the volume restore stands and that
+		// is a warning. For the other servers a failure is NOT swallowed. The
+		// reload replays into the server
 		// restored from its volume, and the dump's own DROP/replace statements
 		// mutate that state as soon as it starts — so once it has begun, the
 		// file-level result is no longer an intact fallback. Reporting success
@@ -2824,7 +2826,19 @@ func (h *ContainerHandler) recreateAndStartContainerID(ctx context.Context, item
 				recordContainerCheck(ctx, ContainerDatabaseNotReady)
 			} else {
 				recordContainerCheck(ctx, ContainerDatabaseReady)
-				if err := h.replayDatabaseDump(ctx, created.ID, item.Name, replay, pendingDump); err != nil {
+				err := h.replayDatabaseDump(ctx, created.ID, item.Name, replay, pendingDump)
+				_, undone := errors.AsType[*reloadUndoneError](err)
+				if undone && ctx.Err() != nil {
+					return created.ID, fmt.Errorf("the restore of %s stopped while it loaded the database dump, and the restored databases were put back: %w", item.Name, ctx.Err())
+				}
+				if undone {
+					// The databases of the volume restore are back in place, so
+					// they stand on their own and the dump is preserved below.
+					log.Printf("engine: %s: WARNING the database dump was not loaded and the restored databases were put back: %v", item.Name, err)
+					recordContainerCheck(ctx, ContainerDatabaseReplayFailed)
+					dumpReason = "loading it failed, so the server keeps the databases it started with, which can be damaged if they were copied while it ran: " + err.Error()
+					dataMissing = true
+				} else if err != nil {
 					// Fatal, per the invariant above. The reload has already
 					// begun executing the dump's DROP/replace statements against
 					// the volume-restored server, so the file-level result is no
@@ -2835,10 +2849,11 @@ func (h *ContainerHandler) recreateAndStartContainerID(ctx context.Context, item
 					recordContainerCheck(ctx, ContainerDatabaseReplayFailed)
 					return created.ID, fmt.Errorf("reloading database dump for %s: %w (the database is partially reloaded — "+
 						"its contents are not the restored state and should not be relied on)", item.Name, err)
+				} else {
+					recordContainerCheck(ctx, ContainerDatabaseReplayed)
+					// Reloaded successfully; nothing left to preserve.
+					pendingDump = ""
 				}
-				recordContainerCheck(ctx, ContainerDatabaseReplayed)
-				// Reloaded successfully; nothing left to preserve.
-				pendingDump = ""
 			}
 		}
 	}

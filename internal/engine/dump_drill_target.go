@@ -1515,6 +1515,7 @@ type pgBootstrapFilter struct {
 	src      *bufio.Reader
 	lines    [][]byte // whole lines dropped
 	prefixes [][]byte // line prefixes dropped
+	members  []string // roles whose grants to each other are dropped
 	pending  []byte
 	midLine  bool
 	inCopy   bool
@@ -1525,6 +1526,13 @@ type pgBootstrapFilter struct {
 	tag      string
 	inSingle bool
 	err      error
+	// statement, when set, sees each line that can start a statement.
+	statement func(line string)
+	// dropTemplate1 leaves out the part of the script that fills template1.
+	dropTemplate1 bool
+	inTemplate1   bool
+	// dropping is set inside a value that a dropped statement opened.
+	dropping bool
 }
 
 // pgDollarTag matches a dollar-quote delimiter: $$ or $tag$.
@@ -1588,6 +1596,27 @@ func newPGBootstrapFilter(r io.Reader, user, database string) *pgBootstrapFilter
 	return f
 }
 
+// newPGReloadFilter drops what a restored cluster already has from a pg_dumpall
+// script: CREATE ROLE and CREATE TABLESPACE for the given names. The roles also
+// keep their settings and memberships, which can be newer than the dump. Settings
+// for one database stay in the script, because they go with that database.
+func newPGReloadFilter(r io.Reader, roles, tablespaces []string) *pgBootstrapFilter {
+	f := &pgBootstrapFilter{src: bufio.NewReaderSize(r, 64<<10)}
+	for _, role := range roles {
+		for _, form := range pgIdentForms(role) {
+			f.lines = append(f.lines, []byte("CREATE ROLE "+form+";"))
+			f.prefixes = append(f.prefixes, []byte("ALTER ROLE "+form+" WITH "), []byte("ALTER ROLE "+form+" SET "))
+			f.members = append(f.members, form)
+		}
+	}
+	for _, space := range tablespaces {
+		for _, form := range pgIdentForms(space) {
+			f.prefixes = append(f.prefixes, []byte("CREATE TABLESPACE "+form+" "))
+		}
+	}
+	return f
+}
+
 func (f *pgBootstrapFilter) Read(p []byte) (int, error) {
 	for len(f.pending) == 0 {
 		if f.err != nil {
@@ -1599,13 +1628,17 @@ func (f *pgBootstrapFilter) Read(p []byte) (int, error) {
 			// A line longer than the buffer is never one of the short
 			// statements dropped; it passes in pieces.
 			f.midLine = true
-			if !f.inCopy {
-				f.scan(chunk)
+			if f.scanPiece(chunk) {
+				continue
 			}
 			f.pending = append(f.pending[:0], chunk...)
 			continue
 		}
 		f.midLine = false
+		if !lineStart && f.scanPiece(chunk) {
+			f.err = err
+			continue
+		}
 		if err != nil {
 			f.err = err
 		}
@@ -1619,6 +1652,17 @@ func (f *pgBootstrapFilter) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+// scanPiece scans a part of a line that is longer than the buffer, and reports
+// whether it is dropped.
+func (f *pgBootstrapFilter) scanPiece(chunk []byte) bool {
+	skip := f.inTemplate1 || f.dropping
+	if !f.inCopy {
+		f.scan(chunk)
+	}
+	f.dropping = f.dropping && (f.inDollar || f.inSingle)
+	return skip
+}
+
 // drop reports whether a whole line is dropped, tracking COPY data blocks,
 // whose rows are never statements.
 func (f *pgBootstrapFilter) drop(chunk []byte) bool {
@@ -1627,27 +1671,54 @@ func (f *pgBootstrapFilter) drop(chunk []byte) bool {
 		if bytes.Equal(line, []byte(`\.`)) {
 			f.inCopy = false
 		}
-		return false
+		return f.inTemplate1
 	}
 	if f.inDollar || f.inSingle {
-		f.scan(line)
-		return false
+		return f.scanPiece(line)
 	}
 	if bytes.HasPrefix(line, []byte("COPY ")) && bytes.HasSuffix(line, []byte(" FROM stdin;")) {
 		f.inCopy = true
+		return f.inTemplate1
+	}
+	if f.dropTemplate1 && string(line) == `\connect template1` {
+		f.inTemplate1 = true
+	}
+	if f.inTemplate1 {
+		if string(line) == pgDatabaseEnd {
+			f.inTemplate1 = false
+		}
+		f.scan(line)
+		// psql pairs these two itself, so both stay.
+		return !bytes.HasPrefix(line, []byte(`\restrict `)) && !bytes.HasPrefix(line, []byte(`\unrestrict `))
+	}
+	if f.statement != nil {
+		f.statement(string(line))
+	}
+	dropped := slices.ContainsFunc(f.lines, func(l []byte) bool { return bytes.Equal(line, l) }) ||
+		slices.ContainsFunc(f.prefixes, func(pre []byte) bool {
+			return bytes.HasPrefix(line, pre) || bytes.Equal(line, bytes.TrimSuffix(pre, []byte(" ")))
+		}) || f.grantsMember(string(line))
+	f.scan(line)
+	// A value can go on over the next lines.
+	f.dropping = dropped && (f.inDollar || f.inSingle)
+	return dropped
+}
+
+// grantsMember reports whether a line makes one of members a member of another,
+// as in GRANT a TO b GRANTED BY c;
+func (f *pgBootstrapFilter) grantsMember(line string) bool {
+	rest, ok := strings.CutPrefix(line, "GRANT ")
+	if !ok {
 		return false
 	}
-	for _, l := range f.lines {
-		if bytes.Equal(line, l) {
-			return true
+	for _, group := range f.members {
+		if to, ok := strings.CutPrefix(rest, group+" TO "); ok {
+			return slices.ContainsFunc(f.members, func(m string) bool {
+				end, ok := strings.CutPrefix(to, m)
+				return ok && end != "" && (end[0] == ' ' || end[0] == ';')
+			})
 		}
 	}
-	for _, pre := range f.prefixes {
-		if bytes.HasPrefix(line, pre) || bytes.Equal(line, bytes.TrimSuffix(pre, []byte(" "))) {
-			return true
-		}
-	}
-	f.scan(line)
 	return false
 }
 
