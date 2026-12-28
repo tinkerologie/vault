@@ -164,9 +164,9 @@ describe('Google Drive sign-in', () => {
     await open()
     expect(screen.getByText('Your Google OAuth client')).toBeTruthy()
     expect(document.getElementById('gd_client').closest('details').open).toBe(true)
-    expect(screen.getByText(/create a Google client and enter its details here/)).toBeTruthy()
+    expect(screen.getByText(/Enter your Client ID and Secret\./)).toBeTruthy()
     // It opens the steps, not the top of the section (#1100).
-    expect(screen.getByRole('link', { name: 'Show me how' }).getAttribute('href'))
+    expect(screen.getByRole('link', { name: 'How to create one' }).getAttribute('href'))
       .toBe('https://tinkerologie.github.io/vault/guides/storage-destinations/#use-your-own-google-client')
   })
 

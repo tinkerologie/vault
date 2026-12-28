@@ -157,10 +157,9 @@
   </summary>
   <div class="space-y-3 mt-3">
     <p class="text-xs text-text-dim">
-      {#if builtIn}Optional. Leave both fields empty to use Vault's client.{:else}To connect, create a Google client and enter its details here. You do this once, and it is free.{/if}
-      Keep using the same client, because Google hides backups that were made with a different one.
+      {#if builtIn}Optional. Leave both fields empty to use Vault's client. A client sees only the backups that were made with it.{:else}Enter your Client ID and Secret.{/if}
       <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- the online guide -->
-      <a href={GUIDE} target="_blank" rel="noopener noreferrer" class="text-vault-text underline">Show me how</a>
+      <a href={GUIDE} target="_blank" rel="noopener noreferrer" class="text-vault-text underline">How to create one</a>
     </p>
     <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
       <div>
