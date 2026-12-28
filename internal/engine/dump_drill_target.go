@@ -1515,6 +1515,7 @@ type pgBootstrapFilter struct {
 	src      *bufio.Reader
 	lines    [][]byte // whole lines dropped
 	prefixes [][]byte // line prefixes dropped
+	members  []string // roles whose grants to each other are dropped
 	pending  []byte
 	midLine  bool
 	inCopy   bool
@@ -1594,12 +1595,16 @@ func newPGBootstrapFilter(r io.Reader, user, database string) *pgBootstrapFilter
 }
 
 // newPGReloadFilter drops what a restored cluster already has from a pg_dumpall
-// script: CREATE ROLE and CREATE TABLESPACE for the given names.
+// script: CREATE ROLE and CREATE TABLESPACE for the given names. The roles also
+// keep their settings and memberships, which can be newer than the dump. Settings
+// for one database stay in the script, because they go with that database.
 func newPGReloadFilter(r io.Reader, roles, tablespaces []string) *pgBootstrapFilter {
 	f := &pgBootstrapFilter{src: bufio.NewReaderSize(r, 64<<10)}
 	for _, role := range roles {
 		for _, form := range pgIdentForms(role) {
 			f.lines = append(f.lines, []byte("CREATE ROLE "+form+";"))
+			f.prefixes = append(f.prefixes, []byte("ALTER ROLE "+form+" WITH "), []byte("ALTER ROLE "+form+" SET "))
+			f.members = append(f.members, form)
 		}
 	}
 	for _, space := range tablespaces {
@@ -1690,7 +1695,28 @@ func (f *pgBootstrapFilter) drop(chunk []byte) bool {
 			return true
 		}
 	}
+	if f.grantsMember(string(line)) {
+		return true
+	}
 	f.scan(line)
+	return false
+}
+
+// grantsMember reports whether a line makes one of members a member of another,
+// as in GRANT a TO b GRANTED BY c;
+func (f *pgBootstrapFilter) grantsMember(line string) bool {
+	rest, ok := strings.CutPrefix(line, "GRANT ")
+	if !ok {
+		return false
+	}
+	for _, group := range f.members {
+		if to, ok := strings.CutPrefix(rest, group+" TO "); ok {
+			return slices.ContainsFunc(f.members, func(m string) bool {
+				end, ok := strings.CutPrefix(to, m)
+				return ok && end != "" && (end[0] == ' ' || end[0] == ';')
+			})
+		}
+	}
 	return false
 }
 

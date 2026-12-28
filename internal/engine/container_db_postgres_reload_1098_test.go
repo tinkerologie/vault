@@ -17,14 +17,16 @@ import (
 
 // pgServer1098 is a PostgreSQL server that knows its databases by content.
 type pgServer1098 struct {
-	mu        sync.Mutex
-	databases map[string]string // name -> content
-	closed    map[string]bool   // refuses connections
-	fail      string            // a statement holding this fails, or the "load"
-	failTimes int               // how often, 0 for always
-	lost      string            // a statement holding this works but reports an error
-	template1 bool              // template1 has content
-	loads     int
+	mu          sync.Mutex
+	databases   map[string]string // name -> content
+	closed      map[string]bool   // refuses connections
+	fail        string            // a statement holding this fails, or the "load"
+	failTimes   int               // how often, 0 for always
+	lost        string            // a statement holding this works but reports an error
+	template1   bool              // template1 has content
+	shut        bool              // app refused connections before the reload
+	loads       int
+	roleDropped bool
 }
 
 func init() { pgRollbackPoll, pgRollbackTimeout = time.Millisecond, 300*time.Millisecond }
@@ -72,6 +74,10 @@ func (s *pgServer1098) run(sql string) execScript {
 		if _, ok := s.databases[want]; ok {
 			return execOut(want + "\x00")
 		}
+	case strings.HasPrefix(sql, "SELECT datname FROM pg_database WHERE NOT"):
+		if s.shut {
+			return execOut("app\x00")
+		}
 	case strings.HasPrefix(sql, "SELECT datname"):
 		return execOut(strings.Join(slices.Sorted(maps.Keys(s.databases)), "\x00") + "\x00")
 	case strings.HasPrefix(sql, "SELECT 'used'"):
@@ -79,7 +85,12 @@ func (s *pgServer1098) run(sql string) execScript {
 			return execOut("used\x00")
 		}
 	case strings.HasPrefix(sql, "SELECT rolname"):
+		if s.loads > 0 && !s.roleDropped {
+			return execOut("postgres\x00app user\x00added\x00of someone else\x00")
+		}
 		return execOut("postgres\x00app user\x00")
+	case strings.HasPrefix(sql, "DROP ROLE"):
+		s.roleDropped = sql == `DROP ROLE "added"`
 	case strings.HasPrefix(sql, "SELECT spcname"):
 		return execOut("pg_default\x00fast\x00")
 	case strings.HasPrefix(sql, "DROP DATABASE"):
@@ -102,6 +113,11 @@ func (s *pgServer1098) run(sql string) execScript {
 const pgDump1098 = `CREATE ROLE "app user";
 ALTER ROLE "app user" WITH LOGIN;
 CREATE ROLE added;
+ALTER ROLE added WITH LOGIN;
+ALTER ROLE "app user" SET work_mem TO '1MB';
+ALTER ROLE "app user" IN DATABASE app SET work_mem TO '2MB';
+GRANT "app user" TO postgres WITH INHERIT TRUE GRANTED BY postgres;
+GRANT "app user" TO added GRANTED BY postgres;
 CREATE TABLESPACE fast OWNER postgres LOCATION '/fast';
 \connect template1
 \restrict a
@@ -176,7 +192,12 @@ func TestPostgresReloadReplacesTheRestoredDatabases(t *testing.T) {
 			script = c.conn.stdinString()
 		}
 	}
-	want := strings.Replace(strings.Replace(pgDump1098, "CREATE ROLE \"app user\";\n", "", 1), "CREATE TABLESPACE fast OWNER postgres LOCATION '/fast';\n", "", 1)
+	want := pgDump1098
+	// The restored roles keep their logins, settings and memberships.
+	for _, line := range []string{`CREATE ROLE "app user";`, `ALTER ROLE "app user" WITH LOGIN;`, `ALTER ROLE "app user" SET work_mem TO '1MB';`,
+		`GRANT "app user" TO postgres WITH INHERIT TRUE GRANTED BY postgres;`, `CREATE TABLESPACE fast OWNER postgres LOCATION '/fast';`} {
+		want = strings.Replace(want, line+"\n", "", 1)
+	}
 	if script != want {
 		t.Errorf("script = %q", script)
 	}
@@ -202,6 +223,9 @@ func TestPostgresReloadFailurePutsTheDatabasesBack(t *testing.T) {
 				if closed {
 					t.Errorf("%s still refuses connections", name)
 				}
+			}
+			if fail == "load" && !s.roleDropped {
+				t.Error("a role that only the dump has is left")
 			}
 			got := strings.Join(warnings.List(), "|")
 			if !strings.Contains(got, "loading it failed") || strings.Contains(got, "a@example.com") || strings.Contains(got, "vault_before") || saved == "" {
@@ -314,5 +338,17 @@ func TestPostgresReloadCancelled(t *testing.T) {
 	}
 	if len(s.databases) != 2 || s.databases["app"] != "volume" || s.databases["postgres"] != "volume" {
 		t.Errorf("databases = %v", s.databases)
+	}
+}
+
+// The undo does not open a database that was closed before.
+func TestPostgresReloadUndoKeepsADatabaseClosed(t *testing.T) {
+	t.Parallel()
+	s := &pgServer1098{fail: "load", shut: true}
+	if _, _, _, err := restorePostgres1098(t, s, pgDump1098); err != nil {
+		t.Fatal(err)
+	}
+	if !s.closed["app"] || s.closed["postgres"] {
+		t.Errorf("closed = %v", s.closed)
 	}
 }

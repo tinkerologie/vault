@@ -58,6 +58,8 @@ type pgReload struct {
 	creds       dbCredentials
 	aside       []pgAside
 	before      []string // every database, before the reload changed anything
+	closed      []string // those of them that refused connections
+	roles       []string // every role, before the load
 	started     bool     // the load has started
 }
 
@@ -100,8 +102,10 @@ func (p *pgReload) load(ctx context.Context, open pgScriptOpener) error {
 	if p.before, err = p.names(ctx, "SELECT datname FROM pg_database"); err != nil {
 		return fmt.Errorf("listing the databases: %w", err)
 	}
-	roles, err := p.names(ctx, "SELECT rolname FROM pg_roles")
-	if err != nil {
+	if p.closed, err = p.names(ctx, "SELECT datname FROM pg_database WHERE NOT datallowconn"); err != nil {
+		return fmt.Errorf("listing the closed databases: %w", err)
+	}
+	if p.roles, err = p.names(ctx, "SELECT rolname FROM pg_roles"); err != nil {
 		return fmt.Errorf("listing the roles: %w", err)
 	}
 	tablespaces, err := p.names(ctx, "SELECT spcname FROM pg_tablespace")
@@ -115,7 +119,7 @@ func (p *pgReload) load(ctx context.Context, open pgScriptOpener) error {
 		return fmt.Errorf("checking template1: %w", err)
 	}
 
-	dumped, complete, err := pgDumpedDatabases(open, p.before)
+	dumped, complete, err := pgDumpHolds(open, "CREATE DATABASE ", p.before)
 	if err != nil {
 		return fmt.Errorf("reading the dump: %w", err)
 	}
@@ -139,7 +143,7 @@ func (p *pgReload) load(ctx context.Context, open pgScriptOpener) error {
 		return err
 	}
 	defer done()
-	filter := newPGReloadFilter(script, roles, tablespaces)
+	filter := newPGReloadFilter(script, p.roles, tablespaces)
 	filter.dropTemplate1 = len(template) > 0
 	cmd, env := restoreCommand(DatabasePostgres, p.creds)
 	p.started = true
@@ -196,6 +200,9 @@ func (p *pgReload) tryPutBack(ctx context.Context, open pgScriptOpener) error {
 				return err
 			}
 		}
+		if slices.Contains(p.closed, d.name) {
+			continue
+		}
 		if err := p.exec(ctx, "ALTER DATABASE "+pgQuoteIdent(d.name)+" WITH ALLOW_CONNECTIONS true"); err != nil {
 			return err
 		}
@@ -204,11 +211,7 @@ func (p *pgReload) tryPutBack(ctx context.Context, open pgScriptOpener) error {
 	added := slices.DeleteFunc(now, func(name string) bool {
 		return slices.Contains(p.before, name) || slices.ContainsFunc(p.aside, func(d pgAside) bool { return d.old == name })
 	})
-	if len(added) == 0 {
-		return nil
-	}
-	added, _, err = pgDumpedDatabases(open, added)
-	if err != nil {
+	if added, err = p.onlyInDump(open, "CREATE DATABASE ", added); err != nil {
 		return err
 	}
 	for _, name := range added {
@@ -216,7 +219,30 @@ func (p *pgReload) tryPutBack(ctx context.Context, open pgScriptOpener) error {
 			return err
 		}
 	}
+	// So are its roles, which own nothing now.
+	if added, err = p.names(ctx, "SELECT rolname FROM pg_roles"); err != nil {
+		return err
+	}
+	added = slices.DeleteFunc(added, func(name string) bool { return slices.Contains(p.roles, name) })
+	if added, err = p.onlyInDump(open, "CREATE ROLE ", added); err != nil {
+		return err
+	}
+	for _, name := range added {
+		if err := p.exec(ctx, "DROP ROLE "+pgQuoteIdent(name)); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// onlyInDump returns the names that the dump creates, so that nothing somebody
+// else added in the meantime is dropped.
+func (p *pgReload) onlyInDump(open pgScriptOpener, create string, names []string) ([]string, error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	held, _, err := pgDumpHolds(open, create, names)
+	return held, err
 }
 
 // close refuses new connections to a database and ends the open ones.
@@ -276,18 +302,22 @@ func pgQuoteLiteral(s string) string {
 	return `E'` + s + `'`
 }
 
-// pgDumpedDatabases returns which of the databases a pg_dumpall script holds, and
-// whether the script has its end.
-func pgDumpedDatabases(open pgScriptOpener, databases []string) (held []string, complete bool, err error) {
+// pgDumpHolds returns which of the names a pg_dumpall script creates with the
+// given statement, and whether the script has its end. It fills the database
+// postgres without creating it.
+func pgDumpHolds(open pgScriptOpener, create string, names []string) (held []string, complete bool, err error) {
 	script, done, err := open()
 	if err != nil {
 		return nil, false, err
 	}
 	defer done()
-	starts := map[string]string{"\\connect postgres": "postgres"}
-	for _, name := range databases {
+	starts := map[string]string{}
+	if create == "CREATE DATABASE " {
+		starts["\\connect postgres"] = "postgres"
+	}
+	for _, name := range names {
 		for _, form := range pgIdentForms(name) {
-			starts["CREATE DATABASE "+form] = name
+			starts[create+form] = name
 		}
 	}
 	found := map[string]bool{}
@@ -303,5 +333,5 @@ func pgDumpedDatabases(open pgScriptOpener, databases []string) (held []string, 
 	if _, err := io.Copy(io.Discard, f); err != nil {
 		return nil, false, err
 	}
-	return slices.DeleteFunc(slices.Clone(databases), func(name string) bool { return !found[name] }), complete, nil
+	return slices.DeleteFunc(slices.Clone(names), func(name string) bool { return !found[name] }), complete, nil
 }
