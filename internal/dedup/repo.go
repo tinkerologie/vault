@@ -138,6 +138,8 @@ type Repo struct {
 	sessionWritten    atomic.Int64 // pack bytes durably flushed
 	sessionDuplicates atomic.Int64 // chunks skipped because the index had them
 	sessionRead       atomic.Int64 // chunk bytes read through Get
+
+	ahead readAhead // larger reads for chunks read in pack order (#1104)
 }
 
 // SessionStats is what one Repo instance moved: the bytes it actually
@@ -458,17 +460,22 @@ func (r *Repo) Put(plaintext []byte) (ID, error) {
 // Get retrieves plaintext for the given chunk ID via Index.Locate +
 // adapter.ReadRange + DecryptChunk. The first byte of the on-disk chunk is
 // the flags byte (bit0 reserved for compression, always 0 in v1); the
-// ciphertext follows.
+// ciphertext follows. Chunks read in pack order come from larger reads.
 func (r *Repo) Get(id ID) ([]byte, error) {
 	packPath, offset, length, err := r.idx.Locate(id)
 	if err != nil {
 		return nil, fmt.Errorf("dedup: locate chunk: %w", err)
+	}
+	if record := r.readAheadRecord(packPath, offset, length); record != nil {
+		r.sessionRead.Add(length)
+		return DecryptChunk(r.master, id, record[1:])
 	}
 	rc, err := r.adapter.ReadRange(packPath, offset, length)
 	if err != nil {
 		return nil, fmt.Errorf("dedup: read chunk: %w", err)
 	}
 	defer rc.Close()
+	r.ahead.store(packPath, offset, length, nil, 0)
 	if length >= minStoredChunkLen && length <= chunkScratchSize {
 		return r.getPooled(id, rc, int(length))
 	}
