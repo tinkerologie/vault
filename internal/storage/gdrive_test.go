@@ -463,6 +463,56 @@ func TestGDriveRemoveEmptyDir(t *testing.T) {
 	}
 }
 
+// A backup and the cleanup of a deleted Job can work on one folder at the same
+// time (#1101).
+func TestGDriveKeepsAFolderThatIsWrittenTo(t *testing.T) {
+	d := newFakeDrive(t)
+	backup, cleanup := d.adapter(GDriveConfig{}), d.adapter(GDriveConfig{})
+	gdriveWrite(t, cleanup, "job/old", "x")
+	// The backup knows the folder from a read, which claims nothing.
+	if _, err := backup.List("job"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanup.Delete("job/old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanup.RemoveEmptyDir("job"); err != nil {
+		t.Fatal(err)
+	}
+	gdriveWrite(t, backup, "job/new", "x")
+	if len(d.named("new")) != 1 {
+		t.Fatal("the file went into the trash")
+	}
+	// Now it writes to the folder, also when a search does not show its file yet.
+	if err := backup.Delete("job/new"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanup.RemoveEmptyDir("job"); !errors.Is(err, syscall.ENOTEMPTY) {
+		t.Fatalf("a folder in use: %v", err)
+	}
+	gdriveWrite(t, backup, "job/new", "x")
+	if len(d.named("new")) != 1 {
+		t.Fatal("the file went into the trash")
+	}
+	if err := backup.Delete("job/new"); err != nil {
+		t.Fatal(err)
+	}
+	_ = backup.Close()
+	if err := cleanup.RemoveEmptyDir("job"); err != nil {
+		t.Fatalf("a folder that nothing uses any more: %v", err)
+	}
+	// A search that lags behind still finds the folder in the trash.
+	for _, f := range d.files {
+		f.trashed = false
+	}
+	old := d.named("job")
+	next := d.adapter(GDriveConfig{})
+	gdriveWrite(t, next, "job/late", "x")
+	if len(d.named("job")) != len(old)+1 {
+		t.Error("the file went into a folder that Vault had trashed")
+	}
+}
+
 // Another adapter can delete what this one remembers.
 func TestGDriveForgetsStaleIDs(t *testing.T) {
 	d := newFakeDrive(t)
