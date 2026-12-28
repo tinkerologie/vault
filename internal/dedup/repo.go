@@ -137,7 +137,7 @@ type Repo struct {
 	// these cover only this Repo instance (one backup or restore pass).
 	sessionWritten    atomic.Int64 // pack bytes durably flushed
 	sessionDuplicates atomic.Int64 // chunks skipped because the index had them
-	sessionRead       atomic.Int64 // chunk bytes read through Get
+	sessionRead       atomic.Int64 // bytes read from the destination for Get, with read-ahead
 
 	ahead readAhead // larger reads for chunks read in pack order (#1104)
 }
@@ -467,7 +467,6 @@ func (r *Repo) Get(id ID) ([]byte, error) {
 		return nil, fmt.Errorf("dedup: locate chunk: %w", err)
 	}
 	if record := r.readAheadRecord(packPath, offset, length); record != nil {
-		r.sessionRead.Add(length)
 		return DecryptChunk(r.master, id, record[1:])
 	}
 	rc, err := r.adapter.ReadRange(packPath, offset, length)

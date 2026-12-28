@@ -13,7 +13,7 @@ import (
 // so Get reads further into a pack once it sees that happen.
 const (
 	// readAheadMin is the first larger read, and the longest gap between two
-	// chunks that still counts as reading in order.
+	// chunks that a restore may skip once it reads in order.
 	readAheadMin = 4 << 20
 	// readAheadMax bounds one read. With readAheadPacks it bounds the memory.
 	readAheadMax = 8 << 20
@@ -55,7 +55,14 @@ func (a *readAhead) lookup(path string, offset, length int64) (record []byte, wi
 		w.next = offset + length
 		return w.data[from : from+length : from+length], 0
 	}
-	if gap := offset - w.next; w.window == readAheadOff || gap < 0 || gap > readAheadMin {
+	// The first larger read needs a chunk that directly follows the last one, so
+	// that the scattered reads of a mounted backup stay small. After that, chunks
+	// that this restore does not need may lie in between.
+	allowed := int64(0)
+	if w.window > 0 {
+		allowed = readAheadMin
+	}
+	if gap := offset - w.next; w.window == readAheadOff || gap < 0 || gap > allowed {
 		return nil, 0
 	}
 	window = min(max(2*w.window, readAheadMin), readAheadMax)
@@ -112,6 +119,7 @@ func (r *Repo) readWindow(path string, offset, window int64) ([]byte, error) {
 	defer rc.Close()
 	data := make([]byte, window)
 	n, err := io.ReadFull(rc, data)
+	r.sessionRead.Add(int64(n))
 	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
 		return nil, fmt.Errorf("dedup: read ahead: %w", err)
 	}

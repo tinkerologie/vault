@@ -84,20 +84,36 @@ func TestGetInPackOrderNeedsFewRequests(t *testing.T) {
 			t.Fatalf("read of %d bytes is over the limit", read.length)
 		}
 	}
-	if got := r.sessionRead.Load(); got != int64(150*(300<<10+minStoredChunkLen)) {
-		t.Fatalf("session read %d bytes", got)
+	// Every byte that came from the destination counts. A chunk that a larger read
+	// cut off is read again, so allow one chunk for each read.
+	chunks := int64(150 * (300<<10 + minStoredChunkLen))
+	if got := r.sessionRead.Load(); got < chunks || got > chunks+int64(len(c.reads))*(300<<10) {
+		t.Fatalf("session read %d bytes for %d bytes of chunks", got, chunks)
 	}
 }
 
 func TestGetOutOfOrderReadsOneChunk(t *testing.T) {
 	r, c, ids, plains := readAheadRepo(t, 60)
-	for i := len(ids) - 1; i >= 0; i -= 7 {
+	for _, i := range []int{59, 40, 20, 22, 21, 23, 30, 25, 35, 5, 7, 6, 8} {
 		wantChunk(t, r, ids[i], plains[i])
 	}
 	for _, read := range c.reads {
 		if read.length > 300<<10+minStoredChunkLen {
 			t.Fatalf("a random read fetched %d bytes", read.length)
 		}
+	}
+}
+
+func TestGetSkipsUnneededChunksOnceInOrder(t *testing.T) {
+	r, c, ids, plains := readAheadRepo(t, 70)
+	for i := range ids {
+		if i > 2 && i%5 == 0 {
+			continue // another file's chunk
+		}
+		wantChunk(t, r, ids[i], plains[i])
+	}
+	if len(c.reads) > 6 {
+		t.Fatalf("%d requests", len(c.reads))
 	}
 }
 
