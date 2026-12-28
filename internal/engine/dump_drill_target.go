@@ -1527,6 +1527,9 @@ type pgBootstrapFilter struct {
 	err      error
 	// statement, when set, sees each line that can start a statement.
 	statement func(line string)
+	// dropTemplate1 leaves out the part of the script that fills template1.
+	dropTemplate1 bool
+	inTemplate1   bool
 }
 
 // pgDollarTag matches a dollar-quote delimiter: $$ or $tag$.
@@ -1621,10 +1624,17 @@ func (f *pgBootstrapFilter) Read(p []byte) (int, error) {
 			if !f.inCopy {
 				f.scan(chunk)
 			}
+			if f.inTemplate1 {
+				continue
+			}
 			f.pending = append(f.pending[:0], chunk...)
 			continue
 		}
 		f.midLine = false
+		if !lineStart && f.inTemplate1 {
+			f.err = err
+			continue
+		}
 		if err != nil {
 			f.err = err
 		}
@@ -1646,15 +1656,26 @@ func (f *pgBootstrapFilter) drop(chunk []byte) bool {
 		if bytes.Equal(line, []byte(`\.`)) {
 			f.inCopy = false
 		}
-		return false
+		return f.inTemplate1
 	}
 	if f.inDollar || f.inSingle {
 		f.scan(line)
-		return false
+		return f.inTemplate1
 	}
 	if bytes.HasPrefix(line, []byte("COPY ")) && bytes.HasSuffix(line, []byte(" FROM stdin;")) {
 		f.inCopy = true
-		return false
+		return f.inTemplate1
+	}
+	if f.dropTemplate1 && string(line) == `\connect template1` {
+		f.inTemplate1 = true
+	}
+	if f.inTemplate1 {
+		if string(line) == pgDatabaseEnd {
+			f.inTemplate1 = false
+		}
+		f.scan(line)
+		// psql pairs these two itself, so both stay.
+		return !bytes.HasPrefix(line, []byte(`\restrict `)) && !bytes.HasPrefix(line, []byte(`\unrestrict `))
 	}
 	if f.statement != nil {
 		f.statement(string(line))

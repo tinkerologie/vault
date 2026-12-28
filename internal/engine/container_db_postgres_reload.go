@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -21,8 +22,26 @@ import (
 // name, the dump is loaded into empty ones and stops at the first error, and only
 // then are the old ones dropped. When the load fails they get their name back.
 
-// pgRollbackTimeout bounds putting the databases back, also after a cancel.
-const pgRollbackTimeout = 5 * time.Minute
+// pgRollbackTimeout bounds putting the databases back, also after a cancel, and
+// pgRollbackPoll is the wait between attempts: a load that runs the server out of
+// memory or disk makes it restart, and it refuses connections until it recovered.
+var (
+	pgRollbackTimeout = 3 * time.Minute
+	pgRollbackPoll    = 2 * time.Second
+)
+
+// pgAppName marks the reload's own connections.
+const pgAppName = "vault-reload"
+
+// The comments that end a pg_dumpall script and each pg_dump part of it.
+const (
+	pgClusterDumpEnd = "-- PostgreSQL database cluster dump complete"
+	pgDatabaseEnd    = "-- PostgreSQL database dump complete"
+)
+
+// pgQuotedValue is a value that PostgreSQL quotes at the end of an error, as in
+// invalid input syntax for type integer: "abc".
+var pgQuotedValue = regexp.MustCompile(`: ".*`)
 
 // reloadUndoneError is a reload that failed and left the databases as the volume
 // restore wrote them.
@@ -38,22 +57,32 @@ type pgReload struct {
 	itemName    string
 	creds       dbCredentials
 	aside       []pgAside
+	before      []string // every database, before the reload changed anything
+	started     bool     // the load has started
 }
 
 // pgAside is a database that was set aside, or is about to be.
-type pgAside struct {
-	name, old string
-	renamed   bool
-}
+type pgAside struct{ name, old string }
+
+type pgScriptOpener func() (io.Reader, func(), error)
 
 // reloadPostgres loads the pg_dumpall script that open returns.
-func (h *ContainerHandler) reloadPostgres(ctx context.Context, containerID, itemName string, creds dbCredentials, open func() (io.Reader, func(), error)) error {
+func (h *ContainerHandler) reloadPostgres(ctx context.Context, containerID, itemName string, creds dbCredentials, open pgScriptOpener) error {
 	p := &pgReload{h: h, containerID: containerID, itemName: itemName, creds: creds}
 	if err := p.load(ctx, open); err != nil {
+		// Without row values: the error goes to logs and warnings.
+		err = errors.New(pgQuotedValue.ReplaceAllString(summarizeDrillError(err.Error()), ""))
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
 		undo, cancel := context.WithTimeout(context.WithoutCancel(ctx), pgRollbackTimeout)
 		defer cancel()
-		if undoErr := p.putBack(undo); undoErr != nil {
-			return errors.Join(err, fmt.Errorf("putting the restored databases back: %w", undoErr))
+		if undoErr := p.putBack(undo, open); undoErr != nil {
+			var kept []string
+			for _, d := range p.aside {
+				kept = append(kept, fmt.Sprintf("%s as %s", d.name, d.old))
+			}
+			return errors.Join(err, fmt.Errorf("putting the restored databases back failed (kept in the server: %s): %w", strings.Join(kept, ", "), undoErr))
 		}
 		return &reloadUndoneError{err}
 	}
@@ -66,9 +95,9 @@ func (h *ContainerHandler) reloadPostgres(ctx context.Context, containerID, item
 	return nil
 }
 
-func (p *pgReload) load(ctx context.Context, open func() (io.Reader, func(), error)) error {
-	databases, err := p.names(ctx, "SELECT datname FROM pg_database WHERE datallowconn AND datname NOT IN ('template0', 'template1')")
-	if err != nil {
+func (p *pgReload) load(ctx context.Context, open pgScriptOpener) error {
+	var err error
+	if p.before, err = p.names(ctx, "SELECT datname FROM pg_database"); err != nil {
 		return fmt.Errorf("listing the databases: %w", err)
 	}
 	roles, err := p.names(ctx, "SELECT rolname FROM pg_roles")
@@ -79,15 +108,19 @@ func (p *pgReload) load(ctx context.Context, open func() (io.Reader, func(), err
 	if err != nil {
 		return fmt.Errorf("listing the tablespaces: %w", err)
 	}
-
-	script, done, err := open()
+	// template1 cannot be set aside. When it has content, that content stays.
+	template, err := p.names(ctx, "SELECT 'used' WHERE EXISTS (SELECT FROM pg_class WHERE oid >= 16384) OR EXISTS (SELECT FROM pg_proc WHERE oid >= 16384)"+
+		" OR EXISTS (SELECT FROM pg_type WHERE oid >= 16384) OR EXISTS (SELECT FROM pg_namespace WHERE oid >= 16384)")
 	if err != nil {
-		return err
+		return fmt.Errorf("checking template1: %w", err)
 	}
-	dumped, err := pgDumpedDatabases(script, databases)
-	done()
+
+	dumped, complete, err := pgDumpedDatabases(open, p.before)
 	if err != nil {
 		return fmt.Errorf("reading the dump: %w", err)
+	}
+	if !complete {
+		return errors.New("the dump is cut off: its end marker is missing")
 	}
 	for _, name := range dumped {
 		if err := p.setAside(ctx, name); err != nil {
@@ -101,50 +134,89 @@ func (p *pgReload) load(ctx context.Context, open func() (io.Reader, func(), err
 		}
 	}
 
-	script, done, err = open()
+	script, done, err := open()
 	if err != nil {
 		return err
 	}
 	defer done()
+	filter := newPGReloadFilter(script, roles, tablespaces)
+	filter.dropTemplate1 = len(template) > 0
 	cmd, env := restoreCommand(DatabasePostgres, p.creds)
-	return p.h.execInContainer(ctx, p.containerID, cmd, env, newPGReloadFilter(script, roles, tablespaces), io.Discard)
+	p.started = true
+	return p.h.execInContainer(ctx, p.containerID, cmd, append(env, "PGAPPNAME="+pgAppName), filter, io.Discard)
 }
 
 // setAside renames a database, after it has ended every connection to it.
 func (p *pgReload) setAside(ctx context.Context, name string) error {
 	var rnd [6]byte
 	_, _ = rand.Read(rnd[:])
-	p.aside = append(p.aside, pgAside{name: name, old: "vault_before_reload_" + hex.EncodeToString(rnd[:])})
-	d := &p.aside[len(p.aside)-1]
+	d := pgAside{name: name, old: "vault_before_reload_" + hex.EncodeToString(rnd[:])}
+	p.aside = append(p.aside, d)
 	if err := p.close(ctx, name); err != nil {
 		return err
 	}
-	if err := p.exec(ctx, "ALTER DATABASE "+pgQuoteIdent(name)+" RENAME TO "+d.old); err != nil {
-		return err
-	}
-	d.renamed = true
-	return nil
+	return p.exec(ctx, "ALTER DATABASE "+pgQuoteIdent(name)+" RENAME TO "+d.old)
 }
 
-// putBack undoes setAside. It tries every database and reports every failure.
-func (p *pgReload) putBack(ctx context.Context) error {
-	var errs []error
+// putBack undoes the reload, and tries again until ctx ends.
+func (p *pgReload) putBack(ctx context.Context, open pgScriptOpener) error {
+	for {
+		err := p.tryPutBack(ctx, open)
+		if err == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(pgRollbackPoll):
+		}
+	}
+}
+
+// tryPutBack goes by the databases that exist, not by which statements reported
+// success: one can take effect although its connection was lost.
+func (p *pgReload) tryPutBack(ctx context.Context, open pgScriptOpener) error {
+	if len(p.aside) == 0 && !p.started {
+		return nil // nothing was changed
+	}
+	// A cancelled load can still run in the container.
+	if err := p.exec(ctx, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = "+pgQuoteLiteral(pgAppName)); err != nil {
+		return err
+	}
+	now, err := p.names(ctx, "SELECT datname FROM pg_database")
+	if err != nil {
+		return err
+	}
 	for _, d := range p.aside {
-		if d.renamed {
+		if slices.Contains(now, d.old) {
 			if err := p.drop(ctx, d.name); err != nil {
-				errs = append(errs, err)
-				continue
+				return err
 			}
 			if err := p.exec(ctx, "ALTER DATABASE "+d.old+" RENAME TO "+pgQuoteIdent(d.name)); err != nil {
-				errs = append(errs, err)
-				continue
+				return err
 			}
 		}
 		if err := p.exec(ctx, "ALTER DATABASE "+pgQuoteIdent(d.name)+" WITH ALLOW_CONNECTIONS true"); err != nil {
-			errs = append(errs, err)
+			return err
 		}
 	}
-	return errors.Join(errs...)
+	// Databases that only the dump has are there in part.
+	added := slices.DeleteFunc(now, func(name string) bool {
+		return slices.Contains(p.before, name) || slices.ContainsFunc(p.aside, func(d pgAside) bool { return d.old == name })
+	})
+	if len(added) == 0 {
+		return nil
+	}
+	added, _, err = pgDumpedDatabases(open, added)
+	if err != nil {
+		return err
+	}
+	for _, name := range added {
+		if err := p.drop(ctx, name); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // close refuses new connections to a database and ends the open ones.
@@ -204,13 +276,16 @@ func pgQuoteLiteral(s string) string {
 	return `E'` + s + `'`
 }
 
-// pgDumpedDatabases returns which of the databases a pg_dumpall script holds.
-func pgDumpedDatabases(script io.Reader, databases []string) ([]string, error) {
+// pgDumpedDatabases returns which of the databases a pg_dumpall script holds, and
+// whether the script has its end.
+func pgDumpedDatabases(open pgScriptOpener, databases []string) (held []string, complete bool, err error) {
+	script, done, err := open()
+	if err != nil {
+		return nil, false, err
+	}
+	defer done()
 	starts := map[string]string{"\\connect postgres": "postgres"}
 	for _, name := range databases {
-		if name == "postgres" {
-			continue
-		}
 		for _, form := range pgIdentForms(name) {
 			starts["CREATE DATABASE "+form] = name
 		}
@@ -218,6 +293,7 @@ func pgDumpedDatabases(script io.Reader, databases []string) ([]string, error) {
 	found := map[string]bool{}
 	f := newPGReloadFilter(script, nil, nil)
 	f.statement = func(line string) {
+		complete = complete || line == pgClusterDumpEnd
 		for start, name := range starts {
 			if rest, ok := strings.CutPrefix(line, start); ok && (rest == "" || rest[0] == ' ' || rest[0] == ';') {
 				found[name] = true
@@ -225,7 +301,7 @@ func pgDumpedDatabases(script io.Reader, databases []string) ([]string, error) {
 		}
 	}
 	if _, err := io.Copy(io.Discard, f); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return slices.DeleteFunc(slices.Clone(databases), func(name string) bool { return !found[name] }), nil
+	return slices.DeleteFunc(slices.Clone(databases), func(name string) bool { return !found[name] }), complete, nil
 }

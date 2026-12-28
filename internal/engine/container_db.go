@@ -255,7 +255,7 @@ func restoreCommand(kind DatabaseKind, creds dbCredentials) (cmd []string, env [
 	case DatabasePostgres:
 		// Stops at the first error: reloadPostgres removes the expected
 		// conflicts first, so an error is a real one, and it can undo the load.
-		cmd = []string{"psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-U", creds.User, "-d", "postgres"}
+		cmd = []string{"psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=terse", "-U", creds.User, "-d", "postgres"}
 		if creds.Password != "" {
 			env = append(env, "PGPASSWORD="+creds.Password)
 		}

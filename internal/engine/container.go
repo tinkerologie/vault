@@ -2806,7 +2806,9 @@ func (h *ContainerHandler) recreateAndStartContainerID(ctx context.Context, item
 
 		// Step 7: reload a logical database dump, if the backup requested it.
 		//
-		// A failure here is NOT swallowed. The reload replays into the server
+		// PostgreSQL undoes a failed reload, so the volume restore stands and that
+		// is a warning. For the other servers a failure is NOT swallowed. The
+		// reload replays into the server
 		// restored from its volume, and the dump's own DROP/replace statements
 		// mutate that state as soon as it starts — so once it has begun, the
 		// file-level result is no longer an intact fallback. Reporting success
@@ -2825,13 +2827,16 @@ func (h *ContainerHandler) recreateAndStartContainerID(ctx context.Context, item
 			} else {
 				recordContainerCheck(ctx, ContainerDatabaseReady)
 				err := h.replayDatabaseDump(ctx, created.ID, item.Name, replay, pendingDump)
-				if _, undone := errors.AsType[*reloadUndoneError](err); undone && ctx.Err() == nil {
+				_, undone := errors.AsType[*reloadUndoneError](err)
+				if undone && ctx.Err() != nil {
+					return created.ID, fmt.Errorf("the restore of %s stopped while it loaded the database dump, and the restored databases were put back: %w", item.Name, ctx.Err())
+				}
+				if undone {
 					// The databases of the volume restore are back in place, so
 					// they stand on their own and the dump is preserved below.
-					why := summarizeDrillError(err.Error()) // without row values
-					log.Printf("engine: %s: WARNING the database dump was not loaded and the restored databases were put back: %s", item.Name, why)
+					log.Printf("engine: %s: WARNING the database dump was not loaded and the restored databases were put back: %v", item.Name, err)
 					recordContainerCheck(ctx, ContainerDatabaseReplayFailed)
-					dumpReason = "loading it failed, so the databases are the ones from the restored files, which were copied while the server ran: " + why
+					dumpReason = "loading it failed, so the server keeps the databases it started with, which can be damaged if they were copied while it ran: " + err.Error()
 					dataMissing = true
 				} else if err != nil {
 					// Fatal, per the invariant above. The reload has already

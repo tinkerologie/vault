@@ -53,7 +53,7 @@ func TestContainerChunkedDatabaseRoundTrip458(t *testing.T) {
 		}
 		return client.ContainerInspectResult{Container: c}, nil
 	}
-	rec := installExec(f, execScript{output: muxFrame(1, "CREATE TABLE t();\n")})
+	rec := installExec(f, execScript{output: muxFrame(1, "CREATE TABLE t();\n-- PostgreSQL database cluster dump complete\n")})
 
 	repo := newChunkTestRepo(t)
 	item := BackupItem{Name: "db", Settings: map[string]any{"appdata_only": false, "id": "stale", "database_dump": true, "no_stop": true}}
@@ -101,7 +101,7 @@ func TestContainerChunkedDatabaseRoundTrip458(t *testing.T) {
 	if rrec.createCount() < 2 {
 		t.Errorf("restore execs = %d, want a probe and a reload", rrec.createCount())
 	}
-	if got := rrec.lastConn().stdinString(); got != "CREATE TABLE t();\n" {
+	if got := rrec.lastConn().stdinString(); got != "CREATE TABLE t();\n-- PostgreSQL database cluster dump complete\n" {
 		t.Errorf("replayed dump = %q", got)
 	}
 	if len(d.pulled) < 1 || len(d.started) != 1 {
