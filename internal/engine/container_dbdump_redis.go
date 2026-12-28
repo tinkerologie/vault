@@ -923,14 +923,19 @@ func placeDumpBeforeStart(ctx context.Context, itemName string, r dumpReplay, du
 // container keeps its Redis/Valkey snapshot in, or "" when it has none. The data
 // was then in the container itself or in an anonymous volume, and the Database
 // Dump is the only copy of it (#1096).
+func redisDataMount(layout RedisDataLayout, inspect restoreInspect) string {
+	return mountHolding(path.Join(layout.Dir, layout.DBFilename), inspect)
+}
+
+// mountHolding returns the container path of the innermost mount that holds
+// containerPath in the restored container, or "".
 //
 // It counts every mount that the container is created with, whatever its source.
 // A volume can be named in the binds alone, and it can hold live data.
-func redisDataMount(layout RedisDataLayout, inspect restoreInspect) string {
-	snapshot := path.Join(layout.Dir, layout.DBFilename)
+func mountHolding(containerPath string, inspect restoreInspect) string {
 	held := ""
 	consider := func(dest string) {
-		if dest = path.Clean(dest); pathWithin(dest, snapshot) && len(dest) > len(held) {
+		if dest = path.Clean(dest); pathWithin(dest, containerPath) && len(dest) > len(held) {
 			held = dest
 		}
 	}

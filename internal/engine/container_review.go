@@ -251,13 +251,14 @@ func (h *ContainerHandler) reviewContainerRestore(ctx context.Context, item Back
 			Volumes: []ContainerVolumeEffect{}},
 	}
 	// A Redis or Valkey dump is also loaded when no mount holds the data (#1096).
-	// The saved configuration file is not read here, so this can announce a
-	// replay that the restore then leaves out, never the reverse for the default
-	// data directory.
+	// A configuration file in a mount can move the data directory and cannot be
+	// read before the restore, so it announces a replay that may be left out.
 	r := dumpReplay{Kind: detectExecDumpDatabase(inspect.Config.Image), Image: inspect.Config.Image, Env: inspect.Config.Env,
 		Args: containerArgs(inspect.Config.Entrypoint, inspect.Config.Cmd), WorkingDir: inspect.Config.WorkingDir}
 	if hasDump && r.beforeStart() && !partialFileRestore(item) {
-		if layout, _ := redisPlacementLayout(r, nil, nil); redisDataMount(layout, inspect) == "" {
+		layout, _ := redisPlacementLayout(r, nil, nil)
+		files, _ := redisConfigFiles(r.Kind, r.Image, r.Env, r.Args)
+		if redisDataMount(layout, inspect) == "" || slices.ContainsFunc(files, func(f string) bool { return mountHolding(f, inspect) != "" }) {
 			result.Effects.DatabaseReplay = true
 		}
 	}

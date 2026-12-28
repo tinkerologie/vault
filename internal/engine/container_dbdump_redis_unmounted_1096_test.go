@@ -171,6 +171,8 @@ func TestReviewAnnouncesTheReplayOfUnmountedRedisData(t *testing.T) {
 		{"no mount", `{"Name":"/r","Config":{"Image":"redis:7"}}`, true, true},
 		{"no dump", `{"Name":"/r","Config":{"Image":"redis:7"}}`, false, false},
 		{"data mount", `{"Name":"/r","Config":{"Image":"redis:7"},"HostConfig":{"Binds":["data:/data"]}}`, true, false},
+		{"configuration in a mount", `{"Name":"/r","Config":{"Image":"redis:7","Cmd":["redis-server","/config/redis.conf"]},"HostConfig":{"Binds":["data:/data","conf:/config"]}}`, true, true},
+		{"configuration only in the image", `{"Name":"/r","Config":{"Image":"redis:7","Cmd":["redis-server","/etc/redis.conf"]},"HostConfig":{"Binds":["data:/data"]}}`, true, false},
 		{"another server", `{"Name":"/r","Config":{"Image":"nginx:1"}}`, true, false},
 	} {
 		review, err := (&ContainerHandler{cli: &mockDockerClient{}}).reviewContainerRestore(sameServerRestore(t), BackupItem{Name: "r"}, []byte(tc.config), nil, nil, "", false, tc.dump, false,
