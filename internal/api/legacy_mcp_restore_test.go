@@ -58,7 +58,7 @@ func TestLegacyMCPRestorePreparesFolderForEveryPermittedClient(t *testing.T) {
 	for _, tc := range []struct{ name, peer, key string }{
 		{"global API Key", remotePeer, admin},
 		{"host-local MCP", loopbackPeer, ""},
-		{"permitted Assistant Key over a tunnel", loopbackPeer, assistant.Key},
+		{"permitted AI Agent Key over a tunnel", loopbackPeer, assistant.Key},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client := legacyMCPClient(t, server, tc.peer, tc.key)
@@ -154,7 +154,7 @@ func TestManualRESTRestoreStillRunsFolder(t *testing.T) {
 	path := fmt.Sprintf("/api/v1/jobs/%d/restore", job)
 	body := fmt.Sprintf(`{"restore_point_id":%d,"items":["archive"]}`, point)
 	if w := callRestoreRequest(server, http.MethodPost, path, loopbackPeer, assistant.Key, body); w.Code != http.StatusForbidden {
-		t.Fatalf("Assistant Key could use manual restore: %d %s", w.Code, w.Body)
+		t.Fatalf("AI Agent Key could use manual restore: %d %s", w.Code, w.Body)
 	}
 	if w := callRestoreRequest(server, http.MethodPost, path, loopbackPeer, "", body); w.Code != http.StatusAccepted {
 		t.Fatalf("manual restore: %d %s", w.Code, w.Body)

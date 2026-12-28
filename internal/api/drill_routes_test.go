@@ -9,7 +9,7 @@ import (
 )
 
 // Restore Drill routes (#793): a replica refuses to start or cancel a drill
-// but still reads history, and an Assistant Key is refused on every route.
+// but still reads history, and an AI Agent Key is refused on every route.
 func TestDrillRoutesGuards(t *testing.T) {
 	writes := []string{"/api/v1/jobs/1/drills", "/api/v1/jobs/1/restore-points/1/drills", "/api/v1/jobs/1/drills/1/cancel"}
 	reads := []string{"/api/v1/recovery/drills", "/api/v1/jobs/1/drills", "/api/v1/jobs/1/drills/1"}
@@ -40,7 +40,7 @@ func TestDrillRoutesGuards(t *testing.T) {
 		}
 		w := serve(srv, boundaryRequest(method, p, loopbackPeer, daemonHost, map[string]string{"X-API-Key": key}))
 		if w.Code != http.StatusForbidden {
-			t.Errorf("Assistant Key %s %s = %d", method, p, w.Code)
+			t.Errorf("AI Agent Key %s %s = %d", method, p, w.Code)
 		}
 	}
 	// The host itself reaches the routes.
@@ -56,7 +56,7 @@ func TestDrillRoutesGuards(t *testing.T) {
 }
 
 // Drill Target routes (#856): a replica refuses both changes, and an
-// Assistant Key is refused.
+// AI Agent Key is refused.
 func TestDrillTargetRoutesGuards(t *testing.T) {
 	replica := NewServer(testDB(t), ServerConfig{Addr: ":0", ReadOnly: true})
 	for _, req := range []struct{ method, path string }{
@@ -79,7 +79,7 @@ func TestDrillTargetRoutesGuards(t *testing.T) {
 		{http.MethodGet, "/api/v1/recovery/drill-targets/candidates"},
 	} {
 		if w := serve(srv, boundaryRequest(req.method, req.path, loopbackPeer, daemonHost, map[string]string{"X-API-Key": key})); w.Code != http.StatusForbidden {
-			t.Errorf("Assistant Key %s %s = %d", req.method, req.path, w.Code)
+			t.Errorf("AI Agent Key %s %s = %d", req.method, req.path, w.Code)
 		}
 	}
 	// The host reaches them: an unconfirmed request is refused on its merits.

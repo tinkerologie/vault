@@ -34,13 +34,13 @@ const (
 var HistoryStatuses = []string{"withdrawn", "expired", "invalidated", "running", "completed", "failed", "partial", "interrupted", "cancelled"}
 
 var (
-	ErrPermission = errors.New("operator access or a permitted Assistant Key is required")
+	ErrPermission = errors.New("operator access or a permitted AI Agent Key is required")
 	ErrBusy       = errors.New("database maintenance is in progress")
 	ErrLimit      = errors.New("restore request limit reached: follow an existing pending request, withdraw one to free a slot, or retry after the rolling hour")
 )
 
 // LegacyMCPCaller is set by the authenticated MCP route for clients without
-// an Assistant Key. The legacy identities are used only to submit a request.
+// an AI Agent Key. The legacy identities are used only to submit a request.
 type LegacyMCPCaller uint8
 
 const (
@@ -149,7 +149,7 @@ func (s *Service) assistant(ctx context.Context, principal Principal) (db.Assist
 		return db.AssistantKey{}, ErrPermission
 	}
 	if err != nil {
-		return db.AssistantKey{}, fmt.Errorf("loading Assistant Key: %w", err)
+		return db.AssistantKey{}, fmt.Errorf("loading AI Agent Key: %w", err)
 	}
 	return key, nil
 }
@@ -164,7 +164,7 @@ func (s *Service) SubmitLegacyMCP(ctx context.Context, principal Principal, inpu
 
 func (s *Service) submissionOwner(ctx context.Context, principal Principal, legacyMCP bool) (digest, name string, err error) {
 	if legacyMCP && principal.AssistantDigest == "" {
-		// Reserved identities cannot match a hexadecimal Assistant Key digest.
+		// Reserved identities cannot match a hexadecimal AI Agent Key digest.
 		switch principal.LegacyMCP {
 		case LegacyMCPAPIKey:
 			return "mcp:api-key", "MCP API Key", nil

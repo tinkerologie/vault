@@ -319,9 +319,9 @@ _Avoid_: server key, API key
 A credential authorizing remote access to Vault.
 _Avoid_: server key, backup passphrase
 
-**Assistant Key**:
-A named credential that lets one assistant inspect backup and recovery information. An operator can revoke it independently. A separate permission lets the assistant submit and follow its own Restore Requests and withdraw them while pending.
-_Avoid_: API Key, Server Key
+**AI Agent Key**:
+A named credential that lets one AI agent connect to Vault and inspect backup and recovery information. An operator can revoke it independently. A separate permission lets the agent submit and follow its own Restore Requests and withdraw them while pending. The API and the database keep the earlier name, `assistant-keys`.
+_Avoid_: Assistant Key, API Key, Server Key
 
 **Credentials Locked**:
 The condition in which saved credentials cannot be opened with the available Server Key.

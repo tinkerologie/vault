@@ -210,7 +210,7 @@ func TestRecoveryKitRefusesAssistantKeys(t *testing.T) {
 	key := issueAssistantKey(t, srv, "Kit").Key
 	for _, body := range []string{`{}`, `{"include_server_key":true}`} {
 		if w := serve(srv, kitRequest(body, loopbackPeer, daemonHost, map[string]string{"X-API-Key": key})); w.Code != http.StatusForbidden {
-			t.Errorf("Assistant Key export %s = %d, want 403", body, w.Code)
+			t.Errorf("AI Agent Key export %s = %d, want 403", body, w.Code)
 		}
 	}
 }

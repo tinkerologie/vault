@@ -24,7 +24,7 @@ The access rules apply to every API route, including `/health`.
 | Anyone else, including an MCP bridge or script on another machine         | Send the API key. Vault returns `401` until a key exists                                        |
 | A web page on another origin, on any method and from any address          | Vault returns `403` for origins outside the allowlist. Send the API key from a permitted origin |
 
-Send an [Assistant Key](mcp.md#assistant-keys) in the same header to read the recovery catalog and Backup Item evidence. The key limits access on remote connections, loopback connections and SSH tunnels. Vault checks an Assistant Key before granting access based on the connection address. Vault returns `401` for an invalid or revoked key and `403` for operations outside its permissions. Connect directly to the daemon. The Unraid plugin proxy refuses Assistant Key headers.
+Send an [AI Agent Key](mcp.md#ai-agent-keys) in the same header to read the recovery catalog and Backup Item evidence. The key limits access on remote connections, loopback connections and SSH tunnels. Vault checks an AI Agent Key before granting access based on the connection address. Vault returns `401` for an invalid or revoked key and `403` for operations outside its permissions. Connect directly to the daemon. The Unraid plugin proxy refuses AI Agent Key headers.
 
 A local request must come from an address on the Vault host. Its `Host` header must contain an IP address, `localhost`, or the Vault host name. A domain that points to `127.0.0.1` does not get local access. This prevents DNS rebinding. A request that a [reverse proxy](mcp.md#custom-connector-public-https-endpoint) passed on is not local.
 
@@ -37,7 +37,7 @@ docker exec vault-replica vault api-key generate # a Docker replica
 
 `vault api-key` also has `show`, `rotate`, `revoke`, and `status` commands. These commands connect to the daemon on this host. They use the address in `vault.cfg` unless you set `--addr ip:port`. If the daemon uses TLS, specify its certificate with `--tls-cert <file>`.
 
-**Local-only routes:** these answer `403` to anything but the Vault host, even with a valid key: `/settings/api-key/key`, `/settings/api-key/generate`, `/settings/api-key/rotate`, `DELETE /settings/api-key`, `/settings/encryption/passphrase`, `/settings/server-key`, `POST /settings/server-key/acknowledge`, `POST /recovery/kit` when it asks for `vault.key`, creating, changing or revoking an Assistant Key, reviewing or approving a Restore Request, `POST /restore-runs/{runID}/stop`, and approving an in-place AppData Backup restore.
+**Local-only routes:** these answer `403` to anything but the Vault host, even with a valid key: `/settings/api-key/key`, `/settings/api-key/generate`, `/settings/api-key/rotate`, `DELETE /settings/api-key`, `/settings/encryption/passphrase`, `/settings/server-key`, `POST /settings/server-key/acknowledge`, `POST /recovery/kit` when it asks for `vault.key`, creating, changing or revoking an AI Agent Key, reviewing or approving a Restore Request, `POST /restore-runs/{runID}/stop`, and approving an in-place AppData Backup restore.
 
 **Failed attempts:** key checks are rate limited per address and in total, and answer `429` past the limit. A client using the correct key is not affected once it has authenticated.
 
@@ -281,7 +281,7 @@ a non-Flash item or several Flash Drive items without `item`; `404` for an
 unknown Restore Point, no Flash Drive item or a missing file; `409` while
 another backup or restore holds the Runner; `424` when the deduplicated
 Destination's key does not match; `503` while the daemon is shutting down. A
-read-only replica refuses both with `403`, and Assistant Keys cannot call them.
+read-only replica refuses both with `403`, and AI Agent Keys cannot call them.
 The Unraid proxy streams these downloads with a 30-minute limit.
 
 `POST /jobs`, `GET /jobs/{id}` and `PUT /jobs/{id}` add an `advisories`
@@ -446,7 +446,7 @@ the saved Backup Passphrase, as the restore does.
   the reply arrives inside the Unraid proxy's 10-second limit. Later items
   report `too_many_items` or `cancelled`.
 
-Assistant Keys cannot call preflight or write targets, so these paths never
+AI Agent Keys cannot call preflight or write targets, so these paths never
 reach an assistant response.
 
 A Restore Request run uses the [exact-run stop action](#restore-requests).
@@ -516,7 +516,7 @@ While the run checks its Destinations, `GET /runner/status` already reports it a
 | POST   | `/settings/api-key/rotate`         | Rotate the existing API key (local only, rate-limited)                                                                                      |
 | DELETE | `/settings/api-key`                | Revoke the API key, refusing remote clients until a new one exists (local only)                                                             |
 | GET    | `/settings/assistant-keys`         | List key IDs, names and creation times (daemon mode)                                                                                        |
-| POST   | `/settings/assistant-keys`         | Create a key with `{"name":"<assistant-name>"}` (daemon mode, local only, rate limited)                                                     |
+| POST   | `/settings/assistant-keys`         | Create a key with `{"name":"<agent-name>"}` (daemon mode, local only, rate limited)                                                         |
 | DELETE | `/settings/assistant-keys/{id}`    | Revoke the specified key (daemon mode, local only)                                                                                          |
 | PATCH  | `/settings/assistant-keys/{id}`    | Permit or refuse Restore Requests from the key (daemon mode, local only)                                                                    |
 | GET    | `/settings/diagnostics`            | Download a diagnostics ZIP (system info, schema, runs, scheduler, daemon log — credentials redacted)                                        |
@@ -533,7 +533,7 @@ Create returns `201` with `id`, `name`, `created_at` and the one-time `assistant
 
 ## Notifications
 
-Notification Channels are where Vault sends backup, restore and Anomaly alerts ([ADR 0015](adr/0015-notification-channels-and-outbound-transport.md)). Assistant Keys cannot reach these routes, and replicas serve them read-only.
+Notification Channels are where Vault sends backup, restore and Anomaly alerts ([ADR 0015](adr/0015-notification-channels-and-outbound-transport.md)). AI Agent Keys cannot reach these routes, and replicas serve them read-only.
 
 | Method | Endpoint                            | Description                                                                              |
 | ------ | ----------------------------------- | ---------------------------------------------------------------------------------------- |
@@ -603,7 +603,7 @@ Changing `host`, `port` or `tls_mode` while sending the password marker returns 
 
 ## Dead Man's Switch
 
-A Dead Man's Switch checks in with an external push monitor (Healthchecks.io, Uptime Kuma or any GET URL), so the monitor alerts when Vault goes quiet or reports a problem (#788). Assistant Keys cannot reach these routes, and replicas serve them read-only. The Global switch's loop never runs on a replica.
+A Dead Man's Switch checks in with an external push monitor (Healthchecks.io, Uptime Kuma or any GET URL), so the monitor alerts when Vault goes quiet or reports a problem (#788). AI Agent Keys cannot reach these routes, and replicas serve them read-only. The Global switch's loop never runs on a replica.
 
 | Method | Endpoint                           | Description                                                                                  |
 | ------ | ---------------------------------- | -------------------------------------------------------------------------------------------- |
@@ -924,7 +924,7 @@ Responses never contain a source's API key: `config` shows `••••••�
 
 | Method | Endpoint                                   | Description                                                                                                      |
 | ------ | ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
-| GET    | `/recovery/catalog`                        | List recorded Job and Restore Point metadata (daemon mode, available to Assistant Keys)                          |
+| GET    | `/recovery/catalog`                        | List recorded Job and Restore Point metadata (daemon mode, available to AI Agent Keys)                           |
 | GET    | `/recovery/restore-points`                 | Find Restore Points across Jobs and check recorded Backup Item membership                                        |
 | GET    | `/recovery/restore-points/{rpid}/evidence` | Inspect one Backup Item at a Restore Point                                                                       |
 | GET    | `/recovery/plan`                           | Get the recovery plan and item status for each step. A step has status `warning` if an item has no restore point |
@@ -938,7 +938,7 @@ Responses never contain a source's API key: `config` shows `••••••�
 
 ### Disaster Recovery Kit
 
-`POST /recovery/kit` takes `{"include_server_key": false}` (an empty body means `false`; other fields are refused with `400`) and returns `application/zip` with `Cache-Control: no-store` and `Content-Disposition: attachment; filename="vault-dr-kit-<host>-<YYYY-MM-DD>.zip"`. Read-only replicas and Assistant Keys get `403`.
+`POST /recovery/kit` takes `{"include_server_key": false}` (an empty body means `false`; other fields are refused with `400`) and returns `application/zip` with `Cache-Control: no-store` and `Content-Disposition: attachment; filename="vault-dr-kit-<host>-<YYYY-MM-DD>.zip"`. Read-only replicas and AI Agent Keys get `403`.
 
 The ZIP always holds `recovery-guide.html`, `recovery-manifest.json`, `README.txt`, and one `templates/destination-<id>-<type>.json` per S3, SFTP, SMB, WebDAV or Google Drive Destination. The manifest has `format_version`, `server` (`hostname`, `unraid_version`, `vault_version`, `exported_at`, `server_key_fingerprint`, `backup_passphrase_configured`, `server_key_included`), `destinations` (`name`, `type`, `deduplicated`, `database_backup`, `details`, `secrets_needed`, `recover_template`, `template_file`, `recover_command`), `jobs` (`name`, `enabled`, `schedule`, `destination`, `items`, `latest_restore_point` with the `destination` it is stored on, and `restore_point_destinations`, every Destination still holding the Job's Restore Points) and `steps`. Destination details come from an allowlist of non-secret fields per backend; URLs keep only scheme, host and path, and an S3 endpoint saved without a scheme gets `https://` as the adapter adds it. Secrets appear only as the `<ENTER_SECRET>` placeholder in templates. A URL whose login is in it keeps its user name (WebDAV) and asks for the password; a URL Vault cannot open with this server's `vault.key` becomes a placeholder and is listed in `secrets_needed`.
 
@@ -948,7 +948,7 @@ With `"include_server_key": true` the ZIP also holds `vault.key` and `SECURITY-W
 
 A Restore Drill reads the backup's own file list for every Backup Item of a Restore Point that recorded a Database Dump, restores only the databases it lists (and their sidecars) into a Vault-owned `0700` staging directory, and checks each database read-only on the host. An item passes only when every database the backup recorded was restored and passed. SQLite databases get `PRAGMA integrity_check` (`quick_check` above 1 GiB, 5 minutes per database). PostgreSQL, MySQL, MariaDB, MongoDB, Redis and Valkey Database Dumps are replayed into a throwaway container started from the backed-up image, with no network, and removed with its volumes afterwards; the image is never pulled. A drill never writes to the Destination, never starts, stops or recreates the backed-up container or VM, and never opens a network connection. Its staging directory is removed when it ends, and at daemon start. See [ADR 0016](adr/0016-restore-drills.md).
 
-Starting a drill answers `202` with the run record (`status: "running"`). A second drill while one runs answers `409` with `{"code": "restore_drill_running"}`, and any start while Restore Drills are turned off (`restore_drills_enabled` is `false`, #855) answers `409` with `{"code": "restore_drills_disabled"}`; a Restore Point with no Database Dumps, or imported AppData Backup history, answers `422`; another Job's Restore Point answers `404`; a draining daemon answers `503`. Read-only replicas refuse the `POST` routes with `403`, and Assistant Keys are refused on every drill route.
+Starting a drill answers `202` with the run record (`status: "running"`). A second drill while one runs answers `409` with `{"code": "restore_drill_running"}`, and any start while Restore Drills are turned off (`restore_drills_enabled` is `false`, #855) answers `409` with `{"code": "restore_drills_disabled"}`; a Restore Point with no Database Dumps, or imported AppData Backup history, answers `422`; another Job's Restore Point answers `404`; a draining daemon answers `503`. Read-only replicas refuse the `POST` routes with `403`, and AI Agent Keys are refused on every drill route.
 
 A run record has `id`, `job_id`, `restore_point_id` (null once the Restore Point is deleted), `restore_point_created_at`, `trigger` (`manual` or `scheduled`), `status` (`running`, `passed`, `partial`, `failed`, `skipped`, `cancelled`), `started_at`, `completed_at`, `duration_ms`, `summary`, `items_total`, `items_passed`, `items_failed`, `items_skipped`, and, from `GET /jobs/{id}/drills/{drid}`, `items`. Each item has `item_name`, `db_engine`, `status` (`passed`, `failed`, `incomplete`, `skipped`, `skipped_image_missing`, `cancelled`; `incomplete` means some databases were checked but not all, and counts towards `items_skipped`), `duration_ms`, `probe_detail` and `error_summary`, plus `image_ref`, `used_tag_fallback`, `oom_killed`, `custom_image`, `designated_container` (the Drill Target the dump was replayed into, or empty) and `target_changed` (whether the drill emptied that target's data) for drill kinds that use a container. Text fields are capped at 4 KiB and never contain the staging path.
 
@@ -962,15 +962,15 @@ The status is `passed` when every item passed, `failed` when none passed and one
 
 A Drill Target (#856) is an existing container a Restore Drill replays a Database Dump into, instead of a throwaway Drill Container. Every drill into it replaces its data. `drill_targets` in `GET /recovery/drills` lists them, each with `id`, `container_name`, `container_id` (when it was designated), `db_kind`, `confirmed_at` and `created_at`.
 
-`POST /recovery/drill-targets` takes `{"container_name": "pg-drill", "db_kind": "postgres", "confirm": true}` and answers `201` with the target as stored. `confirm` must be `true` (`400` otherwise), and `db_kind` one of `postgres`, `mysql`, `mariadb`, `mongodb`, `redis`, `valkey`. It answers `409` when a Job backs the container up (including one that adds it while Docker is checked; the database refuses either claim once the other is recorded) or it is already a target, and `422`, saying why, when the container does not exist or cannot be one: a container created with `--rm`, a server not listening on 127.0.0.1 (IPv6-only listeners included), a `host` or `container:` network mode, another database (MySQL and MariaDB, and Redis and Valkey, count as one), no readable credentials (a MySQL or MariaDB target needs a root password that is not random), data not on one writable bind mount or named volume, a server pointed at a config file Vault does not read (or, for MySQL and MariaDB, configuration mounted under `/etc/mysql` or at `/etc/my.cnf`), a server port Vault cannot parse (a port set through a shell variable included), a container that could control the host (privileged, `pid: host`, `SYS_ADMIN` or similar, or a mount reaching the Docker, containerd or libvirt socket, such as `/var/run`), a Redis or Valkey configuration file inside the data directory a drill empties, another writable bind mount or volume besides the data mount (read-only mounts and tmpfs are fine), a server that does not listen on loopback, a PostgreSQL socket moved elsewhere, another mount inside the data directory, a data directory at a share, pool or appdata root (such as `/mnt/user/appdata`) or outside where a restore writes, a data mount another container also mounts (it or a folder inside it), or one a backed-up container shares. A backed-up container shares the data when it mounts it, or a folder inside it, read-only or writable, or when it mounts a folder holding it writable (`/` and `/mnt/user` included). A read-only mount of a folder holding the data, such as a monitor's read-only `/`, does not count, and neither does a read-only mount that every Job backing that container up excludes. A writable one counts even when excluded. The reason names the mount, says whether it is writable, and gives where the container mounts it, a Redis or Valkey server with AOF on, or a throwaway Drill Container. `DELETE /recovery/drill-targets/{id}` answers `204`, `404`, or `409` while a running Restore Drill uses the target or an interrupted drill has not yet put it back. Both `POST` and the candidates list ask Docker and may take up to 30 seconds. Replicas answer `403` to `POST` and `DELETE`, and so do Assistant Keys.
+`POST /recovery/drill-targets` takes `{"container_name": "pg-drill", "db_kind": "postgres", "confirm": true}` and answers `201` with the target as stored. `confirm` must be `true` (`400` otherwise), and `db_kind` one of `postgres`, `mysql`, `mariadb`, `mongodb`, `redis`, `valkey`. It answers `409` when a Job backs the container up (including one that adds it while Docker is checked; the database refuses either claim once the other is recorded) or it is already a target, and `422`, saying why, when the container does not exist or cannot be one: a container created with `--rm`, a server not listening on 127.0.0.1 (IPv6-only listeners included), a `host` or `container:` network mode, another database (MySQL and MariaDB, and Redis and Valkey, count as one), no readable credentials (a MySQL or MariaDB target needs a root password that is not random), data not on one writable bind mount or named volume, a server pointed at a config file Vault does not read (or, for MySQL and MariaDB, configuration mounted under `/etc/mysql` or at `/etc/my.cnf`), a server port Vault cannot parse (a port set through a shell variable included), a container that could control the host (privileged, `pid: host`, `SYS_ADMIN` or similar, or a mount reaching the Docker, containerd or libvirt socket, such as `/var/run`), a Redis or Valkey configuration file inside the data directory a drill empties, another writable bind mount or volume besides the data mount (read-only mounts and tmpfs are fine), a server that does not listen on loopback, a PostgreSQL socket moved elsewhere, another mount inside the data directory, a data directory at a share, pool or appdata root (such as `/mnt/user/appdata`) or outside where a restore writes, a data mount another container also mounts (it or a folder inside it), or one a backed-up container shares. A backed-up container shares the data when it mounts it, or a folder inside it, read-only or writable, or when it mounts a folder holding it writable (`/` and `/mnt/user` included). A read-only mount of a folder holding the data, such as a monitor's read-only `/`, does not count, and neither does a read-only mount that every Job backing that container up excludes. A writable one counts even when excluded. The reason names the mount, says whether it is writable, and gives where the container mounts it, a Redis or Valkey server with AOF on, or a throwaway Drill Container. `DELETE /recovery/drill-targets/{id}` answers `204`, `404`, or `409` while a running Restore Drill uses the target or an interrupted drill has not yet put it back. Both `POST` and the candidates list ask Docker and may take up to 30 seconds. Replicas answer `403` to `POST` and `DELETE`, and so do AI Agent Keys.
 
-`GET /recovery/drill-targets/candidates` answers `{"available": <bool>, "candidates": [...]}`: each database container Docker reports, sorted by name, as `container_name`, `db_kind` (the database it runs), `eligible` and `reason` (why it cannot be a target, by the same checks as `POST`, or `it is already a drill target`; empty when eligible). It changes nothing. Without Docker, and on a replica, `available` is `false` and the list is empty; a Docker error answers `503`. Assistant Keys get `403`.
+`GET /recovery/drill-targets/candidates` answers `{"available": <bool>, "candidates": [...]}`: each database container Docker reports, sorted by name, as `container_name`, `db_kind` (the database it runs), `eligible` and `reason` (why it cannot be a target, by the same checks as `POST`, or `it is already a drill target`; empty when eligible). It changes nothing. Without Docker, and on a replica, `available` is `false` and the list is empty; a Docker error answers `503`. AI Agent Keys get `403`.
 
 A Job container item names one with `settings.drill_target` (a container name), only on a container item, never together with `drill_image`. A Job save answers `400` when the name is not a Drill Target, is the item itself, or is a target for another database, and when any container item is itself a Drill Target. Auto-include Jobs never add a Drill Target.
 
 A drill into a target checks it again (a target recreated since it was designated is skipped), saves each network's endpoint settings (static IPv4 and IPv6 addresses, aliases, links, driver options, MAC address and gateway priority) as Docker reports them before stopping it, stops it if it runs, and disconnects it from every network, empties its data directory, places a Redis or Valkey snapshot, starts it with no network (it stops if one is attached) and replays and probes with the target's own credentials. Afterwards, whether it passed, failed, was cancelled or timed out, it stops the target, reconnects every network with its saved settings and starts it again if it was running. A step of that clean-up that fails makes the item `failed` and says which. A target that cannot be used makes the item `skipped`, saying why, and nothing on the target changes. That includes a target that is stopped when the drill starts and has a static address on a network whose MAC address Docker does not report for a stopped container (Docker 29 reports none): the item asks you to start it, since a reconnect without its MAC would give it a new one. A PostgreSQL or MongoDB target keeps its own admin login. Its own PostgreSQL user keeps its password and attributes, and a MongoDB replay leaves out the backup's users and roles. A MongoDB dump taken from a replica set with its oplog is `skipped` for a target, because the oplog cannot be replayed with those users left out. A MySQL or MariaDB target takes the backup's users and passwords, as a real restore would. The next drill sets it up again from its own environment. A target whose filesystem has less free space than twice the dump plus 1 GiB, counting the data it holds now, is `skipped`; a drill that brings it below 512 MiB free is stopped and `failed`. If the target does not stop after the drill, it is left disconnected and the item says so. Before changing the target, Vault writes how to put it back to a file in the flash config directory, and start-up finishes the job after a crash. `DELETE` answers `409` while that record is kept.
 
-`PUT /jobs/{id}/drill-schedule` with `{"drill_schedule": "0 5 * * 0"}` sets only that field (#855), from the Disaster Recovery page: an empty string means manual drills only. It answers `200` with `job_id`, `job_name`, `enabled` and `drill_schedule`; `400` for a missing or invalid schedule, `404` for a missing Job and `422` for imported AppData Backup history. Replicas and Assistant Keys are refused.
+`PUT /jobs/{id}/drill-schedule` with `{"drill_schedule": "0 5 * * 0"}` sets only that field (#855), from the Disaster Recovery page: an empty string means manual drills only. It answers `200` with `job_id`, `job_name`, `enabled` and `drill_schedule`; `400` for a missing or invalid schedule, `404` for a missing Job and `422` for imported AppData Backup history. Replicas and AI Agent Keys are refused.
 
 Setting `restore_drills_enabled` (default `true`) turns every Restore Drill off when `false`: manual starts answer `409`, scheduled drills do nothing, Job drill schedules are kept, and the health summary leaves drills out (no drill counts and no `first_restore_drill` step). Setting it back to `true` resumes them. Other values answer `400`.
 
@@ -986,7 +986,7 @@ The response contains Job IDs, names, enabled and replicated flags, Restore Poin
 
 ### Backup Item evidence
 
-In daemon mode, Assistant Keys can use both Restore Point endpoints. Supply `item_type` (`folder`, `container` or `vm`) and the exact `item_name`. Discovery returns Restore Points in descending ID order with membership `confirmed`, `missing` or `unknown`. The default page size is 100 and the maximum is 200. Pass the response's `next_before_id` as `before_id` to read the next page. Older records can confirm a name without confirming its type.
+In daemon mode, AI Agent Keys can use both Restore Point endpoints. Supply `item_type` (`folder`, `container` or `vm`) and the exact `item_name`. Discovery returns Restore Points in descending ID order with membership `confirmed`, `missing` or `unknown`. The default page size is 100 and the maximum is 200. Pass the response's `next_before_id` as `before_id` to read the next page. Older records can confirm a name without confirming its type.
 
 Evidence for a selected point lists its Backup Chain from oldest to newest. Each step shows membership, whether restore uses its stored data and the result of a metadata probe for required data. For container Restore Points, Recovery Evidence and chain steps also report `image_format` (`digest` or `archive`) and `image_digest` when recorded; classic digest-only points require `image_ref.json` (or `image_ref.json.age`) instead of `image.tar`, and approved container restore review surfaces the same `image_format`, `image_digest`, and `pin_saved_image` effect. Deduplicated restore uses the selected point's manifest. An imported deduplicated point without a recorded parent uses its complete manifest. Vault checks the repository header and the pack range for the manifest using the local chunk index. Classic evidence checks the recorded item directory or object metadata. VM disk evidence requires a recorded object inventory. Classic Docker volume coverage is unknown without an object inventory and volume manifest. Vault reads the saved configuration and checks the volume archives during operator review. Vault reports `unknown` if a probe cannot finish within its time or object limit or if the Destination cannot provide the necessary metadata.
 
@@ -996,7 +996,7 @@ Verification shows the latest recorded mode, status and times, plus any backup-t
 
 Two optional Boolean fields give approval for a container restore. Both default to `false` and apply to all items in the request.
 
-For a container that needs an override, open **Restore** → **Container approvals** in the manual wizard. The [MCP request tool](mcp.md#migrate-restore_item-clients) and the Assistant Key REST endpoints refuse these fields.
+For a container that needs an override, open **Restore** → **Container approvals** in the manual wizard. The [MCP request tool](mcp.md#migrate-restore_item-clients) and the AI Agent Key REST endpoints refuse these fields.
 
 - `allow_host_privileges` — restore host-level settings (privileged mode, host network, IPC or PID, added capabilities, devices, host paths outside `/mnt`) from a backup this server did not make: imported or replicated.
 - `allow_unpinned_image` — for a deduplicated or classic digest-only container backup whose recorded image digest is missing locally and cannot be pulled from the registry, use the image the tag points to now.
@@ -1011,7 +1011,7 @@ For a container that needs an override, open **Restore** → **Container approva
 
 List the available backups first with `GET /storage/{id}/db-backups`.
 
-Restoring a database preserves the configured API Key and the current Assistant Key set. The daemon keeps Assistant Key revocations alongside `vault.key` so an older snapshot cannot reactivate a revoked key.
+Restoring a database preserves the configured API Key and the current AI Agent Key set. The daemon keeps AI Agent Key revocations alongside `vault.key` so an older snapshot cannot reactivate a revoked key.
 
 The response's `locked_credentials` counts restored storage destinations, replication sources and Notification Channels sealed with a different `vault.key`. See [Stored credentials and vault.key](guides/disaster-recovery.md#stored-credentials-and-vaultkey).
 
@@ -1095,21 +1095,21 @@ destination has no recovery copy and needs the original `vault.key`.
 
 ### Restore Requests
 
-In daemon mode, use `PATCH /settings/assistant-keys/{id}` from the Vault host with `{"restore_request":true}` to grant a named Assistant Key permission to prepare, follow and withdraw its own requests. Send `false` to remove the permission and keep recovery inspection. Reconnect the assistant's MCP session after changing permission.
+In daemon mode, use `PATCH /settings/assistant-keys/{id}` from the Vault host with `{"restore_request":true}` to grant a named AI Agent Key permission to prepare, follow and withdraw its own requests. Send `false` to remove the permission and keep recovery inspection. Reconnect the assistant's MCP session after changing permission.
 
-| Method | Endpoint                          | Access                                                             |
-| ------ | --------------------------------- | ------------------------------------------------------------------ |
-| POST   | `/restore-requests`               | Assistant Key with Restore Request permission                      |
-| GET    | `/restore-requests`               | Vault host operator review                                         |
-| GET    | `/restore-requests/{id}`          | Owning Assistant Key with permission or Vault host operator review |
-| POST   | `/restore-requests/{id}/withdraw` | Owning Assistant Key with permission                               |
-| POST   | `/restore-requests/{id}/review`   | Signed-in Unraid operator via the native Vault action              |
-| POST   | `/restore-requests/{id}/approve`  | Signed-in Unraid operator via the native Vault action              |
-| POST   | `/restore-runs/{runID}/stop`      | Signed-in Unraid operator via the native Vault action              |
+| Method | Endpoint                          | Access                                                            |
+| ------ | --------------------------------- | ----------------------------------------------------------------- |
+| POST   | `/restore-requests`               | AI Agent Key with Restore Request permission                      |
+| GET    | `/restore-requests`               | Vault host operator review                                        |
+| GET    | `/restore-requests/{id}`          | Owning AI Agent Key with permission or Vault host operator review |
+| POST   | `/restore-requests/{id}/withdraw` | Owning AI Agent Key with permission                               |
+| POST   | `/restore-requests/{id}/review`   | Signed-in Unraid operator via the native Vault action             |
+| POST   | `/restore-requests/{id}/approve`  | Signed-in Unraid operator via the native Vault action             |
+| POST   | `/restore-runs/{runID}/stop`      | Signed-in Unraid operator via the native Vault action             |
 
 To submit, send positive `job_id` and `restore_point_id` values, the exact `item_name`, and `write_mode` of `replace` or `merge`. Send `item_type` of `folder`, `container`, or `vm`. The default is `folder`. Omit `destination` to review the configured original location, or supply a path allowed by the alternate location policy. The request covers one whole item. Vault returns `201` with a pending `id`, `review_link`, evidence, effects, and eligibility. The link opens the review in the Unraid UI and carries no authorization. Submission performs no restore. A signed-in Unraid operator can select **Approve and run** in the review. The native Unraid action issues server-side operator proof. The daemon checks the proof and the reviewed operation before it admits the run. Enter any required Backup Passphrase in the review. The general API proxy and standalone Vault interface cannot approve a request.
 
-An exact repeat of a pending submission returns `200` with `reused: true`, the existing ID, captured review and original expiry. The response reports the working ledger. Check the initial submission for any flash persistence warning. Withdraw the pending request and submit again to capture a new review. Each Assistant Key can hold five unexpired pending requests and submit six new requests per rolling hour. Withdrawn requests count towards the rolling limit. When a new operation exceeds either limit, Vault returns `429`. Follow a pending request, withdraw one to free a pending slot, or retry after the rolling window.
+An exact repeat of a pending submission returns `200` with `reused: true`, the existing ID, captured review and original expiry. The response reports the working ledger. Check the initial submission for any flash persistence warning. Withdraw the pending request and submit again to capture a new review. Each AI Agent Key can hold five unexpired pending requests and submit six new requests per rolling hour. Withdrawn requests count towards the rolling limit. When a new operation exceeds either limit, Vault returns `429`. Follow a pending request, withdraw one to free a pending slot, or retry after the rolling window.
 
 During classic Backup Chain replay, Vault can remove earlier writes that the final listing excludes when it can read the listing and the earlier steps' indexes.
 
@@ -1226,7 +1226,7 @@ curl http://localhost:24085/api/v1/health
 
 ## AppData Backup Guided Migration
 
-All endpoints under `/api/v1/migrations/appdata` are **primary-daemon only**. Read-only replicas return `403 Forbidden`, and Assistant Keys are denied by default.
+All endpoints under `/api/v1/migrations/appdata` are **primary-daemon only**. Read-only replicas return `403 Forbidden`, and AI Agent Keys are denied by default.
 
 | Method   | Path                                                                              | Description                                                                                                                                                          |
 | -------- | --------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1254,7 +1254,7 @@ All endpoints under `/api/v1/migrations/appdata` are **primary-daemon only**. Re
 
 - `200 OK` — Operation succeeded. `POST .../complete` is idempotent once completed (`already_completed: true`).
 - `400 Bad Request` — Invalid input, unsupported artifact type, or unsafe destination path.
-- `403 Forbidden` — Called on a read-only replica or with an Assistant Key.
+- `403 Forbidden` — Called on a read-only replica or with an AI Agent Key.
 - `404 Not Found` — Session, schedule, review, or artifact not found, or auto-discovery found no local config.
 - `409 Conflict` — Naming/destination conflict (`conflicts`), operation cancelled, source unavailable, or approval mismatch/expired/consumed.
 - `422 Unprocessable Entity` — Hostile archive rejected during verification, browsing, or extraction (path traversal, symlink escape, control characters).

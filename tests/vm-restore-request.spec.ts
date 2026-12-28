@@ -90,7 +90,7 @@ for (const scenario of ['ready', 'missing chain', 'changed disk'] as const) {
     await dialog.getByRole('button', { name: 'Approve and run' }).click();
 
     if (scenario === 'changed disk') {
-      await expect(review.getByText(/Ask the assistant to prepare a new request/)).toBeVisible();
+      await expect(review.getByText(/Ask the AI agent to prepare a new request/)).toBeVisible();
       await expect(review.getByRole('button', { name: 'Approve and run' })).toHaveCount(0);
     } else {
       await expect(review.getByRole('heading', { name: 'Restore Run #54' })).toBeVisible();

@@ -10,7 +10,7 @@ import (
 	"testing"
 )
 
-// TestRestoreRequestRefusesFlashDriveBootOverwrite covers the Assistant Key
+// TestRestoreRequestRefusesFlashDriveBootOverwrite covers the AI Agent Key
 // entry point (REST and the MCP tools share the same service): a Flash Drive
 // Restore Point, legacy or scoped, can never be approved back onto /boot.
 func TestRestoreRequestRefusesFlashDriveBootOverwrite(t *testing.T) {
@@ -110,7 +110,7 @@ func TestMCPRestoreItemRefusesFlashDriveBootOverwrite(t *testing.T) {
 }
 
 // TestRestoreRequestKeepsOlderFlashPointsOffTheBootDrive is review finding 1
-// at the Assistant Key entry points (REST and MCP restore_item): a point whose
+// at the AI Agent Key entry points (REST and MCP restore_item): a point whose
 // Job item was renamed, removed or replaced by a plain folder at /boot.
 func TestRestoreRequestKeepsOlderFlashPointsOffTheBootDrive(t *testing.T) {
 	plugin := "/boot/config/plugins/vault-797-review"

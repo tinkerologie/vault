@@ -46,12 +46,12 @@ func generateKey(prefix string) (string, error) {
 var completeKey = regexp.MustCompile(apiKeyPrefix + `[A-Za-z0-9_-]{43}`)
 
 // ContainsKey reports whether s holds a Vault key, or the start of an
-// Assistant Key, and so must not be logged.
+// AI Agent Key, and so must not be logged.
 func ContainsKey(s string) bool {
 	return strings.Contains(s, AssistantKeyPrefix) || completeKey.MatchString(s)
 }
 
-// AssistantKeyDigest returns a verifier for a canonical Assistant Key.
+// AssistantKeyDigest returns a verifier for a canonical AI Agent Key.
 func AssistantKeyDigest(key string) (string, bool) {
 	suffix, ok := strings.CutPrefix(key, AssistantKeyPrefix)
 	if !ok || !validKeySuffix(suffix) {
@@ -62,7 +62,7 @@ func AssistantKeyDigest(key string) (string, bool) {
 }
 
 // IsLegacyAdminKeyWithAssistantPrefix recognizes keys that Vault generated
-// before it reserved the Assistant Key prefix.
+// before it reserved the AI Agent Key prefix.
 func IsLegacyAdminKeyWithAssistantPrefix(key string) bool {
 	return strings.HasPrefix(key, AssistantKeyPrefix) && validKeySuffix(strings.TrimPrefix(key, apiKeyPrefix))
 }

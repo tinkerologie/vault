@@ -186,7 +186,7 @@ func TestOperatorApprovesFolderRestoreOnce(t *testing.T) {
 			t.Fatalf("operator run record: %d %s", run.Code, run.Body)
 		}
 		if scoped := callRestoreRequest(server, http.MethodGet, url, loopbackPeer, assistant.Key, ""); scoped.Code != http.StatusForbidden {
-			t.Fatalf("Assistant Key reached raw run data: %d", scoped.Code)
+			t.Fatalf("AI Agent Key reached raw run data: %d", scoped.Code)
 		}
 	}
 

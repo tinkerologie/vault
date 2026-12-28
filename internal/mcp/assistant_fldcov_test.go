@@ -23,7 +23,7 @@ func TestServeAssistantRefusesRevokedKey(t *testing.T) {
 	w := httptest.NewRecorder()
 	server.ServeAssistant(w, httptest.NewRequest(http.MethodPost, "/api/v1/mcp", nil), 1, "digest", "", func() bool { return false })
 	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("revoked Assistant Key reached MCP: %d %s", w.Code, w.Body)
+		t.Fatalf("revoked AI Agent Key reached MCP: %d %s", w.Code, w.Body)
 	}
 }
 

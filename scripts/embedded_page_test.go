@@ -214,7 +214,7 @@ func TestProxyRefusesAssistantKeyBeforeForwarding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PHP proxy: %v", err)
 	}
-	if string(out) != `{"error":"Assistant Keys must connect directly to Vault"}403` {
+	if string(out) != `{"error":"AI Agent Keys must connect directly to Vault"}403` {
 		t.Fatalf("proxy result = %q", out)
 	}
 }

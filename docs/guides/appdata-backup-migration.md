@@ -4,7 +4,7 @@ Vault includes a 4-step wizard for migrating from Unraid's **AppData Backup** pl
 
 Open the wizard from the Dashboard discovery banner or from **Storage → Migrate from AppData Backup** (`#/migration`).
 
-> **Daemon-only workflow:** Guided migration works only on a primary Vault daemon. Read-only replicas and Assistant Keys cannot access migration endpoints.
+> **Daemon-only workflow:** Guided migration works only on a primary Vault daemon. Read-only replicas and AI Agent Keys cannot access migration endpoints.
 
 ---
 

@@ -85,7 +85,7 @@ func recordedItemType(point db.RestorePoint, item ItemSelection) Status {
 }
 
 // Some older folder records use the source path as the item name. Labels
-// from imported records can also contain URLs or a pasted Assistant Key.
+// from imported records can also contain URLs or a pasted AI Agent Key.
 func RedactRecoveryLabel(label string) string {
 	candidate := strings.TrimSpace(label)
 	if strings.HasPrefix(candidate, "/") || strings.Contains(candidate, "://") || strings.Contains(candidate, crypto.AssistantKeyPrefix) {

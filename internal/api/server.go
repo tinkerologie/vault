@@ -172,7 +172,7 @@ func NewServer(database *db.DB, cfg ServerConfig) *Server {
 		}
 		s.assistantRevocations = db.LoadAssistantRevocations(dir)
 		if !s.assistantRevocations.Ready() {
-			log.Print("Warning: assistant key revocation ledger unavailable; refusing Assistant Keys")
+			log.Print("Warning: assistant key revocation ledger unavailable; refusing AI Agent Keys")
 		}
 	}
 	s.router = s.setupRoutes()

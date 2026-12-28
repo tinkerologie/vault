@@ -841,7 +841,7 @@ func (h *StorageHandler) RestoreDB(w http.ResponseWriter, r *http.Request) {
 		_ = testDB.Close()
 		_ = os.Remove(tmpPath)
 		// The database driver may include bound values in errors.
-		respondError(w, http.StatusInternalServerError, "could not preserve Assistant Keys")
+		respondError(w, http.StatusInternalServerError, "could not preserve AI Agent Keys")
 		return
 	}
 	_ = testDB.Close()

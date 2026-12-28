@@ -33,7 +33,7 @@ func runMCP(ctx context.Context, command string, args []string, output io.Writer
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	endpoint := flags.String("endpoint", "", "Vault /api/v1/mcp endpoint")
-	keyFile := flags.String("key-file", "", "private file with an Assistant Key")
+	keyFile := flags.String("key-file", "", "private file with an AI Agent Key")
 	job := flags.Int64("job", 0, "Job ID")
 	point := flags.Int64("point", 0, "Restore Point ID")
 	item := flags.String("item", "", "exact Backup Item name")
@@ -57,11 +57,11 @@ func runMCP(ctx context.Context, command string, args []string, output io.Writer
 	}
 	key, err := os.ReadFile(*keyFile)
 	if err != nil {
-		return fmt.Errorf("read Assistant Key file: %w", err)
+		return fmt.Errorf("read AI Agent Key file: %w", err)
 	}
 	secret := strings.TrimSpace(string(key))
 	if _, ok := crypto.AssistantKeyDigest(secret); !ok {
-		return errors.New("provide a Vault Assistant Key in the key file")
+		return errors.New("provide a Vault AI Agent Key in the key file")
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
@@ -119,7 +119,7 @@ func drillCall(command string, job, point int64, item, kind, destination, id str
 }
 
 func writeDrillResult(output io.Writer, command string, result *mcp.CallToolResult) error {
-	const permission = "Enable Allow Restore Requests for this Assistant Key"
+	const permission = "Enable Allow Restore Requests for this AI Agent Key"
 	if result.IsError {
 		if len(result.Content) == 1 {
 			if message, ok := result.Content[0].(*mcp.TextContent); ok {

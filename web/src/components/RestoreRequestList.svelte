@@ -12,7 +12,7 @@
   let loading = $state(true)
   let error = $state('')
   let warning = $state('')
-  // Hide the panel when neither Assistant Keys nor Restore Requests exist, so
+  // Hide the panel when neither AI Agent Keys nor Restore Requests exist, so
   // standalone Unraid users aren't shown unused MCP chrome (#749).
   let hasAssistantKeys = $state(typeof api.listAssistantKeys !== 'function')
   // History requests collapse by default behind a count disclosure so backup
@@ -44,10 +44,10 @@
     }
   })
 
-  // Hide completely when empty and no Assistant Keys are configured (no errors
+  // Hide completely when empty and no AI Agent Keys are configured (no errors
   // or warnings to surface).
   const hidden = $derived(requests.length === 0 && !error && !warning && !cursor && !hasAssistantKeys)
-  // With nothing to show (when an Assistant Key exists), or when History
+  // With nothing to show (when an AI Agent Key exists), or when History
   // requests are collapsed, render as a compact one-line bar.
   const compact = $derived((requests.length === 0 || (history && !historyExpanded)) && !error && !warning)
   const countLabel = $derived(requests.length > 0 ? `${requests.length}${cursor ? '+' : ''}` : '')

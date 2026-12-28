@@ -10,7 +10,7 @@ import (
 	"github.com/tinkerologie/vault/internal/db"
 )
 
-// PUT /jobs/{id}/drill-schedule (#855): a replica and an Assistant Key are
+// PUT /jobs/{id}/drill-schedule (#855): a replica and an AI Agent Key are
 // refused; the host itself reaches it.
 func TestDrillScheduleRouteGuards(t *testing.T) {
 	const path = "/api/v1/jobs/1/drill-schedule"
@@ -21,7 +21,7 @@ func TestDrillScheduleRouteGuards(t *testing.T) {
 	srv := NewServer(testDB(t), ServerConfig{Addr: ":0"})
 	key := issueAssistantKey(t, srv, "drills").Key
 	if w := serve(srv, boundaryRequest(http.MethodPut, path, loopbackPeer, daemonHost, map[string]string{"X-API-Key": key})); w.Code != http.StatusForbidden {
-		t.Errorf("Assistant Key PUT = %d", w.Code)
+		t.Errorf("AI Agent Key PUT = %d", w.Code)
 	}
 	if w := serve(srv, boundaryRequest(http.MethodPut, path, loopbackPeer, daemonHost, nil)); w.Code != http.StatusBadRequest {
 		t.Errorf("local PUT without a body = %d %s", w.Code, w.Body)

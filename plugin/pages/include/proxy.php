@@ -9,7 +9,7 @@ function vault_proxy_error($status, $message) {
 
 // The proxy makes keyless local requests on behalf of signed-in operators.
 if (preg_match('/(?:^|,)\s*vault_ak_/', $_SERVER['HTTP_X_API_KEY'] ?? '') === 1) {
-    vault_proxy_error(403, 'Assistant Keys must connect directly to Vault');
+    vault_proxy_error(403, 'AI Agent Keys must connect directly to Vault');
 }
 
 require_once '/usr/local/emhttp/plugins/vault/include/api.php';

@@ -321,7 +321,7 @@ type accessLevel int
 const (
 	accessNone      accessLevel = iota
 	accessAPIKey                // presented the configured API key
-	accessAssistant             // presented an inspection-only Assistant Key
+	accessAssistant             // presented an inspection-only AI Agent Key
 	accessLocal                 // the daemon's own host, not a cross-origin page
 )
 
@@ -460,7 +460,7 @@ func apiKeyAuth(database *db.DB, local *localIPCache, verifier *apiKeyVerifier, 
 	}
 }
 
-// A repeated or comma-combined header mentioning an Assistant Key is ambiguous.
+// A repeated or comma-combined header mentioning an AI Agent Key is ambiguous.
 // Refuse it in the scoped branch instead of treating it as keyless local access.
 func presentedAssistantKey(values []string) (string, bool) {
 	for _, value := range values {
