@@ -13,6 +13,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"maps"
 	"net/http"
 	"net/url"
 	"path"
@@ -78,6 +79,7 @@ type GDriveAdapter struct {
 	cacheMu sync.Mutex
 	dirIDs  map[string][]string // by full path, base included
 	fileIDs map[string]string   // by full path, base included
+	writing map[string]bool     // IDs of the folders that this adapter claimed
 }
 
 type gdriveFile struct {
@@ -99,8 +101,22 @@ func (f gdriveFile) info(p string) FileInfo {
 
 // gdriveFolders makes a check of a folder and the change that follows one step,
 // for every adapter in this process: Drive would accept a second folder of the
-// same name.
-var gdriveFolders sync.Mutex
+// same name. It also keeps one adapter from trashing the folder that another one
+// writes to. The answers of Google do not prevent that: a file that was uploaded
+// into a folder in the trash is not always marked as trashed.
+//
+// step is held during calls to Google. mu guards the maps and never is, so that
+// Close does not wait for the calls of another adapter.
+var gdriveFolders = struct {
+	step    chan struct{}
+	mu      sync.Mutex
+	writers map[string]map[*GDriveAdapter]bool // by folder ID
+	trashed map[string]time.Time               // by folder ID, for searches that lag behind
+}{step: make(chan struct{}, 1), writers: map[string]map[*GDriveAdapter]bool{}, trashed: map[string]time.Time{}}
+
+// gdriveTrashedFor is how long a folder that Vault trashed is not written to,
+// although a search still finds it.
+const gdriveTrashedFor = 10 * time.Minute
 
 // NewGDriveAdapter validates the config. It does not connect.
 func NewGDriveAdapter(cfg GDriveConfig) (*GDriveAdapter, error) {
@@ -124,14 +140,43 @@ func NewGDriveAdapter(cfg GDriveConfig) (*GDriveAdapter, error) {
 			return d + jitteredBackoff(RetryPolicy{BaseDelay: time.Second}, 1)
 		},
 		ctx: ctx, cancel: cancel,
-		dirIDs: map[string][]string{}, fileIDs: map[string]string{},
+		dirIDs: map[string][]string{}, fileIDs: map[string]string{}, writing: map[string]bool{},
 	}, nil
 }
 
 // Close stops every transfer of this adapter.
 func (g *GDriveAdapter) Close() error {
 	g.cancel()
+	gdriveFolders.mu.Lock()
+	defer gdriveFolders.mu.Unlock()
+	g.cacheMu.Lock()
+	defer g.cacheMu.Unlock()
+	for id := range g.writing {
+		g.release(id)
+	}
 	return nil
+}
+
+// lockFolders starts a step on folders, unless ctx or the adapter ends first.
+func (g *GDriveAdapter) lockFolders(ctx context.Context) (unlock func(), err error) {
+	select {
+	case gdriveFolders.step <- struct{}{}:
+		return func() { <-gdriveFolders.step }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-g.ctx.Done():
+		return nil, g.ctx.Err()
+	}
+}
+
+// release gives up the claim on a folder. The caller holds gdriveFolders.mu and
+// cacheMu.
+func (g *GDriveAdapter) release(id string) {
+	delete(g.writing, id)
+	delete(gdriveFolders.writers[id], g)
+	if len(gdriveFolders.writers[id]) == 0 {
+		delete(gdriveFolders.writers, id)
+	}
 }
 
 // gdriveSegments cleans p and splits it. The rules are the same on every
@@ -292,27 +337,29 @@ func (g *GDriveAdapter) foldersNamed(ctx context.Context, parents []string, name
 }
 
 // folder returns the IDs of the folders at dir, which holds the base. A missing
-// one is made when create is set, and is fs.ErrNotExist otherwise.
+// one is made when create is set, and is fs.ErrNotExist otherwise. With create,
+// the adapter also claims the folders until it closes.
 func (g *GDriveAdapter) folder(ctx context.Context, dir []string, create bool) ([]string, error) {
 	ids := []string{"root"}
 	for i, name := range dir {
 		key := strings.Join(dir[:i+1], "/")
 		g.cacheMu.Lock()
 		known := g.dirIDs[key]
+		if create && known != nil && !g.writing[known[0]] {
+			known = nil // remembered from a read, and maybe trashed since
+		}
 		g.cacheMu.Unlock()
 		if known != nil {
 			ids = known
 			continue
 		}
-		found, err := g.foldersNamed(ctx, ids, name)
+		search := g.foldersNamed
+		if create {
+			search = g.claimFolder
+		}
+		found, err := search(ctx, ids, name)
 		if err != nil {
 			return nil, err
-		}
-		if len(found) == 0 && create {
-			found, err = g.makeFolder(ctx, ids, name)
-			if err != nil {
-				return nil, err
-			}
 		}
 		if len(found) == 0 {
 			return nil, fmt.Errorf("google drive: folder %s: %w", key, fs.ErrNotExist)
@@ -325,13 +372,45 @@ func (g *GDriveAdapter) folder(ctx context.Context, dir []string, create bool) (
 	return ids, nil
 }
 
-func (g *GDriveAdapter) makeFolder(ctx context.Context, parents []string, name string) ([]string, error) {
-	gdriveFolders.Lock()
-	defer gdriveFolders.Unlock()
-	// Another upload can have made it since.
-	if found, err := g.foldersNamed(ctx, parents, name); err != nil || len(found) > 0 {
-		return found, err
+// claimFolder finds or makes a folder to write to, and claims it.
+func (g *GDriveAdapter) claimFolder(ctx context.Context, parents []string, name string) ([]string, error) {
+	unlock, err := g.lockFolders(ctx)
+	if err != nil {
+		return nil, err
 	}
+	defer unlock()
+	found, err := g.foldersNamed(ctx, parents, name)
+	if err != nil {
+		return nil, err
+	}
+	gdriveFolders.mu.Lock()
+	found = slices.DeleteFunc(found, func(id string) bool {
+		return time.Since(gdriveFolders.trashed[id]) < gdriveTrashedFor
+	})
+	gdriveFolders.mu.Unlock()
+	if len(found) == 0 {
+		if found, err = g.makeFolder(ctx, parents, name); err != nil {
+			return nil, err
+		}
+	}
+	gdriveFolders.mu.Lock()
+	defer gdriveFolders.mu.Unlock()
+	g.cacheMu.Lock()
+	defer g.cacheMu.Unlock()
+	if ctx.Err() != nil || g.ctx.Err() != nil {
+		return nil, context.Canceled // Close has given up the claims
+	}
+	for _, id := range found {
+		g.writing[id] = true
+		if gdriveFolders.writers[id] == nil {
+			gdriveFolders.writers[id] = map[*GDriveAdapter]bool{}
+		}
+		gdriveFolders.writers[id][g] = true
+	}
+	return found, nil
+}
+
+func (g *GDriveAdapter) makeFolder(ctx context.Context, parents []string, name string) ([]string, error) {
 	var made gdriveFile
 	err := g.call(ctx, http.MethodPost, gdriveAPI+"/files?fields="+url.QueryEscape(gdriveFields),
 		map[string]any{"name": name, "mimeType": gdriveFolderType, "parents": parents[:1]}, &made)
@@ -727,14 +806,17 @@ func (g *GDriveAdapter) Delete(p string) error {
 // RemoveEmptyDir removes the folder at p when it holds nothing that Vault can
 // see. Drive deletes a folder with its content, and the drive.file scope hides
 // files that the user put there. So the folder goes to the trash, where it can
-// be restored from.
+// be restored from. A folder that another adapter writes to counts as not empty.
 func (g *GDriveAdapter) RemoveEmptyDir(p string) error {
 	dir, name, err := g.split(p)
 	if err != nil {
 		return err
 	}
-	gdriveFolders.Lock()
-	defer gdriveFolders.Unlock()
+	unlock, err := g.lockFolders(g.ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	return g.fresh(func() error {
 		folders, err := g.folder(g.ctx, append(slices.Clone(dir), name), false)
 		if err != nil {
@@ -744,10 +826,25 @@ func (g *GDriveAdapter) RemoveEmptyDir(p string) error {
 		if err != nil {
 			return err
 		}
-		if len(inside) > 0 {
+		gdriveFolders.mu.Lock()
+		used := slices.ContainsFunc(folders, func(id string) bool {
+			writers := gdriveFolders.writers[id]
+			return len(writers) > 1 || (len(writers) == 1 && !writers[g])
+		})
+		gdriveFolders.mu.Unlock()
+		if len(inside) > 0 || used {
 			return fmt.Errorf("google drive: remove %s: %w", p, syscall.ENOTEMPTY)
 		}
 		g.dropCache()
+		gdriveFolders.mu.Lock()
+		maps.DeleteFunc(gdriveFolders.trashed, func(_ string, at time.Time) bool { return time.Since(at) >= gdriveTrashedFor })
+		g.cacheMu.Lock()
+		for _, id := range folders {
+			gdriveFolders.trashed[id] = time.Now()
+			g.release(id)
+		}
+		g.cacheMu.Unlock()
+		gdriveFolders.mu.Unlock()
 		for _, id := range folders {
 			if err := g.call(g.ctx, http.MethodPatch, gdriveAPI+"/files/"+url.PathEscape(id), map[string]any{"trashed": true}, nil); err != nil && !IsNotExist(err) {
 				return fmt.Errorf("remove %s: %w", p, err)

@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -37,6 +38,7 @@ type fakeDrive struct {
 	grants  int
 	// hook answers a request in place of the fake when it returns true.
 	hook func(w http.ResponseWriter, r *http.Request) bool
+	no   int64
 	// about is the storageQuota that Google reports.
 	about string
 }
@@ -53,8 +55,12 @@ type fakeDriveUpload struct {
 	body             []byte
 }
 
+// fakeDrives numbers the fakes, because the adapters share what they know of a
+// folder ID.
+var fakeDrives atomic.Int64
+
 func newFakeDrive(t *testing.T) *fakeDrive {
-	return &fakeDrive{t: t, now: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), files: map[string]*fakeDriveFile{}, uploads: map[string]*fakeDriveUpload{}}
+	return &fakeDrive{t: t, no: fakeDrives.Add(1), now: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), files: map[string]*fakeDriveFile{}, uploads: map[string]*fakeDriveUpload{}}
 }
 
 // RoundTrip lets the fake stand in for every Google host.
@@ -86,7 +92,7 @@ func (d *fakeDrive) adapter(cfg GDriveConfig) *GDriveAdapter {
 func (d *fakeDrive) add(parent, name, mime string, body []byte) *fakeDriveFile {
 	d.seq++
 	d.now = d.now.Add(time.Second)
-	f := &fakeDriveFile{id: fmt.Sprintf("f%03d", d.seq), name: name, parent: parent, mime: mime, body: body, created: d.now}
+	f := &fakeDriveFile{id: fmt.Sprintf("d%df%03d", d.no, d.seq), name: name, parent: parent, mime: mime, body: body, created: d.now}
 	d.files[f.id] = f
 	return f
 }
@@ -460,6 +466,82 @@ func TestGDriveRemoveEmptyDir(t *testing.T) {
 	gdriveWrite(t, g, "job/run/f", "again")
 	if got := gdriveRead(t, g, "job/run/f"); got != "again" {
 		t.Errorf("read %q", got)
+	}
+}
+
+// A backup and the cleanup of a deleted Job can work on one folder at the same
+// time (#1101).
+func TestGDriveKeepsAFolderThatIsWrittenTo(t *testing.T) {
+	d := newFakeDrive(t)
+	backup, cleanup := d.adapter(GDriveConfig{}), d.adapter(GDriveConfig{})
+	gdriveWrite(t, cleanup, "job/old", "x")
+	// The backup knows the folder from a read, which claims nothing.
+	if _, err := backup.List("job"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanup.Delete("job/old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanup.RemoveEmptyDir("job"); err != nil {
+		t.Fatal(err)
+	}
+	gdriveWrite(t, backup, "job/new", "x")
+	if len(d.named("new")) != 1 {
+		t.Fatal("the file went into the trash")
+	}
+	// Now it writes to the folder, also when a search does not show its file yet.
+	if err := backup.Delete("job/new"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanup.RemoveEmptyDir("job"); !errors.Is(err, syscall.ENOTEMPTY) {
+		t.Fatalf("a folder in use: %v", err)
+	}
+	gdriveWrite(t, backup, "job/new", "x")
+	if len(d.named("new")) != 1 {
+		t.Fatal("the file went into the trash")
+	}
+	if err := backup.Delete("job/new"); err != nil {
+		t.Fatal(err)
+	}
+	_ = backup.Close()
+	if err := cleanup.RemoveEmptyDir("job"); err != nil {
+		t.Fatalf("a folder that nothing uses any more: %v", err)
+	}
+	// A search that lags behind still finds the folder in the trash.
+	for _, f := range d.files {
+		f.trashed = false
+	}
+	old := d.named("job")
+	next := d.adapter(GDriveConfig{})
+	gdriveWrite(t, next, "job/late", "x")
+	if len(d.named("job")) != len(old)+1 {
+		t.Error("the file went into a folder that Vault had trashed")
+	}
+}
+
+// Google can take minutes to answer one adapter. The others still close, and stop
+// waiting for their turn.
+func TestGDriveCloseDoesNotWaitForAnotherAdapter(t *testing.T) {
+	d := newFakeDrive(t)
+	idle, waiting := d.adapter(GDriveConfig{}), d.adapter(GDriveConfig{})
+	gdriveWrite(t, idle, "job/a", "x")
+	gdriveFolders.step <- struct{}{} // another adapter is in a call
+	defer func() { <-gdriveFolders.step }()
+	wrote := make(chan error, 1)
+	go func() { wrote <- waiting.Write("job/b", strings.NewReader("x")) }()
+	closed := make(chan struct{})
+	go func() { _, _ = idle.Close(), waiting.Close(); close(closed) }()
+	for range 2 {
+		select {
+		case <-closed:
+			closed = nil
+		case err := <-wrote:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("Write = %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("still waiting")
+		}
 	}
 }
 

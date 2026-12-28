@@ -2354,6 +2354,12 @@ func (r *Runner) uploadStagedFilesTo(ctx context.Context, open func() (storage.A
 	// operation blocked acquiring a pooled connection unblocks promptly.
 	stopOnCancel := context.AfterFunc(ctx, func() { storage.CloseAdapter(adapter) })
 	defer stopOnCancel()
+	// The cleanup opens an adapter of its own. Google Drive does not remove a
+	// folder that another adapter still writes to, so this one closes first.
+	cleanup := func(written map[string]string) {
+		storage.CloseAdapter(adapter)
+		r.cleanupPartialUploads(open, runID, itemName, storagePath, written)
+	}
 
 	entries, err := os.ReadDir(tmpDir)
 	if err != nil {
@@ -2470,12 +2476,12 @@ func (r *Runner) uploadStagedFilesTo(ctx context.Context, open func() (storage.A
 	wg.Wait()
 	if firstErr != nil {
 		uploadPhase.end(firstErr, uploadTotals())
-		r.cleanupPartialUploads(open, runID, itemName, storagePath, checksums)
+		cleanup(checksums)
 		return nil, firstErr
 	}
 	if ctx.Err() != nil {
 		uploadPhase.end(ctx.Err(), uploadTotals())
-		r.cleanupPartialUploads(open, runID, itemName, storagePath, checksums)
+		cleanup(checksums)
 		return nil, fmt.Errorf("upload cancelled: %w", ctx.Err())
 	}
 
@@ -2499,7 +2505,7 @@ func (r *Runner) uploadStagedFilesTo(ctx context.Context, open func() (storage.A
 		reportVerify()
 		failVerify := func(err error) error {
 			verifyPhase.end(err, map[string]any{"bytes_read": verifiedBytes})
-			r.cleanupPartialUploads(open, runID, itemName, storagePath, checksums)
+			cleanup(checksums)
 			return err
 		}
 		for fileName, expectedHash := range checksums {
