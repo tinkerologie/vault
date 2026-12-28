@@ -65,6 +65,17 @@ func (f *fakeDockerTwoVolumes) serve(name, configSrc, mediaSrc string) http.Hand
 
 func runTwoVolumeContainerBackup(t *testing.T, configSrc, mediaSrc, chain string, imageSize int, between func()) (db.JobRun, *db.DB, string) {
 	t.Helper()
+	var steps []func()
+	if between != nil {
+		steps = append(steps, between)
+	}
+	return runTwoVolumeContainerSteps(t, configSrc, mediaSrc, chain, "none", "none", imageSize, steps...)
+}
+
+// runTwoVolumeContainerSteps backs the container up once, and again after each of
+// steps.
+func runTwoVolumeContainerSteps(t *testing.T, configSrc, mediaSrc, chain, compression, encryption string, imageSize int, steps ...func()) (db.JobRun, *db.DB, string) {
+	t.Helper()
 	fake := &fakeDockerTwoVolumes{t: t, imageSize: imageSize}
 	srv := httptest.NewServer(fake.serve("plex", configSrc, mediaSrc))
 	t.Cleanup(srv.Close)
@@ -75,6 +86,11 @@ func runTwoVolumeContainerBackup(t *testing.T, configSrc, mediaSrc, chain string
 
 	r, d := newTestRunner(t)
 	r.serverKey = make([]byte, 32)
+	if encryption != "none" {
+		if err := d.SetSetting("encryption_passphrase", "zz-test-passphrase"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	storageRoot := t.TempDir()
 	cfg, _ := json.Marshal(map[string]string{"path": storageRoot})
 	destID, err := d.CreateStorageDestination(db.StorageDestination{Name: "ct858-" + nextUniqueRunner(t), Type: "local", Config: string(cfg)})
@@ -83,7 +99,7 @@ func runTwoVolumeContainerBackup(t *testing.T, configSrc, mediaSrc, chain string
 	}
 	jobID, err := d.CreateJob(db.Job{
 		Name: "ct858-" + nextUniqueRunner(t), StorageDestID: destID, BackupTypeChain: chain,
-		Enabled: true, Compression: "none", Encryption: "none", ContainerMode: "one_by_one", VerifyBackup: true,
+		Enabled: true, Compression: compression, Encryption: encryption, ContainerMode: "one_by_one", VerifyBackup: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -93,8 +109,8 @@ func runTwoVolumeContainerBackup(t *testing.T, configSrc, mediaSrc, chain string
 		t.Fatal(err)
 	}
 	r.RunJob(jobID)
-	if between != nil {
-		between()
+	for _, step := range steps {
+		step()
 		r.RunJob(jobID)
 	}
 	runs, err := d.GetJobRuns(jobID, 1)
@@ -298,8 +314,8 @@ func TestClassifyContainerDrillFileAndStepDownload(t *testing.T) {
 		{"image.tar", drillFileSkip, ""},
 		{"image.tar.gz", drillFileSkip, ""},
 		{"image.tar.zst.age", drillFileSkip, ""},
-		{"volume_0.tar.listing.json", drillFileSkip, ""},
-		{"volume_0.tar.zst.listing.json.age", drillFileSkip, ""},
+		{"volume_0.tar.listing.json", drillFileListing, "volume_0.tar"},
+		{"volume_0.tar.zst.listing.json.age", drillFileListing, "volume_0.tar"},
 		{"volume_0.tar.index.json", drillFileSkip, ""},
 		{"volume_0.tar.gz.index.json.age", drillFileSkip, ""},
 		{"volume_0.tar", drillFileVolume, "volume_0.tar"},
@@ -331,7 +347,7 @@ func TestClassifyContainerDrillFileAndStepDownload(t *testing.T) {
 		{Destination: "", BackedUp: true, Archive: "ignored.tar"},
 		{Destination: "/config", BackedUp: true, Archive: "volume_0.tar.zst"},
 	}
-	sd := buildContainerStepDownload(entries, nil, vols, nil)
+	sd := buildContainerStepDownload(entries, nil, vols, nil, nil)
 	if sd.BaseBytes != 400 { // config.json (100) + volume_unmapped.tar (300)
 		t.Fatalf("sd.BaseBytes = %d, want 400", sd.BaseBytes)
 	}
@@ -460,7 +476,7 @@ func TestBuildContainerStepDownloadExcludesDatabaseDumpsFromMergeBytes(t *testin
 		{Path: "job/run/app/volume_0.tar.zst", Size: 5000},
 		{Path: "job/run/app/volume_unmapped.tar.zst", Size: 700},
 	}
-	sd := buildContainerStepDownload(entries, nil, vols, nil)
+	sd := buildContainerStepDownload(entries, nil, vols, nil, nil)
 	wantBase := int64(200 + 150 + 100 + 16*giB + 80 + 700)
 	if sd.BaseBytes != wantBase {
 		t.Fatalf("BaseBytes = %d, want %d", sd.BaseBytes, wantBase)

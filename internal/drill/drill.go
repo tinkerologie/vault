@@ -62,13 +62,13 @@ type Listing struct {
 	Files []engine.TarIndexEntry
 	// DownloadBytes is what the restore downloads before extracting: the
 	// classic archives of every chain step that holds the item. For a classic
-	// container item this excludes the saved image and sidecars; when
+	// container item this excludes the saved image and unused sidecars; when
 	// DownloadSteps is populated, DownloadBytesFor narrows it further to the
 	// volume archives that hold the planned paths. A deduplicated restore
 	// streams chunks and downloads nothing first.
 	DownloadBytes int64
 	// DownloadSteps records each classic container chain step's downloadable
-	// files (always-fetched metadata/base bytes and per-volume archives) so
+	// files (always-fetched metadata/base bytes, per-volume archives and their listings) so
 	// DownloadBytesFor budgets only the archives selected for the drill (#858).
 	DownloadSteps []StepDownload
 	// Dump is the item's Database Dump artefact as the backup recorded it,
@@ -81,7 +81,8 @@ type Listing struct {
 type StepDownload struct {
 	// BaseBytes is the size of files the drill always fetches for this step
 	// (config.json, volumes.json, other metadata, Database Dumps, and any
-	// volume archive not mapped by volumes.json).
+	// volume archive not mapped by volumes.json, with its listing if the merge
+	// needs it).
 	BaseBytes int64
 	// MergeBytes is the subset of BaseBytes that MergeContainerChainStagingSelected
 	// writes to staging/merged during a selective chain merge (config.json,
@@ -91,11 +92,12 @@ type StepDownload struct {
 	// AllDestinations lists every mount destination in the step's volumes.json
 	// so nested mounts route paths to the deepest containing destination.
 	AllDestinations []string
-	// Volumes lists each mapped volume archive and its stored size.
+	// Volumes lists each mapped volume archive, and the listings that the drill
+	// fetches with them, with the stored size.
 	Volumes []VolumeDownload
 }
 
-// VolumeDownload is one mapped volume archive in a classic container step.
+// VolumeDownload is one mapped volume archive, or the listing beside it, in a classic container step.
 type VolumeDownload struct {
 	// Destinations are the mounts that the backup restores from the archive: more
 	// than one when a source is mounted twice, and none for one that no mount needs.
