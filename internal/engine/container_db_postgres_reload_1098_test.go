@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"io"
 	"maps"
 	"path/filepath"
 	"regexp"
@@ -350,5 +351,20 @@ func TestPostgresReloadUndoKeepsADatabaseClosed(t *testing.T) {
 	}
 	if !s.closed["app"] || s.closed["postgres"] {
 		t.Errorf("closed = %v", s.closed)
+	}
+}
+
+// A dropped statement goes with all its lines, and a value of any length ends
+// where it ends.
+func TestPGReloadFilterFollowsValues(t *testing.T) {
+	t.Parallel()
+	long := strings.Repeat("x", 70<<10)
+	in := "ALTER ROLE app SET application_name TO 'one\nCREATE ROLE app;\n" + long + "\nit''s' ;\n" +
+		"ALTER ROLE other SET application_name TO '" + long + "';\n" +
+		"CREATE ROLE app;\nCREATE ROLE other;\n"
+	want := "ALTER ROLE other SET application_name TO '" + long + "';\nCREATE ROLE other;\n"
+	got, err := io.ReadAll(newPGReloadFilter(strings.NewReader(in), []string{"app"}, nil))
+	if err != nil || string(got) != want {
+		t.Errorf("err = %v, got %d bytes, want %d", err, len(got), len(want))
 	}
 }

@@ -1531,6 +1531,8 @@ type pgBootstrapFilter struct {
 	// dropTemplate1 leaves out the part of the script that fills template1.
 	dropTemplate1 bool
 	inTemplate1   bool
+	// dropping is set inside a value that a dropped statement opened.
+	dropping bool
 }
 
 // pgDollarTag matches a dollar-quote delimiter: $$ or $tag$.
@@ -1626,17 +1628,14 @@ func (f *pgBootstrapFilter) Read(p []byte) (int, error) {
 			// A line longer than the buffer is never one of the short
 			// statements dropped; it passes in pieces.
 			f.midLine = true
-			if !f.inCopy {
-				f.scan(chunk)
-			}
-			if f.inTemplate1 {
+			if f.scanPiece(chunk) {
 				continue
 			}
 			f.pending = append(f.pending[:0], chunk...)
 			continue
 		}
 		f.midLine = false
-		if !lineStart && f.inTemplate1 {
+		if !lineStart && f.scanPiece(chunk) {
 			f.err = err
 			continue
 		}
@@ -1653,6 +1652,17 @@ func (f *pgBootstrapFilter) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+// scanPiece scans a part of a line that is longer than the buffer, and reports
+// whether it is dropped.
+func (f *pgBootstrapFilter) scanPiece(chunk []byte) bool {
+	skip := f.inTemplate1 || f.dropping
+	if !f.inCopy {
+		f.scan(chunk)
+	}
+	f.dropping = f.dropping && (f.inDollar || f.inSingle)
+	return skip
+}
+
 // drop reports whether a whole line is dropped, tracking COPY data blocks,
 // whose rows are never statements.
 func (f *pgBootstrapFilter) drop(chunk []byte) bool {
@@ -1664,8 +1674,7 @@ func (f *pgBootstrapFilter) drop(chunk []byte) bool {
 		return f.inTemplate1
 	}
 	if f.inDollar || f.inSingle {
-		f.scan(line)
-		return f.inTemplate1
+		return f.scanPiece(line)
 	}
 	if bytes.HasPrefix(line, []byte("COPY ")) && bytes.HasSuffix(line, []byte(" FROM stdin;")) {
 		f.inCopy = true
@@ -1685,21 +1694,14 @@ func (f *pgBootstrapFilter) drop(chunk []byte) bool {
 	if f.statement != nil {
 		f.statement(string(line))
 	}
-	for _, l := range f.lines {
-		if bytes.Equal(line, l) {
-			return true
-		}
-	}
-	for _, pre := range f.prefixes {
-		if bytes.HasPrefix(line, pre) || bytes.Equal(line, bytes.TrimSuffix(pre, []byte(" "))) {
-			return true
-		}
-	}
-	if f.grantsMember(string(line)) {
-		return true
-	}
+	dropped := slices.ContainsFunc(f.lines, func(l []byte) bool { return bytes.Equal(line, l) }) ||
+		slices.ContainsFunc(f.prefixes, func(pre []byte) bool {
+			return bytes.HasPrefix(line, pre) || bytes.Equal(line, bytes.TrimSuffix(pre, []byte(" ")))
+		}) || f.grantsMember(string(line))
 	f.scan(line)
-	return false
+	// A value can go on over the next lines.
+	f.dropping = dropped && (f.inDollar || f.inSingle)
+	return dropped
 }
 
 // grantsMember reports whether a line makes one of members a member of another,
