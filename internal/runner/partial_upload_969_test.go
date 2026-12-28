@@ -122,6 +122,34 @@ func TestCancelledUploadLeavesNoPartialFile(t *testing.T) {
 	}
 }
 
+// The cleanup of a failed upload starts when the upload has closed its adapter,
+// which can otherwise keep the folder in use (#1101).
+func TestFailedUploadClosesBeforeCleanup(t *testing.T) {
+	f := newRunFolderFixture(t, "drive-job")
+	store := dedup.NewFakeAdapter()
+	var opened []*poolAdapter
+	open := func() (storage.Adapter, error) {
+		a := &poolAdapter{FakeAdapter: store}
+		if len(opened) == 0 {
+			a.onWrite = func(*poolAdapter, string, func() (io.ReadCloser, error)) error { return errors.New("no space") }
+		} else if !opened[0].isClosed() {
+			t.Error("the cleanup started while the upload held its adapter")
+		}
+		opened = append(opened, a)
+		return a, nil
+	}
+	stage := t.TempDir()
+	if err := os.WriteFile(filepath.Join(stage, "a.tar"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.r.uploadStagedFilesTo(t.Context(), open, f.runID, stage, f.dest, "drive-job/run/a", false, "", "none", "folder", "a", 1); err == nil {
+		t.Fatal("want the upload to fail")
+	}
+	if len(opened) != 2 {
+		t.Errorf("%d adapters opened, want one for the upload and one for the cleanup", len(opened))
+	}
+}
+
 func runtimeGosched() { runtime.Gosched() }
 
 func TestCleanupPartialUploadsEdges(t *testing.T) {
