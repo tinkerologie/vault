@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	containertypes "github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 )
 
@@ -18,12 +19,23 @@ type copyDocker1096 struct {
 	*fakeDocker458
 	daemon  *restoreDaemon458
 	err     error
+	links   map[string]bool
 	dir     string
 	name    string
 	mode    int64
 	content string
 	copies  int
 	late    bool // copied after the container started
+}
+
+func (c *copyDocker1096) ContainerStatPath(_ context.Context, _ string, o client.ContainerStatPathOptions) (client.ContainerStatPathResult, error) {
+	switch {
+	case o.Path == "/missing":
+		return client.ContainerStatPathResult{}, errors.New("no such directory")
+	case c.links[o.Path]:
+		return client.ContainerStatPathResult{Stat: containertypes.PathStat{Mode: os.ModeSymlink | 0o777}}, nil
+	}
+	return client.ContainerStatPathResult{Stat: containertypes.PathStat{Mode: os.ModeDir | 0o755}}, nil
 }
 
 func (c *copyDocker1096) CopyToContainer(_ context.Context, _ string, o client.CopyToContainerOptions) (client.CopyToContainerResult, error) {
@@ -81,6 +93,14 @@ func TestRestoreOfRedisWithoutADataMount(t *testing.T) {
 			m["Config"].(map[string]any)["Cmd"] = []string{"valkey-server", "--appendonly", "yes"}
 		}, warning: "AOF"},
 		{name: "Docker refuses", change: func(m map[string]any, _ string) { m["Mounts"] = []any{} }, copyErr: errors.New("no space left"), warning: "no space left"},
+		{name: "data directory behind a link", change: func(m map[string]any, _ string) {
+			m["Mounts"] = []any{}
+			m["Config"].(map[string]any)["Cmd"] = []string{"valkey-server", "--dir", "/link/redis"}
+		}, warning: "/link in the container is a link"},
+		{name: "no data directory", change: func(m map[string]any, _ string) {
+			m["Mounts"] = []any{}
+			m["Config"].(map[string]any)["Cmd"] = []string{"valkey-server", "--dir", "/missing"}
+		}, warning: "no such directory"},
 		{name: "damaged dump", change: func(m map[string]any, _ string) { m["Mounts"] = []any{} }, dump: "REDIS0011 not a snapshot", warning: "was not loaded"},
 		{name: "configuration only in the image", change: func(m map[string]any, dir string) {
 			m["Mounts"] = bind(dir)
@@ -112,7 +132,7 @@ func TestRestoreOfRedisWithoutADataMount(t *testing.T) {
 				tc.change(m, fx.volDir)
 			})
 			f, d := newRestoreDaemon458()
-			c := &copyDocker1096{fakeDocker458: f, daemon: d, err: tc.copyErr}
+			c := &copyDocker1096{fakeDocker458: f, daemon: d, err: tc.copyErr, links: map[string]bool{"/link": true}}
 			warnings := &RestoreWarnings{}
 			item := BackupItem{Name: "valkey", Settings: map[string]any{}}
 			ctx := WithRestoreWarnings(sameServerRestore(t), warnings)

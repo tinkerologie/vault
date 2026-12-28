@@ -635,6 +635,9 @@ func (m *mockDockerClient) ContainerCreate(ctx context.Context, _ client.Contain
 	}
 	return client.ContainerCreateResult{}, errors.New("mockDockerClient: ContainerCreate not implemented")
 }
+func (m *mockDockerClient) ContainerStatPath(context.Context, string, client.ContainerStatPathOptions) (client.ContainerStatPathResult, error) {
+	return client.ContainerStatPathResult{}, errors.New("mockDockerClient: ContainerStatPath not implemented")
+}
 func (m *mockDockerClient) CopyToContainer(context.Context, string, client.CopyToContainerOptions) (client.CopyToContainerResult, error) {
 	return client.CopyToContainerResult{}, errors.New("mockDockerClient: CopyToContainer not implemented")
 }

@@ -972,6 +972,17 @@ func (h *ContainerHandler) copyDumpIntoContainer(ctx context.Context, containerI
 			return fmt.Sprintf("the data directory %s is kept in memory", layout.Dir)
 		}
 	}
+	// Docker follows a link in the image, which can lead into a mount that the
+	// restore left alone. The container has not started, so nothing changes it.
+	for dir := layout.Dir; dir != "/"; dir = path.Dir(dir) {
+		stat, err := h.cli.ContainerStatPath(ctx, containerID, client.ContainerStatPathOptions{Path: dir})
+		if err != nil {
+			return fmt.Sprintf("checking %s in the container failed: %v", dir, err)
+		}
+		if !stat.Stat.Mode.IsDir() {
+			return fmt.Sprintf("%s in the container is a link or not a directory", dir)
+		}
+	}
 	// The archive has to name the size first, so the snapshot is read twice.
 	size, err := validatedRDB(ctx, dumpPath, io.Discard)
 	if err != nil {
