@@ -3,7 +3,8 @@ package drill
 import "github.com/tinkerologie/vault/internal/engine"
 
 // TotalBytes returns the stored size of every drill-eligible file in s (base
-// metadata plus all mapped volume archives, excluding image.tar and sidecars).
+// metadata, all mapped volume archives and the listings fetched with them,
+// excluding image.tar and other sidecars).
 func (s StepDownload) TotalBytes() int64 {
 	total := max(s.BaseBytes, 0)
 	for _, v := range s.Volumes {
@@ -14,8 +15,8 @@ func (s StepDownload) TotalBytes() int64 {
 
 // DownloadBytesFor returns the archived bytes a drill will download to extract
 // paths (#858). When DownloadSteps is populated (classic container items), only
-// each step's base files and the volume archives selected by paths are counted;
-// otherwise it falls back to DownloadBytes.
+// each step's base files and the volume archives selected by paths, with their
+// listings, are counted; otherwise it falls back to DownloadBytes.
 func (l Listing) DownloadBytesFor(paths []string) int64 {
 	if len(l.DownloadSteps) == 0 {
 		return max(l.DownloadBytes, 0)

@@ -47,12 +47,15 @@ const (
 	drillFileSkip drillFileKind = iota
 	drillFileBase
 	drillFileVolume
+	drillFileListing
 )
 
 // classifyContainerDrillFile classifies one stored file of a classic container
 // Restore Point for an isolated Restore Drill (#858):
 //
-//   - image.tar* and per-volume listing/index sidecars are skipped;
+//   - image.tar* and per-volume index sidecars are skipped;
+//   - listing sidecars return drillFileListing with the ".tar" base name of
+//     their archive;
 //   - volume_*.tar* archives return drillFileVolume with their ".tar" base
 //     name (matching engine.TarBaseName and volumes.json);
 //   - everything else (config.json, volumes.json, template.xml,
@@ -60,7 +63,10 @@ const (
 //     drillFileBase.
 func classifyContainerDrillFile(base string) (drillFileKind, string) {
 	plain := strings.TrimSuffix(base, ".age")
-	if strings.HasSuffix(plain, engine.ListingSuffix) || strings.HasSuffix(plain, engine.IndexSuffix) {
+	if archive, ok := strings.CutSuffix(plain, engine.ListingSuffix); ok {
+		return drillFileListing, engine.TarBaseName(archive)
+	}
+	if strings.HasSuffix(plain, engine.IndexSuffix) {
 		return drillFileSkip, ""
 	}
 	tarBase := engine.TarBaseName(plain)
@@ -110,7 +116,8 @@ func isChainMergeSidecar(base string) bool {
 // buildContainerStepDownload computes the drill download breakdown for one
 // classic container chain step (#858), matching stageContainerDrillFilter's
 // exact selection rules so the staging budget reflects what will be fetched.
-func buildContainerStepDownload(entries []storage.FileInfo, expected map[string]string, vols []contents.Volume, newest *engine.VolumeStep) drill.StepDownload {
+// deciding names the archives whose listing the merge needs.
+func buildContainerStepDownload(entries []storage.FileInfo, expected map[string]string, vols []contents.Volume, newest *engine.VolumeStep, deciding map[string]bool) drill.StepDownload {
 	restoreFiles, _, err := selectRestoreObjects(entries, expected)
 	if err != nil {
 		restoreFiles = make([]storage.FileInfo, 0, len(entries))
@@ -131,6 +138,15 @@ func buildContainerStepDownload(entries []storage.FileInfo, expected map[string]
 		switch kind {
 		case drillFileSkip:
 			continue
+		case drillFileListing:
+			if !deciding[tarBase] {
+				continue
+			}
+			if dests, ok := byArchive[tarBase]; ok {
+				sd.Volumes = append(sd.Volumes, drill.VolumeDownload{Destinations: dests, Size: fi.Size})
+				continue
+			}
+			sd.BaseBytes += fi.Size // the merge reads it, and does not copy it
 		case drillFileVolume:
 			if dests, ok := byArchive[tarBase]; ok {
 				sd.Volumes = append(sd.Volumes, drill.VolumeDownload{Destinations: dests, Size: fi.Size})
@@ -162,7 +178,8 @@ func readStagedVolumesJSON(manifestPath string) ([]contents.Volume, error) {
 // stageContainerDrillFilter narrows restoreFiles for an isolated classic
 // container Restore Drill (#858):
 //
-//   - image.tar* and listing/index sidecars are never downloaded;
+//   - image.tar* and index sidecars are never downloaded, and of the listings
+//     only those that say what the merge keeps of older steps (#1090);
 //   - volumes.json (when present) is downloaded and checksum-verified first
 //     into tmpDir so only volume archives matching engine.RestoreSelection are
 //     downloaded (unmapped volume archives are kept conservatively);
@@ -171,6 +188,7 @@ func readStagedVolumesJSON(manifestPath string) ([]contents.Volume, error) {
 func (r *Runner) stageContainerDrillFilter(
 	ctx context.Context,
 	adapter storage.Adapter,
+	pointID int64,
 	restoreFiles []storage.FileInfo,
 	tmpDir, passphrase, compression string,
 	expected map[string]string,
@@ -178,6 +196,7 @@ func (r *Runner) stageContainerDrillFilter(
 	concurrency int,
 ) ([]storage.FileInfo, int, error) {
 	selection := engine.RestoreSelection(ctx)
+	deciding := storedFilesFrom(ctx).deciding[pointID]
 	var byArchive map[string][]string
 	var picked engine.VolumeSelection
 	volManifestIdx := -1
@@ -240,7 +259,10 @@ func (r *Runner) stageContainerDrillFilter(
 		switch kind {
 		case drillFileSkip:
 			continue
-		case drillFileVolume:
+		case drillFileListing, drillFileVolume:
+			if kind == drillFileListing && !deciding[tarBase] {
+				continue
+			}
 			if len(selection) > 0 {
 				if dests, ok := byArchive[tarBase]; ok && !picked.Any(dests) {
 					continue

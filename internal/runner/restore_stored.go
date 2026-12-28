@@ -35,6 +35,9 @@ type storedFiles struct {
 	// newest is the last step of a container's chain, when its volumes.json can
 	// be read. A drill picks the archives of the other steps by its volumes.
 	newest *engine.VolumeStep
+	// deciding holds, by Restore Point, the archives whose listing a drill
+	// downloads for the merge, by their names up to ".tar" (#1090).
+	deciding map[int64]map[string]bool
 }
 
 type storedFilesKey struct{}
@@ -167,6 +170,13 @@ func (r *Runner) checkStoredFiles(ctx context.Context, chain []db.RestorePoint, 
 				return storedFiles{}, err
 			}
 		}
+		// A drill of the whole item gets none: its restore would then delete the
+		// files that the listings do not name.
+		if len(filePaths) > 0 && engine.IsIsolatedDrill(ctx) {
+			if found.deciding, err = decidingListings(ctx, rd, q, chain); err != nil {
+				return storedFiles{}, err
+			}
+		}
 	}
 	var neverStored []contents.LostArchive
 	for _, l := range lost {
@@ -292,11 +302,26 @@ func unpickedArchives(ctx context.Context, rd *contents.Reader, q contents.Query
 	if err != nil {
 		return nil, ctx.Err()
 	}
-	out := map[int64]map[string]bool{}
+	return byPoint(byStep, func(i int) int64 { return steps[i].point.ID }), nil
+}
+
+// byPoint keys what the steps of a chain name by their Restore Points.
+func byPoint(byStep []map[string]bool, id func(step int) int64) map[int64]map[string]bool {
+	out := make(map[int64]map[string]bool, len(byStep))
 	for i, archives := range byStep {
-		out[steps[i].point.ID] = archives
+		out[id(i)] = archives
 	}
-	return out, nil
+	return out
+}
+
+// decidingListings fills in storedFiles.deciding. When the volumes are not known it
+// names nothing, and the merge does without the listings.
+func decidingListings(ctx context.Context, rd *contents.Reader, q contents.Query, chain []db.RestorePoint) (map[int64]map[string]bool, error) {
+	byStep, err := rd.DecidingListings(ctx, q)
+	if err != nil {
+		return nil, ctx.Err()
+	}
+	return byPoint(byStep, func(i int) int64 { return chain[i].ID }), nil
 }
 
 // recordedLosses corrects what was worked out for the steps without a volumes.json
