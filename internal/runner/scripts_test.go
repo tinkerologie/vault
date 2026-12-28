@@ -3,13 +3,18 @@ package runner
 import (
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
 )
 
+// writeExecutableScript holds ForkLock, because a parallel test that forks while
+// the script is open for writing makes running it fail with "text file busy".
 func writeExecutableScript(path string, contents string) error {
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
 	if err := os.WriteFile(path, []byte(contents), 0644); err != nil {
 		return err
 	}
