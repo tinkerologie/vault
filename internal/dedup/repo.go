@@ -397,6 +397,9 @@ func buildRepo(d *db.DB, a storage.Adapter, storageID int64, master []byte, uuid
 // Adapter returns the storage that holds the repository.
 func (r *Repo) Adapter() storage.Adapter { return r.adapter }
 
+// UUID identifies the repository. A new repository in the same place has another.
+func (r *Repo) UUID() string { return r.uuid }
+
 // SplitterSecret returns the per-repo secret used to seed the chunker's
 // Gear table. Engine handlers (folder/plugin/container BackupChunked) pass
 // this directly to dedup.NewChunker(). Returned as a copy so callers cannot

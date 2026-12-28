@@ -174,10 +174,11 @@ type Runner struct {
 	vmRestoreHost func() (VMRestoreHost, error)
 	// escrowed remembers, per dedup destination, the backup passphrase whose
 	// escrow has been confirmed, so the scrypt check runs once per passphrase
-	// rather than once per backed-up item (#451). It is the passphrase
+	// rather than once per backed-up item (#451). The repository is part of it,
+	// because a new one on the same destination has a new key (#1106). It is the passphrase
 	// resolvePassphrase already returns from memory; nothing new is exposed.
 	escrowMu        sync.Mutex
-	escrowed        map[int64]string
+	escrowed        map[int64]confirmedEscrow
 	snapshotManager atomic.Pointer[db.SnapshotManager]
 	// backupDatabaseSnapshot makes snapshot failures deterministic in tests.
 	backupDatabaseSnapshot func(context.Context, string) error
@@ -1419,11 +1420,14 @@ func (r *Runner) rewrapDedupKey(ctx context.Context, dest db.StorageDestination,
 	}
 }
 
+// confirmedEscrow is a repository and the passphrase its escrow opens with.
+type confirmedEscrow struct{ repo, passphrase string }
+
 // ensureDedupEscrow keeps a destination's passphrase escrow in step with the
 // configured backup passphrase, so the passphrase alone can recover the
 // destination if vault.key is lost (issue #451). It runs on the backup path
 // only. The check costs one scrypt derivation, so a passphrase already
-// confirmed for a destination is remembered (in memory) and not
+// confirmed for a repository is remembered (in memory) and not
 // checked again. Failures are logged and never fail the backup.
 func (r *Runner) ensureDedupEscrow(repo *dedup.Repo, dest db.StorageDestination) {
 	// Not tied to the passphrase or its cache: a failed removal is retried on
@@ -1436,7 +1440,8 @@ func (r *Runner) ensureDedupEscrow(repo *dedup.Repo, dest db.StorageDestination)
 		return
 	}
 	r.escrowMu.Lock()
-	confirmed := subtle.ConstantTimeCompare([]byte(r.escrowed[dest.ID]), []byte(pass)) == 1
+	known := r.escrowed[dest.ID]
+	confirmed := known.repo == repo.UUID() && subtle.ConstantTimeCompare([]byte(known.passphrase), []byte(pass)) == 1
 	r.escrowMu.Unlock()
 	if confirmed {
 		// Saving the same passphrase again makes a new hash: keep the record
@@ -1454,9 +1459,9 @@ func (r *Runner) ensureDedupEscrow(repo *dedup.Repo, dest db.StorageDestination)
 	}
 	r.escrowMu.Lock()
 	if r.escrowed == nil {
-		r.escrowed = map[int64]string{}
+		r.escrowed = map[int64]confirmedEscrow{}
 	}
-	r.escrowed[dest.ID] = pass
+	r.escrowed[dest.ID] = confirmedEscrow{repo: repo.UUID(), passphrase: pass}
 	r.escrowMu.Unlock()
 	r.recordEscrowConfirmed(dest)
 	if wrote {
@@ -5986,6 +5991,10 @@ func (r *Runner) reclaimDedupAfterJobDelete(adapter storage.Adapter, jobID int64
 	// and removing the root destroyed the daemon's own disaster-recovery
 	// copies on this destination (issue #183).
 	*errs = append(*errs, r.removeDedupRepoFiles(adapter)...)
+	// The escrow goes too, so the passphrase protects nothing here (#1106).
+	if e := r.db.SetSetting(db.DedupEscrowConfirmedPrefix+strconv.FormatInt(dest.ID, 10), ""); e != nil {
+		*errs = append(*errs, fmt.Errorf("clear dedup escrow record: %w", e))
+	}
 	// Surface a failure to clear the dedup index too: leaving stale pack/chunk
 	// rows behind would corrupt the repo re-init on the next backup, so it must
 	// not fail silently.
