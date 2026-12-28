@@ -19,7 +19,7 @@
     describedby = undefined,
   } = $props()
 
-  const GUIDE = 'https://tinkerologie.github.io/vault/guides/storage-destinations/#google-drive'
+  const GUIDE = 'https://tinkerologie.github.io/vault/guides/storage-destinations/#use-your-own-google-client'
   const inputClass = 'w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text placeholder-text-muted'
 
   let builtIn = $state(true)
@@ -157,10 +157,10 @@
   </summary>
   <div class="space-y-3 mt-3">
     <p class="text-xs text-text-dim">
-      {#if builtIn}Optional. Leave both fields empty to use Vault's client.{:else}This build of Vault has no Google client of its own, so it needs yours.{/if}
-      A client sees only the backups that were made with it.
+      {#if builtIn}Optional. Leave both fields empty to use Vault's client.{:else}To connect, create a Google client and enter its details here. You do this once, and it is free.{/if}
+      Keep using the same client, because Google hides backups that were made with a different one.
       <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- the online guide -->
-      <a href={GUIDE} target="_blank" rel="noopener noreferrer" class="text-vault-text underline">How to create one</a>
+      <a href={GUIDE} target="_blank" rel="noopener noreferrer" class="text-vault-text underline">Show me how</a>
     </p>
     <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
       <div>
