@@ -30,34 +30,65 @@ func (c *rangeRecorder) ReadRange(p string, off, length int64) (io.ReadCloser, e
 	return rc, err
 }
 
-// readAheadRepo stores n chunks of 300 KB, flushing after each of the splits.
-func readAheadRepo(t *testing.T, n int, splits ...int) (*Repo, *rangeRecorder, []ID, [][]byte) {
+// readAheadRepo stores 150 chunks of 300 KB, 45 MB in two packs, and then five
+// chunks in a pack each.
+func readAheadRepo(t *testing.T) (*Repo, *rangeRecorder, []ID, [][]byte) {
 	t.Helper()
 	r, a, cleanup := NewTestRepoForEngine(t)
 	t.Cleanup(cleanup)
 	var ids []ID
 	var plains [][]byte
-	for i := range n {
+	for i := range 155 {
 		p := benchChunk(300<<10, i)
 		id, err := r.Put(p)
 		if err != nil {
 			t.Fatal(err)
 		}
 		ids, plains = append(ids, id), append(plains, p)
-		for _, s := range splits {
-			if s == i {
-				if err := r.Flush(); err != nil {
-					t.Fatal(err)
-				}
+		if i >= 149 {
+			if err := r.Flush(); err != nil {
+				t.Fatal(err)
 			}
 		}
-	}
-	if err := r.Flush(); err != nil {
-		t.Fatal(err)
 	}
 	c := &rangeRecorder{Adapter: a}
 	r.adapter = c
 	return r, c, ids, plains
+}
+
+type readAheadCheck func(t *testing.T, r *Repo, c *rangeRecorder, ids []ID, plains [][]byte)
+
+// The checks share one repository: setting one up takes seconds on Windows.
+func TestReadAhead(t *testing.T) {
+	boom := errors.New("connection reset")
+	r, c, ids, plains := readAheadRepo(t)
+	for _, tc := range []struct {
+		name  string
+		check readAheadCheck
+	}{
+		{"in pack order needs few requests", readAheadInPackOrderNeedsFewRequests},
+		{"out of order reads one chunk", readAheadOutOfOrderReadsOneChunk},
+		{"skips unneeded chunks once in order", readAheadSkipsUnneededChunksOnceInOrder},
+		{"follows several packs", readAheadFollowsSeveralPacks},
+		{"keeps few packs", readAheadKeepsFewPacks},
+		{"larger read refused", readAheadFails(func(rc io.ReadCloser) (io.ReadCloser, error) {
+			_ = rc.Close()
+			return nil, boom
+		})},
+		{"larger read cut off", readAheadFails(func(rc io.ReadCloser) (io.ReadCloser, error) {
+			return io.NopCloser(io.LimitReader(rc, 100)), nil
+		})},
+		{"larger read broken", readAheadFails(func(rc io.ReadCloser) (io.ReadCloser, error) {
+			return io.NopCloser(io.MultiReader(io.LimitReader(rc, 1<<20), errReader{boom})), nil
+		})},
+		{"still finds a damaged chunk", readAheadStillFindsADamagedChunk}, // last: it damages a pack
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r.ahead.packs, c.reads, c.large = nil, nil, nil
+			r.sessionRead.Store(0)
+			tc.check(t, r, c, ids, plains)
+		})
+	}
 }
 
 func wantChunk(t *testing.T, r *Repo, id ID, want []byte) {
@@ -71,9 +102,8 @@ func wantChunk(t *testing.T, r *Repo, id ID, want []byte) {
 	}
 }
 
-func TestGetInPackOrderNeedsFewRequests(t *testing.T) {
-	r, c, ids, plains := readAheadRepo(t, 150) // 45 MB in two packs
-	for i := range ids {
+func readAheadInPackOrderNeedsFewRequests(t *testing.T, r *Repo, c *rangeRecorder, ids []ID, plains [][]byte) {
+	for i := range 150 {
 		wantChunk(t, r, ids[i], plains[i])
 	}
 	if len(c.reads) > 12 {
@@ -92,8 +122,7 @@ func TestGetInPackOrderNeedsFewRequests(t *testing.T) {
 	}
 }
 
-func TestGetOutOfOrderReadsOneChunk(t *testing.T) {
-	r, c, ids, plains := readAheadRepo(t, 60)
+func readAheadOutOfOrderReadsOneChunk(t *testing.T, r *Repo, c *rangeRecorder, ids []ID, plains [][]byte) {
 	for _, i := range []int{59, 40, 20, 22, 21, 23, 30, 25, 35, 5, 7, 6, 8} {
 		wantChunk(t, r, ids[i], plains[i])
 	}
@@ -104,9 +133,8 @@ func TestGetOutOfOrderReadsOneChunk(t *testing.T) {
 	}
 }
 
-func TestGetSkipsUnneededChunksOnceInOrder(t *testing.T) {
-	r, c, ids, plains := readAheadRepo(t, 70)
-	for i := range ids {
+func readAheadSkipsUnneededChunksOnceInOrder(t *testing.T, r *Repo, c *rangeRecorder, ids []ID, plains [][]byte) {
+	for i := range 70 {
 		if i > 2 && i%5 == 0 {
 			continue // another file's chunk
 		}
@@ -117,19 +145,17 @@ func TestGetSkipsUnneededChunksOnceInOrder(t *testing.T) {
 	}
 }
 
-func TestGetFollowsSeveralPacks(t *testing.T) {
-	r, c, ids, plains := readAheadRepo(t, 60, 29)
+func readAheadFollowsSeveralPacks(t *testing.T, r *Repo, c *rangeRecorder, ids []ID, plains [][]byte) {
 	for i := range 30 {
 		wantChunk(t, r, ids[i], plains[i])
-		wantChunk(t, r, ids[30+i], plains[30+i])
+		wantChunk(t, r, ids[100+i], plains[100+i])
 	}
 	if len(c.reads) > 10 {
 		t.Fatalf("%d requests for 60 chunks in two packs", len(c.reads))
 	}
 }
 
-func TestReadAheadKeepsFewPacks(t *testing.T) {
-	r, _, ids, plains := readAheadRepo(t, 6, 0, 1, 2, 3, 4)
+func readAheadKeepsFewPacks(t *testing.T, r *Repo, _ *rangeRecorder, ids []ID, plains [][]byte) {
 	for i := range ids {
 		wantChunk(t, r, ids[i], plains[i])
 	}
@@ -138,27 +164,16 @@ func TestReadAheadKeepsFewPacks(t *testing.T) {
 	}
 }
 
-func TestGetReadsTheChunkAloneWhenALargerReadFails(t *testing.T) {
-	boom := errors.New("connection reset")
-	for name, large := range map[string]func(io.ReadCloser) (io.ReadCloser, error){
-		"refused": func(rc io.ReadCloser) (io.ReadCloser, error) { _ = rc.Close(); return nil, boom },
-		"cut off": func(rc io.ReadCloser) (io.ReadCloser, error) {
-			return io.NopCloser(io.LimitReader(rc, 100)), nil
-		},
-		"broken": func(rc io.ReadCloser) (io.ReadCloser, error) {
-			return io.NopCloser(io.MultiReader(io.LimitReader(rc, 1<<20), errReader{boom})), nil
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			r, c, ids, plains := readAheadRepo(t, 20)
-			c.large = large
-			for i := range ids {
-				wantChunk(t, r, ids[i], plains[i])
-			}
-			if len(c.reads) != len(ids)+1 {
-				t.Fatalf("%d requests for %d chunks: the larger read was tried again", len(c.reads), len(ids))
-			}
-		})
+// readAheadFails returns a check that reads 20 chunks while larger reads fail.
+func readAheadFails(large func(rc io.ReadCloser) (io.ReadCloser, error)) readAheadCheck {
+	return func(t *testing.T, r *Repo, c *rangeRecorder, ids []ID, plains [][]byte) {
+		c.large = large
+		for i := range 20 {
+			wantChunk(t, r, ids[i], plains[i])
+		}
+		if len(c.reads) != 21 {
+			t.Fatalf("%d requests for 20 chunks: the larger read was tried again", len(c.reads))
+		}
 	}
 }
 
@@ -166,14 +181,13 @@ type errReader struct{ err error }
 
 func (e errReader) Read([]byte) (int, error) { return 0, e.err }
 
-func TestReadAheadStillFindsADamagedChunk(t *testing.T) {
-	r, c, ids, plains := readAheadRepo(t, 20)
+func readAheadStillFindsADamagedChunk(t *testing.T, r *Repo, c *rangeRecorder, ids []ID, plains [][]byte) {
 	path, offset, _, err := r.idx.Locate(ids[10])
 	if err != nil {
 		t.Fatal(err)
 	}
 	c.Adapter.(*FakeAdapter).files[path][offset+50] ^= 1
-	for i := range ids {
+	for i := range 20 {
 		if i == 10 {
 			if _, err := r.Get(ids[i]); err == nil {
 				t.Fatal("a damaged chunk was returned")
