@@ -62,7 +62,7 @@ func guardRestoreToolCalls(server *mcp.Server, canRequest bool) {
 				return next(ctx, method, req)
 			}
 			if !canRequest {
-				return restoreToolRefusal("Enable Allow Restore Requests for this Assistant Key in Vault Settings, then reconnect the MCP client")
+				return restoreToolRefusal("Enable Allow Restore Requests for this AI Agent Key in Vault Settings, then reconnect the MCP client")
 			}
 			var fields map[string]json.RawMessage
 			if json.Unmarshal(call.Params.Arguments, &fields) == nil {

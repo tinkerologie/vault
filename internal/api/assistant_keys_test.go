@@ -39,7 +39,7 @@ func issueAssistantKey(t *testing.T, srv *Server, name string) issuedAssistantKe
 		t.Fatal(err)
 	}
 	if key.ID <= 0 || len(key.Key) != 52 || !strings.HasPrefix(key.Key, "vault_ak_") {
-		t.Fatal("create did not return a valid Assistant Key")
+		t.Fatal("create did not return a valid AI Agent Key")
 	}
 	return key
 }
@@ -362,7 +362,7 @@ func TestOnlineDatabaseRestoreKeepsCurrentAssistantKeys(t *testing.T) {
 	}
 	newKey := issueAssistantKey(t, srv, "After restore")
 	if newKey.ID <= current.ID {
-		t.Fatal("restoring an older database reused an Assistant Key ID")
+		t.Fatal("restoring an older database reused an AI Agent Key ID")
 	}
 }
 

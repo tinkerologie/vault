@@ -86,7 +86,7 @@ func assistantRouteGuard(router chi.Router) func(http.Handler) http.Handler {
 						return
 					}
 				}
-				respondJSON(w, http.StatusForbidden, map[string]string{"error": "not allowed for this Assistant Key"})
+				respondJSON(w, http.StatusForbidden, map[string]string{"error": "not allowed for this AI Agent Key"})
 				return
 			}
 			next.ServeHTTP(w, r)
@@ -300,7 +300,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 			r.Get("/{id}/restore-points/{rpid}/verify-runs", jobH.ListRestorePointVerifyRuns)
 			r.Get("/{id}/verify-runs/{vrid}", jobH.GetVerifyRun)
 			// Restore Drills (#793). Replicas refuse the POSTs (ReadOnlyGuard);
-			// Assistant Keys are refused by default (assistantRouteGuard).
+			// AI Agent Keys are refused by default (assistantRouteGuard).
 			r.Post("/{id}/drills", drillH.StartJobDrill)
 			r.Post("/{id}/restore-points/{rpid}/drills", drillH.StartRestorePointDrill)
 			r.Get("/{id}/drills", drillH.ListJobDrills)
@@ -536,7 +536,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 		recoveryH.SetMaintenanceLock(storageH.MaintenanceLock())
 		r.Get("/recovery/plan", recoveryH.GetPlan)
 		r.Get("/recovery/drills", drillH.RecoveryDrills)
-		// Drill Targets (#856): replicas refuse changes; Assistant Keys are
+		// Drill Targets (#856): replicas refuse changes; AI Agent Keys are
 		// refused by default (assistantRouteGuard).
 		if !s.config.ReadOnly {
 			drillH.SetDrillTargetChecker(checkDrillTarget)
@@ -556,7 +556,7 @@ func (s *Server) setupRoutes() *chi.Mux {
 			r.Post("/recovery/path-remap", recoveryH.PathRemap)
 		}
 
-		// Assistant Keys and MCP are available in daemon mode.
+		// AI Agent Keys and MCP are available in daemon mode.
 		if !s.config.ReadOnly {
 			r.Get(recoveryCatalogRoute, recoveryH.Catalog)
 			r.Get(restorePointsRoute, recoveryH.FindRestorePoints)

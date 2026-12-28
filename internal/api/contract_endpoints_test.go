@@ -70,7 +70,7 @@ func (c endpointCase) wantStatus() int {
 // a folder item, two finished Backup Runs with Restore Points, an open
 // anomaly, a baseline, a Restore Drill, a Mount, a Notification Channel, a
 // replication source, an ignored item, Dead Man's Switches and an
-// Assistant Key. Every name and path is synthetic.
+// AI Agent Key. Every name and path is synthetic.
 func seedEndpointDB(t *testing.T, d *db.DB) {
 	t.Helper()
 	must := func(what string, err error) {
@@ -466,7 +466,7 @@ func buildEndpointContract(t *testing.T) map[string]any {
 		RestorationInfo: &db.RestorationInfo{Source: "primary", Path: snapshot, Reason: "restored from the saved copy"},
 		Configuration:   &db.ConfigurationSummary{},
 	})
-	// A pending Restore Request an Assistant Key submitted for a folder.
+	// A pending Restore Request an AI Agent Key submitted for a folder.
 	assistant := issueAssistantKey(t, srv, "Contract assistant")
 	grantRestoreRequests(t, srv, assistant.ID, true)
 	reqJob, reqPoint, _, _ := requestFolderFixture(t, database)

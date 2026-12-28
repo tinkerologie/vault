@@ -55,7 +55,7 @@ func TestMigrationRoutesAuthzReplicaAndAssistantKey(t *testing.T) {
 		}
 	}
 
-	// 2. Primary daemon allows local callers and denies Assistant Keys with 403.
+	// 2. Primary daemon allows local callers and denies AI Agent Keys with 403.
 	apiKey := setTestAPIKey(t, database)
 	primarySrv := NewServer(database, ServerConfig{
 		Addr:          ":0",
@@ -65,7 +65,7 @@ func TestMigrationRoutesAuthzReplicaAndAssistantKey(t *testing.T) {
 		},
 	})
 
-	// Create an Assistant Key matching vault_ak_<43 chars> (52 chars total).
+	// Create an AI Agent Key matching vault_ak_<43 chars> (52 chars total).
 	rawAssistantKey := "vault_ak_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 	sum := sha256.Sum256([]byte(rawAssistantKey))
 	digest := hex.EncodeToString(sum[:])

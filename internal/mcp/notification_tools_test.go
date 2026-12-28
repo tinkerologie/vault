@@ -323,7 +323,7 @@ func TestMCPNotificationToolsReadOnlyAndAssistantKeyGating(t *testing.T) {
 		t.Fatalf("ReadOnly list_notification_channels = %s (err %v)", raw, err)
 	}
 
-	// Assistant Key transport must NOT expose test_notification_channel.
+	// AI Agent Key transport must NOT expose test_notification_channel.
 	entry := srv.assistantTransport(1, "digest", "", func() bool { return true })
 	if entry == nil {
 		t.Fatal("expected assistant transport")
@@ -347,7 +347,7 @@ func TestMCPNotificationToolsReadOnlyAndAssistantKeyGating(t *testing.T) {
 	}
 	for _, tool := range atools.Tools {
 		if tool.Name == "test_notification_channel" {
-			t.Errorf("Assistant Key transport must NOT expose test_notification_channel")
+			t.Errorf("AI Agent Key transport must NOT expose test_notification_channel")
 		}
 	}
 }

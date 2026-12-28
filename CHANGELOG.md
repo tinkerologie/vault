@@ -51,6 +51,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- Call Assistant Keys **AI Agent Keys** (**Settings → Security**) and say what they are for, with a link to the guide. Existing keys, API paths and fields do not change ([#1103](https://github.com/tinkerologie/vault/issues/1103)).
 - **Run all backups** on the Dashboard and **Run Job** in the command palette ask before they start, and name the Jobs. **Run Now** beside a Job still starts at once. ([#1066](https://github.com/tinkerologie/vault/issues/1066))
 - Compress API and web UI responses for browsers that accept it. With a large history the Dashboard and History pages downloaded about 14 MB each time; they now download about 1 MB ([#1026](https://github.com/tinkerologie/vault/issues/1026)).
 - Update the Go, web, CI and pre-commit dependencies, including the SMB, S3, ZFS and VM libraries ([#1000](https://github.com/tinkerologie/vault/pull/1000)).
@@ -106,6 +107,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- Give a new deduplicated repository its recovery copy when it replaces a removed one on the same Destination. It had none until a backup ran after a restart, so the Backup Passphrase could not open it without `vault.key` ([#1106](https://github.com/tinkerologie/vault/issues/1106)).
+- Restore much faster from a deduplicated Destination that answers slowly, such as Google Drive: Vault now reads neighbouring chunks of a pack together instead of one request for each chunk ([#1104](https://github.com/tinkerologie/vault/issues/1104)).
 - Stop a restore from duplicating rows in PostgreSQL. When a container kept running during its backup and had a **Database Dump**, the dump was loaded on top of the restored databases, so every row of a table without a unique key came back twice. The dump now replaces those databases. If it cannot be loaded, the restored databases stay and the restore shows a warning. This also applies to Restore Points that you already have ([#1098](https://github.com/tinkerologie/vault/issues/1098)).
 - Refuse to restore a container, folder, plugin, virtual machine or ZFS dataset whose backup lost a file that the restore needs. The restore stops before it changes anything and names the Restore Point, the file and, for a container, the volume. Before, a container restore could report success with a volume missing or out of date. A lost `volumes.json`, plugin installer or ZFS stream is noticed as well, also without checksums (Verify backup off), and so is a volume archive that a damaged file list called unneeded. A partial restore only needs the files it picks, and of a container it no longer downloads or reads the archives of the other volumes ([#1085](https://github.com/tinkerologie/vault/issues/1085)).
 - Refuse to restore from an archive that is cut off between two files, or from a plugin backup that lost its configuration. Without a checksum (Verify backup off), such a restore could report success with files missing or at an older version. New plugin backups record whether there was a configuration, and a plugin with only an installer still restores ([#1086](https://github.com/tinkerologie/vault/issues/1086)).

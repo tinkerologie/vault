@@ -137,7 +137,9 @@ type Repo struct {
 	// these cover only this Repo instance (one backup or restore pass).
 	sessionWritten    atomic.Int64 // pack bytes durably flushed
 	sessionDuplicates atomic.Int64 // chunks skipped because the index had them
-	sessionRead       atomic.Int64 // chunk bytes read through Get
+	sessionRead       atomic.Int64 // bytes read from the destination for Get, with read-ahead
+
+	ahead readAhead // larger reads for chunks read in pack order (#1104)
 }
 
 // SessionStats is what one Repo instance moved: the bytes it actually
@@ -395,6 +397,9 @@ func buildRepo(d *db.DB, a storage.Adapter, storageID int64, master []byte, uuid
 // Adapter returns the storage that holds the repository.
 func (r *Repo) Adapter() storage.Adapter { return r.adapter }
 
+// UUID identifies the repository. A new repository in the same place has another.
+func (r *Repo) UUID() string { return r.uuid }
+
 // SplitterSecret returns the per-repo secret used to seed the chunker's
 // Gear table. Engine handlers (folder/plugin/container BackupChunked) pass
 // this directly to dedup.NewChunker(). Returned as a copy so callers cannot
@@ -458,17 +463,21 @@ func (r *Repo) Put(plaintext []byte) (ID, error) {
 // Get retrieves plaintext for the given chunk ID via Index.Locate +
 // adapter.ReadRange + DecryptChunk. The first byte of the on-disk chunk is
 // the flags byte (bit0 reserved for compression, always 0 in v1); the
-// ciphertext follows.
+// ciphertext follows. Chunks read in pack order come from larger reads.
 func (r *Repo) Get(id ID) ([]byte, error) {
 	packPath, offset, length, err := r.idx.Locate(id)
 	if err != nil {
 		return nil, fmt.Errorf("dedup: locate chunk: %w", err)
+	}
+	if record := r.readAheadRecord(packPath, offset, length); record != nil {
+		return DecryptChunk(r.master, id, record[1:])
 	}
 	rc, err := r.adapter.ReadRange(packPath, offset, length)
 	if err != nil {
 		return nil, fmt.Errorf("dedup: read chunk: %w", err)
 	}
 	defer rc.Close()
+	r.ahead.store(packPath, offset, length, nil, 0)
 	if length >= minStoredChunkLen && length <= chunkScratchSize {
 		return r.getPooled(id, rc, int(length))
 	}

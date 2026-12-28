@@ -710,7 +710,7 @@ func TestRouteInventoryDeniesByDefault(t *testing.T) {
 					for _, peer := range []string{remotePeer, loopbackPeer} {
 						w := serve(srv, boundaryRequest(method, path, peer, daemonHost, map[string]string{"X-API-Key": assistantKey}))
 						if w.Code != http.StatusForbidden {
-							t.Errorf("%s with an Assistant Key from %s = %d, want 403", id, peer, w.Code)
+							t.Errorf("%s with an AI Agent Key from %s = %d, want 403", id, peer, w.Code)
 						}
 					}
 				}

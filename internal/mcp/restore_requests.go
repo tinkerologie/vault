@@ -26,7 +26,7 @@ func registerRestoreRequests(server *mcp.Server, service *restorerequest.Service
 	})
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_restore_request",
-		Description: "Read a Restore Request owned by this Assistant Key",
+		Description: "Read a Restore Request owned by this AI Agent Key",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, input requestID) (*mcp.CallToolResult, restorerequest.View, error) {
 		result, err := service.Get(ctx, restorerequest.PrincipalFrom(ctx), input.ID)
@@ -34,7 +34,7 @@ func registerRestoreRequests(server *mcp.Server, service *restorerequest.Service
 	})
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "withdraw_restore_request",
-		Description: "Withdraw a pending Restore Request owned by this Assistant Key",
+		Description: "Withdraw a pending Restore Request owned by this AI Agent Key",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, input requestID) (*mcp.CallToolResult, restorerequest.View, error) {
 		result, err := service.Withdraw(ctx, restorerequest.PrincipalFrom(ctx), input.ID)
 		return nil, result, restoreRequestToolError(err)

@@ -2370,7 +2370,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       });
     }
 
-    // Assistant Keys (#771): none issued by default.
+    // AI Agent Keys (#771): none issued by default.
     if (path === '/api/v1/settings/assistant-keys' && method === 'GET') {
       return route.fulfill({ json: [] });
     }

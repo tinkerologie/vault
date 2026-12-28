@@ -26,7 +26,7 @@ func TestAssistantKeyHandlersFailClosed(t *testing.T) {
 	server := NewServer(testDB(t), ServerConfig{})
 	missing := callRestoreRequest(server, http.MethodPatch, assistantKeysPath+"/424242", loopbackPeer, "", `{"restore_request":true}`)
 	if missing.Code != http.StatusNotFound {
-		t.Fatalf("unknown Assistant Key: %d %s", missing.Code, missing.Body)
+		t.Fatalf("unknown AI Agent Key: %d %s", missing.Code, missing.Body)
 	}
 }
 

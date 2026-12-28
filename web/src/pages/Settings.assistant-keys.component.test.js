@@ -29,22 +29,24 @@ vi.mock('../lib/api.js', () => ({
 
 vi.mock('../lib/clipboard.js', () => ({ copyText: vi.fn(async () => true) }))
 
-describe('Settings Assistant Keys', () => {
+describe('Settings AI Agent Keys', () => {
   it('shows a new key once and confirms revocation by name', async () => {
     render(Settings)
     await fireEvent.click(await screen.findByRole('tab', { name: 'Security' }))
-    const section = await screen.findByRole('region', { name: 'Assistant Keys' })
-    await within(section).findByText('No Assistant Keys')
+    const section = await screen.findByRole('region', { name: 'AI Agent Keys' })
+    await within(section).findByText('No AI Agent Keys')
+    expect(within(section).getByRole('link', { name: 'How to connect an AI agent' }).getAttribute('href'))
+      .toBe('https://tinkerologie.github.io/vault/mcp/#ai-agent-keys')
 
-    await fireEvent.input(within(section).getByRole('textbox', { name: 'Assistant name' }), {
+    await fireEvent.input(within(section).getByRole('textbox', { name: 'AI agent name' }), {
       target: { value: record.name },
     })
-    await fireEvent.click(within(section).getByRole('button', { name: 'Create Assistant Key' }))
+    await fireEvent.click(within(section).getByRole('button', { name: 'Create AI Agent Key' }))
     expect(api.createAssistantKey).toHaveBeenCalledWith(record.name)
     expect(await within(section).findByText(token)).toBeTruthy()
-    await fireEvent.click(within(section).getByRole('button', { name: 'Copy Assistant Key' }))
+    await fireEvent.click(within(section).getByRole('button', { name: 'Copy AI Agent Key' }))
     expect(copyText).toHaveBeenCalledWith(token)
-    await fireEvent.click(within(section).getByRole('button', { name: 'Dismiss Assistant Key' }))
+    await fireEvent.click(within(section).getByRole('button', { name: 'Dismiss AI Agent Key' }))
     expect(within(section).queryByText(token)).toBeNull()
 
     const permission = within(section).getByRole('checkbox', { name: 'Allow Restore Requests for Recovery advisor' })
@@ -59,11 +61,11 @@ describe('Settings Assistant Keys', () => {
     expect(permission.checked).toBe(false)
 
     await fireEvent.click(within(section).getByRole('button', { name: 'Revoke Recovery advisor' }))
-    const dialog = await screen.findByRole('dialog', { name: 'Revoke Assistant Key' })
+    const dialog = await screen.findByRole('dialog', { name: 'Revoke AI Agent Key' })
     expect(within(dialog).getByText(record.name)).toBeTruthy()
     expect(api.revokeAssistantKey).not.toHaveBeenCalled()
     await fireEvent.click(within(dialog).getByRole('button', { name: 'Revoke key' }))
     expect(api.revokeAssistantKey).toHaveBeenCalledWith(record.id)
-    expect(await within(section).findByText('No Assistant Keys')).toBeTruthy()
+    expect(await within(section).findByText('No AI Agent Keys')).toBeTruthy()
   })
 })

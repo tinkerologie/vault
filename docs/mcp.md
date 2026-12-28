@@ -14,11 +14,11 @@ Vault exposes a [Model Context Protocol](https://modelcontextprotocol.io/) (MCP)
 
 > For a Claude Desktop custom connector, use an HTTPS endpoint that Anthropic's servers can connect to. A LAN address is not available from those servers. A self-signed certificate is not valid for this connection. See the two methods under **Claude Desktop**.
 
-## Assistant Keys
+## AI Agent Keys
 
-Open **Settings** → **Security** → **Assistant Keys** in the Unraid web UI. Enter a name and create a key. Copy the value before you dismiss it. Give each assistant its own key so you can revoke access separately.
+Open **Settings** → **Security** → **AI Agent Keys** in the Unraid web UI. Enter a name and create a key. Copy the value before you dismiss it. Give each AI agent its own key so you can revoke access separately.
 
-Send the key in the `X-API-Key` header on every request to the daemon. An Assistant Key can use `list_recovery_catalog`, `find_restore_points` and `get_recovery_evidence`. The same permissions apply through an SSH tunnel. Use TLS or a trusted network to protect the key in transit.
+Send the key in the `X-API-Key` header on every request to the daemon. An AI Agent Key can use `list_recovery_catalog`, `find_restore_points` and `get_recovery_evidence`. The same permissions apply through an SSH tunnel. Use TLS or a trusted network to protect the key in transit.
 
 The catalog lists Jobs, Restore Points, recorded parent links and recorded backup item names. Vault reports `unknown` when a Restore Point has no item membership records. The tool accepts optional `job_id` and `limit_per_job` fields. The default limit is 200 Restore Points per Job. The maximum is 1000. The tool reads catalog metadata from the database and makes no storage changes.
 
@@ -54,7 +54,7 @@ The default address (`127.0.0.1`) permits only local connections.
 HTTP sends the API key without encryption. Use HTTP only on a trusted LAN.
 A LAN address also enables mDNS. See [Network discovery](getting-started.md#network-discovery-mdns).
 
-For recovery inspection, configure the bridge with an Assistant Key.
+For recovery inspection, configure the bridge with an AI Agent Key.
 
 ```json
 {
@@ -67,7 +67,7 @@ For recovery inspection, configure the bridge with an Assistant Key.
         "http://<host>:24085/api/v1/mcp",
         "--allow-http",
         "--header",
-        "X-API-Key:<your-assistant-key>"
+        "X-API-Key:<your-ai-agent-key>"
       ]
     }
   }
@@ -93,7 +93,7 @@ In Claude Desktop, add the public `https://…/api/v1/mcp` URL under **Settings*
 
 ### Claude Code
 
-Configure a client that can send the Assistant Key header. This example reads the key from the environment.
+Configure a client that can send the AI Agent Key header. This example reads the key from the environment.
 
 ```json
 {
@@ -116,7 +116,7 @@ with the same header through `mcp-remote`.
 
 ## Available Tools
 
-Vault offers 37 tools to host-local and administrator clients. Assistant Keys expose three inspection tools and four more tools when **Allow Restore Requests** is enabled. For settings, encryption, recovery planning and storage import, use the [REST API](api.md).
+Vault offers 37 tools to host-local and administrator clients. AI Agent Keys expose three inspection tools and four more tools when **Allow Restore Requests** is enabled. For settings, encryption, recovery planning and storage import, use the [REST API](api.md).
 
 ### Jobs
 
@@ -176,13 +176,13 @@ Vault offers 37 tools to host-local and administrator clients. Assistant Keys ex
 
 Keep sending `job_id`, `restore_point_id`, `item_type` and the exact `item_name`. Omit `destination` to use the original location. Omitted or `false`, `clean_destination` requests a merge. Send `true` to request that the restore location is cleared first, where the item type permits it. A VM restore always replaces its disks, so an omitted value requests `replace` for `item_type: vm`. Before #944 an omitted value requested the clear for every item type. Submit each item in a separate request.
 
-Read `id`, `status: pending`, `review_link`, `expires_at` and `eligible_for_approval` from the result. Show the review link to the operator. Resolve the relative link against the Unraid web UI origin. The link carries no authorization. The same response applies to the global API Key, host-local MCP and a permitted Assistant Key.
+Read `id`, `status: pending`, `review_link`, `expires_at` and `eligible_for_approval` from the result. Show the review link to the operator. Resolve the relative link against the Unraid web UI origin. The link carries no authorization. The same response applies to the global API Key, host-local MCP and a permitted AI Agent Key.
 
 The signed-in operator opens the link in Unraid or selects the request under **Restore** → **Pending Restore Requests**. The operator reviews the evidence and write effects, enters the Backup Passphrase in Vault when necessary and selects **Approve and run**. A busy Runner leaves the request pending. The run starts only after Vault verifies the operator's approval and admits the exact reviewed operation.
 
 Remove `passphrase` and any container override fields from client calls. For a container that requires an override, open **Container approvals** in the manual Restore wizard. Use the manual wizard for plugin, ZFS and selected-file restores.
 
-Follow legacy requests in Unraid through the review link or **History**. To follow or withdraw requests from MCP, configure an Assistant Key with **Allow Restore Requests**, submit with that key and use `get_restore_request` or `withdraw_restore_request` with the returned ID.
+Follow legacy requests in Unraid through the review link or **History**. To follow or withdraw requests from MCP, configure an AI Agent Key with **Allow Restore Requests**, submit with that key and use `get_restore_request` or `withdraw_restore_request` with the returned ID.
 
 ### Replication
 

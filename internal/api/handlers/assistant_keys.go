@@ -31,7 +31,7 @@ func (h *AssistantKeyHandler) List(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	keys, err := h.db.ListAssistantKeys(r.Context())
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "could not list Assistant Keys")
+		respondError(w, http.StatusInternalServerError, "could not list AI Agent Keys")
 		return
 	}
 	for i := range keys {
@@ -45,13 +45,13 @@ func (h *AssistantKeyHandler) Create(w http.ResponseWriter, r *http.Request) {
 		Name string `json:"name"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-		respondError(w, http.StatusBadRequest, "invalid Assistant Key name")
+		respondError(w, http.StatusBadRequest, "invalid AI Agent Key name")
 		return
 	}
 	name := strings.TrimSpace(input.Name)
 	if name == "" || utf8.RuneCountInString(name) > 100 || strings.IndexFunc(name, unicode.IsControl) >= 0 ||
 		strings.Contains(name, crypto.AssistantKeyPrefix) {
-		respondError(w, http.StatusBadRequest, "enter an Assistant Key name of 1 to 100 characters")
+		respondError(w, http.StatusBadRequest, "enter an AI Agent Key name of 1 to 100 characters")
 		return
 	}
 	if !h.maintenance.TryLock() {
@@ -60,22 +60,22 @@ func (h *AssistantKeyHandler) Create(w http.ResponseWriter, r *http.Request) {
 	}
 	defer h.maintenance.Unlock()
 	if !h.revocations.Ready() {
-		respondError(w, http.StatusInternalServerError, "Assistant Key revocation ledger unavailable")
+		respondError(w, http.StatusInternalServerError, "AI Agent Key revocation ledger unavailable")
 		return
 	}
 	key, err := crypto.GenerateAssistantKey()
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "could not generate Assistant Key")
+		respondError(w, http.StatusInternalServerError, "could not generate AI Agent Key")
 		return
 	}
 	digest, _ := crypto.AssistantKeyDigest(key)
 	record, err := h.db.CreateAssistantKey(r.Context(), name, digest)
 	if db.IsUniqueViolation(err) {
-		respondError(w, http.StatusConflict, "an Assistant Key with this name already exists")
+		respondError(w, http.StatusConflict, "an AI Agent Key with this name already exists")
 		return
 	}
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "could not create Assistant Key")
+		respondError(w, http.StatusInternalServerError, "could not create AI Agent Key")
 		return
 	}
 
@@ -112,20 +112,20 @@ func (h *AssistantKeyHandler) SetRestoreRequest(w http.ResponseWriter, r *http.R
 	ctx := r.Context()
 	digest, err := h.db.AssistantKeyDigest(ctx, id)
 	if errors.Is(err, db.ErrNotFound) {
-		respondError(w, http.StatusNotFound, "Assistant Key not found")
+		respondError(w, http.StatusNotFound, "AI Agent Key not found")
 		return
 	}
 	if err != nil || !h.revocations.Ready() {
-		respondError(w, http.StatusInternalServerError, "could not read Assistant Key")
+		respondError(w, http.StatusInternalServerError, "could not read AI Agent Key")
 		return
 	}
 	if !h.revocations.Permits(digest) {
-		respondError(w, http.StatusNotFound, "Assistant Key not found")
+		respondError(w, http.StatusNotFound, "AI Agent Key not found")
 		return
 	}
 	key, err := h.db.FindAssistantKey(ctx, digest)
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "could not read Assistant Key")
+		respondError(w, http.StatusInternalServerError, "could not read AI Agent Key")
 		return
 	}
 	key.RestoreRequest = h.revocations.PermitsRestoreRequests(key)
@@ -175,15 +175,15 @@ func (h *AssistantKeyHandler) Revoke(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	digest, err := h.db.AssistantKeyDigest(ctx, id)
 	if errors.Is(err, db.ErrNotFound) {
-		respondError(w, http.StatusNotFound, "Assistant Key not found")
+		respondError(w, http.StatusNotFound, "AI Agent Key not found")
 		return
 	}
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "could not read Assistant Key")
+		respondError(w, http.StatusInternalServerError, "could not read AI Agent Key")
 		return
 	}
 	if err := h.revocations.Revoke(digest); err != nil {
-		respondError(w, http.StatusInternalServerError, "could not persist Assistant Key revocation")
+		respondError(w, http.StatusInternalServerError, "could not persist AI Agent Key revocation")
 		return
 	}
 	// The ledger is authoritative once written. Close sessions even when a
@@ -193,7 +193,7 @@ func (h *AssistantKeyHandler) Revoke(w http.ResponseWriter, r *http.Request) {
 		h.onRevoke(id)
 	}
 	if deleteErr != nil {
-		respondError(w, http.StatusInternalServerError, "Assistant Key revoked but could not remove its record")
+		respondError(w, http.StatusInternalServerError, "AI Agent Key revoked but could not remove its record")
 		return
 	}
 	h.onChange()

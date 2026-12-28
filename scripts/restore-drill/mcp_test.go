@@ -41,7 +41,7 @@ func TestDrillMCPLegacySubmissionAndScopedRefusal(t *testing.T) {
 	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			if method == "tools/call" && ctx.Value(testKeyContext{}) == inspectKey {
-				return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "Enable Allow Restore Requests for this Assistant Key in Vault Settings, then reconnect the MCP client"}}}, nil
+				return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "Enable Allow Restore Requests for this AI Agent Key in Vault Settings, then reconnect the MCP client"}}}, nil
 			}
 			return next(ctx, method, req)
 		}
@@ -87,7 +87,7 @@ func TestDrillMCPRefusesNonAssistantKey(t *testing.T) {
 	args := []string{"request", "-endpoint", "http://127.0.0.1:1/api/v1/mcp", "-key-file", keyFile, "-job", "42", "-point", "12", "-type", "folder", "-item", "fixture"}
 	var output bytes.Buffer
 	err := run(t.Context(), args, &output)
-	if err == nil || !strings.Contains(err.Error(), "provide a Vault Assistant Key") {
+	if err == nil || !strings.Contains(err.Error(), "provide a Vault AI Agent Key") {
 		t.Fatalf("expected refusal before connecting to MCP, got %v", err)
 	}
 }

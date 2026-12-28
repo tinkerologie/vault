@@ -412,7 +412,7 @@ func TestDedupKeyMismatchPaths(t *testing.T) {
 	owner.escrowMu.Lock()
 	cached := owner.escrowed[dest.ID]
 	owner.escrowMu.Unlock()
-	if cached != "" {
+	if cached != (confirmedEscrow{}) {
 		t.Fatal("a failed escrow write was cached as confirmed")
 	}
 
