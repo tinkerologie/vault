@@ -215,7 +215,7 @@ jobs:
 
       - name: Upload Go coverage to Codecov
         if: ${{ hashFiles('coverage.txt') != '' }}
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           slug: ${{ github.repository }}
           files: ./coverage.txt
@@ -226,7 +226,7 @@ jobs:
 
       - name: Upload web coverage to Codecov
         if: ${{ hashFiles('web/coverage/lcov.info') != '' }}
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           slug: ${{ github.repository }}
           files: ./web/coverage/lcov.info
@@ -237,7 +237,7 @@ jobs:
 
       - name: Upload test results to Codecov
         if: ${{ hashFiles('web/test-report.junit.xml') != '' }}
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           slug: ${{ github.repository }}
           files: ./web/test-report.junit.xml
