@@ -36,6 +36,17 @@ describe('RestorePointTimeline day jumps', () => {
   })
 })
 
+describe('RestorePointTimeline on a Destination that supports less (#1123)', () => {
+  it('offers no drill and no deletion there', () => {
+    const drills = { canDrill: () => true, isRunning: () => false, badgeFor: () => null, start: () => {} }
+    const storageList = [{ id: 1, name: 'Full' }, { id: 2, name: 'Bare', supports: { restore_drills: false, delete_backups: false } }]
+    const points = POINTS.map((p) => ({ ...p, storage_dest_id: p.id }))
+    render(RestorePointTimeline, { points, drills, storageList, onDelete: () => {} })
+    expect(screen.getAllByRole('button', { name: /^Delete restore point/ })).toHaveLength(1)
+    expect(screen.getAllByRole('button', { name: /[Dd]rill/ })).toHaveLength(1)
+  })
+})
+
 describe('RestorePointTimeline points (#704)', () => {
   const job = (id, created_at, extra = {}) => ({ ...point(id, created_at), jobId: 7, jobName: 'Docker & Appdata', ...extra })
 

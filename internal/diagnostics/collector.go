@@ -11,6 +11,7 @@ import (
 	"uuid"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/docsmeta"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/fsstat"
@@ -439,7 +440,7 @@ func (c *Collector) collectDedupStats(storage []StorageInfo, entries *[]Diagnost
 	}
 	out := make([]DedupStatsInfo, 0)
 	for _, d := range dests {
-		if !d.DedupEnabled {
+		if !d.Supports(destsupport.Deduplication) {
 			continue
 		}
 		chunks, packs, logical, physical, wasted, lastGCAt, lastGCFreed, sErr := c.dedupFn(d)

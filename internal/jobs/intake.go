@@ -14,6 +14,8 @@ import (
 
 	"github.com/tinkerologie/vault/internal/anomaly"
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/deststore"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/flash"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/safepath"
@@ -329,6 +331,9 @@ func (i *Intake) Delete(id int64, opts DeleteOptions) (DeleteOutcome, error) {
 					if dest.IsReadOnlyLegacy() {
 						return DeleteOutcome{}, invalid("deleteFiles", "cannot delete files on a read-only legacy storage destination")
 					}
+					if err := dest.Check(destsupport.DeleteBackups); err != nil {
+						return DeleteOutcome{}, invalidCause("deleteFiles", err, "%s", err.Error())
+					}
 					cleanups = append(cleanups, destCleanup{dest: dest, paths: pathsByDest[destID]})
 				case errors.Is(dErr, db.ErrNotFound):
 					// Orphaned job/destination (issue #113): no destination to clean.
@@ -423,9 +428,16 @@ func (i *Intake) checkMutation(job db.Job, items []db.JobItem) func(db.JobMutati
 		if i.emptying != nil && i.emptying(destID) {
 			return ErrDestinationEmptying
 		}
+		var attached []db.StorageDestination
 		overlapItems := items
 		if overlapItems == nil {
 			overlapItems = state.Items
+		}
+		if state.DestinationFound {
+			if err := deststore.CheckTarget(state.Destination, false, job, overlapItems); err != nil {
+				return invalidCause("storage_dest_id", err, "%s", err.Error())
+			}
+			attached = append(attached, state.Destination)
 		}
 		if reason, bad := folderSourceOverlap(localDestPath(state.Destination), overlapItems); bad {
 			return invalid("", "%s", reason)
@@ -451,9 +463,16 @@ func (i *Intake) checkMutation(job db.Job, items []db.JobItem) func(db.JobMutati
 			if secDest.IsReadOnlyLegacy() {
 				return invalid("secondary_destinations", "cannot assign a read-only legacy storage destination as a secondary destination")
 			}
+			if err := deststore.CheckTarget(secDest, true, job, overlapItems); err != nil {
+				return invalidCause("secondary_destinations", err, "%s", err.Error())
+			}
+			attached = append(attached, secDest)
 			if reason, bad := folderSourceOverlap(localDestPath(secDest), overlapItems); bad {
 				return invalid("", "%s", reason)
 			}
+		}
+		if err := deststore.CheckOptions(job, attached); err != nil {
+			return invalidCause("", err, "%s", err.Error())
 		}
 		return checkSharedStorageFolders(state, overlapItems, destID, effectiveSecondaries)
 	}

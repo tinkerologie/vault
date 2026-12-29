@@ -76,7 +76,7 @@ func TestEnforceRetentionAdapterErrorAndCancelB458(t *testing.T) {
 		t.Fatal(err)
 	}
 	b458SeedRPs(t, d, jobID, 3)
-	bad := db.StorageDestination{ID: dest.ID, Type: "bogus-type", Config: "{}"}
+	bad := db.StorageDestination{ID: dest.ID, Type: "local", Config: "{"}
 
 	// Cancelled context: sweep stops before deleting anything.
 	ctx, cancel := context.WithCancel(context.Background())

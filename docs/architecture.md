@@ -21,6 +21,8 @@ CLI (Cobra) -> API Server (Chi + WebSocket Hub) -> Handlers -> DB / Storage / En
 | Destination Intake | `internal/destinations/` | Applies one policy to Destination changes from REST, MCP and recovery path remap                 |
 | Database           | `internal/db/`           | SQLite (WAL, pure-Go driver) with hybrid snapshot + USB shadow                                   |
 | Storage            | `internal/storage/`      | Local, SFTP, SMB, NFS, WebDAV, S3, and Google Drive adapters (factory-dispatched)                |
+| Support table      | `internal/destsupport/`  | The one place that says what each Destination type supports                                      |
+| Destination access | `internal/deststore/`    | Opens a Destination's file storage for a named action, after the support check                   |
 | Engine             | `internal/engine/`       | Per-type backup/restore handlers (container, VM, ZFS, folder, plugin)                            |
 | Runner             | `internal/runner/`       | Job orchestration, retention, verification, compression                                          |
 | Retention          | `internal/retention/`    | Decides which Restore Points a Retention Policy keeps. The Runner deletes the rest               |
@@ -119,6 +121,8 @@ Do not delete `.vault` or `.vault-stage` while Vault is running. Pool discovery 
 │   ├── crypto/            # Server key, AES-256-GCM, passphrase derivation
 │   ├── db/                # SQLite, repos, hybrid snapshot manager
 │   ├── dedup/             # Keyed-FastCDC chunker, repo, index, GC
+│   ├── deststore/         # Opens a Destination for an action, after the support check
+│   ├── destsupport/       # What each Destination type supports
 │   ├── diagnostics/       # Redacted ZIP bundle for support
 │   ├── engine/            # Per-type handlers (container, VM, ZFS, folder, plugin)
 │   │   ├── container.go   # Docker SDK

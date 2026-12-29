@@ -18,6 +18,7 @@ import (
 	"github.com/tinkerologie/vault/internal/contents"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/health"
 	jobintake "github.com/tinkerologie/vault/internal/jobs"
@@ -1036,6 +1037,9 @@ func (h *JobHandler) DeleteRestorePoint(w http.ResponseWriter, r *http.Request) 
 			dest, dErr := h.db.GetStorageDestination(db.EffectiveStorageDestID(rp, job))
 			switch {
 			case dErr == nil:
+				if respondUnsupported(w, dest.Check(destsupport.DeleteBackups)) {
+					return
+				}
 				cleanupDest, doCleanup = dest, true
 			case errors.Is(dErr, db.ErrNotFound):
 				// Orphaned job (issue #113): no destination to clean.

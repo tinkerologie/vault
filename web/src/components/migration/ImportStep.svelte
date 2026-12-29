@@ -1,6 +1,7 @@
 <script>
   import { onMount } from 'svelte'
   import { api } from '../../lib/api.js'
+  import { targetRefusal } from '../../lib/supports.js'
   import { ICONS } from '../../lib/icons.js'
   import { cardClass } from '../../lib/selectable.js'
   import { isImportedHistoryJob, isReadOnlyLegacyDestination } from '../../lib/imported-history.js'
@@ -65,7 +66,7 @@
   )
 
   const writableDestinations = $derived(
-    loadedDestinations.filter((d) => !isReadOnlyLegacyDestination(d)),
+    loadedDestinations.filter((d) => !isReadOnlyLegacyDestination(d) && !targetRefusal(d, 'primary', { items: [{ item_type: 'container' }] })),
   )
   const writableJobs = $derived(
     loadedJobs.filter((j) => !isImportedHistoryJob(j) && !j.source_id),

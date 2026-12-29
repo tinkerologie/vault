@@ -19,6 +19,8 @@ import (
 	"github.com/tinkerologie/vault/internal/bounded"
 	"github.com/tinkerologie/vault/internal/crypto"
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/deststore"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/docsmeta"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/safepath"
@@ -133,7 +135,7 @@ func (r *Runner) inspectVMRestore(ctx context.Context, result *VMRestoreReview, 
 		return fmt.Errorf("loading VM restore storage destination: %w", err)
 	}
 	plan.Destination = dest
-	adapter, err := storage.NewAdapterWithOptions(dest.Type, dest.Config, storage.Options{
+	adapter, err := deststore.OpenWith(dest, destsupport.Restore, storage.Options{
 		MetadataProbeContext: ctx, MetadataProbeLimit: maxVMReviewObjects, MetadataProbeSplitSizes: true,
 	})
 	if err != nil {

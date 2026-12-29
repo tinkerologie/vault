@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
@@ -44,6 +46,8 @@ func openPlain(t *testing.T, root string, key []byte) *Session {
 func TestOpenRejectsUnknownStorage(t *testing.T) {
 	if _, err := Open(Options{StorageType: "carrier-pigeon", StorageConfig: "{}"}); err == nil {
 		t.Fatal("unknown storage type opened")
+	} else if refused, ok := errors.AsType[*destsupport.UnsupportedError](err); !ok || refused.Action != destsupport.Recover {
+		t.Errorf("error = %v, want the refusal of vault recover", err)
 	}
 }
 

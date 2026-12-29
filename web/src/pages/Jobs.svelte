@@ -53,6 +53,7 @@
   import FlashEncryptionWarning from '../components/FlashEncryptionWarning.svelte'
   import SecondaryDestinationsSection from '../components/SecondaryDestinationsSection.svelte'
   import { flashUnencrypted, isFlashItem } from '../lib/flash.js'
+  import { anySupports, jobDestinations, jobRefusal, supports, targetRefusal } from '../lib/supports.js'
   import {
     supportsSecondaryDestinations,
     hydrateSecondaryDestinations,
@@ -870,7 +871,7 @@
     form = defaultForm()
     // Fresh session: let recommended exclusions auto-apply again for re-added items.
     autoAppliedRecommended.clear()
-    if (writableStorageList.length > 0) form.storage_dest_id = writableStorageList[0].id
+    form.storage_dest_id = writableStorageList.find((d) => supports(d, 'primary'))?.id ?? 0
     step = 1
     expressMode = readFormMode() === 'full'
     nameError = ''
@@ -1098,6 +1099,10 @@
     confirmDelete = { show: true, id, name, deleteFiles: false }
   }
 
+  let canDeleteJobFiles = $derived(
+    jobDestinations(jobs.find((j) => j.id === confirmDelete.id), storageList).every((d) => supports(d, 'delete_backups')),
+  )
+
   async function doDeleteJob() {
     const { id, deleteFiles } = confirmDelete
     if (deleteFiles && deleteWord !== 'DELETE') return
@@ -1270,6 +1275,9 @@
     const key = Object.keys(scheduleErrors).find((k) => scheduleErrors[k])
     return key ? `${SCHEDULE_LABELS[key]}: ${scheduleErrors[key]}` : ''
   })
+  // What the selected Destinations do not support (#1123).
+  let formDestinations = $derived(jobDestinations(form, storageList))
+  let destinationProblem = $derived(jobRefusal(form, storageList))
   let numberProblems = $derived(numberErrors(form))
   let settingProblem = $derived(scheduleProblem || Object.values(numberProblems)[0] || '')
 
@@ -1279,7 +1287,7 @@
   // 4 Name & review (name/description + summary).
   let canNext = $derived.by(() => {
     if (step === 1) return form.selectedTypes.length > 0 && form.items.length > 0
-    if (step === 2) return form.storage_dest_id > 0 && !scheduleErrors.backup
+    if (step === 2) return form.storage_dest_id > 0 && !destinationProblem && !scheduleErrors.backup
     if (step === 3) return vmRestoreVerifyErrors.length === 0 && !settingProblem
     return true
   })
@@ -1288,6 +1296,7 @@
     if (step === 1 && form.selectedTypes.length === 0) return 'Select at least one backup type'
     if (step === 1 && form.items.length === 0) return 'Select at least one item to back up'
     if (step === 2 && form.storage_dest_id === 0) return 'Select a storage destination'
+    if (step === 2 && destinationProblem) return destinationProblem
     if (step === 3 && vmRestoreVerifyErrors.length > 0) return vmRestoreVerifyErrors[0]
     if (step === 2 && scheduleErrors.backup) return scheduleProblem
     if (step === 3 && settingProblem) return settingProblem
@@ -1297,6 +1306,7 @@
       if (form.selectedTypes.length === 0) return 'Select at least one backup type'
       if (form.items.length === 0) return 'Select at least one item to back up'
       if (form.storage_dest_id === 0) return 'Select a storage destination'
+      if (destinationProblem) return destinationProblem
       if (vmRestoreVerifyErrors.length > 0) return vmRestoreVerifyErrors[0]
       if (!form.name.trim()) return 'Enter a job name to continue'
     }
@@ -1308,6 +1318,7 @@
     if (form.selectedTypes.length === 0) return 'Select at least one backup type'
     if (form.items.length === 0) return 'Select at least one item to back up'
     if (form.storage_dest_id === 0) return 'Select a storage destination'
+    if (destinationProblem) return destinationProblem
     if (vmRestoreVerifyErrors.length > 0) return vmRestoreVerifyErrors[0]
     if (drillImageError) return drillImageError
     if (settingProblem) return settingProblem
@@ -1322,6 +1333,7 @@
     form.selectedTypes.length > 0 &&
     form.items.length > 0 &&
     form.storage_dest_id > 0 &&
+    !destinationProblem &&
     form.name.trim().length > 0 &&
     vmRestoreVerifyErrors.length === 0 &&
     !drillImageError &&
@@ -2161,9 +2173,13 @@
             class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text">
             <option value={0}>– Select –</option>
             {#each writableStorageList as s (s.id)}
-              <option value={s.id}>{s.name} ({s.type})</option>
+              {@const refusal = targetRefusal(s, 'primary', form)}
+              <option value={s.id} disabled={!!refusal}>{s.name} ({s.type}){refusal ? ` – ${refusal}` : ''}</option>
             {/each}
           </select>
+          {#if destinationProblem}
+            <p class="text-xs text-danger mt-1" role="alert">{destinationProblem}.</p>
+          {/if}
           {#if writableStorageList.length === 0}
             <div class="mt-2 bg-vault/5 border border-vault/30 rounded-lg p-4">
               <div class="flex items-start gap-3">
@@ -2189,6 +2205,7 @@
           <SecondaryDestinationsSection
             primaryDestId={form.storage_dest_id}
             {writableStorageList}
+            job={form}
             bind:secondaryDestinations={form.secondary_destinations}
             jobRetentionDefaults={{ retention_count: form.retention_count, retention_days: form.retention_days }}
           />
@@ -2253,8 +2270,9 @@
               class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text">
               <option value="full">Full</option>
               {#if !vmDiskFormatRestriction}
-                <option value="incremental">Incremental</option>
-                <option value="differential">Differential</option>
+                {@const noChains = !anySupports(formDestinations, 'incremental')}
+                <option value="incremental" disabled={noChains}>Incremental{noChains ? ' – not supported by this Destination' : ''}</option>
+                <option value="differential" disabled={noChains}>Differential{noChains ? ' – not supported by this Destination' : ''}</option>
               {/if}
             </select>
             <p class="text-xs text-text-dim mt-1">
@@ -2299,7 +2317,11 @@
             <select id="encryption" bind:value={form.encryption}
               class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text">
               <option value="none">None</option>
-              <option value="age">Age Encryption</option>
+              {#if formDestinations.every((d) => supports(d, 'encryption'))}
+                <option value="age">Age Encryption</option>
+              {:else}
+                <option value="age" disabled>Age Encryption – not supported by this Destination</option>
+              {/if}
             </select>
             {#if form.encryption === 'age'}
               <p class="text-xs text-text-dim mt-1">Requires a global encryption passphrase in Settings.</p>
@@ -2443,9 +2465,13 @@
               {@render sectionSummary('verifySchedule', 'Scheduled verification')}
               <div class="mt-3 pl-6 space-y-3">
                 <label class="flex items-center gap-2 min-h-6 text-sm text-text-muted">
-                  <input type="checkbox" checked={verifyEnabled} onchange={toggleVerifyEnabled} class="accent-vault" />
+                  <input type="checkbox" checked={verifyEnabled} onchange={toggleVerifyEnabled}
+                    disabled={!verifyEnabled && !anySupports(formDestinations, 'verification')} class="accent-vault" />
                   Run verification on a schedule
                 </label>
+                {#if !anySupports(formDestinations, 'verification')}
+                  <p class="text-xs text-text-dim">This Destination does not support Verification by Vault.</p>
+                {/if}
                 {#if verifyEnabled}
                   <div class="bg-surface-3/50 border border-border rounded-lg p-3">
                     <ScheduleBuilder bind:value={form.verify_schedule} onerror={(msg) => (scheduleErrors.verify = msg)} />
@@ -2469,7 +2495,11 @@
             <details class="group">
               {@render sectionSummary('drillSchedule', 'Scheduled Restore Drills')}
               <div class="mt-3 pl-6">
-                <DrillScheduleOptions bind:value={form.drill_schedule} onerror={(msg) => (scheduleErrors.drill = msg)} />
+                {#if !anySupports(formDestinations, 'restore_drills')}
+                  <p class="text-xs text-text-dim mb-2">This Destination does not support Restore Drills.</p>
+                {/if}
+                <DrillScheduleOptions bind:value={form.drill_schedule}
+                  disabled={!form.drill_schedule && !anySupports(formDestinations, 'restore_drills')} onerror={(msg) => (scheduleErrors.drill = msg)} />
               </div>
             </details>
           </div>
@@ -3273,11 +3303,15 @@
       </label>
       <label class="flex items-start gap-3 p-3 rounded-lg border cursor-pointer transition-colors {confirmDelete.deleteFiles ? 'border-danger bg-danger/5' : 'border-border hover:border-danger/30'}">
         <input type="radio" name="deleteMode" checked={confirmDelete.deleteFiles}
+          disabled={!canDeleteJobFiles}
           onchange={() => confirmDelete.deleteFiles = true}
           class="mt-0.5 accent-[var(--color-danger)]" />
         <div>
           <p class="text-sm font-medium text-text">Delete backup files</p>
           <p class="text-xs text-text-dim mt-0.5">Remove the job <strong class="text-danger">and permanently delete all backup files</strong> from storage. This cannot be undone.</p>
+          {#if !canDeleteJobFiles}
+            <p class="text-xs text-warning mt-0.5">A Destination of this Job does not support deleting its backup files from Vault.</p>
+          {/if}
         </div>
       </label>
     </fieldset>

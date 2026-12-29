@@ -1,0 +1,79 @@
+// What a Destination supports, as the daemon reports it (#1123). The daemon
+// refuses the rest itself; the UI hides or disables it before that.
+
+import { isFlashItem, settingsOf } from './flash.js'
+import { resolveRestorePointDestId } from './multi-dest.js'
+
+const ITEM_NEEDS = {
+  container: ['backup_container', 'container backups'],
+  vm: ['backup_vm', 'VM backups'],
+  folder: ['backup_folder', 'folder backups'],
+  plugin: ['backup_plugin', 'plugin backups'],
+  zfs: ['backup_zfs', 'ZFS dataset backups'],
+}
+const FLASH_NEED = ['backup_flash', 'Flash Drive Backups']
+
+/**
+ * True unless the daemon says that the Destination does not support the action.
+ * A Destination that is not known, or comes without the field, is not refused.
+ *
+ * @param {{ supports?: Record<string, boolean> } | null | undefined} dest
+ * @param {string} action
+ */
+export function supports(dest, action) {
+  return dest?.supports?.[action] !== false
+}
+
+/** True when at least one Destination supports the action, or none is known. */
+export function anySupports(dests, action) {
+  return dests.length === 0 || dests.some((d) => supports(d, action))
+}
+
+/** True when the Restore Point's Destination supports the action. */
+export function pointSupports(point, action, storageList, jobs) {
+  const id = resolveRestorePointDestId(point, jobs)
+  return supports((storageList || []).find((d) => d.id === id), action)
+}
+
+/** A Job's known Destinations, the Primary first. */
+export function jobDestinations(job, storageList) {
+  return [job?.storage_dest_id, ...(job?.secondary_destinations || []).map((d) => d.storage_dest_id)]
+    .map((id) => (storageList || []).find((d) => d.id === Number(id)))
+    .filter(Boolean)
+}
+
+/** A container that Vault stops and starts with its group but never stores. */
+function isCoordinateOnly(item) {
+  const s = settingsOf(item)
+  return item.item_type === 'container' && s.skip_backup === true && typeof s.group === 'string' && s.group.trim() !== ''
+}
+
+/**
+ * Why a Job cannot store its backups on dest, or ''. It mirrors
+ * deststore.CheckTarget, which refuses the same when the Job is saved.
+ *
+ * @param {Record<string, any>} dest
+ * @param {'primary' | 'secondary'} role
+ * @param {{ encryption?: string, items?: Array<Record<string, any>> }} job
+ */
+export function targetRefusal(dest, role, job) {
+  const needs = [[role, role === 'primary' ? 'being a Primary Destination' : 'being a Secondary Destination']]
+  if (job?.encryption === 'age') needs.push(['encryption', 'Jobs encrypted with the Backup Passphrase'])
+  for (const item of job?.items || []) {
+    if (isCoordinateOnly(item)) continue
+    const need = isFlashItem(item) ? FLASH_NEED : ITEM_NEEDS[item.item_type]
+    if (need) needs.push(need)
+  }
+  const missing = needs.find(([action]) => !supports(dest, action))
+  return missing ? `does not support ${missing[1]}` : ''
+}
+
+/** The first Destination of the Job that refuses it, as a sentence, or ''. */
+export function jobRefusal(job, storageList) {
+  const primaryId = Number(job?.storage_dest_id || 0)
+  for (const dest of jobDestinations(job, storageList)) {
+    const why = targetRefusal(dest, dest.id === primaryId ? 'primary' : 'secondary', job)
+    if (why) return `${dest.name} ${why}`
+  }
+  return ''
+}

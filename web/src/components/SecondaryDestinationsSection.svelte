@@ -1,5 +1,6 @@
 <script>
   import { ICONS } from '../lib/icons.js'
+  import { targetRefusal } from '../lib/supports.js'
   import {
     availableSecondaryDestinations,
     emptySecondaryDestination,
@@ -12,6 +13,7 @@
     writableStorageList = [],
     secondaryDestinations = $bindable([]),
     jobRetentionDefaults = { retention_count: 5, retention_days: 30 },
+    job = {}, // what the Job stores, to say which Destinations cannot take it
   } = $props()
 
   const uid = $props.id()
@@ -247,7 +249,8 @@
       >
         <option value={0}>– Select an additional destination –</option>
         {#each available as s (s.id)}
-          <option value={s.id}>{s.name} ({s.type}){s.dedup_enabled ? ' · Dedup' : ''}</option>
+          {@const refusal = targetRefusal(s, 'secondary', job)}
+          <option value={s.id} disabled={!!refusal}>{s.name} ({s.type}){s.dedup_enabled ? ' · Dedup' : ''}{refusal ? ` – ${refusal}` : ''}</option>
         {/each}
       </select>
       <button

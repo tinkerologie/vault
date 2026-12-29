@@ -17,6 +17,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/storage"
 )
@@ -60,6 +61,9 @@ type Session struct {
 func Open(opts Options) (*Session, error) {
 	if opts.StorageType == "nfs" {
 		return nil, errors.New("recover does not mount NFS exports: mount the export yourself and use --type local with --path pointing at the mount")
+	}
+	if err := destsupport.Check(opts.StorageType, false, destsupport.Recover); err != nil {
+		return nil, err
 	}
 	inner, err := storage.NewAdapter(opts.StorageType, opts.StorageConfig)
 	if err != nil {

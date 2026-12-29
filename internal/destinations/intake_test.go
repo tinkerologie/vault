@@ -147,6 +147,8 @@ func TestCreateRefusesInvalidInput(t *testing.T) {
 		{"blank name", db.StorageDestination{Name: "  ", Type: "local", Config: good}, "name", "name is required"},
 		{"blank type", db.StorageDestination{Name: "n", Type: " ", Config: good}, "type", "type is required"},
 		{"unknown type", db.StorageDestination{Name: "n", Type: "bogus", Config: "{}"}, "config", "bogus"},
+		{"deduplication on an unknown type", db.StorageDestination{Name: "n", Type: "bogus", Config: "{}", DedupEnabled: true}, "dedup_enabled", "do not support deduplication"},
+		{"database backup on an unknown type", db.StorageDestination{Name: "n", Type: "bogus", Config: "{}", BackupDatabaseEnabled: true}, "backup_database_enabled", "do not support Database Backups"},
 		{"malformed config", db.StorageDestination{Name: "n", Type: "local", Config: "{"}, "config", "parse local config"},
 		{
 			"staging beside a remote", db.StorageDestination{Name: "n", Type: "s3", Config: `{"bucket":"b","region":"r","access_key":"k","secret_key":"s"}`, StageBesideDestination: true},

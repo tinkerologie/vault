@@ -13,6 +13,8 @@ import (
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/deststore"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/storage"
 )
@@ -50,7 +52,7 @@ func (r *Runner) checkContainerNetworks(ctx context.Context, dest db.StorageDest
 	}
 	c := PreflightCheck{ID: "networks", Label: "Docker networks"}
 
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.Restore)
 	if err != nil {
 		log.Printf("runner: preflight: networks: %v", err)
 		c.Status, c.Detail = "skip", "Vault could not open the Destination, so this was not checked."

@@ -142,16 +142,34 @@ const STORAGE_DEFAULTS = {
   last_health_check_status: '',
   last_health_check_error: '',
   capacity: null as Rec | null,
+  supports: {} as Record<string, boolean>,
   created_at: '2026-09-01T00:00:00Z',
   updated_at: '2026-09-01T00:00:00Z',
 };
+
+/** Every action of internal/destsupport, in the order of the package. */
+const SUPPORT_ACTIONS = [
+  'backup_container', 'backup_vm', 'backup_folder', 'backup_plugin', 'backup_flash', 'backup_zfs',
+  'primary', 'secondary', 'incremental', 'streaming', 'encryption',
+  'restore', 'browse', 'verification', 'restore_drills', 'mount', 'import',
+  'delete_backups', 'delete_all_files', 'orphan_cleanup',
+  'database_backup', 'replication', 'recover', 'deduplication', 'stage_beside', 'file_storage',
+];
+
+/** What a Destination supports, as the table in internal/destsupport says it. */
+function daemonSupports(type: string, dedup: boolean): Record<string, boolean> {
+  const missing = dedup ? ['orphan_cleanup'] : ['deduplication', 'streaming', 'mount'];
+  if (type !== 'local') missing.push('stage_beside');
+  return Object.fromEntries(SUPPORT_ACTIONS.map((a) => [a, !missing.includes(a)]));
+}
 
 /** Backends that count as offsite by default (offsiteBackendTypes in internal/db/models.go). */
 const OFFSITE_TYPES = ['s3', 'sftp', 'webdav', 'smb', 'nfs', 'gdrive'];
 
 export function daemonStorage(dest: Rec): Rec {
   const offsite = dest.counts_as_offsite ?? OFFSITE_TYPES.includes(String(dest.type));
-  return pick(STORAGE_DEFAULTS, { offsite, ...dest });
+  const supports = daemonSupports(String(dest.type), !!dest.dedup_enabled);
+  return pick(STORAGE_DEFAULTS, { offsite, supports, ...dest });
 }
 
 /** Every field of a Backup Run (db.JobRun) as GET /history and GET /runs/{id} send it. */

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/safepath"
 	"github.com/tinkerologie/vault/internal/storage"
 )
@@ -32,7 +33,7 @@ func (r *Runner) removeUndeliveredRunFolder(job db.Job, runID int64, t *fanoutTa
 	}
 	dest, base := t.dest, t.basePath
 	r.runFinalizationStep(fmt.Sprintf("run-folder-cleanup-dest-%d", dest.ID), job.ID, runID, runFolderCleanupTimeout, func(ctx context.Context) {
-		adapter, err := newRunAdapter(ctx, dest)
+		adapter, err := newRunAdapter(ctx, dest, destsupport.FileStorage)
 		if err != nil {
 			r.runLog(runID, runLogLevelWarn,
 				fmt.Sprintf("Could not check run folder %q on %q for removal: %s", base, dest.Name, redactStorageError(err.Error())),

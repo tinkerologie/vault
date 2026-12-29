@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/deststore"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
@@ -36,7 +38,7 @@ func preflight(ctx context.Context, dest db.StorageDestination, launch func(func
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.FileStorage)
 	if err != nil {
 		return fmt.Errorf("%w: adapter construction: %v", ErrPreflightFailed, err)
 	}

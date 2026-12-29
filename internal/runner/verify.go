@@ -20,6 +20,8 @@ import (
 	"github.com/tinkerologie/vault/internal/crypto"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/deststore"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/storage"
 )
@@ -142,6 +144,9 @@ func (r *Runner) RunVerifyWithPassphrase(rp db.RestorePoint, mode VerifyMode, pa
 	if err != nil {
 		return 0, fmt.Errorf("loading storage destination %d: %w", destID, err)
 	}
+	if err := dest.Check(destsupport.Verification); err != nil {
+		return 0, err
+	}
 	if !r.tryMarkStart() {
 		return 0, ErrRunnerDraining
 	}
@@ -172,7 +177,7 @@ func (r *Runner) runVerifyLoop(ctx context.Context, verifyID int64, rp db.Restor
 		r.finishVerify(verifyID, "failed", r.unreadableManifestIDs(rp, err))
 		return
 	}
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.Verification)
 	if err != nil {
 		r.finishVerify(verifyID, "failed", fmt.Sprintf("storage adapter: %v", err))
 		return

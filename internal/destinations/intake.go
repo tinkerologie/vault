@@ -13,6 +13,8 @@ import (
 
 	"github.com/tinkerologie/vault/internal/credentials"
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/deststore"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/safepath"
 	"github.com/tinkerologie/vault/internal/storage"
@@ -92,12 +94,12 @@ func (i *Intake) Create(dest db.StorageDestination) (db.StorageDestination, erro
 	if dest.Type == "" {
 		return db.StorageDestination{}, invalid("type", "type is required")
 	}
-	if err := checkStaging(dest); err != nil {
+	if err := checkFeatures(dest); err != nil {
 		return db.StorageDestination{}, err
 	}
 	// Building the adapter catches an unknown type, a malformed config and an
 	// unsafe local root (#514) before the Destination is saved.
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.FileStorage)
 	if err != nil {
 		return db.StorageDestination{}, invalidCause("config", err)
 	}
@@ -302,10 +304,13 @@ func (i *Intake) apply(p *probes, dest *db.StorageDestination, change Change) er
 	}
 	if change.BackupDatabaseEnabled != nil {
 		dest.BackupDatabaseEnabled = *change.BackupDatabaseEnabled
+		if err := checkFeatures(*dest); err != nil {
+			return err
+		}
 	}
 	if change.StageBesideDestination != nil {
 		dest.StageBesideDestination = *change.StageBesideDestination
-		if err := checkStaging(*dest); err != nil {
+		if err := checkFeatures(*dest); err != nil {
 			return err
 		}
 	}
@@ -388,8 +393,19 @@ func (i *Intake) checkLocation(p *probes, dest db.StorageDestination) error {
 	return nil
 }
 
-func checkStaging(dest db.StorageDestination) error {
-	if dest.StageBesideDestination && dest.Type != "local" {
+// checkFeatures refuses a feature that the Destination type does not support.
+func checkFeatures(dest db.StorageDestination) error {
+	if dest.DedupEnabled {
+		if err := dest.Check(destsupport.Deduplication); err != nil {
+			return invalidCause("dedup_enabled", err)
+		}
+	}
+	if dest.BackupDatabaseEnabled {
+		if err := dest.Check(destsupport.DatabaseBackup); err != nil {
+			return invalidCause("backup_database_enabled", err)
+		}
+	}
+	if dest.StageBesideDestination && !dest.Supports(destsupport.StageBeside) {
 		return invalid("stage_beside_destination", "stage_beside_destination is only supported for local storage destinations")
 	}
 	return nil

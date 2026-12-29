@@ -275,3 +275,57 @@ describe('Jobs page — Multi-Destination Fan-Out (#803)', () => {
     expect('restore_point_destinations' in payload).toBe(false)
   })
 })
+
+describe('Jobs page — a Destination that supports less (#1123)', () => {
+  const bare = {
+    id: 50, name: 'Bare', type: 's3', read_only: false,
+    supports: { primary: true, secondary: false, backup_container: false, backup_folder: true, encryption: false, incremental: false, verification: false, restore_drills: false, delete_backups: false },
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    localStorage.clear()
+    api.getNextRuns.mockResolvedValue({})
+    api.getRunnerStatus.mockResolvedValue({ active: false, queue: [] })
+    api.listStorage.mockResolvedValue([destLocal, bare])
+  })
+
+  async function openEditor(job) {
+    api.listJobs.mockResolvedValue([job])
+    api.getJob.mockResolvedValue({ job, items: job.items })
+    render(Jobs)
+    await fireEvent.click(await screen.findByRole('button', { name: `Edit job: ${job.name}` }))
+    await waitFor(() => expect(document.querySelector('#storage')).not.toBeNull())
+  }
+
+  it('disables it for a Job that it cannot store, with the reason', async () => {
+    await openEditor({ ...standardJob, secondary_destinations: [] })
+    const option = document.querySelector('#storage option:nth-of-type(3)')
+    expect(option.disabled).toBe(true)
+    expect(option.textContent).toContain('Bare (s3) – does not support container backups')
+    const secondary = [...screen.getByLabelText('Add Secondary Destination').options].find((o) => o.textContent.includes('Bare'))
+    expect(secondary.disabled).toBe(true)
+    expect(secondary.textContent).toContain('does not support being a Secondary Destination')
+  })
+
+  it('disables the options that the chosen Destination does not support', async () => {
+    await openEditor({ ...replicatedJob, source_id: 0, storage_dest_id: 50 })
+    expect(document.querySelector('#encryption option[value="age"]').disabled).toBe(true)
+    expect(document.querySelector('#backup_type option[value="incremental"]').disabled).toBe(true)
+    expect(screen.getByRole('checkbox', { name: 'Run verification on a schedule' }).disabled).toBe(true)
+    expect(screen.getByRole('checkbox', { name: 'Run Restore Drills on a schedule' }).disabled).toBe(true)
+  })
+
+  it('says why a saved Job can no longer be saved', async () => {
+    await openEditor({ ...standardJob, storage_dest_id: 50, secondary_destinations: [] })
+    expect(screen.getAllByText(/Bare does not support container backups/).length).toBeGreaterThan(0)
+  })
+
+  it('does not offer to delete backup files that Vault cannot delete there', async () => {
+    api.listJobs.mockResolvedValue([{ ...replicatedJob, source_id: 0, storage_dest_id: 50 }])
+    render(Jobs)
+    await fireEvent.click(await screen.findByRole('button', { name: 'Delete job: Replicated NAS' }))
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByRole('radio', { name: /Delete backup files/ }).disabled).toBe(true)
+  })
+})

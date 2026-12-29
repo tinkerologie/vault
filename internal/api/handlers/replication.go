@@ -11,6 +11,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/credentials"
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/replication"
 )
 
@@ -218,6 +219,10 @@ func (h *ReplicationHandler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if respondUnsupported(w, h.checkDestination(src.StorageDestID)) {
+		return
+	}
+
 	id, err := h.db.CreateReplicationSource(src)
 	if err != nil {
 		respondWriteError(w, err, "replication source")
@@ -227,6 +232,16 @@ func (h *ReplicationHandler) Create(w http.ResponseWriter, r *http.Request) {
 
 	h.sources.Changed()
 	respondJSON(w, http.StatusCreated, newReplicationResponse(src))
+}
+
+// checkDestination refuses a Destination that cannot hold replicated backups. No
+// Destination, or one that does not exist, is left to the sync.
+func (h *ReplicationHandler) checkDestination(id int64) error {
+	dest, err := h.db.GetStorageDestination(id)
+	if err != nil {
+		return nil //nolint:nilerr // see above
+	}
+	return dest.Check(destsupport.Replication)
 }
 
 // Get returns a single replication source.
@@ -342,6 +357,11 @@ func (h *ReplicationHandler) Update(w http.ResponseWriter, r *http.Request) {
 		}
 		if syncing && src.StorageDestID != stored.StorageDestID {
 			return replication.ErrSyncInProgress
+		}
+		if src.StorageDestID != stored.StorageDestID {
+			if err := h.checkDestination(src.StorageDestID); err != nil {
+				return err
+			}
 		}
 		return h.db.UpdateReplicationSource(src)
 	}

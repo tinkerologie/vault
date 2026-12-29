@@ -23,6 +23,8 @@ import (
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
 	destintake "github.com/tinkerologie/vault/internal/destinations"
+	"github.com/tinkerologie/vault/internal/deststore"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/storage"
 )
@@ -299,7 +301,10 @@ func (h *StorageHandler) TestConnection(w http.ResponseWriter, r *http.Request) 
 		respondError(w, http.StatusNotFound, "not found")
 		return
 	}
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.FileStorage)
+	if respondUnsupported(w, err) {
+		return
+	}
 	if err != nil {
 		respondError(w, http.StatusBadRequest, err.Error())
 		return
@@ -323,7 +328,7 @@ func (h *StorageHandler) TestConfig(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.FileStorage)
 	if err != nil {
 		respondJSON(w, http.StatusOK, map[string]any{"success": false, "error": err.Error()})
 		return
@@ -393,7 +398,7 @@ func (h *StorageHandler) DetectDedup(w http.ResponseWriter, r *http.Request) {
 	// (see probeTimeoutHeadroom).
 	ctx, cancel := context.WithTimeout(r.Context(), probeTimeout())
 	defer cancel()
-	adapter, err := storage.NewAdapterWithOptions(dest.Type, dest.Config, storage.Options{
+	adapter, err := deststore.OpenWith(dest, destsupport.FileStorage, storage.Options{
 		MetadataProbeLimit: 1, MetadataProbeContext: ctx,
 	})
 	if err != nil {
@@ -606,7 +611,7 @@ func (h *StorageHandler) Scan(w http.ResponseWriter, r *http.Request) {
 	// Offer the newest database backup, or the _vault/vault.db that older
 	// versions wrote.
 	var vaultDB map[string]any
-	adapter, adapterErr := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, adapterErr := deststore.Open(dest, destsupport.DatabaseBackup)
 	if adapterErr == nil {
 		if entries, listErr := dbBackups(adapter); listErr != nil {
 			log.Printf("Warning: listing database backups on destination %d failed: %v", id, listErr) // #nosec G706 //nolint:gosec // id is int64 from URL param, err is from an admin-configured adapter
@@ -734,7 +739,7 @@ func (h *StorageHandler) RestoreDB(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.DatabaseBackup)
 	if err != nil {
 		respondInternalError(w, err)
 		return
@@ -1088,7 +1093,7 @@ func (h *StorageHandler) ListDBBackups(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusNotFound, "storage destination not found")
 		return
 	}
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.DatabaseBackup)
 	if err != nil {
 		respondInternalError(w, err)
 		return
@@ -1226,7 +1231,7 @@ func (h *StorageHandler) ListFiles(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.FileStorage)
 	if err != nil {
 		respondInternalError(w, err)
 		return
@@ -1268,7 +1273,7 @@ func (h *StorageHandler) DownloadFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.FileStorage)
 	if err != nil {
 		respondInternalError(w, err)
 		return
@@ -1317,8 +1322,8 @@ func (h *StorageHandler) GetDedupStats(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusNotFound, "destination not found")
 		return
 	}
-	if !dest.DedupEnabled {
-		respondError(w, http.StatusNotFound, "destination is not dedup-enabled")
+	if err := dest.Check(destsupport.Deduplication); err != nil {
+		respondError(w, http.StatusNotFound, "destination is not dedup-enabled: "+err.Error())
 		return
 	}
 	stats, err := h.runner.GetDedupStatsContext(r.Context(), dest)
@@ -1364,8 +1369,8 @@ func (h *StorageHandler) RunDedupGC(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusNotFound, "destination not found")
 		return
 	}
-	if !dest.DedupEnabled {
-		respondError(w, http.StatusBadRequest, "destination is not dedup-enabled")
+	if err := dest.Check(destsupport.Deduplication); err != nil {
+		respondError(w, http.StatusBadRequest, "destination is not dedup-enabled: "+err.Error())
 		return
 	}
 	if h.runner == nil {
@@ -1436,6 +1441,7 @@ func storageResponseWithCapacity(d db.StorageDestination) map[string]any {
 		"counts_as_offsite":        d.CountsAsOffsite,
 		"health_check_on_demand":   d.HealthCheckOnDemand,
 		"offsite":                  d.IsOffsite(),
+		"supports":                 d.Support(),
 		"read_only":                d.ReadOnly,
 		"migration_source":         d.MigrationSource,
 		"last_health_check_at":     d.LastHealthCheckAt,
@@ -1499,7 +1505,10 @@ func (h *StorageHandler) RefreshCapacity(w http.ResponseWriter, r *http.Request)
 		respondError(w, http.StatusNotFound, "not found")
 		return
 	}
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.FileStorage)
+	if respondUnsupported(w, err) {
+		return
+	}
 	if err != nil {
 		respondError(w, http.StatusBadGateway, err.Error())
 		return

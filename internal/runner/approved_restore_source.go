@@ -7,6 +7,8 @@ import (
 	"github.com/tinkerologie/vault/internal/crypto"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/deststore"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
@@ -118,7 +120,7 @@ func (r *Runner) CheckApprovedRestorePassphrase(ctx context.Context, plan Approv
 }
 
 func (r *Runner) probeApprovedRestorePassphrase(ctx context.Context, plan ApprovedRestorePlan, passphrase string, chunked bool) error {
-	adapter, err := storage.NewAdapterWithOptions(plan.Destination.Type, plan.Destination.Config, storage.Options{MetadataProbeContext: ctx})
+	adapter, err := deststore.OpenWith(plan.Destination, destsupport.Restore, storage.Options{MetadataProbeContext: ctx})
 	if err != nil {
 		return ErrApprovedStorageUnavailable
 	}

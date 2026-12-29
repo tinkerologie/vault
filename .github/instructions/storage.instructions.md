@@ -9,8 +9,11 @@ affected provider before editing.
 
 - Implement every method in the current `Adapter` interface, including
   retry-safe writes, ranged reads, capacity reporting, and usage reporting.
-- Construct adapters through `NewAdapter`/`NewAdapterWithOptions`; configuration
-  is stored as a JSON string.
+- Outside this package, open a Destination with `deststore.Open`/`OpenWith` and
+  the action it is opened for. A guard test fails on a direct `NewAdapter` call.
+- What a Destination type supports belongs in the table in
+  `internal/destsupport`, never in a test of the type or the dedup flag.
+- Configuration is stored as a JSON string.
 - Verify supported providers in the factory switch and implementation files.
 - Preserve the factory middleware order: provider, throttle, retry, metrics,
   logging.

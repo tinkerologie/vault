@@ -9,6 +9,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/contents"
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/drill"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/storage"
@@ -67,6 +68,9 @@ func (r *Runner) openForDrill(ctx context.Context, rp db.RestorePoint) (*itemRea
 	dest, err := r.db.GetStorageDestination(db.EffectiveStorageDestID(rp, job))
 	if err != nil {
 		return nil, nil, fmt.Errorf("getting destination: %w", err)
+	}
+	if err := dest.Check(destsupport.RestoreDrills); err != nil {
+		return nil, nil, err
 	}
 	ctx = withReadOnlyDestination(ctx)
 	return r.newItemReader(ctx, dest), ctx, nil

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/docsmeta"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/flash"
@@ -113,7 +114,7 @@ func chooseCaptureStrategy(estimate int64, free uint64) (captureStrategy, int64)
 // streamingTarget returns the target a run streams into: the Primary, when
 // it is the Job's only Destination and it is Deduplicated (#957).
 func streamingTarget(job db.Job, healthy []*fanoutTarget) *fanoutTarget {
-	if len(job.SecondaryDestinations) == 0 && len(healthy) == 1 && healthy[0].dest.DedupEnabled {
+	if len(job.SecondaryDestinations) == 0 && len(healthy) == 1 && healthy[0].dest.Supports(destsupport.Streaming) {
 		return healthy[0]
 	}
 	return nil
