@@ -8,6 +8,8 @@
 
 ---
 
+> **Update, 2026-12-29:** a live check against PBS 4.2 found two defects and missing connection options in `pbs-plus/pxar` v0.45.0. See [ADR 0023](../adr/0023-proxmox-backup-server-destination.md#library-check).
+
 ## Executive Summary
 
 1. **Wire Protocol (PBS 3.x & 4.x):** The PBS backup and restore protocols (`proxmox-backup-protocol-v1` and `proxmox-backup-reader-protocol-v1`) have remained backwards-compatible across PBS 3.x and 4.x. Management operations (status, snapshots, forget, prune, namespaces, catalog browsing) use standard HTTPS REST endpoints under `/api2/json/admin/datastore/{store}/...`, while data transfer upgrades `GET /api2/json/backup` or `GET /api2/json/reader` via HTTP/1.1 `101 Switching Protocols` to raw HTTP/2 over the same TLS socket.

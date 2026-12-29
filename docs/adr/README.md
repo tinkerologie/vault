@@ -48,4 +48,4 @@ See the [glossary](../../GLOSSARY.md), [implementation context](../../CONTEXT.md
 
 - [0022: Google Drive sign-in with a device code](0022-google-drive-sign-in.md)
 
-- [0023: Proxmox Backup Server Destination](0023-proxmox-backup-server-destination.md) (proposed)
+- [0023: Proxmox Backup Server Destination](0023-proxmox-backup-server-destination.md)
