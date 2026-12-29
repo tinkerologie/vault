@@ -25,6 +25,7 @@ CLI (Cobra) -> API Server (Chi + WebSocket Hub) -> Handlers -> DB / Storage / En
 | Runner             | `internal/runner/`       | Job orchestration, retention, verification, compression                                          |
 | Retention          | `internal/retention/`    | Decides which Restore Points a Retention Policy keeps. The Runner deletes the rest               |
 | Dedup              | `internal/dedup/`        | Keyed-FastCDC chunker, per-destination dedup repo, GC                                            |
+| PBS                | `internal/pbs/`          | Proxmox Backup Server client: REST calls, backup and reader sessions, PXAR archives              |
 | Contents           | `internal/contents/`     | Lists the files of a Backup Item at a Restore Point, for the picker, drills and `vault recover`  |
 | Crypto             | `internal/crypto/`       | AES-256-GCM, server key, passphrase-derived data keys                                            |
 | Replication        | `internal/replication/`  | Pull-mode replication client + syncer; deletes sources for REST and MCP                          |

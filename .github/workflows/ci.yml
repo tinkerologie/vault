@@ -95,8 +95,7 @@ jobs:
 
       - name: Run patched third_party module tests
         # Nested modules are outside the root ./... patterns (issue #498).
-        working-directory: third_party/dnssd
-        run: go test ./... -count=1 -v
+        run: make test-third-party
 
       - name: Check file restores use copy_file_range
         # A ReadFrom spy test proves dispatch; this proves the syscall on the
