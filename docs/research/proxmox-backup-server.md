@@ -9,6 +9,8 @@
 ---
 
 > **Update, 2026-12-29:** a live check against PBS 4.2 found two defects and missing connection options in `pbs-plus/pxar` v0.45.0. See [ADR 0023](../adr/0023-proxmox-backup-server-destination.md#library-check).
+>
+> **Update, 2026-12-30:** measured with PBS 4.2.16 for [#1117](https://github.com/tinkerologie/vault/issues/1117): `PUT /dynamic_index` wants the **start** offset of each chunk, while the checksum of `dynamic_close` covers the end offsets; `dynamic_close` refuses an index without chunks; `GET .../namespace?parent=` also confirms a namespace that does not exist; and Go 1.27's `net/http` can speak HTTP/2 on the upgraded connection, so `golang.org/x/net/http2` is not needed. See [Testing against Proxmox Backup Server](../agents/pbs-testing.md#what-pbs-does-not-tell).
 
 ## Executive Summary
 
@@ -115,7 +117,7 @@ Sources: [Backup Protocol](https://pbs.proxmox.com/docs/backup-protocol.html), [
    - **Dynamic Index (`.didx` — file archives & catalogs):**
      1. `POST /dynamic_index?archive-name=<name.didx>` → returns integer writer ID `wid`.
      2. `POST /dynamic_chunk?wid=<wid>&digest=<64-hex>&size=<unencoded-bytes>&encoded-size=<blob-bytes>` with `Content-Type: application/octet-stream` and Data Blob body. (Pipelined concurrently over H2 streams; skipped if digest is already in `known_chunks`.)
-     3. `PUT /dynamic_index` with JSON body `{ "wid": <wid>, "digest-list": ["<hex>", ...], "offset-list": [<end_offset>, ...] }` (batched, typically up to 1024 entries; **chunks must already exist on server** via prior upload or `known_chunks`).
+     3. `PUT /dynamic_index` with JSON body `{ "wid": <wid>, "digest-list": ["<hex>", ...], "offset-list": [<start_offset>, ...] }` (batched, typically up to 1024 entries; **chunks must already exist on server** via prior upload or `known_chunks`).
      4. `POST /dynamic_close` with JSON body `{ "wid": <wid>, "chunk-count": <n>, "size": <total-unencoded-bytes>, "csum": "<sha256-hex>" }` where `csum = SHA256(LE64(offset1) || digest1 || LE64(offset2) || digest2 || ...)`.
    - **Fixed Index (`.fidx` — VM disk images / block devices):**
      1. `POST /fixed_index?archive-name=<name.fidx>&size=<bytes>[&reuse-csum=<prev-csum>]` → returns integer `wid` (chunk size fixed at `FIXED_CHUNK_SIZE` = 4 MiB = 4,194,304 bytes).

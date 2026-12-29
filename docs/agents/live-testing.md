@@ -50,6 +50,11 @@ scripts/unraid-ssh --close     # close the connection and the tunnel
 - The Unraid host has no Python. Use `scripts/unraid-ssh` or the Ansible `raw`
   module.
 
+## Proxmox Backup Server
+
+[Testing against Proxmox Backup Server](pbs-testing.md) tells how to start a
+throwaway server and run the live tests of `internal/pbs`.
+
 ## Deploy from a worktree
 
 1. Copy `ansible/inventory.yml` from the main checkout into the worktree.
