@@ -152,6 +152,14 @@ _Avoid_: unprotected item
 A Destination whose backups can share stored content across Jobs.
 _Avoid_: one repository per job
 
+**PBS Destination**:
+A Destination backed by a Proxmox Backup Server datastore and optional namespace that stores each Backup Run as a self-contained snapshot with server-managed deduplication and garbage collection.
+_Avoid_: PBS repository, PBS target, Proxmox storage
+
+**PBS Backup Group**:
+The Proxmox Backup Server snapshot group that holds all snapshots for one Vault Job on a PBS Destination.
+_Avoid_: backup chain, job folder
+
 **Staging Area**:
 Temporary local space used while preparing, transferring or restoring backup data.
 _Avoid_: destination
