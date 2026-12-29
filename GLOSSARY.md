@@ -157,7 +157,7 @@ A Destination backed by a Proxmox Backup Server datastore and optional namespace
 _Avoid_: PBS repository, PBS target, Proxmox storage
 
 **PBS Backup Group**:
-The Proxmox Backup Server snapshot group that holds all snapshots for one Vault Job on a PBS Destination.
+The Proxmox Backup Server snapshot group that holds all snapshots of one Job from one Vault server on a PBS Destination.
 _Avoid_: backup chain, job folder
 
 **Staging Area**:
