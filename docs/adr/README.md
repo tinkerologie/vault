@@ -47,3 +47,5 @@ See the [glossary](../../GLOSSARY.md), [implementation context](../../CONTEXT.md
 - [0021: Share Destination mutation policy across REST and MCP](0021-shared-destination-intake.md)
 
 - [0022: Google Drive sign-in with a device code](0022-google-drive-sign-in.md)
+
+- [0023: Proxmox Backup Server Destination](0023-proxmox-backup-server-destination.md) (proposed)
