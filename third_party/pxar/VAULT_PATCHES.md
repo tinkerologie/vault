@@ -1,0 +1,78 @@
+# Vault patches to pbs-plus/pxar
+
+This directory holds parts of `github.com/pbs-plus/pxar` **v0.45.0**, copied
+from the module cache (MIT licence, see `LICENSE`), plus the Vault patches
+listed below. Vault maintains this copy itself
+([ADR 0023](../../docs/adr/0023-proxmox-backup-server-destination.md)). The
+root `go.mod` selects it with:
+
+```text
+replace github.com/pbs-plus/pxar => ./third_party/pxar
+```
+
+Only `internal/pbs` may import it. Do not reformat or lint-fix the upstream
+files. `.pre-commit-config.yaml`, `gosec` (Makefile) and CodeQL skip
+`third_party/`, so that the upstream code stays easy to diff and re-sync.
+
+## What is copied
+
+- The archive format: the root package without `vfs.go`, and `format`,
+  `encoder`, `decoder`, `accessor` and `binarytree`.
+- `buzhash`: the chunk boundaries of the official client.
+- From `datastore`: `blob.go`, `crypt.go`, `dynamic_index.go`, `format.go`,
+  `index.go` and `manifest.go`, with their tests.
+
+`accessor` reads single entries of an archive. File browsing (#1120) needs it.
+
+## What is left out, and why
+
+- `backupproxy` and `transfer`, the PBS connections and sessions.
+  `internal/pbs` has its own, on Go's HTTP/2 client. The upstream client has no
+  context support, one failed archive ends the whole session, it holds a whole
+  split payload in memory, it can give two concurrent requests the same stream
+  number, it knows only API tokens and the system CA, and it loads the previous
+  index only for the first archive of a session.
+- `fusefs`, `vfs`, `cmd`, `scripts`, `internal`, `README.md`, and the
+  catalogue, chunk store, fixed index and restorer parts of `datastore`: Vault
+  does not use them.
+
+To add a package later, copy it from the same version and list it here.
+
+## Patch 1: no top-level `crypt-mode` in the manifest
+
+- **Vault issue:** tinkerologie/vault#1117 (needed by #1126)
+- **Files:** `datastore/manifest.go`; `datastore/crypt_test.go` no longer sets
+  the field
+- **Test:** `datastore/vault_patches_test.go`
+  (`TestManifestHasNoTopLevelCryptMode`)
+
+PBS does not know this field. It becomes part of the signed text, so the
+official client refused an encrypted snapshot with `wrong signature in
+manifest`.
+
+## Patch 2: a limit for decompressed blobs
+
+- **Vault issue:** tinkerologie/vault#1117
+- **File:** `datastore/blob.go`
+- **Test:** `datastore/vault_patches_test.go`
+  (`TestDecodeBlobRefusesExpansionPastTheLimit`)
+
+A damaged or hostile server could send a small blob that expands to many
+gigabytes. The decoder now stops at the largest legal blob, 128 MiB.
+
+## Go and dependency baseline (not a code patch)
+
+`go.mod` declares the Go version of the root module and the dependency versions
+that the root module selects. Dependabot and `make security-check` cover this
+module directly. A dependency bump here can change the root `go.mod` and
+`go.sum`: run `go mod tidy` in the root and commit the result in the same pull
+request.
+
+## Adding a patch or updating
+
+Keep each patch small, mark it with a `Vault patch` comment, add a test in a
+new `*_test.go` file rather than editing upstream tests, and list it here.
+
+After an update, run `make test-third-party` and the live tests in
+[docs/agents/pbs-testing.md](../../docs/agents/pbs-testing.md). The live tests
+include a restore with the official client.

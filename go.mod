@@ -28,6 +28,7 @@ require (
 	github.com/moby/moby/client v0.6.4
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	github.com/opencontainers/image-spec v1.1.1
+	github.com/pbs-plus/pxar v0.45.0
 	github.com/pkg/sftp v1.13.13
 	github.com/robfig/cron/v3 v3.0.1
 	github.com/spf13/cobra v1.10.2
@@ -105,3 +106,5 @@ require (
 )
 
 replace github.com/brutella/dnssd => ./third_party/dnssd
+
+replace github.com/pbs-plus/pxar => ./third_party/pxar
