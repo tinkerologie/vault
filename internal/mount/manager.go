@@ -20,6 +20,8 @@ import (
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/deststore"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/docsmeta"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/storage"
@@ -442,15 +444,19 @@ func (m *Manager) MountRestorePointTo(ctx context.Context, jobID, rpID int64, ta
 		return nil, fmt.Errorf("mount: get storage %d: %w", destID, err)
 	}
 
-	if !dest.DedupEnabled {
-		return nil, &RefusedError{Reason: reasonClassic}
+	if err := dest.Check(destsupport.Mount); err != nil {
+		reason := err.Error()
+		if destsupport.Supports(dest.Type, true, destsupport.Mount) {
+			reason = reasonClassic
+		}
+		return nil, &RefusedError{Reason: reason, Err: err}
 	}
 
 	if rpErr != nil {
 		return nil, fmt.Errorf("mount: get restore point %d: %w", rpID, rpErr)
 	}
 
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.Mount)
 	if err != nil {
 		return nil, fmt.Errorf("mount: init storage adapter: %w", err)
 	}

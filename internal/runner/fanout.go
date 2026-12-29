@@ -19,6 +19,8 @@ import (
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/deststore"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/docsmeta"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/flash"
@@ -129,7 +131,7 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 	}()
 	r.setRunStartCheck(jobID, cancel)
 	defer r.setRunStartCheck(0, nil) // early returns
-	targets := r.prepareFanoutTargets(ctx, job)
+	targets := r.prepareFanoutTargets(ctx, job, items)
 	if ctx.Err() != nil {
 		// Like a run cancelled while queued, it records nothing.
 		log.Printf("runner: job %d was cancelled while checking its destinations — skipping run", jobID)
@@ -141,6 +143,8 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 	for i := range targets {
 		if targets[i].healthy() {
 			healthy = append(healthy, &targets[i])
+		} else if _, unsupported := errors.AsType[*destsupport.UnsupportedError](targets[i].preflightErr); unsupported {
+			continue // a retry would be refused again
 		} else if targets[i].preflightErr != nil && !targets[i].breakerOpen {
 			anyPreflightFailed = true
 		}
@@ -169,7 +173,10 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 
 	// Resolve independent backup chain per healthy destination.
 	for _, t := range healthy {
-		t.bt = r.resolveBackupTypeForDest(job, t.dest.ID, opts)
+		t.bt = backupTypeResult{BackupType: "full"}
+		if t.dest.Supports(destsupport.IncrementalBackups) {
+			t.bt = r.resolveBackupTypeForDest(job, t.dest.ID, opts)
+		}
 	}
 	runBackupType := healthy[0].bt.BackupType
 	if targets[0].healthy() {
@@ -774,8 +781,13 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 	if destSucceeded > 0 {
 		var dbBackupDest db.StorageDestination
 		for _, t := range healthy {
-			if t.status == "completed" || t.status == "partial" {
+			if t.status != "completed" && t.status != "partial" {
+				continue
+			}
+			if dbBackupDest.ID == 0 || t.dest.Supports(destsupport.DatabaseBackup) {
 				dbBackupDest = t.dest
+			}
+			if dbBackupDest.Supports(destsupport.DatabaseBackup) {
 				break
 			}
 		}
@@ -905,7 +917,7 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 	})
 }
 
-func (r *Runner) prepareFanoutTargets(ctx context.Context, job db.Job) []fanoutTarget {
+func (r *Runner) prepareFanoutTargets(ctx context.Context, job db.Job, items []db.JobItem) []fanoutTarget {
 	targets := make([]fanoutTarget, 0, 1+len(job.SecondaryDestinations))
 
 	// Primary Destination first.
@@ -933,6 +945,14 @@ func (r *Runner) prepareFanoutTargets(ctx context.Context, job db.Job) []fanoutT
 			sec.dest = dest
 		}
 		targets = append(targets, sec)
+	}
+
+	// Job Intake refuses such a Job, but the Job may be older than the check or
+	// come from a restored database.
+	for i := range targets {
+		if t := &targets[i]; t.preflightErr == nil {
+			t.preflightErr = deststore.CheckTarget(t.dest, t.role == db.JobRunDestRoleSecondary, job, items)
+		}
 	}
 
 	r.checkFanoutTargetsAtRunStart(ctx, targets)
@@ -2162,7 +2182,7 @@ func (r *Runner) deliverStagedItemDedup(
 	t *fanoutTarget,
 	verify bool,
 ) (logicalBytes int64, manifestID []byte, verified, unchanged bool, err error) {
-	adapter, err := newRunAdapter(ctx, t.dest)
+	adapter, err := newRunAdapter(ctx, t.dest, destsupport.FileStorage)
 	if err != nil {
 		return 0, nil, false, false, fmt.Errorf("adapter: %w", err)
 	}

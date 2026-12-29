@@ -20,6 +20,19 @@ Vault writes compressed (and optionally encrypted) backup archives to a storage 
 
 ---
 
+### What a destination supports
+
+Every type can hold the backups of all Backup Item types. Some features depend on deduplication:
+
+| Feature                         | Classic | Deduplicated                    |
+| ------------------------------- | ------- | ------------------------------- |
+| Mount a Restore Point           | No      | Yes                             |
+| Stream a backup without staging | No      | Yes                             |
+| Orphan cleanup                  | Yes     | No, use **Run cleanup** instead |
+| Staging beside the destination  | Local   | Local                           |
+
+If a destination does not support an action, Vault hides or disables it. A request for it is refused with the reason.
+
 ## Local
 
 | Field                             | Description                                                                                                                                                                                                                                                           |

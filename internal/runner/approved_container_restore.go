@@ -12,6 +12,8 @@ import (
 	"github.com/tinkerologie/vault/internal/bounded"
 	"github.com/tinkerologie/vault/internal/crypto"
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/deststore"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/docsmeta"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/safepath"
@@ -49,7 +51,7 @@ func (r *Runner) ReviewContainerRestore(ctx context.Context, plan ApprovedRestor
 }
 
 func (r *Runner) reviewContainerRestore(ctx context.Context, plan ApprovedRestorePlan, destination, passphrase string, clean bool) (ContainerRestoreWork, error) {
-	adapter, err := storage.NewAdapterWithOptions(plan.Destination.Type, plan.Destination.Config, storage.Options{MetadataProbeContext: ctx})
+	adapter, err := deststore.OpenWith(plan.Destination, destsupport.Restore, storage.Options{MetadataProbeContext: ctx})
 	if err != nil {
 		return ContainerRestoreWork{}, ErrApprovedStorageUnavailable
 	}
@@ -297,7 +299,7 @@ func (repo *stagedContainerRepository) GetManifest(id dedup.ID) (dedup.Manifest,
 
 func (r *Runner) stageApprovedContainerChunks(ctx context.Context, plan ApprovedRestorePlan, id dedup.ID, passphrase, stage string, reporter restoreProgressReporter) (*stagedContainerRepository, error) {
 	r.reportRestoreProgress(reporter, 0, "Staging required backup chunks")
-	adapter, err := newRunAdapter(ctx, plan.Destination)
+	adapter, err := newRunAdapter(ctx, plan.Destination, destsupport.Restore)
 	if err != nil {
 		return nil, approvedRestoreStorageError(ctx, err)
 	}

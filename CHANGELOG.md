@@ -51,6 +51,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- Decide in one place what each Destination type supports, and refuse the rest everywhere with a reason that names it. Storage responses in the REST API and MCP have a `supports` object, and the web UI hides or disables what a Destination does not support. An orphan scan of a deduplicated Destination now answers `422` with the reason instead of `500` ([#1123](https://github.com/tinkerologie/vault/issues/1123)).
 - Accept the design for Proxmox Backup Server Destinations (ADR 0023). Vault cannot back up to Proxmox Backup Server yet ([#1093](https://github.com/tinkerologie/vault/issues/1093)).
 - Call Assistant Keys **AI Agent Keys** (**Settings → Security**) and say what they are for, with a link to the guide. Existing keys, API paths and fields do not change ([#1103](https://github.com/tinkerologie/vault/issues/1103)).
 - **Run all backups** on the Dashboard and **Run Job** in the command palette ask before they start, and name the Jobs. **Run Now** beside a Job still starts at once. ([#1066](https://github.com/tinkerologie/vault/issues/1066))

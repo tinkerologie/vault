@@ -5,6 +5,7 @@
   import { isEmbedded } from '../lib/runtime-config.js'
   import { scrollHostTo } from '../lib/embed.js'
   import InlineSpinner from './InlineSpinner.svelte'
+  import { pointSupports } from '../lib/supports.js'
   import { ICONS } from '../lib/icons.js'
 
   let {
@@ -139,6 +140,14 @@
     const kinds = Object.keys(day.types).sort((a, b) => rank(a) - rank(b))
     const detail = kinds.length === 1 ? kinds[0] : kinds.map((k) => `${day.types[k]} ${k}`).join(', ')
     return `${plural(day.points.length, 'restore point')} (${detail})`
+  }
+
+  function canDrill(rp) {
+    return !!drills?.canDrill(rp) && pointSupports(rp, 'restore_drills', storageList, jobs)
+  }
+
+  function canDelete(rp) {
+    return !!onDelete && pointSupports(rp, 'delete_backups', storageList, jobs)
   }
 
   function destLabelFor(rp) {
@@ -356,9 +365,9 @@
               </span>
             </svelte:element>
 
-            {#if drills?.canDrill(rp) || onDelete}
+            {#if canDrill(rp) || canDelete(rp)}
               <div class="shrink-0 flex items-start gap-1 p-2">
-                {#if drills?.canDrill(rp)}
+                {#if canDrill(rp)}
                   {@const running = drills.isRunning(rp)}
                   <button
                     type="button"
@@ -375,7 +384,7 @@
                     {/if}
                   </button>
                 {/if}
-                {#if onDelete}
+                {#if canDelete(rp)}
                 <button
                   type="button"
                   onclick={() => onDelete(rp)}

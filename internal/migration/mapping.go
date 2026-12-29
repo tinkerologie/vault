@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/deststore"
 	"github.com/tinkerologie/vault/internal/safepath"
 	"github.com/tinkerologie/vault/internal/scheduler"
 )
@@ -487,6 +488,15 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 		plan.translated = translated
 	}
 
+	for _, plan := range plans {
+		if plan.mode == ReconstructModeSkip {
+			continue
+		}
+		if err := checkPlanDestinations(plan, destsByID); err != nil {
+			return ReconstructResult{}, fmt.Errorf("%w: schedule %q: %s", ErrInvalidInput, plan.dbSched.ScheduleKey, err.Error())
+		}
+	}
+
 	// Phase 3: Create/update Destinations, Vault Jobs, JobItems (including Stale Items), and Notes/Reviews.
 	now := time.Now().UTC()
 	nowRFC3339 := now.Format(time.RFC3339)
@@ -687,6 +697,26 @@ func (s *Service) ReconstructProductionJobs(ctx context.Context, sessionID int64
 		Session:   view,
 		Schedules: results,
 	}, nil
+}
+
+// checkPlanDestinations refuses a plan that adds items to a Job whose
+// Destination cannot store them.
+func checkPlanDestinations(plan plannedSchedule, destsByID map[int64]db.StorageDestination) error {
+	if plan.mode != ReconstructModeAppendExisting {
+		dest := destsByID[plan.destID] // zero for a new Destination
+		dest.Type = plan.destType
+		return deststore.CheckTarget(dest, false, db.Job{}, plan.translated.items)
+	}
+	for i, id := range plan.targetJob.AllStorageDestIDs() {
+		dest, ok := destsByID[id]
+		if !ok {
+			continue // the append itself reports it
+		}
+		if err := deststore.CheckTarget(dest, i > 0, plan.targetJob, plan.translated.items); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func validateAppendTarget(targetJob *db.Job, targetJobID int64, dest *db.StorageDestination) error {

@@ -5,7 +5,8 @@
 export const FLASH_SCOPE_FULL = 'full'
 export const FLASH_SCOPE_CONFIG = 'config'
 
-function settingsOf(item) {
+/** An item's settings as an object, whether stored as JSON or not. */
+export function settingsOf(item) {
   const raw = item?.settings
   if (!raw) return {}
   if (typeof raw === 'object') return raw

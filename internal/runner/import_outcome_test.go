@@ -197,7 +197,7 @@ func TestImportBackupsReportsForgedDedupManifest(t *testing.T) {
 func TestImportBackupsReportsUnavailableStorage(t *testing.T) {
 	t.Parallel()
 	r, database, _ := setupTestRunner(t)
-	id, err := database.CreateStorageDestination(db.StorageDestination{Name: "bad", Type: "bogus-type", Config: "{}"})
+	id, err := database.CreateStorageDestination(db.StorageDestination{Name: "bad", Type: "local", Config: "{"})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -112,6 +112,8 @@ export interface MockStorageDestination {
   breaker_opened_at?: string;
   consecutive_failures?: number;
   capacity?: MockCapacity | null;
+  /** What the type supports (#1123); defaults to the daemon's answer for it. */
+  supports?: Record<string, boolean>;
 }
 
 /**

@@ -15,6 +15,8 @@ import (
 
 	"github.com/tinkerologie/vault/internal/credentials"
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/deststore"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/logx"
 	"github.com/tinkerologie/vault/internal/maintlock"
 	"github.com/tinkerologie/vault/internal/safepath"
@@ -297,7 +299,7 @@ func (s *Syncer) syncRemoteVault(src db.ReplicationSource, progress ProgressFunc
 		dests, listErr := s.db.ListStorageDestinations()
 		if listErr == nil {
 			for _, candidate := range dests {
-				if !candidate.IsReadOnlyLegacy() {
+				if !candidate.IsReadOnlyLegacy() && candidate.Supports(destsupport.Replication) {
 					storageDestID = candidate.ID
 					break
 				}
@@ -324,7 +326,7 @@ func (s *Syncer) syncRemoteVault(src db.ReplicationSource, progress ProgressFunc
 		s.logSyncError(sourceID, src.Name, errMsg)
 		return nil, fmt.Errorf("%s", errMsg)
 	}
-	localAdapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	localAdapter, err := deststore.Open(dest, destsupport.Replication)
 	if err != nil {
 		errMsg := fmt.Sprintf("open local storage: %v", err)
 		s.updateSyncStatus(sourceID, "failed", err.Error())

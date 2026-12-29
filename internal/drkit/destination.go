@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
@@ -145,6 +146,10 @@ func describeDestination(d db.StorageDestination, passphrase bool) Destination {
 	if passphrase {
 		flags += " --passphrase-file passphrase.txt"
 	}
+	if !d.Supports(destsupport.Recover) {
+		out.RecoverCommand = "This Destination type cannot be read by vault recover."
+		return out
+	}
 	switch typ {
 	case "local":
 		out.RecoverCommand = "vault recover list --path " + quote(stringDetail(out.Details, "path")) + flags
@@ -162,8 +167,6 @@ func describeDestination(d db.StorageDestination, passphrase bool) Destination {
 		out.RecoverTemplate = tmpl
 		out.TemplateFile = fmt.Sprintf("templates/destination-%d-%s.json", d.ID, typ)
 		out.RecoverCommand = "vault recover list --type " + typ + " --config-file " + quote(out.TemplateFile[len("templates/"):]) + flags
-	default:
-		out.RecoverCommand = "This Destination type cannot be read by vault recover."
 	}
 	return out
 }

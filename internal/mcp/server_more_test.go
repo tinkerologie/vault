@@ -14,6 +14,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
@@ -684,8 +685,8 @@ func (a closeTrackingAdapter) Close() error {
 func TestStorageTools_CloseTheirAdapters(t *testing.T) {
 	var closed atomic.Int32
 	prev := newStorageAdapter
-	newStorageAdapter = func(typ, cfg string) (storage.Adapter, error) {
-		a, err := prev(typ, cfg)
+	newStorageAdapter = func(dest db.StorageDestination, action destsupport.Action) (storage.Adapter, error) {
+		a, err := prev(dest, action)
 		if err != nil {
 			return nil, err
 		}

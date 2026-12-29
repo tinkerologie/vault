@@ -33,6 +33,8 @@ import (
 	"github.com/tinkerologie/vault/internal/crypto"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/deststore"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/dms"
 	"github.com/tinkerologie/vault/internal/docsmeta"
 	"github.com/tinkerologie/vault/internal/engine"
@@ -1366,7 +1368,7 @@ func (r *Runner) RewrapDedupKeysContext(ctx context.Context, passphrase string) 
 	}
 	var results []DedupKeyResult
 	for _, dest := range dests {
-		if !dest.DedupEnabled {
+		if !dest.Supports(destsupport.Deduplication) {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
@@ -1383,7 +1385,7 @@ func (r *Runner) RewrapDedupKeysContext(ctx context.Context, passphrase string) 
 }
 
 func (r *Runner) rewrapDedupKey(ctx context.Context, dest db.StorageDestination, passphrase string) (string, error) {
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.Deduplication)
 	if err != nil {
 		return "error", fmt.Errorf("connect: %w", err)
 	}
@@ -1502,13 +1504,13 @@ func (r *Runner) GetDedupStats(dest db.StorageDestination) (dedup.Stats, error) 
 
 // GetDedupStatsContext is the context-aware form of GetDedupStats.
 func (r *Runner) GetDedupStatsContext(ctx context.Context, dest db.StorageDestination) (dedup.Stats, error) {
-	if !dest.DedupEnabled {
-		return dedup.Stats{}, fmt.Errorf("destination %q is not dedup-enabled", dest.Name)
+	if err := dest.Check(destsupport.Deduplication); err != nil {
+		return dedup.Stats{}, fmt.Errorf("destination %q is not dedup-enabled: %w", dest.Name, err)
 	}
 	if err := ctx.Err(); err != nil {
 		return dedup.Stats{}, err
 	}
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.Deduplication)
 	if err != nil {
 		return dedup.Stats{}, fmt.Errorf("adapter: %w", err)
 	}
@@ -1555,13 +1557,13 @@ func (r *Runner) OpenDedupManifests(dest db.StorageDestination) (func(dedup.ID) 
 
 // OpenDedupManifestsContext is the context-aware form of OpenDedupManifests.
 func (r *Runner) OpenDedupManifestsContext(ctx context.Context, dest db.StorageDestination) (func(dedup.ID) (dedup.Manifest, error), func(), error) {
-	if !dest.DedupEnabled {
-		return nil, nil, fmt.Errorf("destination %q is not dedup-enabled", dest.Name)
+	if err := dest.Check(destsupport.Deduplication); err != nil {
+		return nil, nil, fmt.Errorf("destination %q is not dedup-enabled: %w", dest.Name, err)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.Deduplication)
 	if err != nil {
 		return nil, nil, fmt.Errorf("adapter: %w", err)
 	}
@@ -1698,14 +1700,14 @@ func (r *Runner) runAdmittedDedupGC(dest db.StorageDestination, runID string) {
 		})
 		return
 	}
-	if !dest.DedupEnabled {
-		log.Printf("gc: refusing to run on non-dedup destination %d (%q)", dest.ID, dest.Name)
+	if err := dest.Check(destsupport.Deduplication); err != nil {
+		log.Printf("gc: refusing to run on destination %d (%q): %v", dest.ID, dest.Name, err)
 		r.Broadcast(map[string]any{
 			"type":        "dedup_gc_complete",
 			"gc_run_id":   runID,
 			"destination": dest.ID,
 			"status":      "failed",
-			"error":       "destination is not dedup-enabled",
+			"error":       "destination is not dedup-enabled: " + err.Error(),
 		})
 		return
 	}
@@ -1729,7 +1731,7 @@ func (r *Runner) runAdmittedDedupGC(dest db.StorageDestination, runID string) {
 	}
 	defer releaseDest()
 
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.Deduplication)
 	if err != nil {
 		log.Printf("gc: adapter for %q: %v", dest.Name, err)
 		r.Broadcast(map[string]any{
@@ -1930,7 +1932,7 @@ func CollectLiveManifestIDs(repo *dedup.Repo, d *db.DB, destID int64) ([]dedup.I
 // are read back and re-hashed before the item is reported successful, which
 // is the dedup equivalent of the classic path's post-upload checksum pass (issue #382).
 func (r *Runner) backupItemChunked(ctx context.Context, runID int64, item engine.BackupItem, dest db.StorageDestination, parentRP *db.RestorePoint, handler engine.ChunkedHandler, verify bool) (*engine.BackupResult, map[string]string, error) {
-	adapter, err := newRunAdapter(ctx, dest)
+	adapter, err := newRunAdapter(ctx, dest, destsupport.FileStorage)
 	if err != nil {
 		return nil, nil, fmt.Errorf("adapter: %w", err)
 	}
@@ -2318,7 +2320,7 @@ func (r *Runner) uploadStagedFilesN(ctx context.Context, runID int64, tmpDir str
 		log.Printf("runner: reading storage_verbose_logging setting: %v", vErr)
 	}
 	open := func() (storage.Adapter, error) {
-		return storage.NewAdapterWithOptions(dest.Type, dest.Config, storage.Options{
+		return deststore.OpenWith(dest, destsupport.FileStorage, storage.Options{
 			VerboseLogging: verbose,
 			DestLabel:      dest.Name,
 			Diag:           storage.DiagStatsFrom(ctx),
@@ -3845,7 +3847,7 @@ func (r *Runner) chainListing(newest db.RestorePoint, itemName, passphrase strin
 	if err != nil {
 		return nil
 	}
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.Restore)
 	if err != nil {
 		return nil
 	}
@@ -3873,7 +3875,7 @@ func (r *Runner) pruneChainResurrected(ctx context.Context, chain []db.RestorePo
 	if err != nil {
 		return
 	}
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.Restore)
 	if err != nil {
 		return
 	}
@@ -4324,7 +4326,7 @@ func (r *Runner) openStoredItem(adapter storage.Adapter, rp db.RestorePoint, ite
 // or a read failure); the caller then clears changed_since to degrade to a
 // full archive (see applyClassicDiffListing).
 func (r *Runner) loadParentListingPaths(parentRP *db.RestorePoint, dest db.StorageDestination, itemName, passphrase string) []string {
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.IncrementalBackups)
 	if err != nil {
 		return nil
 	}
@@ -4352,7 +4354,7 @@ func (r *Runner) loadParentListingPaths(parentRP *db.RestorePoint, dest db.Stora
 // A volume the parent left out as unchanged has its listing in the earlier
 // step that last archived it, so that one is used.
 func (r *Runner) loadParentVolumeListingPaths(parentRP *db.RestorePoint, dest db.StorageDestination, itemName, passphrase string) (map[string][]string, map[string]string) {
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.IncrementalBackups)
 	if err != nil {
 		return nil, nil
 	}
@@ -4765,7 +4767,7 @@ func (r *Runner) restoreSinglePointChunked(ctx context.Context, rp db.RestorePoi
 	if err != nil {
 		return fmt.Errorf("getting storage destination: %w", err)
 	}
-	adapter, err := newRunAdapter(ctx, dest)
+	adapter, err := newRunAdapter(ctx, dest, destsupport.Restore)
 	if err != nil {
 		return fmt.Errorf("creating storage adapter: %w", err)
 	}
@@ -4873,7 +4875,7 @@ func (r *Runner) stageRestorePointItem(ctx context.Context, restorePoint db.Rest
 }
 
 func (r *Runner) stageRestorePointItemFrom(ctx context.Context, job db.Job, dest db.StorageDestination, restorePoint db.RestorePoint, itemName, tmpDir, passphrase string, phaseStart, phaseEnd int, reporter restoreProgressReporter, files []storage.FileInfo) error {
-	adapter, err := newRunAdapter(ctx, dest)
+	adapter, err := newRunAdapter(ctx, dest, destsupport.Restore)
 	if err != nil {
 		return fmt.Errorf("creating storage adapter: %w", err)
 	}
@@ -5506,7 +5508,7 @@ func (r *Runner) writeManifest(ctx context.Context, dest db.StorageDestination, 
 		return
 	}
 
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.FileStorage)
 	if err != nil {
 		log.Printf("runner: failed to create adapter for manifest: %v", err)
 		return
@@ -5569,6 +5571,10 @@ func (r *Runner) enforceRetention(ctx context.Context, dest db.StorageDestinatio
 		log.Printf("runner: skipping retention for read-only legacy destination %d (%q)", dest.ID, dest.Name)
 		return
 	}
+	if err := dest.Check(destsupport.DeleteBackups); err != nil {
+		log.Printf("runner: skipping retention on destination %d (%q): %v", dest.ID, dest.Name, err)
+		return
+	}
 	if stored, err := r.db.GetJob(job.ID); err == nil && stored.IsLegacyHistory() {
 		log.Printf("runner: skipping retention for legacy history job %d (%q)", job.ID, job.Name)
 		return
@@ -5620,10 +5626,13 @@ type heldDeleteResult struct {
 // caller holds dest's exclusive maintenance lock. It reads each point in full
 // just before it deletes it, so expired needs only IDs.
 func (r *Runner) deleteRestorePointsHeld(ctx context.Context, dest db.StorageDestination, jobID int64, label string, expired []db.RestorePoint, opts heldDeleteOptions) (res heldDeleteResult) {
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.DeleteBackups)
 	if err != nil {
 		log.Printf("runner: failed to create adapter for %s cleanup: %v", label, err)
-		if opts.keepRecordOnFileError {
+		// Without its record, a backup that Vault may not delete could no
+		// longer be found or restored.
+		_, unsupported := errors.AsType[*destsupport.UnsupportedError](err)
+		if opts.keepRecordOnFileError || unsupported {
 			res.kept = len(expired)
 			return res
 		}
@@ -5810,7 +5819,7 @@ func (r *Runner) CleanupJobStorage(jobID int64) error {
 		if dest.IsReadOnlyLegacy() {
 			return fmt.Errorf("%w: read-only legacy destination %q cannot be cleaned", ErrCleanupRefused, dest.Name)
 		}
-		adapter, aErr := storage.NewAdapter(dest.Type, dest.Config)
+		adapter, aErr := deststore.Open(dest, destsupport.DeleteBackups)
 		if aErr != nil {
 			return fmt.Errorf("creating storage adapter for destination %d: %w", destID, aErr)
 		}
@@ -5878,7 +5887,7 @@ func (r *Runner) CleanupJobStorageAsync(jobID int64, jobName string, dest db.Sto
 				})
 			}
 		}()
-		adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+		adapter, err := deststore.Open(dest, destsupport.DeleteBackups)
 		if err != nil {
 			log.Printf("runner: async cleanup for job %d: creating storage adapter: %v", jobID, err)
 			r.broadcast(map[string]any{
@@ -6076,7 +6085,7 @@ func (r *Runner) CleanupRestorePointStorageAsync(jobID, rpID int64, dest db.Stor
 				})
 			}
 		}()
-		adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+		adapter, err := deststore.Open(dest, destsupport.DeleteBackups)
 		if err != nil {
 			log.Printf("runner: async cleanup for restore point %d: creating storage adapter: %v", rpID, err)
 			r.broadcast(map[string]any{
@@ -6139,6 +6148,9 @@ func (r *Runner) CleanupStorageDestinationHeld(dest db.StorageDestination) error
 	if dest.IsReadOnlyLegacy() {
 		return fmt.Errorf("%w: read-only legacy storage destination %q cannot have its files deleted", ErrCleanupUnavailable, dest.Name)
 	}
+	if err := dest.Check(destsupport.DeleteAllFiles); err != nil {
+		return fmt.Errorf("%w: %w", ErrCleanupUnavailable, err)
+	}
 	// Everything found on the storage is deleted, so it must be this
 	// Destination's own.
 	other, err := DestinationSharing(r.db, dest, func(db.StorageDestination) bool { return true })
@@ -6148,7 +6160,7 @@ func (r *Runner) CleanupStorageDestinationHeld(dest db.StorageDestination) error
 	if other != "" {
 		return fmt.Errorf("%w: destination %q stores its backups in the same place", ErrCleanupUnavailable, other)
 	}
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.DeleteAllFiles)
 	if err != nil {
 		return fmt.Errorf("%w: creating storage adapter: %w", ErrCleanupUnavailable, err)
 	}
@@ -6239,7 +6251,7 @@ func (r *Runner) ScanStorageManifestsContext(ctx context.Context, dest db.Storag
 		pass = passphrase[0]
 	}
 
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.Import)
 	if err != nil {
 		return ManifestScan{}, fmt.Errorf("creating storage adapter: %w", err)
 	}
@@ -6447,7 +6459,7 @@ func (r *Runner) ScanAppdataBackups(dest db.StorageDestination, basePath string)
 // users to the guided AppData Backup migration workflow without exposing
 // incompatible raw archives for native-container import (#765).
 func (r *Runner) CountAppdataBackupSets(dest db.StorageDestination, basePath string) (int, error) {
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.Import)
 	if err != nil {
 		return 0, fmt.Errorf("creating storage adapter: %w", err)
 	}
@@ -6494,6 +6506,13 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		}
 	}
 
+	// A Destination that cannot be read is reported per backup below.
+	if dest, err := r.db.GetStorageDestination(storageDestID); err == nil {
+		if err := dest.Check(destsupport.Import); err != nil {
+			return ImportResult{}, err
+		}
+	}
+
 	// Hold off orphan deletion: a file adopted here must not be deleted between
 	// its ownership check and its row being committed.
 	defer maintlock.HoldDestination(r.db, storageDestID)()
@@ -6531,7 +6550,7 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		if adapterErr != nil {
 			return nil, adapterErr
 		}
-		importAdapter, adapterErr = storage.NewAdapter(importDest.Type, importDest.Config)
+		importAdapter, adapterErr = deststore.Open(importDest, destsupport.Import)
 		return importAdapter, adapterErr
 	}
 	openDedup := func() (*dedup.Repo, error) {

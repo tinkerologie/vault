@@ -36,6 +36,7 @@
   import ItemIcon from './ItemIcon.svelte'
   import FlashRestorePanel from './FlashRestorePanel.svelte'
   import { flashScopeOfPoint } from '../lib/flash.js'
+  import { pointSupports } from '../lib/supports.js'
   import { DrillTracker } from '../lib/drill-tracker.svelte.js'
 
   let { jobs = [], onrestore = () => {}, initialJobId = null, initialType = null, initialName = null, onmount = null } = $props()
@@ -2606,7 +2607,7 @@
         {/if}
       </button>
 
-      {#if isDeduplicated && restoreUnits.length === 1}
+      {#if isDeduplicated && restoreUnits.length === 1 && pointSupports(restoreUnits[0].point, 'mount', storageList, jobs)}
         <button type="button" onclick={() => doMount(restoreUnits[0])} disabled={mounting || isRestoreRunning || !!mountedSession}
           class="w-full sm:w-auto px-4 py-2.5 text-sm font-medium text-text bg-surface-3 hover:bg-surface-4 border border-border rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 cursor-pointer">
           {#if mounting}

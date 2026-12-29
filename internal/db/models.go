@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"strings"
 	"time"
+
+	"github.com/tinkerologie/vault/internal/destsupport"
 )
 
 // Job kind constants distinguishing standard jobs from Imported History Jobs.
@@ -505,6 +507,22 @@ type StorageDestination struct {
 	HealthCheckOnDemand bool      `json:"health_check_on_demand"`
 	CreatedAt           time.Time `json:"created_at"`
 	UpdatedAt           time.Time `json:"updated_at"`
+}
+
+// Check returns a *destsupport.UnsupportedError when the Destination does not
+// support action.
+func (d StorageDestination) Check(action destsupport.Action) error {
+	return destsupport.Check(d.Type, d.DedupEnabled, action)
+}
+
+// Supports reports whether the Destination supports action.
+func (d StorageDestination) Supports(action destsupport.Action) bool {
+	return destsupport.Supports(d.Type, d.DedupEnabled, action)
+}
+
+// Support returns what the Destination supports, as the API reports it.
+func (d StorageDestination) Support() map[destsupport.Action]bool {
+	return destsupport.All(d.Type, d.DedupEnabled)
 }
 
 // offsiteBackendTypes are the backends that default to an offsite copy: they

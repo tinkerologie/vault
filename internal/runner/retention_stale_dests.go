@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/maintlock"
 	"github.com/tinkerologie/vault/internal/retention"
 )
@@ -92,6 +93,9 @@ func (r *Runner) pruneStaleDestination(ctx context.Context, jobID, runID, destID
 	switch {
 	case probed.IsReadOnlyLegacy():
 		skip(name, "the Destination is read-only")
+		return
+	case !probed.Supports(destsupport.DeleteBackups):
+		skip(name, probed.Check(destsupport.DeleteBackups).Error())
 		return
 	case !probed.HealthCheckOnDemand && (r.breaker.IsOpen(probed) || probed.LastHealthCheckStatus == "failed"):
 		// An on-demand Destination's last check is from whenever it was

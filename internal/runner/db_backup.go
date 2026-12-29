@@ -16,6 +16,8 @@ import (
 
 	"github.com/tinkerologie/vault/internal/crypto"
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/deststore"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
@@ -64,7 +66,14 @@ func (r *Runner) backupDatabase(ctx context.Context, jobDest db.StorageDestinati
 		log.Printf("db_backup: warning — no encryption passphrase configured; DB backup will be written in plaintext")
 	}
 
-	result := r.backupDatabaseToDest(ctx, jobDest, snapshot, stamp, passphrase)
+	// The operator chose jobDest for the Job, not for this, so a Destination
+	// without Database Backups is no failure. The opted-in ones still get one.
+	var result error
+	if err := jobDest.Check(destsupport.DatabaseBackup); err != nil {
+		log.Printf("db_backup: skipping destination %d (%q): %v", jobDest.ID, jobDest.Name, err)
+	} else {
+		result = r.backupDatabaseToDest(ctx, jobDest, snapshot, stamp, passphrase)
+	}
 	if err := ctx.Err(); err != nil {
 		return errors.Join(result, err)
 	}
@@ -92,7 +101,7 @@ func (r *Runner) backupDatabaseToDest(ctx context.Context, dest db.StorageDestin
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	adapter, err := storage.NewAdapterWithOptions(dest.Type, dest.Config, storage.Options{WebDAVContext: ctx})
+	adapter, err := deststore.OpenWith(dest, destsupport.DatabaseBackup, storage.Options{WebDAVContext: ctx})
 	if err != nil {
 		return fmt.Errorf("destination %d (%q) adapter: %w", dest.ID, dest.Name, err)
 	}

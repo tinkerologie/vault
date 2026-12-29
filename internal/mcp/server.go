@@ -16,6 +16,8 @@ import (
 	"github.com/tinkerologie/vault/internal/credentials"
 	"github.com/tinkerologie/vault/internal/db"
 	destintake "github.com/tinkerologie/vault/internal/destinations"
+	"github.com/tinkerologie/vault/internal/deststore"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/health"
 	jobintake "github.com/tinkerologie/vault/internal/jobs"
@@ -424,18 +426,31 @@ type listStorageInput struct{}
 func (s *MCPServer) addListStorageTool() {
 	mcp.AddTool(s.server, &mcp.Tool{
 		Name:        "list_storage",
-		Description: "List all configured storage destinations",
+		Description: "List all configured storage destinations. supports says what each one can be used for.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, _ listStorageInput) (*mcp.CallToolResult, any, error) {
 		dests, err := s.db.ListStorageDestinations()
 		if err != nil {
 			return nil, nil, fmt.Errorf("listing storage: %w", err)
 		}
-		for i := range dests {
-			dests[i].Config = credentials.Mask(dests[i].Config)
+		views := make([]storageView, 0, len(dests))
+		for _, dest := range dests {
+			views = append(views, newStorageView(dest))
 		}
-		r, _ := textResult(dests)
+		r, _ := textResult(views)
 		return r, nil, nil
 	})
+}
+
+// storageView is a Destination as the tools show it: secrets masked, and with
+// what it supports, as in the REST API.
+type storageView struct {
+	db.StorageDestination
+	Supports map[destsupport.Action]bool `json:"supports"`
+}
+
+func newStorageView(dest db.StorageDestination) storageView {
+	dest.Config = credentials.Mask(dest.Config)
+	return storageView{StorageDestination: dest, Supports: dest.Support()}
 }
 
 type getStorageInput struct {
@@ -445,14 +460,13 @@ type getStorageInput struct {
 func (s *MCPServer) addGetStorageTool() {
 	mcp.AddTool(s.server, &mcp.Tool{
 		Name:        "get_storage",
-		Description: "Get details of a specific storage destination",
+		Description: "Get details of a specific storage destination. supports says what it can be used for.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, input getStorageInput) (*mcp.CallToolResult, any, error) {
 		dest, err := s.db.GetStorageDestination(input.ID)
 		if err != nil {
 			return nil, nil, fmt.Errorf("getting storage %d: %w", input.ID, err)
 		}
-		dest.Config = credentials.Mask(dest.Config)
-		r, _ := textResult(dest)
+		r, _ := textResult(newStorageView(dest))
 		return r, nil, nil
 	})
 }
@@ -470,7 +484,7 @@ func (s *MCPServer) addTestStorageTool() {
 		if err != nil {
 			return nil, nil, fmt.Errorf("getting storage %d: %w", input.ID, err)
 		}
-		adapter, err := newStorageAdapter(dest.Type, dest.Config)
+		adapter, err := newStorageAdapter(dest, destsupport.FileStorage)
 		if err != nil {
 			r, _ := textResult(map[string]any{"success": false, "error": err.Error()})
 			return r, nil, nil
@@ -794,7 +808,7 @@ func (s *MCPServer) addGetJobHistoryTool() {
 // --- Storage CRUD Tools ---
 
 // newStorageAdapter is a variable so tests can observe an adapter's lifecycle.
-var newStorageAdapter = storage.NewAdapter
+var newStorageAdapter = deststore.Open
 
 type createStorageInput struct {
 	Name            string `json:"name"`
@@ -901,7 +915,7 @@ func (s *MCPServer) addListStorageFilesTool() {
 		if err != nil {
 			return nil, nil, fmt.Errorf("getting storage %d: %w", input.ID, err)
 		}
-		adapter, err := newStorageAdapter(dest.Type, dest.Config)
+		adapter, err := newStorageAdapter(dest, destsupport.FileStorage)
 		if err != nil {
 			return nil, nil, fmt.Errorf("creating adapter: %w", err)
 		}

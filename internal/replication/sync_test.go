@@ -2,6 +2,7 @@ package replication
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/testutil"
 
 	"github.com/tinkerologie/vault/internal/db"
@@ -395,6 +397,7 @@ func TestSyncSourceAutoSelectStorageDest(t *testing.T) {
 	defer srv.Close()
 
 	d := openTestDB(t)
+	bare, _ := d.CreateStorageDestination(db.StorageDestination{Name: "bare", Type: "nothing", Config: `{}`})
 	_, _ = d.CreateStorageDestination(db.StorageDestination{
 		Name: "first", Type: "local", Config: `{"path":"` + t.TempDir() + `"}`,
 	})
@@ -408,6 +411,13 @@ func TestSyncSourceAutoSelectStorageDest(t *testing.T) {
 	}
 	if res.JobsSynced != 0 {
 		t.Errorf("JobsSynced = %d, want 0", res.JobsSynced)
+	}
+
+	// A Destination that cannot hold the backups is refused by the sync too.
+	id, _ = d.CreateReplicationSource(db.ReplicationSource{Name: "bare", URL: srv.URL, StorageDestID: bare})
+	_, err = s.SyncSource(id, nil)
+	if refused, ok := errors.AsType[*destsupport.UnsupportedError](err); !ok || refused.Action != destsupport.Replication {
+		t.Errorf("error = %v, want the refusal of replication", err)
 	}
 }
 

@@ -19,6 +19,7 @@
   import TypedConfirmField from '../components/TypedConfirmField.svelte'
   import { dedupSummary } from '../lib/dedupSummary.js'
   import { createDialogHistory, guardUnload } from '../lib/unsaved.js'
+  import { supports } from '../lib/supports.js'
   import { ICONS, STORAGE_TYPE_COLORS, STORAGE_TYPE_ICONS } from '../lib/icons.js'
   import Switch from '../components/Switch.svelte'
   import RepairModal from '../components/migration/RepairModal.svelte'
@@ -37,6 +38,7 @@
     id: 0,
     name: '',
     deleteFiles: false,
+    canDeleteFiles: true,
     primaryJobCount: 0,
     primaryJobs: [],
     secondaryJobCount: 0,
@@ -435,6 +437,7 @@
       id,
       name,
       deleteFiles: false,
+      canDeleteFiles: supports(destinations.find(d => d.id === id), 'delete_all_files'),
       primaryJobCount,
       primaryJobs,
       secondaryJobCount,
@@ -741,15 +744,19 @@
             </div>
             <div class="flex items-center gap-1 -ml-2" data-storage-card-actions>
               <!-- Browse is read-only, so it stays available in replica mode. -->
+              {#if supports(dest, 'file_storage')}
               <button onclick={() => browseDest = dest} class="flex items-center gap-1 px-2 py-1.5 max-lg:min-h-11 text-xs font-medium text-text-muted hover:text-vault-text hover:bg-vault/10 rounded-lg transition-colors" title="Browse files" aria-label="Browse destination files: {dest.name}">
                 <svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.folder}/></svg>
                 Browse
               </button>
+              {/if}
               {#if !isReplicaMode()}
+              {#if supports(dest, 'import')}
               <button onclick={() => openImport(dest.id, dest.name)} class="flex items-center gap-1 px-2 py-1.5 max-lg:min-h-11 text-xs font-medium text-text-muted hover:text-vault-text hover:bg-vault/10 rounded-lg transition-colors" title="Import Backups" aria-label="Import backups: {dest.name}">
                 <svg aria-hidden="true" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12"/></svg>
                 Import
               </button>
+              {/if}
               <button onclick={() => openEdit(dest)} class="inline-flex items-center justify-center p-1.5 max-lg:min-h-11 max-lg:min-w-11 text-text-muted hover:text-text hover:bg-surface-3 rounded-lg transition-colors" title="Edit" aria-label="Edit storage: {dest.name}">
                 <svg aria-hidden="true" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.edit}/></svg>
               </button>
@@ -888,7 +895,7 @@
                Lets the user opt-in this destination to receive the daily
                encrypted DB snapshot. Hidden during dbBackupBusy flicker
                to keep the row from flashing. -->
-          {#if !isReplicaMode()}
+          {#if !isReplicaMode() && supports(dest, 'database_backup')}
           <div class="flex items-center justify-between gap-3 py-2 border-t border-border">
             <div class="min-w-0">
               <p class="text-xs font-medium text-text">Include in DB backup</p>
@@ -1125,11 +1132,15 @@
       </label>
       <label class="flex items-start gap-3 p-3 rounded-lg border cursor-pointer transition-colors {confirmDelete.deleteFiles ? 'border-danger bg-danger/5' : 'border-border hover:border-danger/30'}">
         <input type="radio" name="delStorageMode" checked={confirmDelete.deleteFiles}
+          disabled={!confirmDelete.canDeleteFiles}
           onchange={() => confirmDelete.deleteFiles = true}
           class="mt-0.5 accent-[var(--color-danger)]" />
         <div>
           <p class="text-sm font-medium text-text">Delete Vault backup files</p>
           <p class="text-xs text-text-dim mt-0.5">Remove the storage destination <strong class="text-danger">and permanently delete the Vault-managed restore points</strong> on it. Other files and folders in the destination are left untouched.</p>
+          {#if !confirmDelete.canDeleteFiles}
+            <p class="text-xs text-warning mt-0.5">This Destination does not support deleting its backup files from Vault.</p>
+          {/if}
         </div>
       </label>
     </fieldset>

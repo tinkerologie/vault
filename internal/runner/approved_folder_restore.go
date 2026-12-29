@@ -10,6 +10,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/contents"
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/docsmeta"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/flash"
@@ -248,7 +249,7 @@ func (p *preparedFolderChunks) get(id dedup.ID) ([]byte, error) {
 }
 
 func (r *Runner) stageApprovedFolderChunks(ctx context.Context, plan ApprovedRestorePlan, target string, manifestID dedup.ID, stage, passphrase string) (*preparedFolderChunks, error) {
-	adapter, err := newRunAdapter(ctx, plan.Destination)
+	adapter, err := newRunAdapter(ctx, plan.Destination, destsupport.Restore)
 	if err != nil {
 		return nil, approvedRestoreStorageError(ctx, err)
 	}

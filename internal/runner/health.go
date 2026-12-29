@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/deststore"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
@@ -177,7 +179,7 @@ func (r *Runner) checkOneStorage(dest db.StorageDestination, periodic bool) (str
 		log.Printf("runner: health check FAILED for %q (id=%d): %s", dest.Name, dest.ID, logDetail)
 		return "failed", msg
 	}
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.FileStorage)
 	if err != nil {
 		msg := redactStorageError(err.Error())
 		return fail(msg, "adapter construction: "+msg)

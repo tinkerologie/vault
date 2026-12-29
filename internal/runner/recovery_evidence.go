@@ -16,6 +16,8 @@ import (
 	"github.com/tinkerologie/vault/internal/contents"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/deststore"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/safepath"
 	"github.com/tinkerologie/vault/internal/storage"
@@ -332,7 +334,7 @@ func probeRecoveryArtifacts(ctx context.Context, database *db.DB, jobID int64, p
 		if err != nil {
 			return
 		}
-		adapter, err := storage.NewAdapterWithOptions(dest.Type, dest.Config, storage.Options{
+		adapter, err := deststore.OpenWith(dest, destsupport.Restore, storage.Options{
 			MetadataProbeContext: ctx, MetadataProbeLimit: maxEvidenceObjects,
 		})
 		if err != nil {
