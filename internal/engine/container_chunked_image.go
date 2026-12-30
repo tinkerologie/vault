@@ -8,7 +8,9 @@ import (
 	"io"
 	"log"
 	"os"
+	"slices"
 
+	"github.com/distribution/reference"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 
@@ -19,6 +21,11 @@ import (
 // registry digest is known for it: a locally built image cannot be pulled again
 // (#1133). A backup without it is restored by digest.
 const containerImageKey = "__image"
+
+// SettingImageMissing is the BackupItem.Settings key that asks a shared capture for
+// the image also when it did not change, because the parent backup on a Deduplicated
+// Destination does not have it. It has no effect when the image has a digest.
+const SettingImageMissing = "container_image_missing"
 
 // hasChunkedImage reports whether the backup has the image itself.
 func hasChunkedImage(m dedup.Manifest) bool { return len(m.Files[containerImageKey].Chunks) > 0 }
@@ -58,12 +65,11 @@ func (h *ContainerHandler) chunkLocalImage(ctx context.Context, name string, ins
 		return nil
 	}
 	note(fmt.Sprintf("image %s has no registry digest: saving it in the backup", image))
-	// A new build moves the tag before the container is recreated. The name is
-	// better when it is right, because it is then in the archive too.
-	source := image
+	// The name is better when it is right, because it is then in the archive too.
+	images := []string{image}
 	if inspect.Image != "" {
 		if tagged, err := h.cli.ImageInspect(ctx, image); err != nil || tagged.ID != inspect.Image {
-			source = inspect.Image
+			images = []string{inspect.Image}
 		}
 	}
 	missing := func(err error) error {
@@ -73,7 +79,7 @@ func (h *ContainerHandler) chunkLocalImage(ctx context.Context, name string, ins
 		note(fmt.Sprintf("Warning: image %s is not in this backup, because Docker could not save it: %v. A restore needs the image on the server", image, err))
 		return nil
 	}
-	saved, err := h.cli.ImageSave(ctx, []string{source})
+	saved, err := h.cli.ImageSave(ctx, images)
 	if err != nil {
 		return missing(err)
 	}
@@ -183,39 +189,70 @@ func (h *ContainerHandler) loadChunkedImage(ctx context.Context, item BackupItem
 	if progress != nil {
 		progress(item.Name, 20, "loading the image from the backup")
 	}
-	// The ID is the hash of the image, so an image with it is the right one.
-	var have bool
-	if inspect.ImageID != "" {
-		_, inspectErr := h.cli.ImageInspect(ctx, inspect.ImageID)
-		have = inspectErr == nil
+	tagged := prior
+	rollback = func(restoreErr error) {
+		if restoreErr != nil && tagged != prior {
+			restoreImageTag(ctx, h.cli, image, prior, tagged)
+		}
 	}
-	if !have {
+	// The ID is the hash of the image, so an image with it is the right one.
+	present := func() bool {
+		if inspect.ImageID == "" {
+			return false
+		}
+		_, err := h.cli.ImageInspect(ctx, inspect.ImageID)
+		return err == nil
+	}
+	named := false
+	if !present() {
 		loaded, err := h.cli.ImageLoad(ctx, &chunkSequence{repo: repo, chunks: m.Files[containerImageKey].Chunks})
 		if err != nil {
 			return nil, fmt.Errorf("loading the image from the backup: %w", err)
 		}
-		err = checkContainerImageLoad(loaded)
+		names, loadErr := loadedImages(loaded)
 		_ = loaded.Close()
-		if err != nil {
+		// Docker can have moved the tag also when it reports an error.
+		now, tagErr := tagTarget(ctx, h.cli, image)
+		if err := errors.Join(loadErr, tagErr); err != nil {
+			tagged = now // "" when unknown: put the tag back without a check
+			rollback(err)
 			return nil, fmt.Errorf("loading the image from the backup: %w", err)
 		}
+		tagged = now
+		named = slices.ContainsFunc(names, func(name string) bool { return sameImageName(name, image) })
 	}
-	tagged, err := tagTarget(ctx, h.cli, image)
-	if err != nil {
-		return nil, fmt.Errorf("container restore: %w", err)
+	if inspect.ImageID == "" || tagged == inspect.ImageID {
+		return rollback, nil
 	}
-	if inspect.ImageID != "" && tagged != inspect.ImageID {
+	if present() {
 		// The archive had only the ID, or the image was here under another name.
-		_, tagErr := h.cli.ImageTag(ctx, client.ImageTagOptions{Source: inspect.ImageID, Target: image})
-		if tagErr == nil {
-			tagged = inspect.ImageID
-		} else if tagged == "" || tagged == prior {
-			return nil, fmt.Errorf("the image of the backup cannot be used as %s: %w", image, tagErr)
+		if _, err := h.cli.ImageTag(ctx, client.ImageTagOptions{Source: inspect.ImageID, Target: image}); err != nil {
+			err = fmt.Errorf("the image of the backup cannot be used as %s: %w", image, err)
+			rollback(err)
+			return nil, err
 		}
+		tagged = inspect.ImageID
+		return rollback, nil
 	}
-	return func(restoreErr error) {
-		if restoreErr != nil && tagged != prior {
-			restoreImageTag(ctx, h.cli, image, prior, tagged)
-		}
-	}, nil
+	// Another kind of image store gives the same image another ID.
+	if !named {
+		err := fmt.Errorf("the backup does not contain the image of the container (%s)", image)
+		rollback(err)
+		return nil, err
+	}
+	log.Printf("engine: container %s: Docker loaded %s as %s, and the backup has it as %s", item.Name, image, tagged, inspect.ImageID)
+	return rollback, nil
 }
+
+// sameImageName reports whether two references name the same image and tag.
+func sameImageName(a, b string) bool {
+	x, err := reference.ParseNormalizedNamed(a)
+	if err != nil {
+		return false
+	}
+	y, err := reference.ParseNormalizedNamed(b)
+	return err == nil && reference.TagNameOnly(x).String() == reference.TagNameOnly(y).String()
+}
+
+// HasContainerImage reports whether the backup of a container has the image itself.
+func HasContainerImage(m dedup.Manifest) bool { return hasChunkedImage(m) }

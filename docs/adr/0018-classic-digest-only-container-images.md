@@ -25,6 +25,9 @@ Issue [#665](https://github.com/tinkerologie/vault/issues/665) requests an optio
 Issue [#1133](https://github.com/tinkerologie/vault/issues/1133). A **Deduplicated Destination** stored no image at all, so an image that was built on the server could not be restored after it was removed. The fallback above now applies there too: when `backupImageRef` finds no digest, the manifest of the container gets the synthetic file `__image`, the output of `docker save` in chunks.
 
 - An image with the ID of the parent's image is not saved again. The entry of the parent is used.
+- A capture that is shared with a classic **Destination** saves an unchanged image once more when the parent backup on the **Deduplicated Destination** does not have it.
+- When a new build has the tag, the shared archive has both the new build and the image that the container runs.
+- A digest that Docker lists for an image that was only built on the server does not count: no registry has it.
 - When Docker cannot save the image, the **Backup Run** continues without it and the run log has a warning.
 - **Restore** loads `__image` before it changes the container or its volumes, and needs no approval. If the restore fails, the image tag goes back to its previous image.
 - A Restore Point without `__image` restores as before. An older Vault does not know `__image`: it pulls the image as before.

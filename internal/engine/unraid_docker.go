@@ -14,6 +14,7 @@ import (
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
+	"github.com/moby/moby/api/types/image"
 	"github.com/moby/moby/client"
 )
 
@@ -62,8 +63,18 @@ func buildImageMeta(ctx context.Context, cli dockerClient, imageRef string) imag
 		log.Printf("engine: image_meta: inspecting %q: %v", imageRef, err)
 		return meta
 	}
-	meta.RepoDigests = append(meta.RepoDigests, inspect.RepoDigests...)
+	meta.RepoDigests = append(meta.RepoDigests, registryDigests(inspect.InspectResponse)...)
 	return meta
+}
+
+// registryDigests returns the digests by which a registry has the image. The
+// containerd image store of Docker also lists one for an image that was only built
+// here, and no registry has that one (#1133).
+func registryDigests(img image.InspectResponse) []string {
+	if id := img.Identity; id != nil && len(id.Build) > 0 && len(id.Pull) == 0 {
+		return nil
+	}
+	return img.RepoDigests
 }
 
 // ensureUnraidImageTag normalises a Docker image reference the same way

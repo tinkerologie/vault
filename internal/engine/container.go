@@ -1535,13 +1535,23 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 					includeImage = false
 				}
 			}
+			if wanted, _ := item.Settings[SettingImageMissing].(bool); wanted && !includeImage {
+				_, noDigest := resolveRunningImageDigest(ctx, h.cli, imageTag, inspect.Image)
+				includeImage = noDigest != ""
+			}
 			if includeImage {
 				if inspect.Config == nil {
 					return fmt.Errorf("saving image: container %s has no config metadata", item.Name)
 				}
 				progress(item.Name, 40, "saving image")
 				imageName := inspect.Config.Image
-				imgReader, err := h.cli.ImageSave(ctx, []string{imageName})
+				images, runs := []string{imageName}, imageName
+				if tagged, err := h.cli.ImageInspect(ctx, imageName); err == nil && inspect.Image != "" && tagged.ID != inspect.Image {
+					// A new build has the tag. Without the image that the container
+					// runs, a restore would silently use the new build.
+					images, runs = append(images, inspect.Image), inspect.Image
+				}
+				imgReader, err := h.cli.ImageSave(ctx, images)
 				if err != nil {
 					return fmt.Errorf("saving image: %w", err)
 				}
@@ -1579,7 +1589,8 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				// Manager UI shows "not available" for the restored container and
 				// "Check for Updates" cannot resolve a local digest.
 				if metaPath := filepath.Join(destDir, "image_meta.json"); metaPath != "" {
-					meta := buildImageMeta(ctx, h.cli, imageName)
+					meta := buildImageMeta(ctx, h.cli, runs)
+					meta.ImageTag = imageName
 					if metaBytes, mErr := json.MarshalIndent(meta, "", "  "); mErr == nil {
 						_ = os.WriteFile(metaPath, metaBytes, 0600) // #nosec G306 — metadata file, ok world-readable
 						result.Files = append(result.Files, backupFileInfo(metaPath))

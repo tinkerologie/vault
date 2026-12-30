@@ -53,6 +53,9 @@ type fanoutTarget struct {
 	// missingParents names the items whose parent manifest this
 	// Deduplicated Destination no longer holds; they are captured in full.
 	missingParents map[string]bool
+	// imageMissing names the items whose parent manifest does not have the image
+	// of the container (#1133).
+	imageMissing map[string]bool
 	// mixedParents names the items whose folder in this Destination's parent
 	// Restore Point holds more than one item's files (#1045). They are
 	// captured in full.
@@ -1592,7 +1595,13 @@ func (r *Runner) markMissingDedupParentsOn(ctx context.Context, runID int64, t *
 	}
 	defer closeRepo()
 	for name, id := range ids {
-		_, gErr := getManifest(id)
+		m, gErr := getManifest(id)
+		if gErr == nil && !engine.HasContainerImage(m) {
+			if t.imageMissing == nil {
+				t.imageMissing = make(map[string]bool)
+			}
+			t.imageMissing[name] = true
+		}
 		if gErr == nil || (!errors.Is(gErr, sql.ErrNoRows) && !errors.Is(gErr, fs.ErrNotExist)) {
 			continue
 		}
@@ -1740,6 +1749,7 @@ func (p *fanoutRun) configureBackupItem(backupItem *engine.BackupItem, item db.J
 	}
 	if item.ItemType == "container" && slices.ContainsFunc(healthy, func(t *fanoutTarget) bool { return t.dest.DedupEnabled }) {
 		backupItem.Settings[engine.SettingUnchangedVolumeLinks] = true
+		backupItem.Settings[engine.SettingImageMissing] = slices.ContainsFunc(healthy, func(t *fanoutTarget) bool { return t.imageMissing[item.ItemName] })
 	}
 
 	if item.ItemType == "folder" {
