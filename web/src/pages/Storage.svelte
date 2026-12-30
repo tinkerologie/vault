@@ -19,7 +19,7 @@
   import TypedConfirmField from '../components/TypedConfirmField.svelte'
   import { dedupSummary } from '../lib/dedupSummary.js'
   import { createDialogHistory, guardUnload } from '../lib/unsaved.js'
-  import { supports } from '../lib/supports.js'
+  import { appliesRetention, supports } from '../lib/supports.js'
   import { ICONS, STORAGE_TYPE_COLORS, STORAGE_TYPE_ICONS } from '../lib/icons.js'
   import Switch from '../components/Switch.svelte'
   import RepairModal from '../components/migration/RepairModal.svelte'
@@ -114,6 +114,12 @@
   let scannedBackups = $state([])
   // Backups the scan found but cannot offer, each with its reason (#1015).
   let skippedBackups = $state([])
+  // Why a scan of a Proxmox Backup Server shows nothing new, or not all (#1129).
+  let scanNotice = $state('')
+  // The Destination as it was when the dialog opened. PBS has no folders to choose,
+  // and its keyfile unlocks a backup, not the Backup Passphrase.
+  let importDest = $state(null)
+  let importFromPBS = $derived(importDest?.type === 'pbs')
   let appdataNotice = $state({ required: false, setsFound: 0, migrationUrl: '/migration' })
   let selectedBackups = $state(new SvelteSet())
   let vaultDBInfo = $state(null)
@@ -128,7 +134,7 @@
   // Set once an import finds a locked backup the scan did not flag.
   let importFoundLocked = $state(false)
 
-  let needsPassphrase = $derived(importFoundLocked || scannedBackups.some(b => b.encrypted))
+  let needsPassphrase = $derived(!importFromPBS && (importFoundLocked || scannedBackups.some(b => b.encrypted)))
 
   // Per-destination dedup stats, polled every 30s for dedup-enabled
   // destinations. Keyed by destination ID. cleanupBusy / verifyBusy track
@@ -473,10 +479,12 @@
   async function openImport(id, name) {
     importStorageId = id
     importStorageName = name
+    importDest = destinations.find(d => d.id === id) ?? null
     importBasePath = ''
     importPassphrase = ''
     scannedBackups = []
     skippedBackups = []
+    scanNotice = ''
     importResult = null
     importFoundLocked = false
     appdataNotice = { required: false, setsFound: 0, migrationUrl: '/migration' }
@@ -501,6 +509,7 @@
       if (seq !== scanSeq) return
       scannedBackups = results?.backups || []
       skippedBackups = results?.skipped || []
+      scanNotice = results?.notice || ''
       vaultDBInfo = results?.vault_db || null
       appdataNotice = {
         required: Boolean(results?.appdata_migration_required),
@@ -531,6 +540,14 @@
     }
   }
 
+  function importItems(backup) {
+    const names = (backup.items || []).slice(0, 5).map(i => i.name)
+    const more = (backup.items_total || names.length) - names.length
+    const missing = backup.items_missing || 0
+    return names.join(', ') + (more > 0 ? ` and ${more} more` : '') +
+      (missing > 0 ? `. ${missing} item${missing !== 1 ? 's are' : ' is'} not in the snapshot` : '')
+  }
+
   function importSummary({ imported, total, already_imported: already = 0 }) {
     const had = already > 0 ? `${already} already imported` : ''
     if (imported === 0 && had) return `Nothing new to import: ${had}`
@@ -543,7 +560,9 @@
     importResult = null
     const seq = scanSeq
     try {
-      const backups = scannedBackups.filter((_b, i) => selectedBackups.has(i))
+      const chosen = scannedBackups.filter((_b, i) => selectedBackups.has(i))
+      // Of a PBS backup, Vault uses only the name and reads the rest again.
+      const backups = importFromPBS ? chosen.map(b => ({ storage_path: b.storage_path, job_name: b.job_name })) : chosen
       const result = await api.importBackups(importStorageId, backups, importPassphrase)
       const notImported = result.not_imported ?? []
       if (seq !== scanSeq) {
@@ -1202,6 +1221,21 @@
 {/snippet}
 
 <Modal show={showImport} title={`Import Backups – ${importStorageName}`} onclose={() => showImport = false}>
+  {#if importFromPBS}
+  <div class="mb-4 flex items-start justify-between gap-3">
+    <p class="text-xs text-text-dim">
+      Vault looks for its backups in the namespace of this Destination, also for those of other Vault servers. It ignores backups of other programs.
+    </p>
+    <button
+      type="button"
+      onclick={scanStorage}
+      disabled={scanning}
+      class="px-3 py-2 max-lg:min-h-11 text-sm font-medium text-text bg-surface-3 hover:bg-surface-4 rounded-lg transition-colors disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
+    >
+      {scanning ? 'Scanning…' : 'Scan again'}
+    </button>
+  </div>
+  {:else}
   <!-- Subfolder field – always visible so users can rescan with a different path -->
   <div class="mb-4">
     <label for="import-base-path" class="block text-xs font-medium text-text-muted mb-1">
@@ -1229,6 +1263,7 @@
       Scans for native Vault backup manifests. For AppData Backup (<code class="font-mono">ab_*</code>) archives, use the guided migration workflow.
     </p>
   </div>
+  {/if}
 
   {#if appdataNotice.required}
     <div role="status" class="mb-4 p-3 rounded-lg bg-warning/10 border border-warning/30 space-y-2">
@@ -1266,6 +1301,10 @@
     </div>
   {/if}
 
+  {#if !scanning && scanNotice && scannedBackups.length > 0}
+    <div class="mb-4"><InlineNotice tone="info">{scanNotice}</InlineNotice></div>
+  {/if}
+
   {#if scanning}
     <Spinner text="Scanning storage for backups..." />
   {:else if scannedBackups.length === 0}
@@ -1275,6 +1314,8 @@
         ? 'Vault cannot use what it found at this path. The list above gives the reasons.'
         : vaultDBInfo
         ? 'This storage holds a backup of the Vault database, but no Restore Points to import.'
+        : importFromPBS
+        ? scanNotice
         : 'No Vault backup manifests were found at this path. If you are migrating AppData Backup (ab_*) archives, use the Guided Migration workflow instead.'}
     >
       {#snippet iconSlot()}
@@ -1291,6 +1332,12 @@
   {:else}
     <div class="space-y-4">
       <p class="text-sm text-text-muted">Found <strong class="text-text">{scannedBackups.length}</strong> backup{scannedBackups.length !== 1 ? 's' : ''} on storage. Select which to import.</p>
+
+      {#if importFromPBS}
+        <InlineNotice tone="info">
+          Each Job of another server becomes a disabled Job here. Vault's retention never deletes an imported backup{appliesRetention(importDest) ? ', although Vault manages the retention of this Destination' : ''}, because the other server may still use it. If you delete a Restore Point or a Job with its backups yourself{appliesRetention(importDest) ? ', Vault also deletes the snapshots on Proxmox Backup Server' : ', the snapshots stay on Proxmox Backup Server'}.
+        </InlineNotice>
+      {/if}
 
       {#if needsPassphrase}
         <div class="p-3 bg-vault/5 border border-vault/30 rounded-lg space-y-2">
@@ -1359,7 +1406,12 @@
                 {/if}
                 {#if backup.created_at}<span>{formatDate(backup.created_at)}</span>{/if}
               </div>
-              <p class="text-xs text-text-dim mt-0.5 truncate font-mono">{backup.storage_path}</p>
+              {#if importFromPBS}
+                <p class="text-xs text-text-muted mt-0.5 break-words">
+                  {backup.this_server ? 'From this server' : `From ${backup.server_name}`}, Job {backup.job_id}: {importItems(backup)}
+                </p>
+              {/if}
+              <p class="text-xs text-text-dim mt-0.5 truncate font-mono" title={backup.storage_path}>{backup.storage_path}</p>
             </div>
           </label>
         {/each}

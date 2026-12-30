@@ -310,8 +310,8 @@ func (r *Runner) forgetExpiredHeld(ctx context.Context, dest db.StorageDestinati
 			return res
 		}
 		rp, err := r.db.GetRestorePointContext(ctx, listed.ID)
-		if errors.Is(err, db.ErrNotFound) {
-			continue
+		if errors.Is(err, db.ErrNotFound) || err == nil && rp.ImportedFromPBS() {
+			continue // package retention exempts an imported one: this is a second check
 		}
 		if err == nil {
 			err = r.forgetPBSPoint(ctx, server, dest, rp)

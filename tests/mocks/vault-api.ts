@@ -279,6 +279,23 @@ export const mockRestorePointContents = (item: string) => ({
 export const MOCK_KEY_FINGERPRINT = Array(32).fill('b2').join(':');
 export const MOCK_KEYFILE = JSON.stringify({ kdf: null, data: 'bW9jaw==', fingerprint: MOCK_KEY_FINGERPRINT });
 
+/** The one backup that another Vault server left on the mock Proxmox Backup Server. */
+export const MOCK_PBS_BACKUP = {
+  storage_path: 'host/tower-1a2b3c4d-job-7/2026-10-01T02:00:00Z',
+  job_name: 'Documents',
+  job_id: 7,
+  server_id: 'tower-1a2b3c4d',
+  server_name: 'Tower',
+  this_server: false,
+  backup_type: 'full',
+  encryption: 'none',
+  created_at: '2026-10-01T02:00:00Z',
+  size_bytes: 1048576,
+  items: [{ name: 'docs', type: 'folder' }],
+  items_total: 1,
+  items_missing: 0,
+};
+
 /** The daemon works out the fingerprint of a keyfile, and drops what is empty. */
 function mockPBSConfig(config: Record<string, unknown>): string {
   const { encryption_key: key, encryption_key_passphrase: passphrase, encryption_key_fingerprint: _, ...rest } = config;
@@ -1592,8 +1609,26 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       if (!storageList.some((d) => d.id === Number(storageScanMatch[1]))) {
         return route.fulfill({ status: 404, json: { error: 'storage destination not found' } });
       }
+      // Proxmox Backup Server: only what Vault does not have yet, and a notice when
+      // there is nothing new (#1129).
+      if (storageList.find((d) => d.id === Number(storageScanMatch[1]))?.type === 'pbs') {
+        const isNew = !importedPaths.has(MOCK_PBS_BACKUP.storage_path);
+        return route.fulfill({
+          json: {
+            backups: isNew ? [MOCK_PBS_BACKUP] : [],
+            skipped: [],
+            already_imported: isNew ? 0 : 1,
+            notice: isNew ? '' : 'Vault already has every backup that Proxmox Backup Server shows. If you miss some: Proxmox Backup Server hides the backups of another login without an error.',
+            vault_db: null,
+            appdata_migration_required: false,
+            appdata_sets_found: 0,
+          },
+        });
+      }
       return route.fulfill({
         json: {
+          already_imported: 0,
+          notice: '',
           backups: [{ version: 2, job_name: 'Photos', storage_path: 'Photos/2026-10-01_020000', backup_type: 'full' }],
           skipped: [{
             storage_path: 'Photos/2026-10-02_020000', job_name: 'Photos', reason: 'unsupported_format',
@@ -1619,7 +1654,11 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
       let alreadyImported = 0;
       const notImported = backups.flatMap((b) => {
         const entry = { storage_path: String(b.storage_path ?? ''), job_name: String(b.job_name ?? '') };
-        if (!/^[^/]+\/[^/]+$/.test(entry.storage_path)) {
+        const fromPBS = storageList.find((d) => d.id === Number(storageImportMatch[1]))?.type === 'pbs';
+        if (fromPBS && entry.storage_path !== MOCK_PBS_BACKUP.storage_path) {
+          return [{ ...entry, reason: 'not_vault_backup', message: 'Proxmox Backup Server shows no Vault backup with this name. It was deleted there, or this login may not see it.' }];
+        }
+        if (!fromPBS && !/^[^/]+\/[^/]+$/.test(entry.storage_path)) {
           return [{ ...entry, reason: 'not_vault_backup', message: 'There is no valid Vault backup at this path.' }];
         }
         if (importedPaths.has(entry.storage_path)) {

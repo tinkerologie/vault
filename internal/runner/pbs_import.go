@@ -85,6 +85,19 @@ func hasPBSManifest(s pbs.SnapshotInfo) bool {
 	return s.Ref.Type == "host" && s.Finished() && slices.ContainsFunc(s.Files, func(f pbs.File) bool { return f.Name == pbsManifestBlob+".blob" })
 }
 
+// openPBSImport opens the Destination. A config that cannot be used, such as one
+// whose secrets are sealed with another vault.key, is told to the operator.
+func openPBSImport(dest db.StorageDestination) (*pbsdest.Destination, error) {
+	if err := dest.Check(destsupport.Import); err != nil {
+		return nil, err
+	}
+	server, err := pbsdest.Open(dest.Config)
+	if err != nil {
+		return nil, &ImportSourceError{redactStorageError(err.Error())}
+	}
+	return server, nil
+}
+
 // listPBSBackups lists the snapshots in the namespace of the Destination that
 // have a Vault manifest, and counts the others.
 func listPBSBackups(ctx context.Context, server *pbsdest.Destination) (backups []pbs.SnapshotInfo, others int, err error) {
@@ -400,7 +413,7 @@ func (r *Runner) knownPBSBackups(ctx context.Context, dest db.StorageDestination
 
 // scanPBS is ScanStorageManifestsContext for a PBS Destination.
 func (r *Runner) scanPBS(ctx context.Context, dest db.StorageDestination) (ManifestScan, error) {
-	server, err := openPBS(dest, destsupport.Import)
+	server, err := openPBSImport(dest)
 	if err != nil {
 		return ManifestScan{}, err
 	}
@@ -513,7 +526,7 @@ func (r *Runner) importFromPBS(ctx context.Context, destID int64, entries []map[
 	if err != nil {
 		return ImportResult{}, fmt.Errorf("reading the destination: %w", err)
 	}
-	server, err := openPBS(dest, destsupport.Import)
+	server, err := openPBSImport(dest)
 	if err != nil {
 		return ImportResult{}, err
 	}

@@ -192,7 +192,8 @@ func (d *DB) ListPBSRestorePoints(ctx context.Context) ([]RestorePoint, error) {
 
 // ImportedFromPBS reports whether the Restore Point was imported from a PBS
 // Destination. Its snapshot can belong to another Vault server that still runs,
-// so retention never deletes it.
+// so retention never deletes it. The answer is right for the points of
+// ListRestorePointsForRetention too.
 func (rp RestorePoint) ImportedFromPBS() bool {
 	if rp.StoragePath != "" { // the usual case, without reading the metadata
 		return false
@@ -212,7 +213,7 @@ func (d *DB) CreateImportedPBSPoint(run JobRun, rp RestorePoint, at time.Time, s
 	rp.JobRunID = runID
 	id, err := d.CreateRestorePoint(rp)
 	if err == nil {
-		_, err = d.Exec("UPDATE restore_points SET created_at = ?, pbs_seen_on = ? WHERE id = ?", at.UTC(), seenOn, id)
+		_, err = d.Exec("UPDATE restore_points SET created_at = ?, pbs_seen_on = ? WHERE id = ?", at.UTC().Format(time.DateTime), seenOn, id)
 	}
 	if err != nil {
 		return id, fmt.Errorf("recording an imported backup: %w", err)

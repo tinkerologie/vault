@@ -265,6 +265,10 @@
         Point Vault at the place your old server sent its backups — the same share, server or bucket
         you used before. Use "Test connection" to make sure it works before continuing.
       </p>
+      <p class="text-sm text-text-muted mb-4" data-testid="recover-pbs-hint">
+        Backups on a Proxmox Backup Server? It holds no Vault settings backup, so this wizard cannot use it. Add it on the
+        <a href="#/storage" class="action-link text-vault-text hover:underline font-medium">Storage page</a>, with its keyfile if you used one, and choose Import there.
+      </p>
       {#if noBackups}
         <div class="bg-warning/10 border border-warning/30 rounded-lg p-3 mb-4 text-sm text-text">
           We couldn't find a Vault backup on this storage. Look for a folder named
