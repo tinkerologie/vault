@@ -55,19 +55,30 @@ func openPBS(dest db.StorageDestination, action destsupport.Action) (*pbsdest.De
 	return pbsdest.Open(dest.Config)
 }
 
-// digestOnlyForPBS reports whether a container is captured without its image
-// when a registry has it, although the Job does not ask for that. That is so for
-// PBS, as it is for a Deduplicated Destination. A Classic Destination in the same
-// run needs the image, and then PBS stores it too.
-func digestOnlyForPBS(targets []*fanoutTarget) bool {
-	found := false
-	for _, t := range targets {
-		if !isPBS(t.dest) && !t.dest.DedupEnabled {
-			return false
-		}
-		found = found || isPBS(t.dest)
+// imageForPBS asks the capture of a container for what a PBS Destination stores
+// of its image: the digest, and the image itself only when no registry has it.
+// A Classic Destination in the same run needs the image, and then PBS gets only
+// the digest of the two.
+func imageForPBS(targets []*fanoutTarget, settings map[string]any) {
+	if !slices.ContainsFunc(targets, func(t *fanoutTarget) bool { return isPBS(t.dest) }) {
+		return
 	}
-	return found
+	classic := slices.ContainsFunc(targets, func(t *fanoutTarget) bool { return !isPBS(t.dest) && !t.dest.DedupEnabled })
+	if classic {
+		settings[engine.SettingContainerImageRefToo] = true
+	} else {
+		settings[engine.SettingContainerImageDigestOnly] = true
+	}
+}
+
+// pbsImageRef is the image_ref.json that PBS gets instead of the staged image,
+// or nil when the staged files are right as they are.
+func pbsImageRef(result *engine.BackupResult) []byte {
+	if result == nil {
+		return nil
+	}
+	ref, _ := result.Meta[engine.MetaContainerImageRef].([]byte)
+	return ref
 }
 
 // pbsDelivery is the snapshot that a run makes on one PBS Destination.
@@ -108,7 +119,8 @@ func (r *Runner) deliverItemToPBS(ctx context.Context, job db.Job, runID int64, 
 	}
 	name, itemType := c.dbItem.ItemName, c.dbItem.ItemType
 	archive := pbsArchiveName(itemType, name)
-	total := stagedSize(c.tmpDir)
+	staged := stagedFiles{dir: c.tmpDir, imageRef: pbsImageRef(c.result)}
+	total := staged.size()
 	r.runLog(runID, runLogLevelInfo, fmt.Sprintf("Uploading %s (%s): archive=%s", name, itemType, archive),
 		map[string]any{"item_name": name, "item_type": itemType, "archive": archive})
 
@@ -127,7 +139,7 @@ func (r *Runner) deliverItemToPBS(ctx context.Context, job db.Job, runID int64, 
 	}
 	report(0)
 	upload := r.beginPhase(runID, name, "upload")
-	stats, err := p.backup.AddArchive(ctx, archive, stagedTree(c.tmpDir, report))
+	stats, err := p.backup.AddArchive(ctx, archive, staged.tree(report))
 	if err != nil {
 		err = p.dest.Explain(err)
 	}

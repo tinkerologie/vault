@@ -313,3 +313,78 @@ func TestSecurityWarningGivesWorkableAdvice(t *testing.T) {
 		}
 	}
 }
+
+// A Vault with only a PBS Destination has no database to recover from, and vault
+// recover cannot read it: the kit describes the import instead (#1129).
+func TestRecoveryStepsForPBS(t *testing.T) {
+	pbs := describeDestination(db.StorageDestination{Name: "Backup Server", Type: "pbs", BackupDatabaseEnabled: true, Config: `{"host":"pbs.example.com","encryption_key_fingerprint":"ab:cd"}`}, false)
+	nas := describeDestination(db.StorageDestination{Name: "NAS", Type: "smb", BackupDatabaseEnabled: true, Config: `{}`}, false)
+	if pbs.DatabaseBackup || !nas.DatabaseBackup {
+		t.Errorf("database backup: PBS %v, NAS %v", pbs.DatabaseBackup, nas.DatabaseBackup)
+	}
+	steps := func(dests ...Destination) string { return strings.Join(recoverySteps(Kit{Destinations: dests}), "\n") }
+	check := func(got string, want, without []string) {
+		t.Helper()
+		for _, text := range want {
+			if !strings.Contains(got, text) {
+				t.Errorf("no %q in\n%s", text, got)
+			}
+		}
+		for _, text := range without {
+			if strings.Contains(got, text) {
+				t.Errorf("%q in\n%s", text, got)
+			}
+		}
+	}
+	imports := []string{`"Backup Server" holds no copy`, "click Import on its card", "DatastoreReader", "DatastorePowerUser", "for its user too", "fingerprint ab:cd", "set a schedule"}
+	check(steps(pbs), append(imports, "Import its backups instead"), []string{"Recover Vault", "vault recover"})
+	check(steps(pbs, nas), append(imports, "Recover Vault. Connect a Destination that holds a copy of the Vault database (NAS)", "When you cannot restore the database", "vault recover"), nil)
+	check(steps(nas), []string{"one of the Destinations listed in this kit", "vault recover"}, []string{"Import"})
+	check(steps(), []string{"Recover Vault", "vault recover"}, []string{"Import"})
+}
+
+// The kit names the newest Restore Point that can be restored, and says so when
+// there is none left (#1128).
+func TestKitSkipsRestorePointsThatWereNotFound(t *testing.T) {
+	d := openTestDB(t)
+	destID, err := d.CreateStorageDestination(db.StorageDestination{Name: "Backup Server", Type: "pbs", Config: `{}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobID, err := d.CreateJob(db.Job{Name: "Documents", StorageDestID: destID, BackupTypeChain: "full"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []int64
+	for i := range 2 {
+		runID, err := d.CreateJobRun(db.JobRun{JobID: jobID, Status: "completed", BackupType: "full"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := d.CreateRestorePoint(db.RestorePoint{JobRunID: runID, JobID: jobID, StorageDestID: destID, BackupType: "full", Metadata: "{}", SizeBytes: int64(i + 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	collect := func() (Job, string) {
+		t.Helper()
+		kit, err := Collect(t.Context(), d, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return kit.Jobs[0], readme(kit)
+	}
+	if err := d.SetPBSAvailability(t.Context(), ids[1], "not found", ""); err != nil {
+		t.Fatal(err)
+	}
+	if job, _ := collect(); job.LatestRestorePoint == nil || job.LatestRestorePoint.SizeBytes != 1 || job.BackupsNotFound {
+		t.Errorf("job = %+v", job)
+	}
+	if err := d.SetPBSAvailability(t.Context(), ids[0], "not found", ""); err != nil {
+		t.Fatal(err)
+	}
+	if job, text := collect(); job.LatestRestorePoint != nil || !job.BackupsNotFound || !strings.Contains(text, "did not find the backups") {
+		t.Errorf("job = %+v\n%s", job, text)
+	}
+}

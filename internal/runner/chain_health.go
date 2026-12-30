@@ -66,7 +66,7 @@ func AnnotateRestorePoints(ctx context.Context, dests retention.Destinations, jo
 // RestorePointChainHealth reports the recorded parent chain without accessing storage.
 func RestorePointChainHealth(point db.RestorePoint, byID map[int64]db.RestorePoint, linksTruncated bool) (status string, depth int, warning string) {
 	status, depth, missingID, warning, _ := restorePointChainState(point, byID)
-	if point.UnavailableReason != "" {
+	if !point.Available() {
 		return "unavailable", depth, point.UnavailableReason
 	}
 	if linksTruncated && missingID > 0 {

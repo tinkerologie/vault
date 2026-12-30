@@ -111,7 +111,7 @@ func BuildSummary(ctx context.Context, database *db.DB, now time.Time, opts ...S
 		}
 		newestBackup := lastSuccess
 		for i := range rps {
-			if newestBackup == nil || rps[i].CreatedAt.After(*newestBackup) {
+			if rps[i].CountsAsBackup() && (newestBackup == nil || rps[i].CreatedAt.After(*newestBackup)) {
 				newestBackup = &rps[i].CreatedAt
 			}
 		}
@@ -282,10 +282,10 @@ func BuildSummary(ctx context.Context, database *db.DB, now time.Time, opts ...S
 }
 
 // hasOwnRestorePoint reports whether a Job keeps a Restore Point it made
-// itself, not one imported from AppData Backup (ADR 0011).
+// itself, not one imported from AppData Backup (ADR 0011) or PBS.
 func hasOwnRestorePoint(rps []db.RestorePoint) bool {
 	for _, rp := range rps {
-		if rp.LegacySource == "" && rp.LegacySetID == 0 {
+		if !rp.IsLegacy() && rp.CountsAsBackup() {
 			return true
 		}
 	}

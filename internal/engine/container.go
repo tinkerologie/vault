@@ -1391,23 +1391,17 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 		// opted into Digest-Only Container Backups (#665, ADR 0018).
 		digestOnly, _ := item.Settings[SettingContainerImageDigestOnly].(bool)
 		var capturedDigestOnly bool
+		var imageTag string
+		if inspect.Config != nil {
+			imageTag = inspect.Config.Image
+		}
 		if digestOnly {
-			var imageTag string
-			if inspect.Config != nil {
-				imageTag = inspect.Config.Image
-			}
 			digestRef, fallbackReason := resolveRunningImageDigest(ctx, h.cli, imageTag, inspect.Image)
 			if digestRef != "" {
 				progress(item.Name, 40, "recording image digest")
-				ref := ContainerImageRef{
-					Version:     ContainerImageRefVersion,
-					Disposition: ImageDispositionDigest,
-					Image:       imageTag,
-					Digest:      digestRef,
-				}
-				refBytes, mErr := json.MarshalIndent(ref, "", "  ")
+				refBytes, mErr := newContainerImageRef(imageTag, digestRef)
 				if mErr != nil {
-					return fmt.Errorf("marshalling %s: %w", ContainerImageRefFile, mErr)
+					return mErr
 				}
 				refPath := filepath.Join(destDir, ContainerImageRefFile)
 				if wErr := os.WriteFile(refPath, refBytes, 0600); wErr != nil {
@@ -1439,6 +1433,15 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 			}
 		} else {
 			setMeta(MetaContainerImageFormat, ImageFormatArchive)
+			if refToo, _ := item.Settings[SettingContainerImageRefToo].(bool); refToo {
+				if digestRef, _ := resolveRunningImageDigest(ctx, h.cli, imageTag, inspect.Image); digestRef != "" {
+					refBytes, err := newContainerImageRef(imageTag, digestRef)
+					if err != nil {
+						return err
+					}
+					setMeta(MetaContainerImageRef, refBytes)
+				}
+			}
 		}
 
 		if !capturedDigestOnly {

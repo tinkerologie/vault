@@ -450,9 +450,7 @@ func (p *fanoutRun) captureItem(ctx context.Context, item db.JobItem) (int, bool
 	itemCtx := ctx
 	if item.ItemType == "container" {
 		maps.Copy(backupItem.Settings, containerItemSettings(job, settings, p.globalExcludes, p.appdataPath, p.labelExclusions))
-		if digestOnlyForPBS(p.healthy) {
-			backupItem.Settings[engine.SettingContainerImageDigestOnly] = true
-		}
+		imageForPBS(p.healthy, backupItem.Settings)
 		if job.ContainerMode == "stop_all" {
 			backupItem.Settings["no_stop"] = true
 			itemCtx = p.stopAll.prepare(ctx, item.ItemName, backupItem.Settings)

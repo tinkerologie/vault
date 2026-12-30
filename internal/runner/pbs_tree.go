@@ -2,6 +2,7 @@ package runner
 
 import (
 	"archive/tar"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -35,11 +36,36 @@ func treeTarFolder(name string) (folder string, ok bool) {
 	return folder, ok && folder != "" && folder != "image"
 }
 
-// stagedTree is the archive of the staged files in dir. onBytes is told how much
-// of them was read.
-func stagedTree(dir string, onBytes func(int64)) pbs.Tree {
+// stagedFiles is what an archive is made of.
+type stagedFiles struct {
+	dir string
+	// imageRef is the content of an image_ref.json that takes the place of the
+	// staged image. It is nil when the archive gets all files.
+	imageRef []byte
+}
+
+// leavesOut reports whether the archive does not get a staged file.
+func (s stagedFiles) leavesOut(name string) bool {
+	return s.imageRef != nil && (engine.TarBaseName(name) == "image.tar" || name == "image_meta.json")
+}
+
+// size adds up the staged files.
+func (s stagedFiles) size() int64 {
+	var total int64
+	list, _ := os.ReadDir(s.dir)
+	for _, item := range list {
+		if info, err := item.Info(); err == nil && info.Mode().IsRegular() && !s.leavesOut(item.Name()) {
+			total += info.Size()
+		}
+	}
+	return total
+}
+
+// tree is the archive of the staged files. onBytes is told how much of them was
+// read.
+func (s stagedFiles) tree(onBytes func(int64)) pbs.Tree {
 	return func(ctx context.Context, w *pbs.TreeWriter) error {
-		root, err := os.OpenRoot(dir)
+		root, err := os.OpenRoot(s.dir)
 		if err != nil {
 			return fmt.Errorf("opening the staged files: %w", err)
 		}
@@ -51,8 +77,17 @@ func stagedTree(dir string, onBytes func(int64)) pbs.Tree {
 		if err := w.Add(pbs.Entry{Path: ".", Mode: fs.ModeDir | 0o755, ModTime: time.Now()}, nil); err != nil {
 			return err
 		}
+		if s.imageRef != nil {
+			e := pbs.Entry{Path: engine.ContainerImageRefFile, Mode: 0o600, ModTime: time.Now(), Size: int64(len(s.imageRef))}
+			if err := w.Add(e, bytes.NewReader(s.imageRef)); err != nil {
+				return err
+			}
+		}
 		for _, item := range list {
 			name := item.Name()
+			if s.leavesOut(name) {
+				continue
+			}
 			// The archive lists its own files, so the lists of a tar are left out.
 			if base := strings.TrimSuffix(strings.TrimSuffix(name, engine.IndexSuffix), engine.ListingSuffix); base != name {
 				if _, tree := treeTarFolder(base); tree {
@@ -215,7 +250,7 @@ func addTar(ctx context.Context, w *pbs.TreeWriter, folder string, r io.Reader) 
 	}
 }
 
-// stageArchive is the reverse of stagedTree: it writes the staged files of an
+// stageArchive is the reverse of stagedFiles.tree: it writes the staged files of an
 // archive to the empty folder dir. pick says which files are needed, by their
 // path in the archive; nil is all of them. The files may have at most limit bytes
 // together: an archive can name the same contents many times. onBytes is told
@@ -370,16 +405,4 @@ func (t *stagedTar) abandon() {
 	if t != nil {
 		_ = t.file.Close()
 	}
-}
-
-// stagedSize adds up the staged files in dir.
-func stagedSize(dir string) int64 {
-	var total int64
-	list, _ := os.ReadDir(dir)
-	for _, item := range list {
-		if info, err := item.Info(); err == nil && info.Mode().IsRegular() {
-			total += info.Size()
-		}
-	}
-	return total
 }

@@ -35,10 +35,16 @@ const (
 	MetaContainerImageFormat   = "container_image_format"
 	MetaContainerImageDigest   = "container_image_digest"
 	MetaContainerImageFallback = "container_image_fallback_warning"
+	// MetaContainerImageRef holds the content of image_ref.json ([]byte) when the
+	// capture has the image and SettingContainerImageRefToo asked for it.
+	MetaContainerImageRef = "container_image_ref"
 
 	// BackupItem.Settings keys consumed by ContainerHandler.Backup.
 	SettingContainerImageDigestOnly = "container_image_digest_only"
 	SettingPrevImageDigest          = "prev_image_digest"
+	// SettingContainerImageRefToo asks for MetaContainerImageRef beside the image,
+	// for a run whose Destinations store images in different ways.
+	SettingContainerImageRefToo = "container_image_ref_too"
 
 	// MaxContainerImageRefBytes bounds offline reads of image_ref.json so
 	// corrupt or hostile storage cannot exhaust daemon memory.
@@ -228,4 +234,15 @@ func (h *ContainerHandler) ResolveRunningImageDigest(ctx context.Context, contai
 	}
 	digestRef, fallbackReason = resolveRunningImageDigest(ctx, h.cli, imageTag, inspect.Image)
 	return imageTag, digestRef, fallbackReason, true
+}
+
+// newContainerImageRef returns the content of image_ref.json for digest.
+func newContainerImageRef(imageTag, digest string) ([]byte, error) {
+	raw, err := json.MarshalIndent(ContainerImageRef{
+		Version: ContainerImageRefVersion, Disposition: ImageDispositionDigest, Image: imageTag, Digest: digest,
+	}, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("marshalling %s: %w", ContainerImageRefFile, err)
+	}
+	return raw, nil
 }

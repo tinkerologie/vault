@@ -99,7 +99,8 @@ func TestPBSKeepsAPlugin(t *testing.T) {
 			}
 			defer b.Close()
 			archive := pbsArchiveName("plugin", "Invented.tool")
-			if _, err := b.AddArchive(t.Context(), archive, stagedTree(staged, func(int64) {})); err != nil {
+			stats, err := b.AddArchive(t.Context(), archive, stagedFiles{dir: staged}.tree(func(int64) {}))
+			if err != nil {
 				t.Fatal(err)
 			}
 			if err := b.Commit(t.Context()); err != nil {
@@ -107,7 +108,7 @@ func TestPBSKeepsAPlugin(t *testing.T) {
 			}
 			rp := db.RestorePointRecord{BackupType: "full", ItemTypes: map[string]string{"Invented.tool": "plugin"}, PBS: &db.PBSSnapshot{
 				Version: 1, ServerID: "tower-1a2b3c4d", BackupType: "host", BackupID: ref.ID, BackupTime: ref.Time,
-				Items: []db.PBSItem{{Name: "Invented.tool", Type: "plugin", Archive: archive, Size: stagedSize(staged)}},
+				Items: []db.PBSItem{{Name: "Invented.tool", Type: "plugin", Archive: archive, Size: stats.Size}},
 			}}.RestorePoint("Plugins")
 
 			stage := func(paths ...string) string {

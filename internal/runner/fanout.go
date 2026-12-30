@@ -2083,6 +2083,13 @@ func noteItemDelivered(t *fanoutTarget, c capturedItemEntry, itemSize int64, che
 		}
 	}
 	if c.dbItem.ItemType == "container" && !t.dest.DedupEnabled && c.result != nil {
+		if ref := pbsImageRef(c.result); ref != nil && isPBS(t.dest) {
+			if parsed, err := engine.ParseContainerImageRef(ref); err == nil {
+				d.itemImageFormats[c.dbItem.ItemName] = db.ImageFormatDigest
+				d.itemImageDigests[c.dbItem.ItemName] = parsed.Digest
+			}
+			return
+		}
 		if fmtStr, ok := c.result.Meta[engine.MetaContainerImageFormat].(string); ok && fmtStr != "" {
 			d.itemImageFormats[c.dbItem.ItemName] = fmtStr
 		}

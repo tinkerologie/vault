@@ -210,7 +210,7 @@ func (r *Runner) checkPBSPointsHeld(ctx context.Context, server *pbsdest.Destina
 			case pbsUnavailable:
 				lost++
 				reason = why
-				if rp.UnavailableReason == "" {
+				if rp.Available() {
 					newlyLost = true
 				}
 			}
@@ -481,7 +481,7 @@ func (r *Runner) forgetJobSnapshots(dest db.StorageDestination, points []db.Rest
 		case errors.Is(err, pbs.ErrProtected):
 			res.protected++
 		case errors.Is(err, pbs.ErrSnapshotMissing):
-			if rp.UnavailableReason != "" || rp.PBSSeenOn != server.Location() {
+			if !rp.Available() || rp.PBSSeenOn != server.Location() {
 				res.notFound++
 			}
 		default:

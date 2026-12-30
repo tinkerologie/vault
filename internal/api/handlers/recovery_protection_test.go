@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -66,5 +67,21 @@ func TestRecoveryPlan_SharesTheHealthClassification(t *testing.T) {
 	if !slices.Equal(resp.Warnings, []string{"new has no restore points", "stale is out of date: last backed up " + time.Now().Add(-9*healthDay).Format("Jan 2")}) &&
 		!slices.Equal(resp.Warnings, []string{"stale is out of date: last backed up " + time.Now().Add(-9*healthDay).Format("Jan 2"), "new has no restore points"}) {
 		t.Errorf("warnings = %v, want one for the pending item and one for the out-of-date item", resp.Warnings)
+	}
+}
+
+// A backup that is no longer on Proxmox Backup Server cannot be restored: the
+// plan says so, instead of naming its date (#1128).
+func TestRecoveryPlan_BackupsThatWereNotFound(t *testing.T) {
+	d := newTestDB(t)
+	jobID := seedHealthJob(t, d, db.Job{Name: "daily", Enabled: true, Schedule: "0 2 * * *"})
+	seedProtectedItem(t, d, jobID, "lost", time.Hour)
+	if _, err := d.Exec(`UPDATE restore_points SET unavailable_reason = 'not found'`); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	NewRecoveryHandler(d, "v", nil).GetPlan(w, httptest.NewRequest(http.MethodGet, "/api/v1/recovery/plan", nil))
+	if body := w.Body.String(); !strings.Contains(body, "The backups of lost were not found") || !strings.Contains(body, `"last_backup":null`) {
+		t.Errorf("plan = %s", body)
 	}
 }

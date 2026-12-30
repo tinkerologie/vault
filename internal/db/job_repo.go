@@ -1317,6 +1317,14 @@ func (d *DB) GetLastRestorePoint(jobID int64) (RestorePoint, error) {
 	))
 }
 
+// GetLastAvailableRestorePoint is GetLastRestorePoint without the points whose
+// backup was not found.
+func (d *DB) GetLastAvailableRestorePoint(ctx context.Context, jobID int64) (RestorePoint, error) {
+	return scanRestorePoint(d.QueryRowContext(ctx,
+		selectRestorePoint+` WHERE rp.job_id = ? AND rp.unavailable_reason = ''`+restorePointRunOrder+` LIMIT 1`, jobID,
+	))
+}
+
 // SetRestorePointManifestID stores the manifest blob ID for a restore
 // point. Used by the dedup engine to associate a restore point with its
 // manifest (which lists the chunks comprising the backup).

@@ -467,6 +467,26 @@ func (rp RestorePoint) IsLegacy() bool {
 	return rp.LegacySource != "" || rp.LegacySetID != 0
 }
 
+// Available reports whether nothing is known to be wrong with the backup of this
+// Restore Point. Whoever picks the newest Restore Point to restore or to show as
+// the latest one skips those that are not.
+func (rp RestorePoint) Available() bool { return rp.UnavailableReason == "" }
+
+// CountsAsBackup reports whether the Restore Point is a sign of life of its Job.
+// One imported from PBS is not: its time comes from another server.
+func (rp RestorePoint) CountsAsBackup() bool { return rp.Available() && !rp.ImportedFromPBS() }
+
+// NewestAvailable returns the first available Restore Point of a list that has
+// the newest first, or nil.
+func NewestAvailable(points []RestorePoint) *RestorePoint {
+	for i := range points {
+		if points[i].Available() {
+			return &points[i]
+		}
+	}
+	return nil
+}
+
 type StorageDestination struct {
 	ID                    int64      `json:"id"`
 	Name                  string     `json:"name"`
