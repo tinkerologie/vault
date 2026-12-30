@@ -177,7 +177,7 @@ func (r *Runner) nextPBSBackupTime(ctx context.Context, job db.Job, runID int64,
 			time.Unix(newest, 0).UTC().Format(time.RFC3339)))
 	}
 	if known, err := r.db.NewestPBSBackupTime(job.ID, group.Namespace, group.ID); err == nil && newest > known {
-		warn("Proxmox Backup Server has a newer snapshot of this Job than Vault knows. That is normal after a Database Backup was restored. If another server runs with a copy of this database, both write into the same Backup Group: set up that server without the copy.")
+		warn("Proxmox Backup Server has a newer snapshot of this Job than Vault knows. That is normal after a Database Backup was restored, or after its Restore Point was deleted in Vault only. If another server runs with a copy of this database, both write into the same Backup Group: set up that server without the copy.")
 	}
 	return max(now, newest+1), nil
 }

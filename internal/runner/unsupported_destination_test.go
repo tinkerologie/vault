@@ -151,7 +151,7 @@ func TestScheduledWorkLeavesAnUnsupportedDestinationAlone(t *testing.T) {
 	if runs, err := f.d.ListVerifyRunsForRestorePoint(f.point.ID, 10); err != nil || len(runs) != 0 {
 		t.Errorf("verify runs = %v, %v; want none", runs, err)
 	}
-	f.r.enforceRetention(t.Context(), f.dest, f.job)
+	f.r.enforceRetention(t.Context(), f.dest, f.job, 0)
 	f.r.pruneStaleDestination(t.Context(), f.job.ID, f.point.JobRunID, f.dest.ID, nil)
 	if err := f.r.backupDatabase(t.Context(), f.dest); err != nil {
 		t.Errorf("the Database Backup skipped at the Job's Destination failed: %v", err)

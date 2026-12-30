@@ -66,6 +66,10 @@ func diagEventMessage(e storage.DiagEvent) (string, map[string]any) {
 // userinfo, and host; the path, query, and fragment are matched to be dropped.
 var urlInText = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*)://(?:([^@/\s"'<>]*)@)?([^/?#\s"'<>]+)[^\s"'<>]*`)
 
+// RedactStorageError is the text of an error of a storage server, without what
+// must not leave this process.
+func RedactStorageError(err error) string { return redactStorageError(err.Error()) }
+
 // redactStorageError masks credentials in storage error text and trims every
 // URL to its scheme and host, so neither secrets nor remote object paths
 // reach the persistent run log.

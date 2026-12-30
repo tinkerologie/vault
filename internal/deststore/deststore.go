@@ -73,6 +73,13 @@ func ValidateConfig(dest db.StorageDestination) error {
 	return storage.ValidateConfig(dest.Type, dest.Config)
 }
 
+// AppliesRetention reports whether Vault deletes backups on dest by the
+// Retention Policy of each Job. Where it is false but dest supports
+// destsupport.DeleteBackups, an operator can still delete one.
+func AppliesRetention(dest db.StorageDestination) bool {
+	return dest.Supports(destsupport.DeleteBackups) && (dest.Type != pbsdest.Type || pbsdest.VaultManaged(dest.Config))
+}
+
 // CheckTarget returns a *destsupport.UnsupportedError when a Job cannot store
 // its backups on dest, in the role of a Secondary or the Primary Destination.
 // Job Intake asks it when a Job is saved, and the Runner before each run.

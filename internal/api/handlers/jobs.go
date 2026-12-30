@@ -18,10 +18,13 @@ import (
 	"github.com/tinkerologie/vault/internal/contents"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/deststore"
 	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/health"
 	jobintake "github.com/tinkerologie/vault/internal/jobs"
+	"github.com/tinkerologie/vault/internal/pbs"
+	"github.com/tinkerologie/vault/internal/pbsdest"
 	"github.com/tinkerologie/vault/internal/restorerequest"
 	"github.com/tinkerologie/vault/internal/retention"
 	"github.com/tinkerologie/vault/internal/runner"
@@ -783,6 +786,7 @@ func (h *JobHandler) resolvedPointItemTypes(ctx context.Context, rp db.RestorePo
 //	  "kept_directly":        []int64,  // IDs the policy would keep outright
 //	  "kept_with_ancestors":  []int64,  // IDs kept once chain protection is layered on
 //	  "would_delete":         []int64,  // IDs that would be pruned
+//	  "server_managed":       []int64,  // IDs whose retention Vault leaves to the storage server
 //	}
 func (h *JobHandler) RetentionPreview(w http.ResponseWriter, r *http.Request) {
 	id, ok := parseID(w, r, "id")
@@ -813,6 +817,7 @@ func (h *JobHandler) RetentionPreview(w http.ResponseWriter, r *http.Request) {
 			"kept_directly":        keptIDs,
 			"kept_with_ancestors":  keptIDs,
 			"would_delete":         []int64{},
+			"server_managed":       []int64{},
 			"policy_active":        false,
 			"legacy_exempt":        true,
 		})
@@ -840,6 +845,7 @@ func (h *JobHandler) RetentionPreview(w http.ResponseWriter, r *http.Request) {
 			"kept_directly":        []int64{},
 			"kept_with_ancestors":  []int64{},
 			"would_delete":         []int64{},
+			"server_managed":       []int64{},
 			"policy_active":        false,
 		})
 		return
@@ -851,6 +857,11 @@ func (h *JobHandler) RetentionPreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	plan := evaluation.WithDraft(draft).Preview()
+	serverManaged, err := h.serverManagedPoints(job, rps)
+	if err != nil {
+		respondInternalError(w, err)
+		return
+	}
 	directIDs := make([]int64, 0, len(rps))
 	protectedIDs := make([]int64, 0, len(rps))
 	deleteIDs := make([]int64, 0, len(rps))
@@ -869,8 +880,32 @@ func (h *JobHandler) RetentionPreview(w http.ResponseWriter, r *http.Request) {
 		"kept_directly":        directIDs,
 		"kept_with_ancestors":  protectedIDs,
 		"would_delete":         deleteIDs,
+		"server_managed":       serverManaged,
 		"policy_active":        true,
 	})
+}
+
+// serverManagedPoints returns the IDs of the points on Destinations where
+// Proxmox Backup Server manages the retention.
+func (h *JobHandler) serverManagedPoints(job db.Job, points []db.RestorePoint) ([]int64, error) {
+	managed := map[int64]bool{}
+	ids := []int64{}
+	for _, rp := range points {
+		destID := db.EffectiveStorageDestID(rp, job)
+		on, checked := managed[destID]
+		if !checked {
+			dest, err := h.db.GetStorageDestination(destID)
+			if err != nil && !errors.Is(err, db.ErrNotFound) {
+				return nil, err
+			}
+			on = err == nil && dest.Type == pbsdest.Type && !deststore.AppliesRetention(dest)
+			managed[destID] = on
+		}
+		if on {
+			ids = append(ids, rp.ID)
+		}
+	}
+	return ids, nil
 }
 
 // VerifyRestorePoint kicks off a verification of a restore point.
@@ -1056,6 +1091,10 @@ func (h *JobHandler) DeleteRestorePoint(w http.ResponseWriter, r *http.Request) 
 				if respondUnsupported(w, dest.Check(destsupport.DeleteBackups)) {
 					return
 				}
+				if dest.Type == pbsdest.Type {
+					h.deletePBSRestorePoint(w, r, dest, rp)
+					return
+				}
 				cleanupDest, doCleanup = dest, true
 			case errors.Is(dErr, db.ErrNotFound):
 				// Orphaned job (issue #113): no destination to clean.
@@ -1085,6 +1124,28 @@ func (h *JobHandler) DeleteRestorePoint(w http.ResponseWriter, r *http.Request) 
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// deletePBSRestorePoint answers when the snapshot and the record are gone, or
+// only the record when Proxmox Backup Server manages the retention. One request
+// deletes a snapshot of any size, so nothing is left for the background.
+func (h *JobHandler) deletePBSRestorePoint(w http.ResponseWriter, r *http.Request, dest db.StorageDestination, rp db.RestorePoint) {
+	forgotten, err := h.runner.DeletePBSRestorePoint(context.WithoutCancel(r.Context()), dest.ID, rp)
+	if err != nil {
+		// Not 502: the UI reads that as a daemon that does not answer.
+		status := http.StatusFailedDependency
+		if errors.Is(err, runner.ErrRestorePointBusy) || errors.Is(err, pbs.ErrProtected) {
+			status = http.StatusConflict
+		}
+		respondError(w, status, "The Restore Point was not deleted. "+runner.RedactStorageError(err))
+		return
+	}
+	text := fmt.Sprintf("Restore point #%d deleted", rp.ID)
+	if !forgotten {
+		text += " from the list only. Its snapshot was not deleted from Proxmox Backup Server"
+	}
+	h.db.LogActivity("info", "system", text, fmt.Sprintf(`{"restore_point_id":%d,"job_id":%d,"snapshot_deleted":%t}`, rp.ID, rp.JobID, forgotten))
 	w.WriteHeader(http.StatusNoContent)
 }
 

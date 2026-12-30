@@ -34,6 +34,7 @@ var contract = map[string]func(*testing.T, *target){
 	"NothingToCommit":    testNothingToCommit,
 	"Snapshots":          testSnapshots,
 	"MissingThings":      testMissingThings,
+	"running snapshot":   testRunningSnapshot,
 	"LoginErrors":        testLoginErrors,
 	"Fingerprint":        testFingerprint,
 }
@@ -495,6 +496,37 @@ func testSnapshots(t *testing.T, tgt *target) {
 	must(t, err)
 	if len(list) != 1 || list[0].Ref.Time != second.Time {
 		t.Errorf("after forget: %+v", list)
+	}
+}
+
+// A snapshot is listed while its backup runs. Only its files show that.
+func testRunningSnapshot(t *testing.T, tgt *target) {
+	c := connect(t, tgt.cfg)
+	ref := newRef(t)
+	b := begin(t, c, ref)
+	finished := func() bool {
+		t.Helper()
+		list, err := c.ListSnapshots(t.Context(), ref.Group)
+		must(t, err)
+		if len(list) != 1 || list[0].Ref.Time != ref.Time {
+			t.Fatalf("snapshots %+v", list)
+		}
+		return list[0].Finished()
+	}
+	if finished() {
+		t.Error("a running snapshot is finished")
+	}
+	if err := c.Forget(t.Context(), ref); err == nil || errors.Is(err, pbs.ErrSnapshotMissing) {
+		t.Errorf("removing a running snapshot: %v", err)
+	}
+	_, err := b.AddArchive(t.Context(), "data", small)
+	must(t, err)
+	if finished() {
+		t.Error("a snapshot without its manifest is finished")
+	}
+	must(t, b.Commit(t.Context()))
+	if !finished() {
+		t.Error("a committed snapshot is not finished")
 	}
 }
 

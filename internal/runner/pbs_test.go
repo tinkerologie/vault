@@ -646,15 +646,8 @@ func TestPBSStagingRefusesOddArchives(t *testing.T) {
 func TestPBSRestorePointsStayWhenTheJobMovesAway(t *testing.T) {
 	f := newPBSFixture(t, pbstest.New(t), "docs")
 	f.run()
-	local := f.id(f.d.CreateStorageDestination(db.StorageDestination{Name: "Local", Type: "local", Config: fmt.Sprintf(`{"path":%q}`, t.TempDir())}))
-	job, err := f.d.GetJob(f.jobID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	job.StorageDestID, job.BackupTypeChain, job.RetentionCount = local, "full", 1
-	if err := f.d.UpdateJob(job); err != nil {
-		t.Fatal(err)
-	}
+	f.moveToLocal()
+	f.keep(1)
 	f.run()
 	run := f.run()
 	if text := f.runLog(run.ID); run.Status != "completed" || !strings.Contains(text, `info Vault does not delete backups on "Backup Server"`) || strings.Contains(text, "warn ") {

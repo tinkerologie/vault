@@ -271,6 +271,7 @@ var FieldDocs = map[string]string{ // #nosec G101 -- values are human-readable d
 	"PBSConfig.TokenSecret":        "Secret of the API token. Vault stores it encrypted and never shows it.",
 	"PBSConfig.Fingerprint":        "SHA-256 fingerprint of the server certificate. Leave it empty if the certificate comes from a trusted authority.",
 	"PBSConfig.BandwidthLimitMbps": "Upload speed limit in megabits per second. Vault stores it, but does not apply it yet.",
+	"PBSConfig.RetentionMode":      "Who deletes old backups: `pbs` (default), the prune jobs of Proxmox Backup Server, or `vault`, the Retention Policy of each Job.",
 
 	// storage.GDriveConfig
 	"GDriveConfig.ClientID":     "Optional. Client ID of your own Google OAuth client, of the type TVs and Limited Input devices. Empty uses the client of Vault.",

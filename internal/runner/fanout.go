@@ -810,6 +810,11 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 		}
 	}
 
+	// Before retention, which must not count a backup that no longer exists.
+	r.runFinalizationStep("pbs-restore-points", jobID, runID, finalizePBSCheckTimeout, func(stepCtx context.Context) {
+		r.checkPBSPointsOfJob(stepCtx, jobID, runID)
+	})
+
 	// Independent per-Destination retention pruning in deterministic ascending
 	// Destination ID order (prevents lock-order inversion).
 	var succeededTargets []*fanoutTarget
@@ -823,7 +828,7 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 		localDest := t.dest
 		if retention.ForDestination(job, localDest.ID).Active() {
 			r.runFinalizationStep(fmt.Sprintf("retention-dest-%d", localDest.ID), jobID, runID, finalizeRetentionTimeout, func(stepCtx context.Context) {
-				r.enforceRetention(stepCtx, localDest, job)
+				r.enforceRetention(stepCtx, localDest, job, runID)
 			})
 		}
 	}

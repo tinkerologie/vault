@@ -1,6 +1,7 @@
 package jobs_test
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -19,6 +20,16 @@ type recordingCleanupRunner struct {
 func (r *recordingCleanupRunner) Status() runner.RunStatus { return runner.RunStatus{} }
 func (r *recordingCleanupRunner) CancelJob(int64) error    { return nil }
 func (r *recordingCleanupRunner) Broadcast(map[string]any) {}
+func (r *recordingCleanupRunner) ForgetJobSnapshotsAsync(_ int64, _ string, dest db.StorageDestination, points []db.RestorePoint) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cleanups == nil {
+		r.cleanups = map[int64][]string{}
+	}
+	for _, rp := range points {
+		r.cleanups[dest.ID] = append(r.cleanups[dest.ID], fmt.Sprintf("snapshot of point %d", rp.ID))
+	}
+}
 func (r *recordingCleanupRunner) CleanupJobStorageAsync(_ int64, _ string, dest db.StorageDestination, paths []string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

@@ -181,7 +181,7 @@ func TestRetentionSweepDeletesTheSameRestorePoints(t *testing.T) {
 		for _, dest := range dests[:3] {
 			current = append(current, dest.ID)
 			if retention.ForDestination(s.job, dest.ID).Active() {
-				r.enforceRetention(t.Context(), dest, s.job)
+				r.enforceRetention(t.Context(), dest, s.job, 0)
 			}
 		}
 		r.enforceStaleDestinationRetention(t.Context(), s.job.ID, 0, current)
