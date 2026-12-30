@@ -50,6 +50,7 @@ func restoreRequestForPBS(t *testing.T, pbsServer *pbstest.Server, encrypted boo
 	}
 	defer func() { _ = dest.Close() }()
 	ref := pbs.Ref{Group: pbs.Group{Type: "host", ID: "request-1a2b3c4d-job-1"}, Time: time.Now().Unix() - 1000}
+	var stored int64 // what the archive takes, as a Backup Run records it
 	store := func(content string) {
 		t.Helper()
 		b, err := dest.Client.StartBackup(t.Context(), ref)
@@ -57,7 +58,7 @@ func restoreRequestForPBS(t *testing.T, pbsServer *pbstest.Server, encrypted boo
 			t.Fatal(err)
 		}
 		defer b.Close()
-		_, err = b.AddArchive(t.Context(), "folder-archive", func(_ context.Context, w *pbs.TreeWriter) error {
+		stats, err := b.AddArchive(t.Context(), "folder-archive", func(_ context.Context, w *pbs.TreeWriter) error {
 			for _, name := range []string{".", "data"} {
 				if err := w.Add(pbs.Entry{Path: name, Mode: fs.ModeDir | 0o755}, nil); err != nil {
 					return err
@@ -65,6 +66,7 @@ func restoreRequestForPBS(t *testing.T, pbsServer *pbstest.Server, encrypted boo
 			}
 			return w.Add(pbs.Entry{Path: "data/example.txt", Mode: 0o600, UID: uint32(os.Getuid()), GID: uint32(os.Getgid()), Size: int64(len(content))}, strings.NewReader(content))
 		})
+		stored = stats.Size
 		if err == nil {
 			err = b.Commit(t.Context())
 		}
@@ -108,7 +110,7 @@ func restoreRequestForPBS(t *testing.T, pbsServer *pbstest.Server, encrypted boo
 				"item_sizes": map[string]int{"archive": 20},
 				"pbs": db.PBSSnapshot{
 					Version: 1, ServerID: "request-1a2b3c4d", ServerName: "request", BackupType: "host", BackupID: ref.ID, BackupTime: ref.Time, KeyFingerprint: fingerprint,
-					Items: []db.PBSItem{{Name: "archive", Type: "folder", Archive: "folder-archive", Size: 20}},
+					Items: []db.PBSItem{{Name: "archive", Type: "folder", Archive: "folder-archive", Size: stored}},
 				},
 			})
 			point := evidencePoint(t, database, job, 0, "full", "", string(metadata))

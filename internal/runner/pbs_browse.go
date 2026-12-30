@@ -270,7 +270,7 @@ func (it *pbsItem) pickFiles(ctx context.Context, archive *pbs.Archive) (pick fu
 	}
 	var files []file
 	var volumesJSON []byte
-	left := int64(pbsListingLimit)
+	left := pbsListingLimit
 	err = archive.WalkSome(ctx, func(e pbs.Entry, content io.Reader) (err error) {
 		if !e.Mode.IsRegular() {
 			return nil
@@ -345,7 +345,7 @@ type pbsRootFiles struct {
 // largest size of each.
 func readPBSRootFiles(ctx context.Context, archive *pbs.Archive, limits map[string]int64) (pbsRootFiles, error) {
 	out := pbsRootFiles{content: map[string][]byte{}}
-	left := int64(engine.ContainerReviewMetadataLimit) // for the names
+	left := engine.ContainerReviewMetadataLimit // for the names
 	err := archive.WalkSome(ctx, func(e pbs.Entry, content io.Reader) error {
 		if e.Path == "." || strings.Contains(e.Path, "/") {
 			return nil

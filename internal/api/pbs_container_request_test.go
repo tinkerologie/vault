@@ -54,6 +54,7 @@ func containerRestoreRequestForPBS(t *testing.T, pbsServer *pbstest.Server, encr
 	const plain = `{"Name":"/web","Config":{"Image":"fixture/web:backup","Env":["PRIVATE_TOKEN=fixture-do-not-disclose"]},"State":{"Running":true},` +
 		`"Mounts":[{"Type":"bind","Source":"/mnt/user/appdata/web/config","Destination":"/config"}],"HostConfig":{"Binds":["/mnt/user/appdata/web/config:/config"]}}`
 	const volumes = `[{"index":0,"source":"/mnt/user/appdata/web/config","destination":"/config","backed_up":true,"archive":"volume_0.tar"}]`
+	var stored int64 // what the archive takes, as a Backup Run records it
 	store := func(inspect, content string) {
 		t.Helper()
 		b, err := dest.Client.StartBackup(t.Context(), ref)
@@ -61,7 +62,7 @@ func containerRestoreRequestForPBS(t *testing.T, pbsServer *pbstest.Server, encr
 			t.Fatal(err)
 		}
 		defer b.Close()
-		_, err = b.AddArchive(t.Context(), "container-web", func(_ context.Context, w *pbs.TreeWriter) error {
+		stats, err := b.AddArchive(t.Context(), "container-web", func(_ context.Context, w *pbs.TreeWriter) error {
 			for _, e := range [][2]string{{".", ""}, {"config.json", inspect}, {"image.tar", "fixture image"}, {"volume_0", ""}, {"volume_0/settings.txt", content}, {"volumes.json", volumes}} {
 				entry := pbs.Entry{Path: e[0], Mode: 0o600, UID: uint32(os.Getuid()), GID: uint32(os.Getgid()), Size: int64(len(e[1]))}
 				if e[1] == "" {
@@ -73,6 +74,7 @@ func containerRestoreRequestForPBS(t *testing.T, pbsServer *pbstest.Server, encr
 			}
 			return nil
 		})
+		stored = stats.Size
 		if err == nil {
 			err = b.Commit(t.Context())
 		}
@@ -114,7 +116,7 @@ func containerRestoreRequestForPBS(t *testing.T, pbsServer *pbstest.Server, encr
 				"item_sizes": map[string]int{"web": 20}, "item_types": map[string]string{"web": "container"}, "imported": name == "privileged",
 				"pbs": db.PBSSnapshot{
 					Version: 1, ServerID: "container-1a2b3c4d", ServerName: "request", BackupType: "host", BackupID: ref.ID, BackupTime: ref.Time, KeyFingerprint: fingerprint,
-					Items: []db.PBSItem{{Name: "web", Type: "container", Archive: "container-web", Size: 20}},
+					Items: []db.PBSItem{{Name: "web", Type: "container", Archive: "container-web", Size: stored}},
 				},
 			})
 			point := evidencePoint(t, database, job, 0, "full", "", string(metadata))
