@@ -363,10 +363,11 @@ func (i *Intake) Delete(id int64, opts DeleteOptions) (DeleteOutcome, error) {
 		}
 	}
 
-	if i.runner != nil {
-		i.runner.SetJobFilesDeleted(id, opts.DeleteFiles)
-	}
-	pbsPoints, err := i.db.DeleteJobWithPBSPoints(id)
+	pbsPoints, err := i.db.DeleteJobWithPBSPoints(id, func() {
+		if i.runner != nil {
+			i.runner.SetJobFilesDeleted(id, opts.DeleteFiles)
+		}
+	})
 	if err != nil {
 		if errors.Is(err, db.ErrApprovedRestoreRunning) {
 			return DeleteOutcome{}, ErrRestoreInProgress

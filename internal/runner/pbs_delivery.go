@@ -295,7 +295,7 @@ func (r *Runner) notePBSJobName(ctx context.Context, job db.Job, runID int64, p 
 	}
 }
 
-// SetJobFilesDeleted tells the Runner, before a Job is deleted, whether its
+// SetJobFilesDeleted tells the Runner, just before a Job is gone, whether its
 // backups go too. A run that still goes on needs to know.
 func (r *Runner) SetJobFilesDeleted(jobID int64, deleted bool) {
 	if deleted {

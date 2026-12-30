@@ -5,8 +5,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/maintlock"
 	"github.com/tinkerologie/vault/internal/pbs/pbstest"
 )
 
@@ -126,5 +128,46 @@ func TestPBSUnrecordedSnapshotThatWasImportedStays(t *testing.T) {
 	}
 	if drop(); f.exists(f.snapshot(unrecorded)) {
 		t.Error("the snapshot is still there")
+	}
+}
+
+// Vault stops while a run holds the Destination of a deleted Job. The cleanup
+// waits for the run, but not for anybody else.
+func TestPBSCleanupWaitsForTheRunWhileVaultStops(t *testing.T) {
+	for name, running := range map[string]bool{"a run holds it": true, "another holder": false} {
+		t.Run(name, func(t *testing.T) {
+			f := newPBSFixture(t, pbsServer(t), "docs")
+			f.managedByVault()
+			f.run()
+			points := f.points()
+			if err := f.d.DeleteJob(f.jobID); err != nil {
+				t.Fatal(err)
+			}
+			release := maintlock.HoldDestination(f.d, f.dest.ID)
+			if running && !f.r.tryMarkStart() {
+				t.Fatal("the run was refused")
+			}
+			drained := make(chan error, 1)
+			go func() { drained <- f.r.Drain(t.Context()) }()
+			for !f.r.IsDraining() {
+				time.Sleep(time.Millisecond)
+			}
+			f.r.ForgetJobSnapshotsAsync(f.jobID, "My documents", f.dest, points)
+			if running {
+				time.Sleep(300 * time.Millisecond) // more than one try
+				release()
+				f.r.markFinish()
+			}
+			f.r.WaitForBackgroundWork()
+			if !running {
+				release()
+			}
+			if err := <-drained; err != nil {
+				t.Error(err)
+			}
+			if exists := f.exists(f.snapshot(points[0])); exists == running {
+				t.Errorf("the snapshot exists = %v", exists)
+			}
+		})
 	}
 }

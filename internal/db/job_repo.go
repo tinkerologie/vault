@@ -345,22 +345,30 @@ var ErrApprovedRestoreRunning = errors.New("an approved Restore Run is in progre
 // DeleteJob deletes the Job and resolves its open Anomalies in one
 // transaction. A Job that is already gone is not an error.
 func (d *DB) DeleteJob(id int64) error {
-	_, err := d.DeleteJobWithPBSPoints(id)
+	_, err := d.DeleteJobWithPBSPoints(id, nil)
 	return err
 }
 
 // DeleteJobWithPBSPoints is DeleteJob. It returns the Restore Points without a
 // storage path that went with the Job, also one that a run recorded just before.
-// All points on Proxmox Backup Server are among them.
-func (d *DB) DeleteJobWithPBSPoints(id int64) (points []RestorePoint, err error) {
+// All points on Proxmox Backup Server are among them. It calls removing, if it
+// is not nil, before anybody can see that this call deleted the Job, and not at
+// all when the Job was already gone. removing must not use the database.
+func (d *DB) DeleteJobWithPBSPoints(id int64, removing func()) (points []RestorePoint, err error) {
 	err = d.deleteAndResolveAnomalies(func(tx *sql.Tx) (err error) {
 		if points, err = queryPointsWithoutPath(context.Background(), tx, `rp.job_id = ?`, id); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`DELETE FROM jobs WHERE id = ? AND NOT EXISTS (
+		res, err := tx.Exec(`DELETE FROM jobs WHERE id = ? AND NOT EXISTS (
 			SELECT 1 FROM job_runs r JOIN restore_request_approvals a ON a.run_id = r.id
-			WHERE r.job_id = jobs.id AND r.status = 'running')`, id); err != nil {
+			WHERE r.job_id = jobs.id AND r.status = 'running')`, id)
+		if err != nil {
 			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n > 0 && removing != nil {
+			removing()
 		}
 		var refused bool
 		err = tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM jobs WHERE id = ?)`, id).Scan(&refused)

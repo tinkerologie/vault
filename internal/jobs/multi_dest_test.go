@@ -352,6 +352,10 @@ func TestDeleteJobWithBackupsOnPBS(t *testing.T) {
 		if err != nil || outcome.CleanupStarted != (tc.want > 0) {
 			t.Errorf("%s: %+v, %v", name, outcome, err)
 		}
+		// The Job is gone, so a second request has no say about its backups.
+		if _, err := jobs.New(d, fake, nil, nil, nil).Delete(job, jobs.DeleteOptions{}); err != nil {
+			t.Errorf("%s: second request: %v", name, err)
+		}
 		if !slices.Equal(fake.filesDeleted, []bool{true}) {
 			t.Errorf("%s: the Runner was told %v", name, fake.filesDeleted)
 		}

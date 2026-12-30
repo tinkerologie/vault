@@ -405,6 +405,13 @@ func (r *Runner) IsDraining() bool {
 	return r.draining
 }
 
+// drained reports whether Drain has been called and no active task is left.
+func (r *Runner) drained() bool {
+	r.activeMu.Lock()
+	defer r.activeMu.Unlock()
+	return r.draining && r.activeCount == 0
+}
+
 // tryMarkStart counts a task as active unless the daemon is draining, and
 // reports whether it did. Every task that joins the drain protocol (backups,
 // restores, dedup GC, orphan deletes, untracked restores) is admitted through

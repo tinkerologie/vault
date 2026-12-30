@@ -499,13 +499,15 @@ func (r *Runner) forgetJobSnapshots(dest db.StorageDestination, points []db.Rest
 }
 
 // waitExclusive claims a Destination for deletion, after the operations that
-// use it now.
+// use it now. While Vault stops, it waits only for the runs that Drain also waits
+// for: the run that asked for the deletion can still hold the Destination.
 func (r *Runner) waitExclusive(destID int64) (release func(), err error) {
 	for deadline := time.Now().Add(pbsCleanupWait); ; time.Sleep(200 * time.Millisecond) {
+		stopped := r.drained() // before the try: a run frees its Destinations first
 		if release, ok := maintlock.TryExclusiveDestination(r.db, destID); ok {
 			return release, nil
 		}
-		if r.IsDraining() {
+		if stopped {
 			return nil, errors.New("vault stopped before another operation released the Destination")
 		}
 		if time.Now().After(deadline) {
