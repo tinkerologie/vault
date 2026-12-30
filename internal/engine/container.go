@@ -620,7 +620,8 @@ func isGlobPattern(pattern string) bool {
 // shouldExcludePath returns true if relPath should be excluded based on the
 // given exclusion patterns. Patterns without glob characters use prefix
 // matching; patterns with glob characters use filepath.Match against both
-// the full relative path and the base filename.
+// the full relative path and the base filename, except those that start with
+// anchoredGlob.
 func shouldExcludePath(relPath string, exclusions []string) bool {
 	if relPath == "" || relPath == "." {
 		return false
@@ -642,12 +643,13 @@ func shouldExcludePath(relPath string, exclusions []string) bool {
 		}
 
 		if isGlobPattern(pattern) {
+			pattern, anchored := strings.CutPrefix(pattern, anchoredGlob)
 			// Match against full relative path.
 			if matched, _ := filepath.Match(pattern, relPath); matched {
 				return true
 			}
 			// Match against just the filename (so *.log works at any depth).
-			if matched, _ := filepath.Match(pattern, filepath.Base(relPath)); matched {
+			if matched, _ := filepath.Match(pattern, filepath.Base(relPath)); matched && !anchored {
 				return true
 			}
 		} else {
@@ -707,8 +709,8 @@ func shouldExcludeMount(exclusions []string, mountDestination string) bool {
 }
 
 // mapExclusionsToVolume converts container-side exclusion paths into paths
-// relative to a specific volume's mount destination. Glob patterns pass
-// through unchanged since they apply to all volumes.
+// relative to a specific volume's mount destination. A glob that is not a full
+// path passes through unchanged, since it applies to all volumes.
 func mapExclusionsToVolume(exclusions []string, mountDestination string) []string {
 	if len(exclusions) == 0 {
 		return nil
@@ -723,7 +725,14 @@ func mapExclusionsToVolume(exclusions []string, mountDestination string) []strin
 
 	for _, excl := range exclusions {
 		if isGlobPattern(excl) {
-			mapped = append(mapped, excl)
+			if !strings.HasPrefix(excl, "/") {
+				mapped = append(mapped, excl)
+			} else if rel, ok := globInMount(excl, mountDest); ok {
+				if isGlobPattern(rel) {
+					rel = anchoredGlob + rel
+				}
+				mapped = append(mapped, rel)
+			}
 			continue
 		}
 
@@ -742,6 +751,29 @@ func mapExclusionsToVolume(exclusions []string, mountDestination string) []strin
 	}
 
 	return mapped
+}
+
+// anchoredGlob starts a glob that matches the path from the top of the volume
+// only. Without it, /data/*.log would become *.log and leave out the logs of every
+// folder below /data.
+const anchoredGlob = "./"
+
+// globInMount returns what a full-path glob selects below a mount. ok is false
+// when it selects nothing there (#1132).
+func globInMount(glob, mountDest string) (rel string, ok bool) {
+	split := func(p string) []string {
+		return strings.FieldsFunc(p, func(r rune) bool { return r == '/' })
+	}
+	pattern, mount := split(filepath.Clean(glob)), split(mountDest)
+	if len(pattern) <= len(mount) {
+		return "", false
+	}
+	for i, name := range mount {
+		if matched, _ := filepath.Match(pattern[i], name); !matched && pattern[i] != name {
+			return "", false
+		}
+	}
+	return strings.Join(pattern[len(mount):], "/"), true
 }
 
 // ContainerHandler implements Handler for Docker containers.

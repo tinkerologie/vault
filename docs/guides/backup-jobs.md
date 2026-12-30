@@ -96,6 +96,12 @@ Vault starts the file name with the container name to prevent conflicts in a sha
 
 In the job wizard, you can list subpaths to exclude for each container. Examples include `/config/Library/Application Support/Plex Media Server/Cache` and `/config/Sonarr/MediaCover`.
 
+Use paths as the container sees them, not paths on the server. You can also use patterns:
+
+- `/config/cache/*` leaves out everything in that folder, but keeps the empty folder. `*` stands for one folder or file name.
+- `/config/*.log` leaves out the logs directly in `/config`.
+- `*.log`, without a path, leaves out files with that name everywhere in the container's volumes.
+
 The wizard uses `GET /api/v1/presets/exclusions` to show preset rules for applications such as Plex, Sonarr, and Radarr. It also shows `notes` and `warnings` from that response when available.
 
 #### Container appdata path and volume exclusions
