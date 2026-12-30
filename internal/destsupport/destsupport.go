@@ -126,6 +126,7 @@ var table = map[string]entry{
 			Primary:       true,
 			BackupFolders: true,
 			Restore:       true,
+			Browse:        true,
 		},
 	},
 }

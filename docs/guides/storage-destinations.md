@@ -299,11 +299,12 @@ Vault can back up folders to a Proxmox Backup Server (PBS) and restore them. Vau
 - Vault first copies a folder to the [staging folder](backup-jobs.md), so that folder needs enough free space.
 - All snapshots of a Job are in one backup group, `host/<server>-<random ID>-job-<number>`. The group stays the same when you rename the Job or the server. The Job name is in the notes of each snapshot.
 - If one folder fails, the snapshot has the others and the run is **partial**. If all fail, there is no snapshot.
-- Vault restores a whole folder. To get a single file, use the PBS web UI.
+- You can restore a whole folder, or select single files and folders. Vault shows the file list without downloading the backup, and downloads only the data that it needs for the files you select.
+- You cannot mount a Restore Point from PBS.
 
 **What PBS does instead of Vault:**
 
-- **Retention.** Vault does not delete snapshots on PBS, and the retention policy of the Job does not apply. Add a prune job and a garbage collection job in PBS. If PBS removed a snapshot, Vault still lists the Restore Point, and a restore says that the snapshot no longer exists.
+- **Retention.** Vault does not delete snapshots on PBS, and the retention policy of the Job does not apply. Add a prune job and a garbage collection job in PBS. If PBS removed a snapshot, Vault still lists the Restore Point, and the file list and a restore say that the snapshot no longer exists.
 - **Verification.** Add a verify job in PBS. **Verify backups after writing** has no effect.
 
 **Notes:**
