@@ -39,6 +39,7 @@ describe('flashUnencrypted', () => {
   const dedup = { id: 2, dedup_enabled: true }
   it('warns for a Flash Drive item, no encryption and a plain Destination', () => {
     expect(flashUnencrypted({ encryption: 'none', items: [flash] }, plain)).toBe(true)
+    expect(flashUnencrypted({ encryption: 'none', items: [flash] }, { supports: { keyfile_encryption: true }, config: { encryption_key: 'x' } })).toBe(false)
     expect(flashUnencrypted({ encryption: '', items: [flash] }, plain)).toBe(true)
   })
   it('stays quiet when encrypted, deduplicated, unknown or not flash', () => {

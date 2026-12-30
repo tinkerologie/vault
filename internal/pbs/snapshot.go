@@ -2,11 +2,12 @@ package pbs
 
 import (
 	"bufio"
-	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -36,11 +37,21 @@ const maxPath = 64 << 10
 type Snapshot struct {
 	conn  *session
 	files map[string]datastore.BackupFileInfo
+	key   *key // set only when it has verified the signature
 }
 
 // OpenSnapshot opens a snapshot for reading. ctx covers the start only.
+//
+// With a keyfile it verifies the signature of an encrypted or signed snapshot.
+// Everything that is read later is then checked against what was signed. An
+// unencrypted snapshot opens too: a caller that expects encryption must compare
+// [Snapshot.KeyFingerprint], because the server can swap a snapshot for one.
 func (c *Client) OpenSnapshot(ctx context.Context, ref Ref) (*Snapshot, error) {
 	if err := ref.check(); err != nil {
+		return nil, err
+	}
+	key, err := c.key()
+	if err != nil {
 		return nil, err
 	}
 	conn, err := c.openSession(ctx, "reader", "proxmox-backup-reader-protocol-v1", ref, ErrSnapshotMissing)
@@ -48,19 +59,19 @@ func (c *Client) OpenSnapshot(ctx context.Context, ref Ref) (*Snapshot, error) {
 		return nil, err
 	}
 	s := &Snapshot{conn: conn}
-	if err := s.loadManifest(ctx); err != nil {
+	if err := s.loadManifest(ctx, ref, key); err != nil {
 		s.Close()
 		return nil, fmt.Errorf("reading the PBS manifest: %w", err)
 	}
 	return s, nil
 }
 
-func (s *Snapshot) loadManifest(ctx context.Context) error {
+func (s *Snapshot) loadManifest(ctx context.Context, ref Ref, k *key) error {
 	raw, err := s.download(ctx, manifestName, maxEncodedBlob)
 	if err != nil {
 		return err
 	}
-	data, err := decodeBlob(raw)
+	data, err := (*key)(nil).decode(raw)
 	if err != nil {
 		return err
 	}
@@ -68,11 +79,68 @@ func (s *Snapshot) loadManifest(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	encrypted := slices.ContainsFunc(manifest.Files, isEncrypted)
+	switch {
+	case k == nil && encrypted:
+		return &KeyError{Needed: keyHint(manifest)}
+	case k != nil && (encrypted || manifest.Signature != ""):
+		if manifest, err = verify(data, manifest, ref, k); err != nil {
+			return err
+		}
+		s.key = k
+	}
 	s.files = make(map[string]datastore.BackupFileInfo, len(manifest.Files))
 	for _, f := range manifest.Files {
 		s.files[f.Filename] = f
 	}
 	return nil
+}
+
+// verify returns the signed part of a manifest. claimed is the same manifest
+// without a check.
+func verify(data []byte, claimed *datastore.Manifest, ref Ref, k *key) (*datastore.Manifest, error) {
+	signed, err := datastore.VerifyManifest(data, k.crypt)
+	if err != nil {
+		if hint := keyHint(claimed); hint != "" && hint != k.fingerprint {
+			return nil, &KeyError{Needed: hint, Have: k.fingerprint}
+		}
+		return nil, fmt.Errorf("%w: %w", ErrTampered, err)
+	}
+	// Another snapshot of the same key has a valid signature too.
+	if signed.BackupType != cmp.Or(ref.Type, "host") || signed.BackupID != ref.ID || signed.BackupTime != ref.Time {
+		return nil, fmt.Errorf("%w: its signature is for the snapshot %s", ErrTampered,
+			Ref{Group: Group{Type: signed.BackupType, ID: signed.BackupID}, Time: signed.BackupTime})
+	}
+	return signed, nil
+}
+
+// keyHint returns the key fingerprint that a manifest names without protection.
+func keyHint(m *datastore.Manifest) string {
+	var info datastore.UnprotectedInfo
+	_ = json.Unmarshal(m.Unprotected, &info)
+	return normalFingerprint(info.KeyFingerprint)
+}
+
+func isEncrypted(f datastore.BackupFileInfo) bool {
+	return f.CryptMode == string(datastore.CryptModeEncrypt)
+}
+
+// escrowBlob is the key itself, for the owner of an RSA master key. The official
+// client adds it. It is encrypted in its own way.
+const escrowBlob = "rsa-encrypted.key" + blobSuffix
+
+// KeyFingerprint returns the fingerprint of the key that encrypted every file
+// and signed the snapshot. It is empty when that is not proved.
+func (s *Snapshot) KeyFingerprint() string {
+	if s.key == nil {
+		return ""
+	}
+	for name, f := range s.files {
+		if !isEncrypted(f) && name != escrowBlob {
+			return ""
+		}
+	}
+	return s.key.fingerprint
 }
 
 // Close ends the session. It is safe to call it more than once.
@@ -97,22 +165,25 @@ func (s *Snapshot) download(ctx context.Context, file string, limit int64) ([]by
 	return s.conn.get(ctx, "download", url.Values{"file-name": {file}}, limit, errFileMissing)
 }
 
-// lookup finds a file in the manifest that Vault can read without a keyfile.
-func (s *Snapshot) lookup(file string) (datastore.BackupFileInfo, error) {
+// lookup finds a file in the manifest, and the key for its content. The key is
+// nil when the manifest says that the file is not encrypted.
+func (s *Snapshot) lookup(file string) (info datastore.BackupFileInfo, k *key, err error) {
 	info, ok := s.files[file]
-	if !ok {
-		return info, fmt.Errorf("%s: %w", file, errFileMissing)
+	switch {
+	case !ok:
+		return info, nil, fmt.Errorf("%s: %w", file, errFileMissing)
+	case !isEncrypted(info):
+		return info, nil, nil
+	case s.key == nil: // loadManifest has refused it already
+		return info, nil, fmt.Errorf("%s: %w", file, ErrEncrypted)
 	}
-	if info.CryptMode == string(datastore.CryptModeEncrypt) {
-		return info, fmt.Errorf("%s: %w", file, ErrEncrypted)
-	}
-	return info, nil
+	return info, s.key, nil
 }
 
 // ReadBlob returns a file that was stored with [Backup.AddBlob]. A missing file
 // is fs.ErrNotExist.
 func (s *Snapshot) ReadBlob(ctx context.Context, name string) ([]byte, error) {
-	info, err := s.lookup(name + blobSuffix)
+	info, k, err := s.lookup(name + blobSuffix)
 	if err != nil {
 		return nil, err
 	}
@@ -123,20 +194,18 @@ func (s *Snapshot) ReadBlob(ctx context.Context, name string) ([]byte, error) {
 	if sum := sha256.Sum256(raw); hex.EncodeToString(sum[:]) != info.CSum {
 		return nil, fmt.Errorf("%s does not match the PBS manifest", info.Filename)
 	}
-	return decodeBlob(raw)
+	return k.decode(raw)
 }
 
-// decodeBlob is the only place that opens chunks and blobs.
-func decodeBlob(raw []byte) ([]byte, error) {
-	if len(raw) >= 8 && datastore.IsEncryptedMagic([8]byte(raw[:8])) {
-		return nil, ErrEncrypted
-	}
-	return datastore.DecodeBlob(nil, raw)
+// index lists the chunks of a stream. key opens them.
+type index struct {
+	*datastore.DynamicIndexReader
+	key *key
 }
 
 // openIndex downloads an index and checks it against the manifest.
-func (s *Snapshot) openIndex(ctx context.Context, file string) (*datastore.DynamicIndexReader, error) {
-	info, err := s.lookup(file)
+func (s *Snapshot) openIndex(ctx context.Context, file string) (*index, error) {
+	info, k, err := s.lookup(file)
 	if err != nil {
 		return nil, err
 	}
@@ -156,7 +225,7 @@ func (s *Snapshot) openIndex(ctx context.Context, file string) (*datastore.Dynam
 			return nil, fmt.Errorf("%s is damaged", file)
 		}
 	}
-	return idx, nil
+	return &index{idx, k}, nil
 }
 
 // Archive is one folder tree in a snapshot.
@@ -164,11 +233,11 @@ type Archive struct {
 	s *Snapshot
 	// main holds the entries. In PXAR v1 it also holds the file contents. In v2
 	// they are in payload, which is the name of another index.
-	main    *datastore.DynamicIndexReader
+	main    *index
 	payload string
 
 	mu           sync.Mutex
-	payloadIndex *datastore.DynamicIndexReader // once it is needed
+	payloadIndex *index // once it is needed
 }
 
 // OpenArchive finds a PXAR archive of version 2 or 1. A missing archive is
@@ -184,7 +253,7 @@ func (s *Snapshot) OpenArchive(ctx context.Context, name string) (*Archive, erro
 		return nil, err
 	}
 	a.payload = name + payloadSuffix
-	if _, err := s.lookup(a.payload); err != nil {
+	if _, _, err := s.lookup(a.payload); err != nil {
 		return nil, err
 	}
 	return a, nil
@@ -207,7 +276,7 @@ func (s *Snapshot) ArchiveFiles(name string) ([]ArchiveFile, error) {
 	}
 	files := make([]ArchiveFile, len(parts))
 	for i, part := range parts {
-		info, err := s.lookup(part)
+		info, _, err := s.lookup(part)
 		if err != nil {
 			return nil, err
 		}
@@ -407,7 +476,7 @@ const readAhead = 2
 type chunkReader struct {
 	ctx context.Context
 	s   *Snapshot
-	idx *datastore.DynamicIndexReader
+	idx *index
 
 	mu     sync.Mutex
 	last   int
@@ -422,7 +491,7 @@ type fetchedChunk struct {
 	err   error
 }
 
-func newChunkReader(ctx context.Context, s *Snapshot, idx *datastore.DynamicIndexReader) *chunkReader {
+func newChunkReader(ctx context.Context, s *Snapshot, idx *index) *chunkReader {
 	return &chunkReader{ctx: ctx, s: s, idx: idx, last: -1, end: idx.Count()}
 }
 
@@ -486,23 +555,23 @@ func (r *chunkReader) use(i int) *fetchedChunk {
 	go func() {
 		defer close(c.done)
 		info, _ := r.idx.ChunkInfo(i)
-		c.data, c.err = r.s.fetchChunk(r.ctx, info)
+		c.data, c.err = r.s.fetchChunk(r.ctx, info, r.idx.key)
 	}()
 	return c
 }
 
 // fetchChunk downloads one chunk and proves that it is the right one.
-func (s *Snapshot) fetchChunk(ctx context.Context, info datastore.ChunkInfo) ([]byte, error) {
+func (s *Snapshot) fetchChunk(ctx context.Context, info datastore.ChunkInfo, k *key) ([]byte, error) {
 	name := hex.EncodeToString(info.Digest[:])
 	raw, err := s.conn.get(ctx, "chunk", url.Values{"digest": {name}}, maxEncodedBlob, nil)
 	if err != nil {
 		return nil, fmt.Errorf("chunk %s: %w", name, err)
 	}
-	data, err := decodeBlob(raw)
+	data, err := k.decode(raw)
 	if err != nil {
 		return nil, fmt.Errorf("chunk %s: %w", name, err)
 	}
-	if sum := sha256.Sum256(data); !bytes.Equal(sum[:], info.Digest[:]) || uint64(len(data)) != info.End-info.Start {
+	if k.digest(data) != info.Digest || uint64(len(data)) != info.End-info.Start {
 		return nil, fmt.Errorf("chunk %s is damaged", name)
 	}
 	return data, nil

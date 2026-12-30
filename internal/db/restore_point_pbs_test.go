@@ -48,6 +48,7 @@ func TestPBSSnapshotRefusesADamagedRecord(t *testing.T) {
 		"backup type":       {`{"version":1,"backup_type":"vm"}`, "backup type"},
 		"path in the group": {`{"version":1,"backup_type":"host","backup_id":"../x","backup_time":1}`, "group name"},
 		"no time":           {`{"version":1,"backup_type":"host","backup_id":"x"}`, "backup time"},
+		"key fingerprint":   {`{` + valid + `,"key_fingerprint":"ab:cd"}`, "key fingerprint"},
 		"path in a name":    {`{` + valid + `,"items":[{"name":"a","type":"folder","archive":"a/../b"}]}`, `item "a"`},
 		"archive twice":     {`{` + valid + `,"items":[{"name":"a","type":"folder","archive":"a"},{"name":"b","type":"folder","archive":"a"}]}`, `item "b"`},
 	} {

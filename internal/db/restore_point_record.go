@@ -29,6 +29,11 @@ const (
 	ManifestVersionCurrent = manifestVersionDigestOnly
 )
 
+// EncryptionKeyfile is the "encryption" of a Restore Point that the PBS keyfile of
+// its Destination protects. The others are "none" and "age", the Backup
+// Passphrase.
+const EncryptionKeyfile = "keyfile"
+
 // LegacySourceAppdataBackup marks what came from the AppData Backup plugin.
 const LegacySourceAppdataBackup = "appdata.backup"
 
@@ -77,7 +82,10 @@ func (r RestorePointRecord) RestorePoint(jobName string) RestorePoint {
 		"backup_type":  r.BackupType,
 		"encryption":   "none",
 	}
-	if r.Encrypted {
+	switch {
+	case r.PBS != nil && r.PBS.KeyFingerprint != "":
+		meta["encryption"] = EncryptionKeyfile
+	case r.Encrypted && r.PBS == nil: // the Backup Passphrase is not used on PBS
 		meta["encryption"] = "age"
 	}
 	if r.Verified {

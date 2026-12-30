@@ -7,6 +7,7 @@ package deststore
 
 import (
 	"context"
+	"fmt"
 	"io"
 
 	"github.com/tinkerologie/vault/internal/db"
@@ -64,17 +65,57 @@ func Close(c Connection) {
 	}
 }
 
-// ValidateConfig checks the config of dest as Connect would, without
-// connecting. Secrets that this server's vault.key cannot open are accepted.
-func ValidateConfig(dest db.StorageDestination) error {
+// CheckConfig checks the config of dest as Connect would, without connecting, and
+// returns the config to store. saved is the stored config that an edit started
+// from, or empty. Secrets that this server's vault.key cannot open are accepted.
+func CheckConfig(dest db.StorageDestination, saved string) (string, error) {
 	if dest.Type == pbsdest.Type {
-		return pbsdest.ValidateConfig(dest.Config)
+		return pbsdest.CheckConfig(dest.Config, saved)
 	}
-	return storage.ValidateConfig(dest.Type, dest.Config)
+	return dest.Config, storage.ValidateConfig(dest.Type, dest.Config)
 }
 
-// CheckTarget returns a *destsupport.UnsupportedError when a Job cannot store
-// its backups on dest, in the role of a Secondary or the Primary Destination.
+// HasKeyfile reports whether dest encrypts everything it gets with its own
+// keyfile, whatever the Job says.
+func HasKeyfile(dest db.StorageDestination) bool {
+	return dest.Supports(destsupport.KeyfileEncryption) && pbsdest.HasKeyfile(dest.Config)
+}
+
+// KeyFingerprint returns the fingerprint of dest's keyfile, or "" without one.
+func KeyFingerprint(dest db.StorageDestination) string {
+	if !HasKeyfile(dest) {
+		return ""
+	}
+	return pbsdest.KeyFingerprint(dest.Config)
+}
+
+// KeyfileMissingError refuses an encrypted Job on a Destination that could
+// encrypt it, but has no keyfile: the backup would be readable there.
+type KeyfileMissingError struct{ Destination db.StorageDestination }
+
+func (e *KeyfileMissingError) Error() string {
+	return fmt.Sprintf("The Destination %q has no PBS keyfile, so the backups of this encrypted Job would be readable on it. Import a keyfile in the Destination, or turn off encryption for this Job", e.Destination.Name)
+}
+
+// Unwrap makes it a refusal like the others, which no retry can change.
+func (e *KeyfileMissingError) Unwrap() error {
+	return &destsupport.UnsupportedError{Type: e.Destination.Type, Deduplicated: e.Destination.DedupEnabled, Action: destsupport.Encryption}
+}
+
+// CheckEncryption reports whether dest can protect what job stores on it: with
+// the Backup Passphrase, or with a keyfile of its own.
+func CheckEncryption(dest db.StorageDestination, job db.Job) error {
+	switch {
+	case job.Encryption != "age", dest.Supports(destsupport.Encryption), HasKeyfile(dest):
+		return nil
+	case dest.Supports(destsupport.KeyfileEncryption):
+		return &KeyfileMissingError{Destination: dest}
+	}
+	return dest.Check(destsupport.Encryption)
+}
+
+// CheckTarget returns an error that is a *destsupport.UnsupportedError when a Job
+// cannot store its backups on dest, in the role of a Secondary or the Primary Destination.
 // Job Intake asks it when a Job is saved, and the Runner before each run.
 func CheckTarget(dest db.StorageDestination, secondary bool, job db.Job, items []db.JobItem) error {
 	for _, action := range targetNeeds(secondary, job, items) {
@@ -82,17 +123,15 @@ func CheckTarget(dest db.StorageDestination, secondary bool, job db.Job, items [
 			return err
 		}
 	}
-	return nil
+	return CheckEncryption(dest, job)
 }
 
-// targetNeeds lists what a Job needs from each of its Destinations.
+// targetNeeds lists what a Job needs from each of its Destinations, besides
+// encryption.
 func targetNeeds(secondary bool, job db.Job, items []db.JobItem) []destsupport.Action {
 	needs := []destsupport.Action{destsupport.Primary}
 	if secondary {
 		needs[0] = destsupport.Secondary
-	}
-	if job.Encryption == "age" {
-		needs = append(needs, destsupport.Encryption)
 	}
 	if job.AutoIncludeContainers {
 		needs = append(needs, destsupport.BackupContainers)

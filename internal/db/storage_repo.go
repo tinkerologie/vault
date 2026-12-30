@@ -291,6 +291,23 @@ func nullableInt64(v int64) any {
 // would never clear on their own. It waits for WithStorageHealthLock, so a
 // periodic result in flight is written before the switch, never after.
 func (d *DB) UpdateStorageDestination(dest StorageDestination) error {
+	return d.UpdateStorageDestinationIf(dest, nil)
+}
+
+// KeyfileUse is what depends on the PBS keyfile of a Destination.
+type KeyfileUse struct {
+	// EncryptedJobs are the names of the encrypted Jobs that store on it.
+	EncryptedJobs []string
+	// RestorePoints counts the encrypted Restore Points on it, by the
+	// fingerprint of the keyfile that they need.
+	RestorePoints map[string]int
+}
+
+// UpdateStorageDestinationIf is UpdateStorageDestination that asks check first,
+// in the same write transaction. A Job that is saved at the same time is
+// therefore either in what check sees, or sees the changed Destination itself.
+// check must not use the database.
+func (d *DB) UpdateStorageDestinationIf(dest StorageDestination, check func(KeyfileUse) error) error {
 	config, err := d.sealForUpdate(dest.Config, selectStorageConfig, dest.ID)
 	if err != nil {
 		return err
@@ -300,7 +317,21 @@ func (d *DB) UpdateStorageDestination(dest StorageDestination) error {
 	// SET expressions see the row as it was, so switchOn is true only when
 	// this update turns on-demand checks on.
 	const switchOn = `(? = 1 AND COALESCE(health_check_on_demand, 0) = 0)`
-	_, err = d.Exec(
+	tx, err := d.Begin()
+	if err != nil {
+		return fmt.Errorf("update storage destination: begin transaction: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck // rollback after a successful Commit is a no-op
+	if check != nil {
+		use, err := keyfileUse(tx, dest.ID)
+		if err != nil {
+			return err
+		}
+		if err := check(use); err != nil {
+			return err
+		}
+	}
+	if _, err = tx.Exec(
 		`UPDATE storage_destinations
 		 SET name=?, type=?, config=?, dedup_enabled=?, backup_database_enabled=?,
 		     anomaly_sensitivity=?, stage_beside_destination=?, read_only=?, migration_source=?, counts_as_offsite=?,
@@ -317,8 +348,53 @@ func (d *DB) UpdateStorageDestination(dest StorageDestination) error {
 		dest.HealthCheckOnDemand, dest.HealthCheckOnDemand, dest.HealthCheckOnDemand,
 		dest.HealthCheckOnDemand, dest.HealthCheckOnDemand, dest.HealthCheckOnDemand,
 		dest.HealthCheckOnDemand, dest.ID,
-	)
-	return err
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func keyfileUse(tx *sql.Tx, destID int64) (KeyfileUse, error) {
+	use := KeyfileUse{RestorePoints: map[string]int{}}
+	each := func(query string, scan func(*sql.Rows) error, args ...any) error {
+		rows, err := tx.Query(query, args...)
+		if err != nil {
+			return fmt.Errorf("find what needs the keyfile of storage destination %d: %w", destID, err)
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			if err := scan(rows); err != nil {
+				return fmt.Errorf("find what needs the keyfile of storage destination %d: %w", destID, err)
+			}
+		}
+		return rows.Err()
+	}
+	err := each(`SELECT name FROM jobs
+		 WHERE encryption = 'age'
+		   AND (storage_dest_id = ? OR id IN (SELECT job_id FROM job_destinations WHERE storage_dest_id = ?))
+		 ORDER BY name`,
+		func(rows *sql.Rows) error {
+			var name string
+			err := rows.Scan(&name)
+			use.EncryptedJobs = append(use.EncryptedJobs, name)
+			return err
+		}, destID, destID)
+	if err != nil {
+		return use, err
+	}
+	// Not every old point has valid JSON.
+	return use, each(`SELECT key, COUNT(*) FROM (
+			SELECT CASE WHEN json_valid(rp.metadata) THEN json_extract(rp.metadata, '$.pbs.key_fingerprint') END AS key
+			  FROM restore_points rp LEFT JOIN jobs j ON j.id = rp.job_id
+			 WHERE COALESCE(NULLIF(rp.storage_dest_id, 0), j.storage_dest_id) = ?)
+		 WHERE key IS NOT NULL AND key <> '' GROUP BY key`,
+		func(rows *sql.Rows) error {
+			var key string
+			var count int
+			err := rows.Scan(&key, &count)
+			use.RestorePoints[key] = count
+			return err
+		}, destID)
 }
 
 // WithStorageHealthLock runs fn while no Destination can switch to on-demand

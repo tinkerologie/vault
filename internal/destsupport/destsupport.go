@@ -27,7 +27,12 @@ const (
 	Secondary          Action = "secondary"
 	IncrementalBackups Action = "incremental" // Backup Chains; without it each backup is full
 	Streaming          Action = "streaming"   // capture straight into the Destination, without staging
-	Encryption         Action = "encryption"  // Jobs encrypted with the Backup Passphrase
+	// Encryption is a Job encrypted with the Backup Passphrase. KeyfileEncryption
+	// is a Destination that encrypts everything it gets with a keyfile of its
+	// own. An encrypted Job needs one of the two, and in the second case the
+	// keyfile must be there: deststore.CheckTarget decides.
+	Encryption        Action = "encryption"
+	KeyfileEncryption Action = "keyfile_encryption"
 
 	// What an operator can do with its Restore Points.
 	Restore       Action = "restore"
@@ -68,6 +73,7 @@ var names = map[Action]string{
 	IncrementalBackups: "incremental and differential backups",
 	Streaming:          "streaming a backup without staging",
 	Encryption:         "Jobs encrypted with the Backup Passphrase",
+	KeyfileEncryption:  "encryption with a keyfile of the Destination",
 	Restore:            "restoring backups",
 	Browse:             "browsing backup contents",
 	Verification:       "Verification by Vault",
@@ -109,8 +115,8 @@ type entry struct {
 var table = map[string]entry{
 	"local": {
 		name:         "Local",
-		classic:      allExcept(Deduplication, Streaming, Mount),
-		deduplicated: allExcept(OrphanCleanup),
+		classic:      allExcept(Deduplication, Streaming, Mount, KeyfileEncryption),
+		deduplicated: allExcept(OrphanCleanup, KeyfileEncryption),
 	},
 	"sftp":   remoteFiles("SFTP"),
 	"smb":    remoteFiles("SMB"),
@@ -123,11 +129,12 @@ var table = map[string]entry{
 		name: "Proxmox Backup Server",
 		// The tickets of #1093 add the rest.
 		classic: set{
-			Primary:       true,
-			Secondary:     true,
-			BackupFolders: true,
-			Restore:       true,
-			Browse:        true,
+			Primary:           true,
+			Secondary:         true,
+			BackupFolders:     true,
+			Restore:           true,
+			Browse:            true,
+			KeyfileEncryption: true,
 		},
 	},
 }
@@ -136,8 +143,8 @@ var table = map[string]entry{
 func remoteFiles(name string) entry {
 	return entry{
 		name:         name,
-		classic:      allExcept(Deduplication, Streaming, Mount, StageBeside),
-		deduplicated: allExcept(OrphanCleanup, StageBeside),
+		classic:      allExcept(Deduplication, Streaming, Mount, StageBeside, KeyfileEncryption),
+		deduplicated: allExcept(OrphanCleanup, StageBeside, KeyfileEncryption),
 	}
 }
 

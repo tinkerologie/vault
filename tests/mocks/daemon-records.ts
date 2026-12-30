@@ -150,7 +150,7 @@ const STORAGE_DEFAULTS = {
 /** Every action of internal/destsupport, in the order of the package. */
 const SUPPORT_ACTIONS = [
   'backup_container', 'backup_vm', 'backup_folder', 'backup_plugin', 'backup_flash', 'backup_zfs',
-  'primary', 'secondary', 'incremental', 'streaming', 'encryption',
+  'primary', 'secondary', 'incremental', 'streaming', 'encryption', 'keyfile_encryption',
   'restore', 'browse', 'verification', 'restore_drills', 'mount', 'import',
   'delete_backups', 'delete_all_files', 'orphan_cleanup',
   'database_backup', 'replication', 'recover', 'deduplication', 'stage_beside', 'file_storage',
@@ -159,10 +159,11 @@ const SUPPORT_ACTIONS = [
 /** What a Destination supports, as the table in internal/destsupport says it. */
 function daemonSupports(type: string, dedup: boolean): Record<string, boolean> {
   if (type === 'pbs') { // #1093 adds the rest one by one
-    const has = ['primary', 'secondary', 'backup_folder', 'restore', 'browse'];
+    const has = ['primary', 'secondary', 'backup_folder', 'restore', 'browse', 'keyfile_encryption'];
     return Object.fromEntries(SUPPORT_ACTIONS.map((a) => [a, has.includes(a)]));
   }
   const missing = dedup ? ['orphan_cleanup'] : ['deduplication', 'streaming', 'mount'];
+  missing.push('keyfile_encryption');
   if (type !== 'local') missing.push('stage_beside');
   return Object.fromEntries(SUPPORT_ACTIONS.map((a) => [a, !missing.includes(a)]));
 }
@@ -171,7 +172,7 @@ function daemonSupports(type: string, dedup: boolean): Record<string, boolean> {
 const OFFSITE_TYPES = ['s3', 'sftp', 'webdav', 'smb', 'nfs', 'gdrive', 'pbs'];
 
 /** Secrets that reads replace with a marker (maskedKeys in internal/credentials). */
-const MASKED_KEYS = ['password', 'secret_key', 'client_secret', 'refresh_token', 'token_secret'];
+const MASKED_KEYS = ['password', 'secret_key', 'client_secret', 'refresh_token', 'token_secret', 'encryption_key', 'encryption_key_passphrase'];
 
 function maskConfig(config: unknown): string {
   const cfg = JSON.parse(String(config || '{}')) as Rec;

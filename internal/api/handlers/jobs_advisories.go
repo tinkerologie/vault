@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/deststore"
 	"github.com/tinkerologie/vault/internal/flash"
 	"github.com/tinkerologie/vault/internal/runner"
 )
@@ -120,7 +121,7 @@ func JobAdvisories(database *db.DB, job db.Job, items []db.JobItem) []JobAdvisor
 		if err != nil {
 			continue
 		}
-		if flash.UnencryptedDestination(job, dest, items) {
+		if !deststore.HasKeyfile(dest) && flash.UnencryptedDestination(job, dest, items) {
 			unencrypted = true
 			break
 		}
