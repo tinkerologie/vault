@@ -320,3 +320,43 @@ func TestDrillHandlerReadValidation(t *testing.T) {
 		t.Errorf("closed database start = %d", w.Code)
 	}
 }
+
+// A manual drill of a Job passes over a PBS Destination and says so; with
+// nothing else to drill it is refused with the reason (#1127).
+func TestStartJobDrillPassesOverPBS(t *testing.T) {
+	e := newDrillEnv(t)
+	dest := func(name, kind string) int64 {
+		id, err := e.db.CreateStorageDestination(db.StorageDestination{Name: name, Type: kind, Config: "{}"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	on := func(rp db.RestorePoint, destID int64) {
+		if _, err := e.db.Exec(`UPDATE restore_points SET storage_dest_id = ? WHERE id = ?`, destID, rp.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pbs, local := dest("Backup Server", "pbs"), dest("Local", "local")
+	jobPath := "/jobs/" + strconv.FormatInt(e.jobID, 10) + "/drills"
+	first := e.restorePoint(t, e.jobID, map[string]string{"app": "sqlite"})
+	on(first, pbs)
+	if w := e.call(e.h.StartJobDrill, "POST", jobPath, "id", strconv.FormatInt(e.jobID, 10)); w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), "Restore Drills") {
+		t.Fatalf("only PBS: %d %s", w.Code, w.Body)
+	}
+	on(first, local)
+	on(e.restorePoint(t, e.jobID, map[string]string{"app": "sqlite"}), pbs)
+	w := e.call(e.h.StartJobDrill, "POST", jobPath, "id", strconv.FormatInt(e.jobID, 10))
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("start = %d %s", w.Code, w.Body)
+	}
+	var run db.RestoreDrillRun
+	if err := json.Unmarshal(w.Body.Bytes(), &run); err != nil || run.RestorePointID == nil || *run.RestorePointID != first.ID {
+		t.Errorf("drill = %+v (%v), want Restore Point %d", run, err, first.ID)
+	}
+	logs, _ := e.db.ListActivityLogs(10, "restore", 0)
+	if len(logs) == 0 || !strings.Contains(logs[0].Message, `"Backup Server" does not support Restore Drills`) {
+		t.Errorf("activity = %+v", logs)
+	}
+	e.svc.Wait()
+}

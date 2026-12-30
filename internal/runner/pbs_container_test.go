@@ -8,10 +8,12 @@ import (
 	"io"
 	"io/fs"
 	"math/rand/v2"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -22,6 +24,7 @@ import (
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/pbs"
 	"github.com/tinkerologie/vault/internal/pbs/pbstest"
+	"github.com/tinkerologie/vault/internal/storage"
 )
 
 // containerOnPBS is a Job with the container of docker on a PBS Destination.
@@ -220,6 +223,11 @@ func TestPBSContainerMounts(t *testing.T) {
 	if err := os.Truncate(filepath.Join(base, "a_b/keep"), 1<<20); err != nil { // a sparse file
 		t.Fatal(err)
 	}
+	for i := range 5 { // the run log names five, and counts the rest
+		if err := syscall.Mkfifo(filepath.Join(base, "a_b", "pipe"+strconv.Itoa(i)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := syscall.Mkfifo(filepath.Join(base, "a_b/pipe"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -232,14 +240,14 @@ func TestPBSContainerMounts(t *testing.T) {
 	f := containerOnPBS(t, docker)
 	run := f.run()
 	log := f.runLog(run.ID)
-	if run.Status != "completed" || !strings.Contains(log, filepath.Join(base, "a_b/pipe")) {
+	if run.Status != "completed" || !strings.Contains(log, filepath.Join(base, "a_b/pipe")) || !strings.Contains(log, " and 1 more") {
 		t.Fatalf("run = %+v\n%s", run, log)
 	}
 	restarted, sent := strings.Index(log, "restarting container"), strings.Index(log, "snapshot started")
 	if restarted < 0 || sent < restarted {
 		t.Errorf("the container waits for the upload:\n%s", log)
 	}
-	for _, gone := range []string{"a b/skip", "a b/x.tmp", "a_b/pipe"} {
+	for _, gone := range []string{"a b/skip", "a b/x.tmp", "a_b/pipe", "a_b/pipe0", "a_b/pipe1", "a_b/pipe2", "a_b/pipe3", "a_b/pipe4"} {
 		if err := os.RemoveAll(filepath.Join(base, gone)); err != nil {
 			t.Fatal(err)
 		}
@@ -457,5 +465,138 @@ func TestPBSContainerSingleFiles(t *testing.T) {
 				t.Errorf("%s took %d chunks", tc.pick, n)
 			}
 		}
+	}
+}
+
+// A problem while Vault reads the saved configuration of a container is named,
+// and a review binds the content that it was made for.
+func TestPBSContainerReadProblems(t *testing.T) {
+	digest := "docker.io/library/nginx@" + runnerTestDigestA
+	docker := newFakeDockerDigestServer("web", t.TempDir(), "nginx:1.27", "sha256:img-v1", []string{"nginx@" + runnerTestDigestA})
+	docker.remote[digest], docker.remoteDigests[digest] = "sha256:img-v1", []string{"nginx@" + runnerTestDigestA}
+	api := httptest.NewServer(docker.handler())
+	t.Cleanup(api.Close)
+	bindFakeDocker(t, api)
+	f := newPBSFixture(t, pbstest.New(t))
+	f.id(f.d.AddJobItem(db.JobItem{JobID: f.jobID, ItemType: "container", ItemName: "web", ItemID: "web-id", Settings: `{"appdata_only":false}`}))
+	if run := f.run(); run.Status != "completed" {
+		t.Fatalf("run = %+v\n%s", run, f.runLog(run.ID))
+	}
+	rp := f.points()[0]
+	item := ItemSelection{ItemName: "web", ItemType: "container"}
+	state, objects := pbsEvidence(t.Context(), f.dest, rp, item)
+	if state != Unknown || len(objects) == 0 {
+		t.Fatalf("evidence = %v, %v", state, objects)
+	}
+	review := func(rp db.RestorePoint, objects []storage.FileInfo) error {
+		plan := ApprovedRestorePlan{Destination: f.dest, Point: rp, Steps: []ApprovedRestoreStep{{Point: rp, Objects: objects}}, Item: item}
+		_, err := f.r.ReviewContainerRestore(t.Context(), plan, "", "", false)
+		return err
+	}
+	networks := func(rp db.RestorePoint) PreflightCheck {
+		job, err := f.d.GetJob(f.jobID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return checkByID(f.r.PreflightRestore(t.Context(), job, rp, PreflightRestoreOptions{Items: []string{"web"}}), "networks")
+	}
+	if err := review(rp, objects); err != nil {
+		t.Errorf("review = %v", err)
+	}
+	other := slices.Clone(objects)
+	other[0].Path += "0"
+	if err := review(rp, other); !errors.Is(err, ErrReviewedRestoreChanged) {
+		t.Errorf("review of other content = %v", err)
+	}
+	if ref, found, err := rp.PBSSnapshot(); err != nil || !found {
+		t.Fatalf("record = %+v, %v", ref, err)
+	}
+	lost := rp
+	lost.Metadata = strings.ReplaceAll(rp.Metadata, "container-web", "container-gone")
+	if err := review(lost, objects); !errors.Is(err, ErrReviewedRestoreChanged) {
+		t.Errorf("review without the archive = %v", err)
+	}
+	if got := networks(lost); got.Status != "warn" && got.Status != "skip" {
+		t.Errorf("networks without the archive = %+v", got)
+	}
+
+	for path, what := range map[string]string{"/chunk": "data that cannot be read", "/download": "an index that cannot be read"} {
+		f.srv.SetHook(func(w http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Path != path {
+				return false
+			}
+			http.Error(w, "disk error", http.StatusBadRequest)
+			return true
+		})
+		if err := review(rp, objects); !errors.Is(err, ErrApprovedStorageUnavailable) {
+			t.Errorf("review with %s = %v", what, err)
+		}
+		if got := networks(rp); got.Status == "ok" {
+			t.Errorf("networks with %s = %+v", what, got)
+		}
+		err := f.r.restoreItemWithReporter(t.Context(), rp, "web", "container", "", "", []string{"/config/a"}, false, restoreProgressReporter{ItemType: "container"})
+		if err == nil || !strings.Contains(err.Error(), "archive") && !strings.Contains(err.Error(), "snapshot") {
+			t.Errorf("partial restore with %s = %v", what, err)
+		}
+	}
+	f.srv.SetHook(nil)
+}
+
+// archiveOf stores files in an archive and opens it.
+func archiveOf(t *testing.T, files ...[2]string) *pbs.Archive {
+	t.Helper()
+	f := newPBSFixture(t, pbstest.New(t))
+	ref := pbs.Ref{Group: pbs.Group{Type: "host", ID: "test"}, Time: 1_800_000_000}
+	b, err := f.client.StartBackup(t.Context(), ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	_, err = b.AddArchive(t.Context(), "container-web", func(_ context.Context, w *pbs.TreeWriter) error {
+		if err := w.Add(pbs.Entry{Path: ".", Mode: fs.ModeDir | 0o755}, nil); err != nil {
+			return err
+		}
+		for _, file := range files {
+			if err := w.Add(pbs.Entry{Path: file[0], Mode: 0o600, Size: int64(len(file[1]))}, strings.NewReader(file[1])); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := f.client.OpenSnapshot(t.Context(), ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(snapshot.Close)
+	archive, err := snapshot.OpenArchive(t.Context(), "container-web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return archive
+}
+
+// An archive can come from anywhere: a volumes.json that cannot be used stops a
+// partial restore, instead of guessing which files are needed.
+func TestPBSUnusableVolumeList(t *testing.T) {
+	picked := withPBSSelection(t.Context(), []string{"/config/a"})
+	it := &pbsItem{PBSItem: db.PBSItem{Name: "web", Type: "container", Archive: "container-web"}}
+	for want, content := range map[string]string{
+		"reading volumes.json": "not JSON",
+		"too large":            strings.Repeat(" ", int(engine.ContainerReviewMetadataLimit)+1),
+	} {
+		if _, _, err := it.pickFiles(picked, archiveOf(t, [2]string{"volumes.json", content})); err == nil || !strings.Contains(err.Error(), "volumes.json") {
+			t.Errorf("%s: %v", want, err)
+		}
+	}
+	// An empty config.json is there, but has no content.
+	files, err := readPBSRootFiles(t.Context(), archiveOf(t, [2]string{"config.json", ""}), map[string]int64{"config.json": 10})
+	if err != nil || files.content["config.json"] == nil || !slices.Equal(files.names, []string{"config.json"}) {
+		t.Errorf("files = %+v, %v", files, err)
 	}
 }

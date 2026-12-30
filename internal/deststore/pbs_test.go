@@ -45,7 +45,13 @@ func TestPBSRefusesEachNeedOfAJob(t *testing.T) {
 	refused(t, CheckTarget(pbs, false, job, items), destsupport.Encryption)
 	refused(t, CheckTarget(pbs, false, db.Job{}, items), destsupport.BackupVMs)
 	refused(t, CheckTarget(pbs, false, db.Job{}, []db.JobItem{{ItemType: "folder"}, flashItem}), destsupport.BackupFlash)
-	refused(t, CheckTarget(pbs, true, job, items), destsupport.Secondary)
+	// Next to other Destinations it refuses the same.
+	if err := CheckTarget(pbs, true, db.Job{}, []db.JobItem{{ItemType: "folder"}}); err != nil {
+		t.Errorf("a Secondary for a folder: %v", err)
+	}
+	refused(t, CheckTarget(pbs, true, job, items), destsupport.Encryption)
+	refused(t, CheckTarget(pbs, true, db.Job{}, []db.JobItem{{ItemType: "folder"}, {ItemType: "vm"}}), destsupport.BackupVMs)
+	refused(t, CheckTarget(pbs, true, db.Job{}, []db.JobItem{{ItemType: "folder"}, {ItemType: "zfs"}}), destsupport.BackupZFS)
 	for action, job := range map[destsupport.Action]db.Job{
 		destsupport.IncrementalBackups: {BackupTypeChain: "incremental"},
 		destsupport.Verification:       {VerifySchedule: "0 1 * * *"},

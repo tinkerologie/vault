@@ -84,6 +84,11 @@ func (r *Runner) RunScheduledVerify(jobID int64, mode string) {
 			continue
 		}
 		verifiedAny = true
+		if dest, err := r.db.GetStorageDestination(destID); err == nil && !dest.Supports(destsupport.Verification) {
+			msg := fmt.Sprintf("Scheduled Verification of %q skips %q: %v. Verify the backups there instead.", job.Name, dest.Name, dest.Check(destsupport.Verification))
+			r.logActivity("info", "verify", msg, structuredDetails(map[string]any{"job_id": jobID, "storage_dest_id": destID}))
+			continue
+		}
 		// #290: a deep verify streams and re-hashes every chunk, saturating the
 		// destination's disk/network. If a backup is already running against the
 		// same destination, starting one now turns that backup into an apparent

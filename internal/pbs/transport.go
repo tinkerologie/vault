@@ -31,6 +31,11 @@ const (
 	pingTimeout  = time.Minute
 )
 
+// IdleTimeout ends a request of a session when no byte of it moves for this
+// long. A server can answer pings and still be stuck, for example on a disk that
+// hangs. It is a variable for the tests.
+var IdleTimeout = 5 * time.Minute
+
 // newTLSConfig is the trust decision for every connection to the server.
 func newTLSConfig(host, fingerprint string) (*tls.Config, error) {
 	cfg := &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
@@ -167,29 +172,90 @@ func (s *session) do(ctx context.Context, method, path string, query url.Values,
 	if len(query) > 0 {
 		target += "?" + query.Encode()
 	}
+	ctx, idle := newIdleTimer(ctx)
 	var reader io.Reader
-	if body != nil {
-		reader = bytes.NewReader(body)
+	if len(body) > 0 {
+		reader = idle.watch(bytes.NewReader(body))
 	}
 	req, err := http.NewRequestWithContext(ctx, method, target, reader)
 	if err != nil {
+		idle.stop()
 		return nil, fmt.Errorf("building the request: %w", err)
 	}
+	req.ContentLength = int64(len(body))
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
 	resp, err := s.conn.RoundTrip(req)
 	if err != nil {
+		defer idle.stop()
 		if cause := context.Cause(ctx); cause != nil {
 			return nil, cause
 		}
 		return nil, fmt.Errorf("the connection to Proxmox Backup Server failed: %w", err)
 	}
+	resp.Body = &watchedBody{ReadCloser: resp.Body, r: idle.watch(resp.Body), idle: idle}
 	if resp.StatusCode != http.StatusOK {
 		defer resp.Body.Close()
 		return nil, serverError(resp, missing)
 	}
 	return resp, nil
+}
+
+// idleTimer cancels a request that makes no progress for IdleTimeout.
+type idleTimer struct {
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+	timer  *time.Timer
+}
+
+func newIdleTimer(ctx context.Context) (context.Context, *idleTimer) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	limit := IdleTimeout
+	return ctx, &idleTimer{ctx: ctx, cancel: cancel, timer: time.AfterFunc(limit, func() {
+		cancel(fmt.Errorf("Proxmox Backup Server did not respond for %s", limit)) //nolint:staticcheck // a name
+	})}
+}
+
+func (t *idleTimer) stop() {
+	t.timer.Stop()
+	t.cancel(nil)
+}
+
+// watch returns r, whose reads count as progress. After a timeout, its error is
+// the timeout.
+func (t *idleTimer) watch(r io.Reader) io.Reader { return &watchedReader{r: r, idle: t} }
+
+type watchedReader struct {
+	r    io.Reader
+	idle *idleTimer
+}
+
+func (w *watchedReader) Read(p []byte) (int, error) {
+	n, err := w.r.Read(p)
+	if n > 0 {
+		w.idle.timer.Reset(IdleTimeout)
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		if cause := context.Cause(w.idle.ctx); cause != nil {
+			err = cause
+		}
+	}
+	return n, err
+}
+
+// watchedBody is an answer. Close ends the request.
+type watchedBody struct {
+	io.ReadCloser
+	r    io.Reader
+	idle *idleTimer
+}
+
+func (b *watchedBody) Read(p []byte) (int, error) { return b.r.Read(p) }
+
+func (b *watchedBody) Close() error {
+	defer b.idle.stop()
+	return b.ReadCloser.Close()
 }
 
 // post sends a request whose answer is a small JSON value, or nothing.

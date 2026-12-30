@@ -33,3 +33,16 @@ describe('SecondaryDestinationsSection retention override (#899)', () => {
     expect(await customise({ retention_count: 7, retention_days: 0 })).toEqual(['7', '0'])
   })
 })
+
+describe('SecondaryDestinationsSection with a Destination that manages its own retention (#1127)', () => {
+  it('offers no retention there', () => {
+    render(SecondaryDestinationsSection, {
+      primaryDestId: 1,
+      writableStorageList: [...storage, { id: 3, name: 'Backup Server', type: 'pbs', supports: { secondary: true, delete_backups: false } }],
+      secondaryDestinations: [{ ...emptySecondaryDestination(3), inherit_retention: false }],
+    })
+    expect(screen.getByText('Retention is managed there, not by Vault.')).toBeTruthy()
+    expect(screen.queryByRole('checkbox', { name: 'Inherit Job retention' })).toBeNull()
+    expect(screen.queryByLabelText('Keep Last')).toBeNull()
+  })
+})

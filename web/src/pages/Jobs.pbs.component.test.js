@@ -52,7 +52,7 @@ import Jobs from './Jobs.svelte'
 const only = (...actions) => Object.fromEntries(
   ['primary', 'backup_folder', 'backup_container', 'restore', 'incremental', 'delete_backups', 'verification', 'encryption', 'restore_drills'].map((a) => [a, actions.includes(a)]))
 const local = { id: 10, name: 'Local', type: 'local', read_only: false, dedup_enabled: false }
-const pbs = { id: 11, name: 'Backup Server', type: 'pbs', read_only: false, dedup_enabled: false, supports: only('primary', 'backup_folder', 'backup_container', 'restore') }
+const pbs = { id: 11, name: 'Backup Server', type: 'pbs', read_only: false, dedup_enabled: false, supports: only('primary', 'secondary', 'backup_folder', 'backup_container', 'restore') }
 const job = {
   id: 1, name: 'Documents', job_kind: 'standard', enabled: true, schedule: '0 2 * * *',
   storage_dest_id: 10, secondary_destinations: [], compression: 'zstd', backup_type_chain: 'incremental',
@@ -102,5 +102,19 @@ describe('Jobs page with a PBS Destination (#1119)', () => {
     expect(screen.queryByRole('checkbox', { name: 'Digest-only container images' })).toBeNull()
     expect(screen.queryByText(/does not support container backups/)).toBeNull()
     expect(screen.queryByText('Container Images')).toBeNull()
+  })
+
+  it('says what a PBS Destination skips next to another one (#1127)', async () => {
+    const mixed = { ...job, secondary_destinations: [{ storage_dest_id: 11, inherit_retention: true }] }
+    api.getJob.mockResolvedValueOnce({ job: mixed, items: job.items })
+    render(Jobs)
+    await fireEvent.click(await screen.findByRole('button', { name: 'Edit job: Documents' }))
+    expect(await screen.findByText(/Backup Server always gets a full backup/)).toBeTruthy()
+    expect(screen.getByText(/Vault skips Backup Server: run a verify job there/)).toBeTruthy()
+    expect(screen.getByText(/Restore Drills skip Backup Server/)).toBeTruthy()
+    expect(review('Verification')).toBe('Enabled')
+    await fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    await waitFor(() => expect(api.updateJob).toHaveBeenCalled())
+    expect(api.updateJob.mock.calls[0][1]).toMatchObject({ storage_dest_id: 10, backup_type_chain: 'incremental' })
   })
 })

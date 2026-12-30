@@ -36,12 +36,16 @@ type pbsFixture struct {
 	dest   db.StorageDestination
 	jobID  int64
 	base   string // holds the source folders
+	stage  string // holds the staging folders
 }
 
 func newPBSFixture(t *testing.T, srv *pbstest.Server, items ...string) *pbsFixture {
 	t.Helper()
 	r, d, _ := setupTestRunner(t)
-	f := &pbsFixture{t: t, r: r, d: d, srv: srv, base: t.TempDir()}
+	f := &pbsFixture{t: t, r: r, d: d, srv: srv, base: t.TempDir(), stage: t.TempDir()}
+	if err := d.SetSetting("staging_dir_override", f.stage); err != nil {
+		t.Fatal(err)
+	}
 	record := pbsRecord(srv)
 	id := f.id(d.CreateStorageDestination(record))
 	f.jobID = f.id(d.CreateJob(db.Job{Name: "My documents", Enabled: true, StorageDestID: id, BackupTypeChain: "incremental", VerifyBackup: true, Compression: "zstd"}))
