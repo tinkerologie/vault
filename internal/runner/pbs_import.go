@@ -125,7 +125,16 @@ func readPBSBackups(ctx context.Context, server *pbsdest.Destination, dest db.St
 		wg.Go(func() {
 			b := &backups[i]
 			b.info = info
-			err := b.read(ctx, server, dest)
+			err := func() (err error) {
+				// A panic here would end the daemon, and the content is untrusted.
+				defer func() {
+					if rec := recover(); rec != nil {
+						log.Printf("runner: PANIC while reading the manifest of %s (recovered): %v", info.Ref, rec)
+						err = fmt.Errorf("%w: reading it crashed", errManifestInvalid)
+					}
+				}()
+				return b.read(ctx, server, dest)
+			}()
 			if err == nil {
 				return
 			}

@@ -142,6 +142,31 @@ func CheckTarget(dest db.StorageDestination, secondary bool, job db.Job, items [
 	return CheckEncryption(dest, job)
 }
 
+// SameGroupError refuses two Destinations of one Job that are the same place on a
+// Proxmox Backup Server. Both would write to one Backup Group, which PBS allows
+// only one backup at a time, so the second one would fail in every run.
+type SameGroupError struct{ First, Second db.StorageDestination }
+
+func (e *SameGroupError) Error() string {
+	return fmt.Sprintf("The Destinations %q and %q are the same datastore and namespace on one Proxmox Backup Server, so a Job can use only one of them. Remove one, or give it another namespace or datastore", e.First.Name, e.Second.Name)
+}
+
+// Unwrap makes it a refusal like the others, which no retry can change.
+func (e *SameGroupError) Unwrap() error {
+	return &destsupport.UnsupportedError{Type: e.Second.Type, Deduplicated: e.Second.DedupEnabled, Action: destsupport.Secondary}
+}
+
+// CheckTogether returns a *SameGroupError when a Job that uses the Destinations
+// before cannot use dest too.
+func CheckTogether(before []db.StorageDestination, dest db.StorageDestination) error {
+	for _, other := range before {
+		if other.ID != dest.ID && other.Type == pbsdest.Type && dest.Type == pbsdest.Type && pbsdest.SameGroups(other.Config, dest.Config) {
+			return &SameGroupError{First: other, Second: dest}
+		}
+	}
+	return nil
+}
+
 // targetNeeds lists what a Job needs from each of its Destinations, besides
 // encryption.
 func targetNeeds(secondary bool, job db.Job, items []db.JobItem) []destsupport.Action {

@@ -179,7 +179,8 @@ func (r *Runner) checkPBSPointsHeld(ctx context.Context, server *pbsdest.Destina
 		}
 	}
 	var pruned, lost int
-	var newlyLost, reason string
+	var newlyLost bool
+	var reason string
 	for group, points := range groups {
 		look := pbsLook{dest: dest, location: server.Location(), known: known}
 		look.snapshots, look.err = server.Client.ListSnapshots(ctx, group)
@@ -210,11 +211,11 @@ func (r *Runner) checkPBSPointsHeld(ctx context.Context, server *pbsdest.Destina
 				lost++
 				reason = why
 				if rp.UnavailableReason == "" {
-					newlyLost = why
+					newlyLost = true
 				}
 			}
 			if why != rp.UnavailableReason || seenOn != rp.PBSSeenOn {
-				if err := r.db.SetPBSAvailability(rp.ID, why, seenOn); err != nil {
+				if err := r.db.SetPBSAvailability(ctx, rp.ID, why, seenOn); err != nil {
 					return err
 				}
 			}
@@ -234,7 +235,7 @@ func (r *Runner) checkPBSPointsHeld(ctx context.Context, server *pbsdest.Destina
 		if runID > 0 {
 			r.runLog(runID, runLogLevelWarn, text, details)
 		}
-		if newlyLost != "" { // once, not after every check
+		if newlyLost { // once, not after every check
 			r.logActivity("warn", "system", fmt.Sprintf("%s: %s", r.jobLabel(jobID), text), structuredDetails(details))
 		}
 	}
@@ -252,20 +253,20 @@ func (r *Runner) jobLabel(jobID int64) string {
 	return fmt.Sprintf("Job #%d", jobID)
 }
 
-// forgetPBSPoint deletes the snapshot that the record of rp names, and only
-// that one. It leaves a snapshot that another Restore Point needs. The caller
-// holds the Destination's maintenance lock.
-func (r *Runner) forgetPBSPoint(ctx context.Context, server *pbsdest.Destination, dest db.StorageDestination, rp db.RestorePoint) error {
+// forgetPBSPointHeld deletes the snapshot that the record of rp names, and only
+// that one. deleted is false without an error when another Restore Point can need
+// the snapshot, so it stays. The caller holds the Destination's maintenance lock.
+func (r *Runner) forgetPBSPointHeld(ctx context.Context, server *pbsdest.Destination, dest db.StorageDestination, rp db.RestorePoint) (deleted bool, err error) {
 	snap, found, err := rp.PBSSnapshot()
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !found {
-		return fmt.Errorf("restore point %d names no snapshot", rp.ID)
+		return false, fmt.Errorf("restore point %d names no snapshot", rp.ID)
 	}
 	naming, err := r.db.ListPBSRestorePointsNaming(ctx, snap)
 	if err != nil {
-		return err
+		return false, err
 	}
 	for _, other := range naming {
 		if other.ID == rp.ID {
@@ -276,18 +277,25 @@ func (r *Runner) forgetPBSPoint(ctx context.Context, server *pbsdest.Destination
 			continue
 		}
 		if err != nil {
-			return fmt.Errorf("reading the destination of restore point %d: %w", other.ID, err)
+			return false, fmt.Errorf("reading the destination of restore point %d: %w", other.ID, err)
 		}
-		if isPBS(otherDest) && pbsdest.SameStore(dest.Config, otherDest.Config) {
-			log.Printf("runner: the snapshot %s stays: restore point %d needs it too", pbsRef(snap), other.ID)
-			return nil
+		// Two backups made here never share a snapshot: a run with two PBS
+		// Destinations can make two with one name, on two servers. An imported
+		// point can name any snapshot, so only another datastore rules it out.
+		same := pbsdest.SameStore
+		if rp.ImportedFromPBS() || other.ImportedFromPBS() {
+			same = pbsdest.CanBeSameStore
+		}
+		if isPBS(otherDest) && same(dest.Config, otherDest.Config) {
+			log.Printf("runner: the snapshot %s stays: restore point %d can need it too", pbsRef(snap), other.ID)
+			return false, nil
 		}
 	}
 	if err := server.Client.Forget(ctx, pbsRef(snap)); err != nil {
-		return server.Explain(err)
+		return false, server.Explain(err)
 	}
 	log.Printf("runner: snapshot %s deleted on destination %d (%q)", pbsRef(snap), dest.ID, dest.Name)
-	return nil
+	return true, nil
 }
 
 // forgetExpiredHeld is deleteRestorePointsHeld for a PBS Destination. A record
@@ -314,7 +322,7 @@ func (r *Runner) forgetExpiredHeld(ctx context.Context, dest db.StorageDestinati
 			continue // package retention exempts an imported one: this is a second check
 		}
 		if err == nil {
-			err = r.forgetPBSPoint(ctx, server, dest, rp)
+			_, err = r.forgetPBSPointHeld(ctx, server, dest, rp)
 		}
 		if err == nil {
 			err = r.db.DeleteRestorePoint(rp.ID)
@@ -383,11 +391,10 @@ func (r *Runner) DeletePBSRestorePoint(ctx context.Context, destID int64, rp db.
 			return false, err
 		}
 		defer func() { _ = server.Close() }()
-		err = r.forgetPBSPoint(ctx, server, dest, rp)
+		snapshotDeleted, err = r.forgetPBSPointHeld(ctx, server, dest, rp)
 		if err != nil && !errors.Is(err, pbs.ErrSnapshotMissing) {
 			return false, err
 		}
-		snapshotDeleted = err == nil
 	}
 	return snapshotDeleted, r.db.DeleteRestorePoint(rp.ID)
 }
@@ -406,39 +413,89 @@ func (r *Runner) ForgetJobSnapshotsAsync(jobID int64, jobName string, dest db.St
 			r.logActivity("error", "system", fmt.Sprintf("Not all backups of the deleted job %q were deleted from %q. Delete the rest in Proxmox Backup Server.", jobName, dest.Name), text)
 			r.broadcast(map[string]any{"type": "job_cleanup_failed", "job_id": jobID, "job_name": jobName, "error": text})
 		}
-		release, err := r.waitExclusive(dest.ID)
+		// As in CleanupJobStorageAsync: only this message tells what was left.
+		defer reportCrash(failed)
+		res, err := r.forgetJobSnapshots(dest, points)
 		if err != nil {
 			failed(err)
 			return
 		}
-		defer release()
-		if current, err := r.db.GetStorageDestination(dest.ID); err != nil || !deststore.AppliesRetention(current) || current.Config != dest.Config {
-			failed(errors.New("the Destination was changed or deleted meanwhile"))
-			return
+		log.Printf("runner: async cleanup for job %d (%q) complete: %+v", jobID, jobName, res)
+		details := structuredDetails(map[string]any{"job_id": jobID, "storage_dest_id": dest.ID, "deleted": res.deleted, "protected": res.protected, "shared": res.shared, "not_found": res.notFound})
+		if res.shared > 0 {
+			r.logActivity("info", "system", fmt.Sprintf("%d snapshot%s of the deleted job %q stay on %q, because a Restore Point of another Job or Destination names the same snapshot",
+				res.shared, plural(res.shared), jobName, dest.Name), details)
 		}
-		server, err := openPBS(dest, destsupport.DeleteBackups)
-		if err != nil {
-			failed(err)
-			return
+		if res.protected > 0 {
+			r.logActivity("info", "system", fmt.Sprintf("%d snapshot%s of the deleted job %q stay on %q, because they are protected in Proxmox Backup Server",
+				res.protected, plural(res.protected), jobName, dest.Name), details)
 		}
-		defer func() { _ = server.Close() }()
-		problems := map[string]int{}
-		for _, rp := range points {
-			if err := r.forgetPBSPoint(context.Background(), server, dest, rp); err != nil && !errors.Is(err, pbs.ErrSnapshotMissing) {
-				problems[err.Error()]++
-			}
+		if res.notFound > 0 {
+			r.logActivity("warn", "system", fmt.Sprintf("%d snapshot%s of the deleted job %q were not found on %q, so Vault did not delete them. If the Destination named another server, datastore or namespace before, or its login lost rights, look for them in Proxmox Backup Server.",
+				res.notFound, plural(res.notFound), jobName, dest.Name), details)
 		}
-		if len(problems) > 0 {
-			var errs []error
-			for _, text := range slices.Sorted(maps.Keys(problems)) {
-				errs = append(errs, fmt.Errorf("%d of %d snapshots: %s", problems[text], len(points), text))
-			}
-			failed(errors.Join(errs...))
-			return
-		}
-		log.Printf("runner: async cleanup for job %d (%q) complete", jobID, jobName)
-		r.broadcast(map[string]any{"type": "job_cleanup_complete", "job_id": jobID, "job_name": jobName})
+		r.broadcast(map[string]any{
+			"type": "job_cleanup_complete", "job_id": jobID, "job_name": jobName,
+			"kept": res.protected + res.shared, "not_found": res.notFound,
+		})
 	})
+}
+
+// reportCrash turns a panic into an error for failed. Defer it.
+func reportCrash(failed func(error)) {
+	if rec := recover(); rec != nil {
+		failed(fmt.Errorf("the cleanup crashed: %v", rec))
+	}
+}
+
+// forgottenSnapshots counts what became of the snapshots of a deleted Job.
+type forgottenSnapshots struct {
+	deleted   int
+	protected int // kept, because the operator protected them in PBS
+	shared    int // kept, because another Restore Point can need them
+	notFound  int // not there, and nothing shows that they were deleted there
+}
+
+func (r *Runner) forgetJobSnapshots(dest db.StorageDestination, points []db.RestorePoint) (res forgottenSnapshots, err error) {
+	release, err := r.waitExclusive(dest.ID)
+	if err != nil {
+		return res, err
+	}
+	defer release()
+	if current, err := r.db.GetStorageDestination(dest.ID); err != nil || !deststore.AppliesRetention(current) || current.Config != dest.Config {
+		return res, errors.New("the Destination was changed or deleted meanwhile")
+	}
+	server, err := openPBS(dest, destsupport.DeleteBackups)
+	if err != nil {
+		return res, err
+	}
+	defer func() { _ = server.Close() }()
+	problems := map[string]int{}
+	for _, rp := range points {
+		deleted, err := r.forgetPBSPointHeld(context.Background(), server, dest, rp)
+		switch {
+		case deleted:
+			res.deleted++
+		case err == nil:
+			res.shared++
+		case errors.Is(err, pbs.ErrProtected):
+			res.protected++
+		case errors.Is(err, pbs.ErrSnapshotMissing):
+			if rp.UnavailableReason != "" || rp.PBSSeenOn != server.Location() {
+				res.notFound++
+			}
+		default:
+			problems[err.Error()]++
+		}
+	}
+	var errs []error
+	for _, text := range slices.Sorted(maps.Keys(problems)) {
+		errs = append(errs, fmt.Errorf("%d of %d snapshots: %s", problems[text], len(points), text))
+	}
+	if len(errs) > 0 && res.protected > 0 {
+		errs = append(errs, fmt.Errorf("%d of %d snapshots are protected in Proxmox Backup Server", res.protected, len(points)))
+	}
+	return res, errors.Join(errs...)
 }
 
 // waitExclusive claims a Destination for deletion, after the operations that

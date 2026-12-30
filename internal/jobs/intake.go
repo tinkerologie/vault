@@ -485,6 +485,9 @@ func (i *Intake) checkMutation(job db.Job, items []db.JobItem) func(db.JobMutati
 			if err := deststore.CheckTarget(secDest, true, job, overlapItems); err != nil {
 				return invalidCause("secondary_destinations", err, "%s", err.Error())
 			}
+			if err := deststore.CheckTogether(attached, secDest); err != nil {
+				return invalidCause("secondary_destinations", err, "%s", err.Error())
+			}
 			attached = append(attached, secDest)
 			if reason, bad := folderSourceOverlap(localDestPath(secDest), overlapItems); bad {
 				return invalid("", "%s", reason)

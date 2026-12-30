@@ -32,6 +32,10 @@ const pbsManifestBlob = "vault-manifest.json"
 // hostname is a variable for the tests.
 var hostname = os.Hostname
 
+// pbsUnclearWait is how long a run looks for a snapshot after the answer to its
+// commit was lost. It is a variable for the tests.
+var pbsUnclearWait = time.Minute
+
 // pbsNow is the clock that names snapshots. It is a variable for the tests.
 var pbsNow = time.Now
 
@@ -222,8 +226,8 @@ func (r *Runner) nextPBSBackupTime(ctx context.Context, job db.Job, runID int64,
 		warn(fmt.Sprintf("The newest snapshot of this Job on Proxmox Backup Server is from the future (%s). The clock of this server went back, or was wrong before. Vault names the new snapshot one second later, so its time is not the time of the backup.",
 			time.Unix(newest, 0).UTC().Format(time.RFC3339)))
 	}
-	if known, err := r.db.NewestPBSBackupTime(job.ID, group.Namespace, group.ID); err == nil && newest > known {
-		warn("Proxmox Backup Server has a newer snapshot of this Job than Vault knows. That is normal after a Database Backup was restored, or after its Restore Point was deleted in Vault only. If another server runs with a copy of this database, both write into the same Backup Group: set up that server without the copy.")
+	if known, err := r.db.NewestPBSBackupTime(ctx, job.ID, group.Namespace, group.ID); err == nil && newest > known {
+		warn("Proxmox Backup Server has a newer snapshot of this Job than Vault knows. That is normal after a Database Backup was restored, after its Restore Point was deleted in Vault only, or after Vault stopped before it could record a finished backup. If another server runs with a copy of this database, both write into the same Backup Group: set up that server without the copy.")
 	}
 	return max(now, newest+1), nil
 }
@@ -242,14 +246,34 @@ func (r *Runner) commitPBSSnapshot(ctx context.Context, job db.Job, items []db.J
 	if err == nil {
 		err = p.backup.Commit(ctx)
 	}
+	if errors.Is(err, pbs.ErrCommitUnclear) {
+		look, cancel := context.WithTimeout(context.WithoutCancel(ctx), pbsUnclearWait)
+		defer cancel()
+		committed, lookErr := p.dest.Client.Committed(look, p.ref)
+		switch {
+		case lookErr != nil:
+			return fmt.Errorf("the connection was lost before Proxmox Backup Server confirmed the snapshot %s, and it is not known whether the snapshot exists. Vault recorded no Restore Point. If Proxmox Backup Server lists the snapshot, it is complete: import it on the Storage page, or delete it there: %w",
+				p.ref, errors.Join(p.dest.Explain(err), p.dest.Explain(lookErr)))
+		case committed:
+			r.runLog(runID, runLogLevelWarn, fmt.Sprintf("The connection was lost before Proxmox Backup Server confirmed the snapshot %s. Vault looked for it, and it is complete.", p.ref),
+				map[string]any{"snapshot": p.ref.String(), "error": redactStorageError(err.Error())})
+			return nil
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("the snapshot %s was not completed, so nothing of this run is stored: %w", p.ref, p.dest.Explain(err))
 	}
-	// The notes only help people in PBS. The backup is complete without them.
+	return nil
+}
+
+// notePBSJobName writes the Job name to the notes of a snapshot. It only helps
+// people in PBS, so it comes after the Restore Point is recorded.
+func (r *Runner) notePBSJobName(ctx context.Context, job db.Job, runID int64, p *pbsDelivery) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finalizeManifestTimeout)
+	defer cancel()
 	if err := p.dest.Client.SetNotes(ctx, p.ref, oneLine(job.Name)); err != nil {
 		r.runLog(runID, runLogLevelWarn, fmt.Sprintf("The Job name could not be written to the notes of %s: %s", p.ref, redactStorageError(p.dest.Explain(err).Error())), nil)
 	}
-	return nil
 }
 
 func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }

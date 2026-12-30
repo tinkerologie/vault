@@ -124,8 +124,8 @@ func (s PBSSnapshot) Item(name, itemType string) (PBSItem, bool) {
 
 // NewestPBSBackupTime returns the time of the newest snapshot of a group that
 // this database has a Restore Point for, or 0.
-func (d *DB) NewestPBSBackupTime(jobID int64, namespace, backupID string) (int64, error) {
-	points, err := d.ListRestorePoints(jobID)
+func (d *DB) NewestPBSBackupTime(ctx context.Context, jobID int64, namespace, backupID string) (int64, error) {
+	points, err := d.listPBSPoints(ctx, `rp.job_id = ?`, jobID)
 	if err != nil {
 		return 0, err
 	}
@@ -140,8 +140,8 @@ func (d *DB) NewestPBSBackupTime(jobID int64, namespace, backupID string) (int64
 
 // SetPBSAvailability records what Vault saw when it looked for the snapshot of a
 // Restore Point: why it was not found, or an empty reason and where it was.
-func (d *DB) SetPBSAvailability(id int64, reason, seenOn string) error {
-	_, err := d.Exec("UPDATE restore_points SET unavailable_reason = ?, pbs_seen_on = ? WHERE id = ?", reason, seenOn, id)
+func (d *DB) SetPBSAvailability(ctx context.Context, id int64, reason, seenOn string) error {
+	_, err := d.ExecContext(ctx, "UPDATE restore_points SET unavailable_reason = ?, pbs_seen_on = ? WHERE id = ?", reason, seenOn, id)
 	if err != nil {
 		return fmt.Errorf("recording the availability of restore point %d: %w", id, err)
 	}
@@ -151,28 +151,23 @@ func (d *DB) SetPBSAvailability(id int64, reason, seenOn string) error {
 // ListPBSRestorePointsNaming returns every Restore Point, of any Job and on any
 // Destination, whose record names the snapshot of snap.
 func (d *DB) ListPBSRestorePointsNaming(ctx context.Context, snap PBSSnapshot) ([]RestorePoint, error) {
-	rows, err := d.QueryContext(ctx, selectRestorePoint+` WHERE instr(rp.metadata, ?) > 0`, snap.BackupID)
-	if err != nil {
-		return nil, fmt.Errorf("listing the restore points of a snapshot: %w", err)
-	}
-	defer rows.Close()
-	var points []RestorePoint
-	for rows.Next() {
-		rp, err := scanRestorePoint(rows)
-		if err != nil {
-			return nil, fmt.Errorf("listing the restore points of a snapshot: %w", err)
-		}
-		if other, found, err := rp.PBSSnapshot(); found && err == nil && other.SameSnapshot(snap) {
-			points = append(points, rp)
-		}
-	}
-	return points, rows.Err()
+	points, err := d.listPBSPoints(ctx, `instr(rp.metadata, ?) > 0`, snap.BackupID)
+	return slices.DeleteFunc(points, func(rp RestorePoint) bool {
+		other, _, _ := rp.PBSSnapshot()
+		return !other.SameSnapshot(snap)
+	}), err
 }
 
 // ListPBSRestorePoints returns the Restore Points of every Job whose record names
 // a PBS snapshot, on any Destination.
 func (d *DB) ListPBSRestorePoints(ctx context.Context) ([]RestorePoint, error) {
-	rows, err := d.QueryContext(ctx, selectRestorePoint+` WHERE rp.storage_path = '' AND instr(rp.metadata, '"pbs"') > 0`)
+	return d.listPBSPoints(ctx, `instr(rp.metadata, '"pbs"') > 0`)
+}
+
+// listPBSPoints returns the Restore Points that where selects and whose record
+// names a PBS snapshot. Such a point has no storage path.
+func (d *DB) listPBSPoints(ctx context.Context, where string, args ...any) ([]RestorePoint, error) {
+	rows, err := d.QueryContext(ctx, selectRestorePoint+` WHERE rp.storage_path = '' AND `+where, args...)
 	if err != nil {
 		return nil, fmt.Errorf("listing the restore points on Proxmox Backup Server: %w", err)
 	}

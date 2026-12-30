@@ -568,6 +568,12 @@ func (r *chunkReader) use(i int) *fetchedChunk {
 	r.recent = append(r.recent, c)
 	go func() {
 		defer close(c.done)
+		// A panic here would end the daemon, and the content is untrusted.
+		defer func() {
+			if rec := recover(); rec != nil {
+				c.data, c.err = nil, fmt.Errorf("reading a chunk crashed: %v", rec)
+			}
+		}()
 		info, _ := r.idx.ChunkInfo(i)
 		c.data, c.err = r.s.fetchChunk(r.ctx, info, r.idx.key)
 	}()

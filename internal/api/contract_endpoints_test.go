@@ -168,7 +168,7 @@ func seedEndpointDB(t *testing.T, d *db.DB) {
 	})
 	must("former restore point", err)
 	// As after a check that did not find the backup on Proxmox Backup Server.
-	must("unavailable restore point", d.SetPBSAvailability(formerPoint, "Proxmox Backup Server shows no backup of this Job.", ""))
+	must("unavailable restore point", d.SetPBSAvailability(t.Context(), formerPoint, "Proxmox Backup Server shows no backup of this Job.", ""))
 	verifyID, err := d.CreateVerifyRun(lastRP, "quick")
 	must("verify run", err)
 	_ = verifyID

@@ -737,3 +737,94 @@ func TestPBSRestorePointsStayWhenTheJobMovesAway(t *testing.T) {
 		t.Errorf("%d snapshots and %d Restore Points, want 1 and 2", len(list), len(f.points()))
 	}
 }
+
+// The connection drops while PBS commits (#1093). The snapshot may exist, so
+// Vault looks for it.
+func TestPBSUnclearCommit(t *testing.T) {
+	wait := pbsUnclearWait
+	pbsUnclearWait = 2 * time.Second
+	t.Cleanup(func() { pbsUnclearWait = wait })
+	hook := func(f *pbsFixture, path string, do func(http.ResponseWriter)) {
+		f.srv.SetHook(func(w http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Path == path {
+				do(w)
+				return true
+			}
+			return false
+		})
+	}
+	t.Run("stored", func(t *testing.T) {
+		f := newPBSFixture(t, pbstest.New(t), "docs")
+		f.managedByVault()
+		f.keep(1)
+		f.srv.LoseFinish()
+		run := f.run()
+		if run.Status != "completed" || len(f.points()) != 1 {
+			t.Fatalf("run = %+v\n%s", run, f.runLog(run.ID))
+		}
+		mustContain(t, f.runLog(run.ID), "The connection was lost before", "it is complete")
+		if list, _ := f.group(); len(list) != 1 || list[0].Notes != "My documents" {
+			t.Errorf("snapshots = %+v", list)
+		}
+		f.run()
+		if list, _ := f.group(); len(list) != 1 || len(f.points()) != 1 {
+			t.Errorf("%d snapshots and %d Restore Points after retention", len(list), len(f.points()))
+		}
+	})
+	t.Run("not stored", func(t *testing.T) {
+		f := newPBSFixture(t, pbstest.New(t), "docs")
+		hook(f, "/finish", func(http.ResponseWriter) { f.srv.DropSessions() })
+		run := f.run()
+		if run.Status != "failed" || len(f.points()) != 0 {
+			t.Errorf("run = %+v", run)
+		}
+		mustContain(t, f.runLog(run.ID), "nothing of this run is stored")
+	})
+	t.Run("unknown", func(t *testing.T) {
+		f := newPBSFixture(t, pbstest.New(t), "docs")
+		f.srv.LoseFinish()
+		hook(f, "/api2/json/reader", func(w http.ResponseWriter) { w.WriteHeader(http.StatusBadGateway) })
+		run := f.run()
+		if run.Status != "failed" || len(f.points()) != 0 {
+			t.Errorf("run = %+v", run)
+		}
+		text := f.runLog(run.ID)
+		mustContain(t, text, "not known whether the snapshot exists", "import it on the Storage page")
+		if strings.Contains(text, "nothing of this run is stored") {
+			t.Errorf("a claim that Vault cannot make:\n%s", text)
+		}
+	})
+}
+
+// The Restore Point is there before Vault writes the notes, which can take long.
+func TestPBSRestorePointComesBeforeTheNotes(t *testing.T) {
+	f := newPBSFixture(t, pbstest.New(t), "docs")
+	points := -1
+	f.srv.SetHook(func(_ http.ResponseWriter, r *http.Request) bool {
+		if strings.HasSuffix(r.URL.Path, "/notes") {
+			points = len(f.points())
+		}
+		return false
+	})
+	f.run()
+	if points != 1 {
+		t.Errorf("%d Restore Points when the notes were written", points)
+	}
+}
+
+// Two Destinations that were changed to be the same place after the Job was
+// saved: the second one fails with the reason, and the first one works.
+func TestPBSTwiceInOneGroup(t *testing.T) {
+	f := newPBSFixture(t, pbstest.New(t), "docs")
+	second := f.dest
+	second.Name = "The same again"
+	second.ID = f.id(f.d.CreateStorageDestination(second))
+	if err := f.d.SetJobDestinations(t.Context(), f.jobID, []db.JobDestination{{StorageDestID: second.ID, InheritRetention: true}}); err != nil {
+		t.Fatal(err)
+	}
+	run := f.run()
+	if run.Status != "partial" || outcome(run, f.dest).Status != "completed" {
+		t.Errorf("run = %+v\n%s", run, f.runLog(run.ID))
+	}
+	mustContain(t, outcome(run, second).Error, "same datastore and namespace")
+}

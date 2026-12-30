@@ -67,12 +67,13 @@ func VaultManaged(config string) bool {
 	return json.Unmarshal([]byte(config), &cfg) == nil && cfg.RetentionMode == RetentionByVault
 }
 
-// SameStore reports whether two configs can name the same datastore. A server
-// can have two names, so an equal fingerprint is enough too.
+// SameStore reports whether two configs name the same datastore, as far as they
+// can show it: with the same address, or with the same certificate, because a
+// server can have two names. When false must be certain, use CanBeSameStore.
 func SameStore(a, b string) bool {
 	var x, y PBSConfig
 	if json.Unmarshal([]byte(a), &x) != nil || json.Unmarshal([]byte(b), &y) != nil {
-		return true // the answer that deletes nothing
+		return false
 	}
 	pin := func(c PBSConfig) string {
 		return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(c.Fingerprint), ":", ""))
@@ -80,6 +81,26 @@ func SameStore(a, b string) bool {
 	return strings.TrimSpace(x.Datastore) == strings.TrimSpace(y.Datastore) &&
 		(x.addr() == y.addr() || pin(x) != "" && pin(x) == pin(y))
 }
+
+// CanBeSameStore reports whether two configs can name the same datastore. Two
+// hosts can be one server, and a fingerprint can be an old one, so only the name
+// of the datastore rules it out. Ask it before a snapshot is deleted.
+func CanBeSameStore(a, b string) bool {
+	var x, y PBSConfig
+	if json.Unmarshal([]byte(a), &x) != nil || json.Unmarshal([]byte(b), &y) != nil {
+		return true
+	}
+	return strings.TrimSpace(x.Datastore) == strings.TrimSpace(y.Datastore)
+}
+
+// SameGroups reports whether the backups of one Job would go to the same Backup
+// Group in both configs. PBS lets only one session at a time write to a group.
+func SameGroups(a, b string) bool {
+	var x, y PBSConfig
+	return SameStore(a, b) && json.Unmarshal([]byte(a), &x) == nil && json.Unmarshal([]byte(b), &y) == nil && x.namespace() == y.namespace()
+}
+
+func (c PBSConfig) namespace() string { return strings.Trim(strings.TrimSpace(c.Namespace), "/") }
 
 func (c PBSConfig) addr() string {
 	return fmt.Sprintf("%s:%d", strings.ToLower(strings.TrimSpace(c.Host)), cmp.Or(c.Port, pbs.DefaultPort))
@@ -124,7 +145,7 @@ func openConfig(cfg PBSConfig) (*Destination, error) {
 	d := &Destination{
 		SkipsVerify: cfg.InsecureSkipVerify,
 		user:        strings.TrimSpace(cfg.Username),
-		Namespace:   strings.Trim(strings.TrimSpace(cfg.Namespace), "/"),
+		Namespace:   cfg.namespace(),
 		datastore:   strings.TrimSpace(cfg.Datastore),
 		addr:        cfg.addr(),
 	}
