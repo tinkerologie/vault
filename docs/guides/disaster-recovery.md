@@ -173,7 +173,7 @@ A Proxmox Backup Server (PBS) destination holds no copy of the Vault database, s
 6. Open **Restore**, select the Job, a Restore Point and the items, and restore them. You can also browse a backup and restore single files. Restore a Flash Drive Backup as in [Restoring a Flash Drive Backup](#restoring-a-flash-drive-backup).
 7. Open each Job in **Jobs**. Check its items, its paths and its schedule, then enable it.
 
-A container that used host folders, devices or privileged mode needs your approval in the Restore wizard, because the backup comes from another server.
+A container with access to the host, such as privileged mode, a device or the Docker socket, needs your approval in the Restore wizard, because the backup comes from another server.
 
 The Jobs of the new server write to backup groups of their own. The first run reads everything, but PBS still stores data that it already has only once. Vault's retention never deletes the imported backups. See [Importing backups from Proxmox Backup Server](storage-destinations.md#importing-backups-from-proxmox-backup-server) for this, and for a scan that finds nothing.
 
