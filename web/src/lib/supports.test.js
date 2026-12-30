@@ -39,6 +39,17 @@ describe('targetRefusal', () => {
     expect(targetRefusal(foldersOnly, 'primary', { items: [{ item_type: 'folder', settings: '{"preset":"flash"}' }] })).toBe('does not support Flash Drive Backups')
   })
 
+  it('takes a keyfile of the Destination instead of the Backup Passphrase', () => {
+    const dest = (config) => ({ supports: { encryption: false, keyfile_encryption: true }, config })
+    const job = { encryption: 'age' }
+    expect(targetRefusal(dest('{"encryption_key":"••••••••"}'), 'primary', job)).toBe('')
+    expect(targetRefusal(dest({ encryption_key: 'x' }), 'primary', job)).toBe('')
+    for (const config of ['{}', 'broken', undefined]) {
+      expect(targetRefusal(dest(config), 'primary', job)).toBe('has no PBS keyfile to encrypt with')
+    }
+    expect(targetRefusal(dest('{}'), 'primary', {})).toBe('')
+  })
+
   it('leaves out a container that is only stopped and started', () => {
     const noContainers = { supports: { backup_container: false } }
     const item = { item_type: 'container', settings: { skip_backup: true, group: 'web' } }

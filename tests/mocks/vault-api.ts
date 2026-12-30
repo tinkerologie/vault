@@ -275,6 +275,23 @@ export const mockRestorePointContents = (item: string) => ({
   ],
 });
 
+/** A PBS keyfile without a passphrase, and the fingerprint of its key. */
+export const MOCK_KEY_FINGERPRINT = Array(32).fill('b2').join(':');
+export const MOCK_KEYFILE = JSON.stringify({ kdf: null, data: 'bW9jaw==', fingerprint: MOCK_KEY_FINGERPRINT });
+
+/** The daemon works out the fingerprint of a keyfile, and drops what is empty. */
+function mockPBSConfig(config: Record<string, unknown>): string {
+  const { encryption_key: key, encryption_key_passphrase: passphrase, encryption_key_fingerprint: _, ...rest } = config;
+  if (!key) return JSON.stringify(rest);
+  return JSON.stringify({
+    ...rest, encryption_key: key, ...(passphrase ? { encryption_key_passphrase: passphrase } : {}),
+    encryption_key_fingerprint: JSON.parse(String(key)).fingerprint,
+  });
+}
+
+const keyfileInUse = (names: string[]) =>
+  `the PBS keyfile cannot be removed or replaced, because these encrypted Jobs use the Destination: ${names.map((n) => JSON.stringify(n)).join(', ')}. To use another keyfile, add a second Proxmox Backup Server Destination`;
+
 export const MOCK_PBS_FINGERPRINT = Array(32).fill('a1').join(':');
 const MOCK_PBS_UNTRUSTED = `The certificate of the server is not trusted, and no fingerprint is set. The server presented ${MOCK_PBS_FINGERPRINT}. Enter this fingerprint only if Proxmox Backup Server shows the same one under Dashboard, Show Fingerprint.`;
 
@@ -1674,6 +1691,18 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
             consecutive_failures: 0, breaker_state: 'closed', breaker_opened_at: undefined,
           });
         }
+        if (existingStorage.type === 'pbs' && payload.config) {
+          // The marker keeps a saved secret, and a keyfile stays while an
+          // encrypted Job needs it (#1126).
+          const before = JSON.parse(String(existingStorage.config));
+          const after = JSON.parse(payload.config);
+          for (const key of Object.keys(after)) if (after[key] === '••••••••') after[key] = before[key];
+          const encrypted = jobsList.filter((j) => j.encryption === 'age' && j.storage_dest_id === storageId);
+          if (before.encryption_key && after.encryption_key !== before.encryption_key && encrypted.length > 0) {
+            return route.fulfill({ status: 409, json: { error: keyfileInUse(encrypted.map((j) => j.name)) } });
+          }
+          payload.config = mockPBSConfig(after);
+        }
         Object.assign(existingStorage, payload);
         return route.fulfill({ json: daemonStorage(existingStorage as unknown as Record<string, unknown>) });
       }
@@ -1706,7 +1735,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
           id: nextStorageId++,
           name: payload.name || 'New Storage Target',
           type: payload.type || 'local',
-          config: payload.config || '{}',
+          config: payload.type === 'pbs' ? mockPBSConfig(JSON.parse(payload.config)) : payload.config || '{}',
           free_space_bytes: 1000000000000,
           total_space_bytes: 4000000000000,
           is_connected: true,

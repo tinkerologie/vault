@@ -53,7 +53,8 @@
   import FlashEncryptionWarning from '../components/FlashEncryptionWarning.svelte'
   import SecondaryDestinationsSection from '../components/SecondaryDestinationsSection.svelte'
   import { flashUnencrypted, isFlashItem } from '../lib/flash.js'
-  import { anySupports, jobDestinations, jobRefusal, supports, targetRefusal } from '../lib/supports.js'
+  import { hasKeyfile } from '../lib/keyfile.js'
+  import { anySupports, encryptionRefusal, jobDestinations, jobRefusal, supports, targetRefusal } from '../lib/supports.js'
   import {
     supportsSecondaryDestinations,
     hydrateSecondaryDestinations,
@@ -1280,6 +1281,10 @@
   // What the selected Destinations do not support (#1123).
   let formDestinations = $derived(jobDestinations(form, storageList))
   // Destinations of the form where Vault deletes or verifies nothing itself.
+  // The Destinations of the form that encrypt with a PBS keyfile of their own (#1126).
+  const keyfileNames = $derived(formDestinations.filter(hasKeyfile).map((d) => d.name).join(', '))
+  const usesPassphrase = $derived(formDestinations.length === 0 || formDestinations.some((d) => supports(d, 'encryption')))
+  const noEncryption = $derived(formDestinations.map((d) => [d.name, encryptionRefusal(d)]).find(([, why]) => why)?.join(' '))
   const namesWithout = (action) => formDestinations.filter((d) => !supports(d, action)).map((d) => d.name).join(', ')
   let noRetentionNames = $derived(namesWithout('delete_backups'))
   let unverifiedNames = $derived(namesWithout('verification'))
@@ -2324,14 +2329,15 @@
             <select id="encryption" bind:value={form.encryption}
               class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text">
               <option value="none">None</option>
-              {#if formDestinations.every((d) => supports(d, 'encryption'))}
-                <option value="age">Age Encryption</option>
-              {:else}
-                <option value="age" disabled>Age Encryption – not supported by this Destination</option>
-              {/if}
+              <option value="age" disabled={!!noEncryption}>{usesPassphrase ? 'Age Encryption' : 'PBS keyfile'}{noEncryption ? ' – not available' : ''}</option>
             </select>
-            {#if form.encryption === 'age'}
+            {#if noEncryption}
+              <p class="text-xs text-text-dim mt-1">{noEncryption}.{noEncryption.includes('PBS keyfile') ? ' Import one under Storage to encrypt this Job.' : ''}</p>
+            {:else if form.encryption === 'age' && usesPassphrase}
               <p class="text-xs text-text-dim mt-1">Requires a global encryption passphrase in Settings.</p>
+            {/if}
+            {#if keyfileNames}
+              <p class="text-xs text-text-dim mt-1">{keyfileNames} encrypts all backups with its own PBS keyfile, not with the Backup Passphrase{form.encryption === 'age' ? '' : ', also when this is set to None'}.</p>
             {/if}
             {#if formFlashUnencrypted}
               <FlashEncryptionWarning id="{uid}-flash-unencrypted" />
@@ -3125,7 +3131,7 @@
           </div>
           <div class="flex justify-between">
             <span class="text-text-muted">Encryption</span>
-            <span class="text-text capitalize">{form.encryption === 'age' ? 'Age (encrypted)' : 'None'}</span>
+            <span class="text-text capitalize">{form.encryption === 'age' && usesPassphrase ? 'Age (encrypted)' : keyfileNames ? 'PBS keyfile' : 'None'}</span>
           </div>
           {#if formFlashUnencrypted}
             <FlashEncryptionWarning compact />

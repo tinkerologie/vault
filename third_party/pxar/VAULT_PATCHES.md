@@ -60,6 +60,22 @@ manifest`.
 A damaged or hostile server could send a small blob that expands to many
 gigabytes. The decoder now stops at the largest legal blob, 128 MiB.
 
+## Patch 3: signature of the downloaded manifest
+
+- **Vault issue:** tinkerologie/vault#1126
+- **File:** `datastore/crypt.go`
+- **Test:** `datastore/vault_patches_test.go` (`TestVerifyManifest`)
+
+`VerifyManifestSignature` put the correct signature of a changed manifest in its
+error, so a log could help to forge one. It also compared in variable time. Both
+are fixed. The new `VerifyManifest` checks the text as it was downloaded, as the
+official client does. A signed field that this version does not know therefore
+does not break the check, and the result holds nothing that was not signed.
+
+`GenerateKeyFile`, `LoadKeyFile` and `LoadKeyFileNoPassword` have no limit for the
+work that a keyfile asks for. Vault does not call them: `internal/pbs/key.go` opens
+keyfiles.
+
 ## Go and dependency baseline (not a code patch)
 
 `go.mod` declares the Go version of the root module and the dependency versions

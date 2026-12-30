@@ -36,6 +36,7 @@ var contract = map[string]func(*testing.T, *target){
 	"MissingThings":      testMissingThings,
 	"LoginErrors":        testLoginErrors,
 	"Fingerprint":        testFingerprint,
+	"Encryption":         testEncryption,
 }
 
 // target is a server to test against.

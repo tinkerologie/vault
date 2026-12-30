@@ -408,7 +408,7 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 	// the operator already cancelled skips this failure and the pre-script:
 	// it captures nothing and ends as an operator cancel (#971).
 	var encryptPassphrase string
-	if job.Encryption == "age" {
+	if job.Encryption == "age" && usesPassphrase(healthy) {
 		encryptPassphrase = r.resolvePassphrase()
 		if encryptPassphrase == "" && ctx.Err() == nil {
 			r.failAllHealthyTargets(runID, healthy, "encryption enabled but no passphrase configured in settings")

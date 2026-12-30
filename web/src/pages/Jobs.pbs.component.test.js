@@ -92,4 +92,35 @@ describe('Jobs page with a PBS Destination (#1119)', () => {
     await waitFor(() => expect(api.updateJob).toHaveBeenCalled())
     expect(api.updateJob.mock.calls[0][1]).toMatchObject({ storage_dest_id: 11, backup_type_chain: 'full' })
   })
+
+  // The keyfile of the Destination protects the data, not the Backup Passphrase (#1126).
+  it('offers encryption only with a keyfile', async () => {
+    const supports = { ...pbs.supports, keyfile_encryption: true }
+    const keyed = { ...pbs, id: 12, name: 'Keyed', supports, config: '{"encryption_key":"••••••••"}' }
+    api.listStorage.mockResolvedValue([local, { ...pbs, supports, config: '{}' }, keyed])
+    api.getJob.mockResolvedValueOnce({ job, items: job.items })
+    render(Jobs)
+    await fireEvent.click(await screen.findByRole('button', { name: 'Edit job: Documents' }))
+    const storage = await screen.findByLabelText('Storage Destination')
+    const encryption = screen.getByLabelText('Encryption')
+    const age = () => encryption.querySelector('option[value="age"]')
+    expect(age().textContent).toBe('Age Encryption')
+
+    await fireEvent.change(storage, { target: { value: '11' } })
+    await waitFor(() => expect(age().disabled).toBe(true))
+    expect(screen.getByText('Backup Server has no PBS keyfile to encrypt with. Import one under Storage to encrypt this Job.')).toBeTruthy()
+
+    await fireEvent.change(storage, { target: { value: '12' } })
+    await waitFor(() => expect(age().disabled).toBe(false))
+    expect(age().textContent).toBe('PBS keyfile')
+    expect(screen.getByText(/^Keyed encrypts all backups with its own PBS keyfile.*also when this is set to None\.$/)).toBeTruthy()
+    expect(review('Encryption')).toBe('PBS keyfile')
+
+    await fireEvent.change(encryption, { target: { value: 'age' } })
+    expect(screen.queryByText(/Requires a global encryption passphrase/)).toBeNull()
+    expect(screen.getByText(/not with the Backup Passphrase\.$/)).toBeTruthy()
+    await fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    await waitFor(() => expect(api.updateJob).toHaveBeenCalled())
+    expect(api.updateJob.mock.calls[0][1]).toMatchObject({ storage_dest_id: 12, encryption: 'age' })
+  })
 })
