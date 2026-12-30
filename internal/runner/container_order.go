@@ -169,6 +169,10 @@ func effectiveStopTimeout(job db.Job, settings map[string]any) int {
 	return min(max(seconds, 0), engine.MaxStopTimeoutSeconds)
 }
 
+// dockerContainerHealth asks Docker. TestMain replaces it, because without Docker
+// it polls until its timeout.
+var dockerContainerHealth = engine.VerifyContainerHealthContext
+
 // verifyContainerHealth checks a restarted container; tests replace it.
 func (r *Runner) verifyContainerHealth(id, name string, timeout time.Duration) (*engine.HealthCheckResult, error) {
 	return r.verifyContainerHealthContext(context.Background(), id, name, timeout)
@@ -183,7 +187,7 @@ func (r *Runner) verifyContainerHealthContext(ctx context.Context, id, name stri
 	if r.containerHealth != nil {
 		return r.containerHealth(id, name, timeout)
 	}
-	return engine.VerifyContainerHealthContext(ctx, id, name, timeout)
+	return dockerContainerHealth(ctx, id, name, timeout)
 }
 
 func (r *Runner) newContainerBackupHandler() (engine.Handler, error) {

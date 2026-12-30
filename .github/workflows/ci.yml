@@ -334,9 +334,11 @@ jobs:
           tar -xf recovery-fixture.tar -C "$FIXTURE"
 
       - name: Test portable packages and recover the fixture
+        # internal/dedup needs 7 to 10 minutes here, and Go's default limit is
+        # 10m (#1139). Keep this below the job's timeout-minutes.
         run: |
           VAULT_RECOVERY_FIXTURE="$(cygpath -w "$RUNNER_TEMP/fixture")" \
-            go test ./internal/recovery/... ./internal/contents/... ./internal/fsstat/... ./internal/dedup/... ./internal/crypto/... -count=1 -v
+            go test ./internal/recovery/... ./internal/contents/... ./internal/fsstat/... ./internal/dedup/... ./internal/crypto/... -count=1 -v -timeout 20m
           # safepath's other tests describe the daemon's Unix behaviour;
           # JoinRemote is the part a Windows client relies on.
           go test ./internal/safepath/ -run 'JoinRemote' -count=1 -v

@@ -434,9 +434,9 @@ func outcome(run db.JobRun, dest db.StorageDestination) db.JobRunDestination {
 
 // A PBS server that stops or hangs in the middle of a run fails alone.
 func TestPBSLostDuringARun(t *testing.T) {
-	limit := pbs.IdleTimeout
-	pbs.IdleTimeout = 2 * time.Second
-	t.Cleanup(func() { pbs.IdleTimeout = limit })
+	limit, look := pbs.IdleTimeout, pbsLookTimeout
+	pbs.IdleTimeout, pbsLookTimeout = 2*time.Second, 3*time.Second
+	t.Cleanup(func() { pbs.IdleTimeout, pbsLookTimeout = limit, look })
 	for name, lose := range map[string]func(*link){"stops": (*link).cut, "hangs": (*link).freeze} {
 		t.Run(name, func(t *testing.T) {
 			f := newPBSFixture(t, pbsServer(t), "a", "b", "c")
