@@ -394,6 +394,24 @@ test.describe('Proxmox Backup Server (#1118)', () => {
     });
   }
 
+  for (const width of [375, 1280]) {
+    test(`backups of another server are imported once, at ${width}px (#1129)`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 900 });
+      await setupVaultMockApi(page, { storage: [...createInitialMockStorage(), { ...server }] });
+      await page.goto('/#/storage');
+      const open = page.getByRole('button', { name: 'Import backups: Backup Server' });
+      await open.click();
+      const dialog = page.getByRole('dialog', { name: /Import Backups/ });
+      await expect(dialog.getByText('From Tower, Job 7: docs')).toBeVisible();
+      await expect(dialog.getByText(/retention never deletes an imported backup/)).toBeVisible();
+      expect(await dialog.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
+      await dialog.getByRole('button', { name: 'Import 1 Backup' }).click();
+      await expect(dialog).toHaveCount(0);
+      await open.click();
+      await expect(dialog.getByText(/Vault already has every backup/)).toBeVisible();
+    });
+  }
+
   test('the card shows hidden space as unavailable and cannot delete files', async ({ page }) => {
     await setupVaultMockApi(page, { storage: [...createInitialMockStorage(), server] });
     await page.goto('/#/storage');
