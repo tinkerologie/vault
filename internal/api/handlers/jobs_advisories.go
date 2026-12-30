@@ -8,7 +8,6 @@ import (
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/deststore"
 	"github.com/tinkerologie/vault/internal/flash"
-	"github.com/tinkerologie/vault/internal/pbsdest"
 	"github.com/tinkerologie/vault/internal/runner"
 )
 
@@ -69,7 +68,7 @@ func formerDestinationAdvisories(database *db.DB, job db.Job) []JobAdvisory {
 			continue
 		}
 		note := fate
-		if dest, err := database.GetStorageDestination(rd.StorageDestID); err == nil && dest.Type == pbsdest.Type && !deststore.AppliesRetention(dest) {
+		if dest, err := database.GetStorageDestination(rd.StorageDestID); err == nil && deststore.ServerManagesRetention(dest) {
 			note = "Vault can still restore from them. Proxmox Backup Server manages the retention there, so Vault deletes none of them."
 		}
 		name := rd.StorageDestName

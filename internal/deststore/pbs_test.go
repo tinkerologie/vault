@@ -12,8 +12,7 @@ import (
 )
 
 // CheckTarget names only the first refusal, so the needs of a Job are checked
-// one by one here: each of them is refused by itself, whatever the tickets of
-// #1093 switch on before it.
+// one by one here: each of them is refused by itself.
 func TestPBSRefusesEachNeedOfAJob(t *testing.T) {
 	flashItem := db.JobItem{ItemType: "folder", ItemID: "flash", ItemName: "Flash Drive", Settings: `{"path":"/boot","preset":"flash"}`}
 	job := db.Job{Encryption: "age", AutoIncludeContainers: true}

@@ -67,7 +67,7 @@ func TestUnknownTypeSupportsNothing(t *testing.T) {
 	}
 }
 
-// The tickets of #1093 switch the actions on, one line here and in the table each.
+// What ADR 0023 leaves out of the first version is refused.
 func TestPBSSupports(t *testing.T) {
 	if !destsupport.Known("pbs") {
 		t.Fatal("pbs is not in the table")

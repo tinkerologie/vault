@@ -887,7 +887,7 @@
                 {:else}
                   <div class="text-text-muted italic">
                     {dest.type === 's3' ? 'Bucket has no protocol-level quota'
-                      : dest.type === 'pbs' && !dest.capacity.error ? 'The server hides it from a token that is limited to a namespace'
+                      : dest.type === 'pbs' && !dest.capacity.error ? 'The server hides it from a login that is limited to a namespace'
                       : 'Quota not reported by server'}
                   </div>
                 {/if}

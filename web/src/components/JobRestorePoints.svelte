@@ -4,7 +4,7 @@
   import { formatDate } from '../lib/utils.js'
   import { ICONS } from '../lib/icons.js'
   import { deleteRestorePointSummary } from '../lib/restore-confirm.js'
-  import { appliesRetention, pointDestination, supports } from '../lib/supports.js'
+  import { pointDestination, serverManagesRetention } from '../lib/supports.js'
   import RestorePointTimeline from './RestorePointTimeline.svelte'
   import ConfirmDialog from './ConfirmDialog.svelte'
   import LoadError from './LoadError.svelte'
@@ -26,7 +26,7 @@
   let deleteError = $state('')
 
   let confirmDest = $derived(confirmPoint ? pointDestination(confirmPoint, storageList, jobs) : undefined)
-  let keptOn = $derived(confirmDest && supports(confirmDest, 'delete_backups') && !appliesRetention(confirmDest) ? confirmDest.name : '')
+  let keptOn = $derived(confirmDest && serverManagesRetention(confirmDest) ? confirmDest.name : '')
   let confirmContent = $derived(confirmPoint
     ? deleteRestorePointSummary({ ...confirmPoint, jobName: job.name }, formatDate(confirmPoint.created_at), keptOn)
     : { source: [], consequences: [] })

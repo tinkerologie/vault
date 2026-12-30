@@ -82,6 +82,12 @@ func AppliesRetention(dest db.StorageDestination) bool {
 	return dest.Supports(destsupport.DeleteBackups) && (dest.Type != pbsdest.Type || pbsdest.VaultManaged(dest.Config))
 }
 
+// ServerManagesRetention reports whether the server of dest deletes old backups,
+// so that Vault only does what an operator asks for one backup.
+func ServerManagesRetention(dest db.StorageDestination) bool {
+	return dest.Supports(destsupport.DeleteBackups) && !AppliesRetention(dest)
+}
+
 // HasKeyfile reports whether dest encrypts everything it gets with its own
 // keyfile, whatever the Job says.
 func HasKeyfile(dest db.StorageDestination) bool {

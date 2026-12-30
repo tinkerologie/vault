@@ -54,7 +54,7 @@
   import SecondaryDestinationsSection from '../components/SecondaryDestinationsSection.svelte'
   import { flashUnencrypted, isFlashItem } from '../lib/flash.js'
   import { hasKeyfile } from '../lib/keyfile.js'
-  import { anySupports, appliesRetention, encryptionRefusal, jobDestinations, jobRefusal, supports, targetRefusal } from '../lib/supports.js'
+  import { anySupports, appliesRetention, encryptionRefusal, jobDestinations, jobRefusal, serverManagesRetention, supports, targetRefusal } from '../lib/supports.js'
   import {
     supportsSecondaryDestinations,
     hydrateSecondaryDestinations,
@@ -777,7 +777,10 @@
         configReload = setTimeout(loadData, 250)
       } else if (msg.type === 'job_cleanup_complete') {
         // Outcome of the background backup-file sweep after delete-with-files (#111).
-        showToast(`Backup files for "${msg.job_name}" deleted`, 'success')
+        const left = [msg.kept && `${msg.kept} kept on Proxmox Backup Server`, msg.not_found && `${msg.not_found} not found there`].filter(Boolean)
+        showToast(left.length
+          ? `Cleanup for "${msg.job_name}" finished: ${left.join(', ')} (see Activity Log)`
+          : `Backup files for "${msg.job_name}" deleted`, left.length ? 'warning' : 'success')
       } else if (msg.type === 'job_cleanup_failed') {
         showToast(`Failed to delete backup files for "${msg.job_name}" – files may remain on storage (see Activity Log)`, 'error')
       }
@@ -1104,7 +1107,7 @@
 
   let deleteDestinations = $derived(jobDestinations(jobs.find((j) => j.id === confirmDelete.id), storageList))
   // Destinations where Proxmox Backup Server keeps the backups of a deleted Job.
-  let serverManagedDeletes = $derived(deleteDestinations.filter((d) => supports(d, 'delete_backups') && !appliesRetention(d)))
+  let serverManagedDeletes = $derived(deleteDestinations.filter(serverManagesRetention))
   let canDeleteJobFiles = $derived(
     deleteDestinations.every((d) => supports(d, 'delete_backups')) &&
     (deleteDestinations.length === 0 || serverManagedDeletes.length < deleteDestinations.length),
@@ -1284,14 +1287,15 @@
   })
   // What the selected Destinations do not support (#1123).
   let formDestinations = $derived(jobDestinations(form, storageList))
-  // Destinations of the form where Vault deletes or verifies nothing itself.
   // The Destinations of the form that encrypt with a PBS keyfile of their own (#1126).
   const keyfileNames = $derived(formDestinations.filter(hasKeyfile).map((d) => d.name).join(', '))
   const usesPassphrase = $derived(formDestinations.length === 0 || formDestinations.some((d) => supports(d, 'encryption')))
   const noEncryption = $derived(formDestinations.map((d) => [d.name, encryptionRefusal(d)]).find(([, why]) => why)?.join(' '))
+  // The Destinations of the form that lack an action, to say so.
   const namesWithout = (action) => formDestinations.filter((d) => !supports(d, action)).map((d) => d.name).join(', ')
   let noRetentionNames = $derived(formDestinations.filter((d) => !appliesRetention(d)).map((d) => d.name).join(', '))
   let unverifiedNames = $derived(namesWithout('verification'))
+  let nothingToVerify = $derived(!anySupports(formDestinations, 'verification'))
   let alwaysFullNames = $derived(namesWithout('incremental'))
   let undrilledNames = $derived(namesWithout('restore_drills'))
   let destinationProblem = $derived(jobRefusal(form, storageList))
@@ -2470,7 +2474,8 @@
                 <div class="flex items-start gap-3">
                   <Switch
                     native
-                    bind:checked={form.verify_backup}
+                    bind:checked={() => form.verify_backup && !nothingToVerify, (on) => (form.verify_backup = on)}
+                    disabled={nothingToVerify}
                     id="job-verify-backup"
                     aria-labelledby="verify-backup-label"
                     aria-describedby={verifyCost ? 'verify-backup-help verify-backup-warning' : 'verify-backup-help'}
@@ -2478,7 +2483,7 @@
                   />
                   <div>
                     <label for="job-verify-backup" id="verify-backup-label" class="block text-sm text-text">Verify backups after writing</label>
-                    <p id="verify-backup-help" class="text-xs text-text-dim mt-0.5">Reads each file back from storage and validates SHA-256 checksums. Adds a small amount of time but ensures backup integrity.{#if unverifiedNames} This does not apply to {unverifiedNames}: run a verify job there instead.{/if}</p>
+                    <p id="verify-backup-help" class="text-xs text-text-dim mt-0.5">Reads each file back from storage and validates SHA-256 checksums. Adds a small amount of time but ensures backup integrity.{#if nothingToVerify} Vault cannot verify backups on {unverifiedNames}: set up a verify job on Proxmox Backup Server instead.{:else if unverifiedNames} This does not apply to {unverifiedNames}: run a verify job there instead.{/if}</p>
                   </div>
                 </div>
                 {#if verifyCost}
