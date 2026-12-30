@@ -301,17 +301,18 @@ Vault can back up folders to a Proxmox Backup Server (PBS) and restore them. Vau
 - If one folder fails, the snapshot has the others and the run is **partial**. If all fail, there is no snapshot.
 - If you cancel a run, the snapshot has the folders that had fully reached PBS. If none had, there is no snapshot.
 - PBS keeps a snapshot only when the run completes it. If the connection to PBS is lost before that, the run has no snapshot on PBS, also not of the folders that were already sent. The other destinations of the Job are not affected. A server that does not respond for 5 minutes counts as lost.
+- You can restore a whole folder, or select single files and folders. Vault shows the file list without downloading the backup, and downloads only the data that it needs for the files you select.
+- You cannot mount a Restore Point from PBS.
 
 **Next to other destinations:**
 
 - PBS always gets the complete folders, so each run with PBS stages every folder in full, also for an incremental or differential Job. Each folder is still read from the source once.
 - Classic destinations keep their Backup Chains: from the same copy, each stores only what changed since its own last Restore Point. This needs extra staging space for the changes.
 - If PBS is offline when a run starts, the run continues without it and reads only the changes, as in a Job without PBS.
-- Vault restores a whole folder. To get a single file, use the PBS web UI.
 
 **What PBS does instead of Vault:**
 
-- **Retention.** Vault does not delete snapshots on PBS, and the retention policy of the Job does not apply. Add a prune job and a garbage collection job in PBS. If PBS removed a snapshot, Vault still lists the Restore Point, and a restore says that the snapshot no longer exists.
+- **Retention.** Vault does not delete snapshots on PBS, and the retention policy of the Job does not apply. Add a prune job and a garbage collection job in PBS. If PBS removed a snapshot, Vault still lists the Restore Point, and the file list and a restore say that the snapshot no longer exists.
 - **Verification.** Add a verify job in PBS. **Verify backups after writing** has no effect there. Scheduled Verification checks the other destinations of the Job, and the Activity Log says that it skips PBS.
 - **Restore Drills.** A drill tests the newest backup on another destination of the Job, and the Activity Log says so. If PBS is the only destination, there are no drills.
 

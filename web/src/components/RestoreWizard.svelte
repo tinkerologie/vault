@@ -577,6 +577,11 @@
     return entry?.errorStatus === 404 || entry?.errorStatus === 424
   }
 
+  // 410: the backup itself is gone, so restoring the whole item fails too (#1120).
+  function isPickerGone(entry) {
+    return entry?.errorStatus === 410
+  }
+
   // Each load is tagged so a slow response that lands after the user changed
   // restore point (which clears or deletes the entry) is dropped instead of
   // filling the picker with the previous point's files.
@@ -2469,12 +2474,17 @@
                             class="px-2.5 py-1 rounded bg-surface-3 hover:bg-surface-4 text-text font-medium cursor-pointer">
                             Retry
                           </button>
-                          <button type="button" onclick={() => updateEntry(item, { error: '', errorStatus: 0, open: false, wholeItem: true })}
-                            class="px-2.5 py-1 rounded bg-surface-3 hover:bg-surface-4 text-text-muted hover:text-text cursor-pointer">
-                            Restore whole item
-                          </button>
+                          {#if !isPickerGone(entry)}
+                            <button type="button" onclick={() => updateEntry(item, { error: '', errorStatus: 0, open: false, wholeItem: true })}
+                              class="px-2.5 py-1 rounded bg-surface-3 hover:bg-surface-4 text-text-muted hover:text-text cursor-pointer">
+                              Restore whole item
+                            </button>
+                          {/if}
                         </span>
                       </div>
+                      {#if isPickerGone(entry)}
+                        <p class="text-xs text-text-muted">This Restore Point cannot restore {item.name}. Choose another Restore Point.</p>
+                      {/if}
                     {:else if !entry.contents}
                       <p class="text-xs text-text-muted">No contents loaded.</p>
                     {:else if emptyContents}
@@ -2518,7 +2528,13 @@
           <p class="text-xs text-danger font-medium">One or more items have 0 files selected. Please select at least one file or remove the item in Step 1.</p>
         {/if}
         {#if unitPendingList}
-          <p class="text-xs text-danger font-medium">Wait for the file list to load, retry it, or choose to restore the whole item.</p>
+          <p class="text-xs text-danger font-medium">
+            {#if unit.items.some(item => isPickerGone(picker.get(itemKey(item))))}
+              The backup of an item no longer exists. Choose another Restore Point.
+            {:else}
+              Wait for the file list to load, retry it, or choose to restore the whole item.
+            {/if}
+          </p>
         {/if}
 
         <!-- Preflight card per unit -->

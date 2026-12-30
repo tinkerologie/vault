@@ -33,6 +33,9 @@ type Decoder struct {
 	headerPos  uint64
 	entryStart uint64
 
+	// Vault patch: what the current entry may still use; see maxEntryContent.
+	entryLeft uint64
+
 	statScratch [40]byte
 	nameScratch []byte
 	drainBuf    [8192]byte
@@ -73,6 +76,7 @@ func NewDecoder(input io.Reader, payloadReader io.Reader) *Decoder {
 		state:        stateBegin,
 		version:      format.FormatVersion1,
 		path:         "/",
+		entryLeft:    maxEntryContent, // Vault patch
 		fixedBuf:     make([]byte, 64),
 	}
 	d.input = &countingReader{reader: input, count: &d.pos}
@@ -323,6 +327,7 @@ func (d *Decoder) handleFilename() (*pxar.Entry, error) {
 }
 
 func (d *Decoder) readEntryFromCurrentHeader() (*pxar.Entry, error) {
+	d.entryLeft = maxEntryContent // Vault patch
 	switch d.header.Type {
 	case format.PXARHardlink:
 		return d.readHardlinkEntry()
@@ -761,6 +766,11 @@ var decoderBufPool = sync.Pool{
 	},
 }
 
+// maxEntryContent bounds the attributes of one entry, the prelude and every
+// other item that is read into memory (Vault patch). The format has no limit for
+// the number of attributes, and none at all for some items.
+const maxEntryContent = 64 << 20
+
 func (d *Decoder) readName() ([]byte, error) {
 	size := d.header.ContentSize()
 	if size == 0 {
@@ -782,6 +792,11 @@ func (d *Decoder) readContent() ([]byte, error) {
 	if size == 0 {
 		return nil, nil
 	}
+	// Vault patch: bound what one entry keeps in memory.
+	if size > d.entryLeft {
+		return nil, fmt.Errorf("the metadata of an entry is too large")
+	}
+	d.entryLeft -= size
 	// For small content that fits in fixedBuf (stat=40, device=16, payload_ref=16, etc.),
 	// read directly and copy out — avoids pool overhead entirely.
 	if size <= 64 {

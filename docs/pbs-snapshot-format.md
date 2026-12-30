@@ -62,6 +62,18 @@ The engine then restores them as from any other Destination, with the same check
 of paths and links. Staging refuses hard links, special files, links in the root,
 and two entries for one staged file.
 
+### Reading a part of an archive
+
+`<archive>.mpxar.didx` lists every file, with the place of its contents in
+`<archive>.ppxar.didx`. The file picker reads only the first. A restore of some
+files reads the first, and those chunks of the second that hold these files and
+the files in the root of the archive. An archive in the older PXAR v1 format
+(`<archive>.pxar.didx`), which Vault does not write, has both in one stream, so
+listing it reads everything.
+
+A Restore Request binds the checksums that the index of PBS has for both files. If
+the snapshot has other content later, the approval is not valid any more.
+
 ## `vault-manifest.json.blob`
 
 This is the `manifest.json` that every other Destination has, with one more key,

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"slices"
 
 	"github.com/tinkerologie/vault/internal/db"
@@ -42,42 +41,45 @@ func openPBSSnapshot(ctx context.Context, dest db.StorageDestination, rp db.Rest
 	return server, snapshot, record, nil
 }
 
-// stagePBSItem fills tmpDir with the staged files of one item of any type.
-func (r *Runner) stagePBSItem(ctx context.Context, dest db.StorageDestination, rp db.RestorePoint, itemName, tmpDir string, phaseStart, phaseEnd int, reporter restoreProgressReporter) error {
-	server, snapshot, record, err := openPBSSnapshot(ctx, dest, rp)
+// stagePBSItem fills tmpDir with the staged files of one item of any type, or
+// with what withPBSSelection asks for. reviewed is what an operator approved:
+// anything else in the snapshot is an error. It is nil for a direct restore.
+func (r *Runner) stagePBSItem(ctx context.Context, dest db.StorageDestination, rp db.RestorePoint, itemName, tmpDir string, phaseStart, phaseEnd int, reporter restoreProgressReporter, reviewed []storage.FileInfo) error {
+	item, err := openPBSItem(ctx, dest, rp, itemName, reporter.ItemType)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = server.Close() }()
-	defer snapshot.Close()
-	item, found := record.Item(itemName, reporter.ItemType)
-	if !found {
-		return fmt.Errorf("the snapshot of restore point %d does not hold %q", rp.ID, itemName)
+	defer item.close()
+	if reviewed != nil {
+		if stored, err := item.objects(); err != nil || !slices.Equal(stored, reviewed) {
+			return errors.Join(ErrReviewedRestoreChanged, err)
+		}
 	}
-	archive, err := snapshot.OpenArchive(ctx, item.Archive)
-	if errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("the snapshot no longer holds the archive %s of %q", item.Archive, itemName)
-	}
+	archive, err := item.open(ctx)
 	if err != nil {
-		return fmt.Errorf("opening the archive of %q: %w", itemName, server.Explain(err))
+		return err
+	}
+	pick, size, err := item.pickFiles(ctx, archive)
+	if err != nil {
+		return item.explain("reading", err)
 	}
 
 	r.reportRestoreProgress(reporter, phaseStart, "Preparing restore data")
 	r.runLog(reporter.RunID, runLogLevelInfo,
-		fmt.Sprintf("Downloading %s: archive=%s, size=%s", itemName, item.Archive, format.Bytes(float64(item.Size))),
-		map[string]any{"item_name": itemName, "archive": item.Archive, "size_bytes": item.Size})
+		fmt.Sprintf("Downloading %s: archive=%s, size=%s", itemName, item.Archive, format.Bytes(float64(size))),
+		map[string]any{"item_name": itemName, "archive": item.Archive, "size_bytes": size})
 	var done int64
 	due := everySecond()
-	err = stageArchive(ctx, archive, tmpDir, func(n int64) {
+	err = stageArchive(ctx, archive, tmpDir, pick, func(n int64) {
 		done += n
-		engine.ReportDetail(ctx, itemName, engine.ProgressDetail{Phase: engine.PhaseTransferring, BytesDone: min(done, item.Size), BytesTotal: item.Size})
+		engine.ReportDetail(ctx, itemName, engine.ProgressDetail{Phase: engine.PhaseTransferring, BytesDone: min(done, size), BytesTotal: size})
 		if due() {
-			r.reportRestoreProgress(reporter, scaleRestorePhaseProgress(phaseStart, phaseEnd, done, item.Size), "Downloading")
+			r.reportRestoreProgress(reporter, scaleRestorePhaseProgress(phaseStart, phaseEnd, done, size), "Downloading")
 		}
 	})
 	storage.DiagStatsFrom(ctx).AddBytesRead(done)
 	if err != nil {
-		return fmt.Errorf("downloading %q: %w", itemName, server.Explain(err))
+		return item.explain("downloading", err)
 	}
 	r.reportRestoreProgress(reporter, phaseEnd, "Restore data ready")
 	return nil
