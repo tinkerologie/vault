@@ -150,7 +150,7 @@ func normalFingerprint(s string) string {
 
 // keyOpener returns a function that opens the keyfile once, when a session or a
 // check first needs it. Without a keyfile it returns nil. It is a function for
-// the same reason as Client.authorize: printing a Client cannot show the key.
+// the same reason as Client.login: printing a Client cannot show the key.
 func keyOpener(raw, passphrase string) (func() (*key, error), error) {
 	if raw == "" {
 		if passphrase != "" {
@@ -203,19 +203,33 @@ func (k *key) encode(dst, data []byte) ([]byte, error) {
 	return datastore.EncodeEncryptedBlob(dst, data, k.crypt, true)
 }
 
-// decode opens a chunk or a blob. What must be encrypted and is not, or the
-// other way round, is refused.
+// decode opens a blob. What must be encrypted and is not, or the other way
+// round, is refused.
 func (k *key) decode(raw []byte) ([]byte, error) {
+	return k.open(raw, datastore.DecodeBlob, datastore.DecodeEncryptedBlob)
+}
+
+// decodeChunk opens a chunk that must hold exactly size bytes. It does not use
+// more memory for one that lies about it.
+func (k *key) decodeChunk(raw []byte, size int) ([]byte, error) {
+	return k.open(raw,
+		func(_, raw []byte) ([]byte, error) { return datastore.DecodeSizedBlob(raw, nil, size) },
+		func(_, raw []byte, cc *datastore.CryptConfig) ([]byte, error) {
+			return datastore.DecodeSizedBlob(raw, cc, size)
+		})
+}
+
+func (k *key) open(raw []byte, plain func(dst, raw []byte) ([]byte, error), sealed func(dst, raw []byte, cc *datastore.CryptConfig) ([]byte, error)) ([]byte, error) {
 	encrypted := len(raw) >= 8 && datastore.IsEncryptedMagic([8]byte(raw[:8]))
 	switch {
 	case k == nil && encrypted:
 		return nil, ErrEncrypted
 	case k == nil:
-		return datastore.DecodeBlob(nil, raw)
+		return plain(nil, raw)
 	case !encrypted:
 		return nil, fmt.Errorf("%w: a part of it is not encrypted", ErrTampered)
 	}
-	data, err := datastore.DecodeEncryptedBlob(nil, raw, k.crypt)
+	data, err := sealed(nil, raw, k.crypt)
 	if err != nil {
 		return nil, fmt.Errorf("%w: a part of it cannot be decrypted: %w", ErrTampered, err)
 	}

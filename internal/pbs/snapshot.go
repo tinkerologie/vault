@@ -29,6 +29,9 @@ import (
 // maxEncodedBlob is the largest blob with the largest header.
 const maxEncodedBlob = datastore.MaxBlobSize + datastore.EncryptedBlobHeaderSize
 
+// maxChunk is the largest chunk that PBS accepts.
+const maxChunk = 16 << 20
+
 // maxPath bounds a path in an archive. Linux programs open paths up to 4096 bytes.
 // Folders nested without end would make each path longer than the one before.
 const maxPath = 64 << 10
@@ -221,7 +224,7 @@ func (s *Snapshot) openIndex(ctx context.Context, file string) (*index, error) {
 		return nil, fmt.Errorf("%s does not match the PBS manifest", file)
 	}
 	for i := range idx.Count() {
-		if c, _ := idx.ChunkInfo(i); c.End <= c.Start || c.End-c.Start > datastore.MaxBlobSize {
+		if c, _ := idx.ChunkInfo(i); c.End <= c.Start || c.End-c.Start > maxChunk {
 			return nil, fmt.Errorf("%s is damaged", file)
 		}
 	}
@@ -323,7 +326,7 @@ func (a *Archive) walk(ctx context.Context, some bool, fn func(e Entry, content 
 	payload := &payloadStream{open: func() (*chunkReader, error) { return a.contents(ctx) }, some: some}
 	for {
 		raw, err := dec.Next()
-		if errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		if err == io.EOF { //nolint:errorlint // only the end of the root folder gives it unwrapped; a cut stream does not
 			return nil
 		}
 		if cause := context.Cause(ctx); cause != nil {
@@ -563,15 +566,15 @@ func (r *chunkReader) use(i int) *fetchedChunk {
 // fetchChunk downloads one chunk and proves that it is the right one.
 func (s *Snapshot) fetchChunk(ctx context.Context, info datastore.ChunkInfo, k *key) ([]byte, error) {
 	name := hex.EncodeToString(info.Digest[:])
-	raw, err := s.conn.get(ctx, "chunk", url.Values{"digest": {name}}, maxEncodedBlob, nil)
+	raw, err := s.conn.get(ctx, "chunk", url.Values{"digest": {name}}, maxChunk+datastore.EncryptedBlobHeaderSize, nil)
 	if err != nil {
 		return nil, fmt.Errorf("chunk %s: %w", name, err)
 	}
-	data, err := k.decode(raw)
+	data, err := k.decodeChunk(raw, int(info.End-info.Start)) // openIndex has checked the size
 	if err != nil {
 		return nil, fmt.Errorf("chunk %s: %w", name, err)
 	}
-	if k.digest(data) != info.Digest || uint64(len(data)) != info.End-info.Start {
+	if k.digest(data) != info.Digest {
 		return nil, fmt.Errorf("chunk %s is damaged", name)
 	}
 	return data, nil

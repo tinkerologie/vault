@@ -7,7 +7,8 @@
 // mistake in the library cannot hide in both ends.
 //
 // Like the real server, it lists a snapshot while its session runs, without the
-// manifest, and refuses to remove it.
+// manifest, and refuses to remove it or to open it. One group takes one session
+// at a time.
 package pbstest
 
 import (
@@ -70,6 +71,7 @@ type Server struct {
 	chunks     map[string][]byte // digest in hex to the stored blob
 	uploads    int
 	conns      map[net.Conn]*writer // nil for a reader
+	loseFinish bool
 }
 
 type token struct {
@@ -274,6 +276,14 @@ func (s *Server) DropSessions() {
 	for _, c := range open {
 		_ = c.Close()
 	}
+}
+
+// LoseFinish cuts the connection of the next commit after the snapshot is made,
+// so the client gets no answer.
+func (s *Server) LoseFinish() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loseFinish = true
 }
 
 // refusal is an answer with a status and a text.
@@ -549,6 +559,17 @@ func (s *Server) list(ns, login, call string, q url.Values) []map[string]any {
 	return rows
 }
 
+// running reports whether an open backup session that match accepts writes to a
+// group. The caller holds mu.
+func (s *Server) running(key groupKey, match func(*writer) bool) bool {
+	for _, b := range s.conns {
+		if b != nil && b.key == key && !s.committed(b) && match(b) {
+			return true
+		}
+	}
+	return false
+}
+
 // committed reports whether a backup session made its snapshot. The caller holds mu.
 func (s *Server) committed(b *writer) bool {
 	g := s.groups[b.key]
@@ -600,6 +621,14 @@ func (s *Server) upgrade(w http.ResponseWriter, r *http.Request, kind, login str
 			return
 		}
 		value, err := handler(r)
+		s.mu.Lock()
+		lose := s.loseFinish && err == nil && r.URL.Path == "/finish"
+		s.loseFinish = s.loseFinish && !lose
+		s.mu.Unlock()
+		if lose {
+			_ = conn.Close()
+			return
+		}
 		reply(w, value, err)
 	})}
 	_ = server.Serve(&oneConn{conn: conn}) // returns at once; the session goes on
@@ -646,13 +675,19 @@ func (s *Server) startSession(kind, login string, role Role, q url.Values) (func
 		if role == NoAccess || store != s.Datastore {
 			return nil, nil, bad("no permissions on /datastore/%s", store)
 		}
-		if g == nil {
+		if g == nil && !s.running(key, func(*writer) bool { return true }) {
 			return nil, nil, bad(`unable to read "/store/x/owner" - No such file or directory (os error 2)`)
+		}
+		if g == nil {
+			g = &group{owner: login}
 		}
 		if !owns(login, g.owner) {
 			return nil, nil, bad("backup owner check failed!")
 		}
 		snap := g.snapshots[at]
+		if s.running(key, func(b *writer) bool { return b.at == at }) {
+			return nil, nil, bad(`while reading snapshot "%s/%s/%d"`, key.kind, key.id, at)
+		}
 		if snap == nil {
 			return nil, nil, bad(`snapshot "%s/%s/%d" does not exist.`, key.kind, key.id, at)
 		}
@@ -663,6 +698,9 @@ func (s *Server) startSession(kind, login string, role Role, q url.Values) (func
 	}
 	if !s.namespaces[key.ns] {
 		return nil, nil, &refusal{http.StatusNotFound, "namespace not found"}
+	}
+	if s.running(key, func(*writer) bool { return true }) {
+		return nil, nil, bad(`unable to acquire backup group lock "/run/x" while creating locked backup group "%s/%s"`, key.kind, key.id)
 	}
 	b := &writer{
 		s: s, key: key, at: at, login: login,

@@ -318,7 +318,7 @@ func (d *Decoder) handleFilename() (*pxar.Entry, error) {
 	d.resetPath()
 	d.pushPath(string(data))
 
-	h, err := d.readHeader()
+	h, err := d.readHeaderRequired() // Vault patch: was readHeader, so a cut here looked like the end
 	if err != nil {
 		return nil, err
 	}
@@ -771,6 +771,10 @@ var decoderBufPool = sync.Pool{
 // the number of attributes, and none at all for some items.
 const maxEntryContent = 64 << 20
 
+// itemCost is what an item counts beside its content (Vault patch): a slice
+// header, a list entry and the smallest allocation.
+const itemCost = 64
+
 func (d *Decoder) readName() ([]byte, error) {
 	size := d.header.ContentSize()
 	if size == 0 {
@@ -789,14 +793,14 @@ func (d *Decoder) readName() ([]byte, error) {
 
 func (d *Decoder) readContent() ([]byte, error) {
 	size := d.header.ContentSize()
+	// Vault patch: bound what one entry keeps in memory.
+	if d.entryLeft < itemCost || size > d.entryLeft-itemCost {
+		return nil, fmt.Errorf("the metadata of an entry is too large")
+	}
+	d.entryLeft -= itemCost + size
 	if size == 0 {
 		return nil, nil
 	}
-	// Vault patch: bound what one entry keeps in memory.
-	if size > d.entryLeft {
-		return nil, fmt.Errorf("the metadata of an entry is too large")
-	}
-	d.entryLeft -= size
 	// For small content that fits in fixedBuf (stat=40, device=16, payload_ref=16, etc.),
 	// read directly and copy out — avoids pool overhead entirely.
 	if size <= 64 {

@@ -58,9 +58,23 @@ type Backup struct {
 	closed bool
 }
 
-// settleTimeout bounds a request that must be answered even after a cancel. It
-// is a variable for the tests.
+// settleTimeout is how long a cancel waits for a request that must be answered.
+// It is a variable for the tests.
 var settleTimeout = 30 * time.Second
+
+// outlive returns a context that ends settleTimeout after ctx. While ctx is
+// live, only the idle limit of the session ends a request.
+func outlive(ctx context.Context) (context.Context, context.CancelFunc) {
+	out, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(ctx, func() {
+		select {
+		case <-out.Done():
+		case <-time.After(settleTimeout):
+			cancel(fmt.Errorf("Proxmox Backup Server did not answer within %s after a cancel", settleTimeout)) //nolint:staticcheck // a name
+		}
+	})
+	return out, func() { stop(); cancel(nil) }
+}
 
 type digest = [sha256.Size]byte
 
@@ -230,8 +244,8 @@ func (b *Backup) fileInfo(name string, size int64, sum digest) datastore.BackupF
 
 // Commit makes the snapshot visible with everything that was delivered, and
 // closes the session. It returns ErrNoArchive when no archive was delivered.
-// After any error the snapshot does not exist, except when the connection
-// failed while PBS answered: then only a listing can tell.
+// After any error the snapshot does not exist, except after ErrCommitUnclear:
+// then [Client.Committed] can tell.
 func (b *Backup) Commit(ctx context.Context) error {
 	defer b.Close()
 	b.mu.Lock()
@@ -271,9 +285,34 @@ func (b *Backup) Commit(ctx context.Context) error {
 		return fmt.Errorf("storing the PBS manifest: %w", err)
 	}
 	if err := b.conn.post(ctx, http.MethodPost, "finish", nil, nil, "", nil); err != nil {
+		if refused := (*ServerError)(nil); !errors.As(err, &refused) {
+			err = fmt.Errorf("%w: %w", ErrCommitUnclear, err)
+		}
 		return fmt.Errorf("committing the snapshot: %w", err)
 	}
 	return nil
+}
+
+// Committed reports whether the snapshot of a backup session exists, after a
+// Commit that ended with ErrCommitUnclear. It asks until the server has ended
+// that session, or ctx ends: PBS refuses to open a snapshot whose session runs,
+// and removes it when that session ends without a commit.
+func (c *Client) Committed(ctx context.Context, ref Ref) (bool, error) {
+	for {
+		s, err := c.OpenSnapshot(ctx, ref)
+		if err == nil {
+			s.Close()
+			return true, nil
+		}
+		if errors.Is(err, ErrSnapshotMissing) {
+			return false, nil
+		}
+		select {
+		case <-ctx.Done():
+			return false, err
+		case <-time.After(time.Second):
+		}
+	}
 }
 
 // Close ends the session. Without a Commit, PBS removes the snapshot. It is
@@ -322,11 +361,16 @@ type chunkJob struct {
 	done   chan struct{}
 }
 
-// chunkBuffers holds chunk and blob buffers of up to 16 MiB.
-var chunkBuffers = sync.Pool{New: func() any { return new([]byte) }}
+// Buffers of up to 16 MiB. The HTTP client can still hold the body of a request
+// for a moment after its answer, so an encoded chunk never becomes a buffer for
+// readable data.
+var (
+	plainBuffers   = sync.Pool{New: func() any { return new([]byte) }}
+	encodedBuffers = sync.Pool{New: func() any { return new([]byte) }}
+)
 
-func newChunkBuffer() *[]byte {
-	buf := chunkBuffers.Get().(*[]byte)
+func emptyBuffer(from *sync.Pool) *[]byte {
+	buf := from.Get().(*[]byte)
 	*buf = (*buf)[:0]
 	return buf
 }
@@ -341,7 +385,7 @@ func (b *Backup) openIndex(ctx context.Context, cancel context.CancelCauseFunc, 
 	w := &indexWriter{
 		b: b, ctx: ctx, cancel: cancel, name: file,
 		scan: buzhash.NewScanner(buzhash.DefaultConfig()),
-		buf:  newChunkBuffer(),
+		buf:  emptyBuffer(&plainBuffers),
 		jobs: make(chan *chunkJob, appendBatch),
 		done: make(chan struct{}),
 		csum: sha256.New(),
@@ -362,7 +406,7 @@ func (b *Backup) settle(ctx context.Context, method, path string, q url.Values, 
 	if err := b.failure(); err != nil {
 		return err
 	}
-	ctx, stop := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
+	ctx, stop := outlive(ctx)
 	defer stop()
 	contentType := ""
 	if body != nil {
@@ -443,11 +487,11 @@ func (w *indexWriter) emit() error {
 	}
 	job := &chunkJob{size: len(*w.buf), done: make(chan struct{})}
 	raw := w.buf
-	w.buf = newChunkBuffer()
+	w.buf = emptyBuffer(&plainBuffers)
 	go func() {
 		defer close(job.done)
 		defer func() { <-w.b.slots }()
-		defer chunkBuffers.Put(raw)
+		defer plainBuffers.Put(raw)
 		if job.err = w.deliver(job, *raw); job.err != nil {
 			w.cancel(job.err)
 		}
@@ -493,8 +537,8 @@ func (w *indexWriter) deliver(job *chunkJob, raw []byte) error {
 
 // send uploads one chunk.
 func (w *indexWriter) send(job *chunkJob, raw []byte) error {
-	buf := newChunkBuffer()
-	defer chunkBuffers.Put(buf)
+	buf := emptyBuffer(&encodedBuffers)
+	defer encodedBuffers.Put(buf)
 	blob, err := w.b.key.encode(*buf, raw)
 	if err != nil {
 		return err
@@ -571,11 +615,11 @@ func (w *indexWriter) close(complete bool) error {
 	}
 	close(w.jobs)
 	<-w.done
-	chunkBuffers.Put(w.buf)
+	plainBuffers.Put(w.buf)
 	if w.count == 0 && w.b.failure() == nil {
 		// PBS does not close an index without chunks either. The archive has
 		// failed, so any chunk will do.
-		ctx, stop := context.WithTimeout(context.WithoutCancel(w.ctx), settleTimeout)
+		ctx, stop := outlive(w.ctx)
 		defer stop()
 		w.ctx = ctx
 		job := &chunkJob{size: 1}

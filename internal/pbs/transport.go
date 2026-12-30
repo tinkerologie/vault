@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -24,14 +25,15 @@ import (
 )
 
 const (
-	// connectTimeout bounds the start of a session. PBS can wait for a lock on
-	// the group before it answers.
+	// connectTimeout bounds the start of a session.
 	connectTimeout = 2 * time.Minute
 	// A session is pinged when nothing arrives for this long. The pings keep a
 	// router from forgetting a connection that is idle between two items, and
 	// find a server that is gone.
 	pingInterval = 30 * time.Second
 	pingTimeout  = time.Minute
+	// maxUpgradeAnswer bounds the HTTP/1.1 answer at the start of a session.
+	maxUpgradeAnswer = 64 << 10
 )
 
 // IdleTimeout ends a request of a session when no byte of it moves for this
@@ -177,7 +179,8 @@ func (c *Client) upgrade(ctx context.Context, raw net.Conn, path, protocol strin
 	if err := req.Write(raw); err != nil {
 		return nil, c.connectionError(err)
 	}
-	br := bufio.NewReader(raw)
+	answer := &io.LimitedReader{R: raw, N: maxUpgradeAnswer}
+	br := bufio.NewReader(answer)
 	resp, err := http.ReadResponse(br, req)
 	if err != nil {
 		return nil, c.connectionError(err)
@@ -186,6 +189,8 @@ func (c *Client) upgrade(ctx context.Context, raw net.Conn, path, protocol strin
 		defer resp.Body.Close()
 		return nil, serverError(resp, missing)
 	}
+
+	answer.N = math.MaxInt64
 
 	// From here on the socket speaks HTTP/2. Go's transport calls that
 	// "unencrypted HTTP/2" because the TLS layer is not its own.

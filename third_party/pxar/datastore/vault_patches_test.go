@@ -64,6 +64,39 @@ func TestDecodeBlobRefusesExpansionPastTheLimit(t *testing.T) {
 	}
 }
 
+// Patch 5: a chunk must hold what the index says.
+func TestDecodeSizedBlob(t *testing.T) {
+	cc, err := NewCryptConfig([32]byte{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string][]byte{
+		"compressed": bytes.Repeat([]byte("ab"), 5000), "too small to compress": []byte("abc"),
+	} {
+		plain, err := EncodeCompressedBlob(nil, data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sealed, err := EncodeEncryptedBlob(nil, data, cc, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, blob := range []struct {
+			raw []byte
+			cc  *CryptConfig
+		}{{plain, nil}, {sealed, cc}} {
+			if got, err := DecodeSizedBlob(blob.raw, blob.cc, len(data)); err != nil || !bytes.Equal(got, data) {
+				t.Errorf("%s: %d bytes, %v", name, len(got), err)
+			}
+			for _, size := range []int{0, len(data) - 1, len(data) + 1} {
+				if _, err := DecodeSizedBlob(blob.raw, blob.cc, size); err == nil {
+					t.Errorf("%s: accepted as %d bytes", name, size)
+				}
+			}
+		}
+	}
+}
+
 // Patch 4: the signature covers the text as it was downloaded, and the result
 // holds only what was signed.
 func TestVerifyManifest(t *testing.T) {
