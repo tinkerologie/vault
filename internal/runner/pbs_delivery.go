@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"log"
 	"os"
 	"slices"
 	"strings"
@@ -296,18 +295,28 @@ func (r *Runner) notePBSJobName(ctx context.Context, job db.Job, runID int64, p 
 	}
 }
 
-// dropUnrecordedSnapshot deletes the snapshot of a Job that was deleted between
-// the commit and the record. It reports whether the snapshot is gone.
-func (r *Runner) dropUnrecordedSnapshot(jobID int64, p *pbsDelivery, dest db.StorageDestination) bool {
-	if _, err := r.db.GetJob(jobID); !errors.Is(err, db.ErrNotFound) || !deststore.AppliesRetention(dest) {
+// SetJobFilesDeleted tells the Runner, before a Job is deleted, whether its
+// backups go too. A run that still goes on needs to know.
+func (r *Runner) SetJobFilesDeleted(jobID int64, deleted bool) {
+	if deleted {
+		r.filesDeleted.Store(jobID, true)
+	} else {
+		r.filesDeleted.Delete(jobID)
+	}
+}
+
+// dropUnrecordedSnapshot starts the deletion of the snapshot that rp names, when
+// its Job was deleted with its backups between the commit and the record. The
+// deletion waits for the run and leaves a snapshot that another Restore Point
+// needs, as for every deleted Job. It reports whether it started.
+func (r *Runner) dropUnrecordedSnapshot(job db.Job, dest db.StorageDestination, rp db.RestorePoint) bool {
+	if _, err := r.db.GetJob(job.ID); !errors.Is(err, db.ErrNotFound) || !deststore.AppliesRetention(dest) {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), finalizeManifestTimeout)
-	defer cancel()
-	if err := p.dest.Client.Forget(ctx, p.ref); err != nil {
-		log.Printf("runner: deleting the snapshot %s of the deleted job %d: %s", p.ref, jobID, redactStorageError(p.dest.Explain(err).Error()))
+	if _, wanted := r.filesDeleted.Load(job.ID); !wanted {
 		return false
 	}
+	r.ForgetJobSnapshotsAsync(job.ID, job.Name, dest, []db.RestorePoint{rp})
 	return true
 }
 

@@ -48,6 +48,7 @@ type Runner interface {
 	CancelJob(jobID int64) error
 	CleanupJobStorageAsync(jobID int64, jobName string, dest db.StorageDestination, storagePaths []string)
 	ForgetJobSnapshotsAsync(jobID int64, jobName string, dest db.StorageDestination, points []db.RestorePoint)
+	SetJobFilesDeleted(jobID int64, deleted bool)
 	Broadcast(data map[string]any)
 }
 
@@ -362,6 +363,9 @@ func (i *Intake) Delete(id int64, opts DeleteOptions) (DeleteOutcome, error) {
 		}
 	}
 
+	if i.runner != nil {
+		i.runner.SetJobFilesDeleted(id, opts.DeleteFiles)
+	}
 	pbsPoints, err := i.db.DeleteJobWithPBSPoints(id)
 	if err != nil {
 		if errors.Is(err, db.ErrApprovedRestoreRunning) {

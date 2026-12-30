@@ -34,6 +34,8 @@ func (f *fakeRunner) CancelJob(jobID int64) error {
 func (f *fakeRunner) ForgetJobSnapshotsAsync(int64, string, db.StorageDestination, []db.RestorePoint) {
 }
 
+func (f *fakeRunner) SetJobFilesDeleted(int64, bool) {}
+
 func (f *fakeRunner) CleanupJobStorageAsync(int64, string, db.StorageDestination, []string) {
 	f.cleanups++
 }

@@ -3,6 +3,7 @@ package jobs_test
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -13,8 +14,13 @@ import (
 )
 
 type recordingCleanupRunner struct {
-	mu       sync.Mutex
-	cleanups map[int64][]string
+	filesDeleted []bool
+	mu           sync.Mutex
+	cleanups     map[int64][]string
+}
+
+func (r *recordingCleanupRunner) SetJobFilesDeleted(_ int64, deleted bool) {
+	r.filesDeleted = append(r.filesDeleted, deleted)
 }
 
 func (r *recordingCleanupRunner) Status() runner.RunStatus { return runner.RunStatus{} }
@@ -345,6 +351,9 @@ func TestDeleteJobWithBackupsOnPBS(t *testing.T) {
 		outcome, err := jobs.New(d, fake, nil, nil, nil).Delete(job, jobs.DeleteOptions{DeleteFiles: true})
 		if err != nil || outcome.CleanupStarted != (tc.want > 0) {
 			t.Errorf("%s: %+v, %v", name, outcome, err)
+		}
+		if !slices.Equal(fake.filesDeleted, []bool{true}) {
+			t.Errorf("%s: the Runner was told %v", name, fake.filesDeleted)
 		}
 		if len(fake.cleanups[byVault]) != tc.want || len(fake.cleanups[byPBS]) != 0 || len(fake.cleanups[empty]) != 0 {
 			t.Errorf("%s: cleanups = %v", name, fake.cleanups)

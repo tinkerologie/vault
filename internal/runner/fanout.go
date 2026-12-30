@@ -2222,8 +2222,8 @@ func (p *fanoutRun) recordRestorePoint(t *fanoutTarget, record db.RestorePointRe
 		log.Printf("runner: failed to create restore point for run %d dest %d: %v", runID, t.dest.ID, err)
 		t.status = "failed"
 		t.errMsg = redactStorageError(fmt.Sprintf("recording restore point: %v", err))
-		if t.pbs != nil && r.dropUnrecordedSnapshot(job.ID, t.pbs, t.dest) {
-			t.errMsg = errJobDeleted.Error()
+		if t.pbs != nil && r.dropUnrecordedSnapshot(job, t.dest, rp) {
+			t.errMsg = "the Job was deleted with its backups during the run, so Vault also deletes the snapshot of this run"
 		} else if t.pbs != nil {
 			t.errMsg += fmt.Sprintf(". The snapshot %s is complete on Proxmox Backup Server: import it on the Storage page, or delete it there", t.pbs.ref)
 		}

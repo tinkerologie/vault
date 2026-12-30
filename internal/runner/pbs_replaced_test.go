@@ -55,14 +55,15 @@ func TestPBSReplacedSnapshotIsRefused(t *testing.T) {
 // A Job is deleted while its run delivers, or between the commit and the record.
 func TestPBSJobDeletedDuringItsRun(t *testing.T) {
 	for name, tc := range map[string]struct {
-		during  string
-		byVault bool
-		left    int
+		during             string
+		byVault, withFiles bool
+		left               int
 	}{
-		"before the commit":                 {"dynamic_close", true, 0},
-		"before the commit, managed by PBS": {"dynamic_close", false, 0},
-		"before the record":                 {"finish", true, 0},
-		"before the record, managed by PBS": {"finish", false, 1},
+		"before the commit":                  {during: "dynamic_close", byVault: true, withFiles: true},
+		"before the commit, managed by PBS":  {during: "dynamic_close"},
+		"before the record":                  {during: "finish", byVault: true, withFiles: true},
+		"before the record, keeps the files": {during: "finish", byVault: true, left: 1},
+		"before the record, managed by PBS":  {during: "finish", withFiles: true, left: 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			srv := pbstest.New(t)
@@ -74,6 +75,7 @@ func TestPBSJobDeletedDuringItsRun(t *testing.T) {
 			srv.SetHook(func(_ http.ResponseWriter, r *http.Request) bool {
 				if filepath.Base(r.URL.Path) == tc.during && !deleted {
 					deleted = true
+					f.r.SetJobFilesDeleted(f.jobID, tc.withFiles)
 					if err := f.d.DeleteJob(f.jobID); err != nil {
 						t.Error(err)
 					}
@@ -81,10 +83,48 @@ func TestPBSJobDeletedDuringItsRun(t *testing.T) {
 				return false
 			})
 			f.r.RunJob(f.jobID)
+			f.r.WaitForBackgroundWork()
 			srv.SetHook(nil)
 			if snapshots, _ := f.group(); !deleted || len(snapshots) != tc.left {
 				t.Errorf("deleted = %v, snapshots = %+v, want %d", deleted, snapshots, tc.left)
 			}
 		})
+	}
+}
+
+// Meanwhile, an import made a Restore Point of the snapshot that has no record.
+func TestPBSUnrecordedSnapshotThatWasImportedStays(t *testing.T) {
+	f := newPBSFixture(t, pbsServer(t), "docs")
+	f.managedByVault()
+	f.run()
+	job, err := f.d.GetJob(f.jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unrecorded := f.points()[0]
+	imported := unrecorded
+	imported.JobID = f.id(f.d.CreateJob(db.Job{Name: "Imported", StorageDestID: f.dest.ID}))
+	imported.JobRunID = f.id(f.d.CreateJobRun(db.JobRun{JobID: imported.JobID, Status: "completed"}))
+	importedID := f.id(f.d.CreateRestorePoint(imported))
+	f.r.SetJobFilesDeleted(f.jobID, true)
+	if err := f.d.DeleteJob(f.jobID); err != nil {
+		t.Fatal(err)
+	}
+	unrecorded.ID = 0
+	drop := func() {
+		t.Helper()
+		if !f.r.dropUnrecordedSnapshot(job, f.dest, unrecorded) {
+			t.Error("no cleanup was started")
+		}
+		f.r.WaitForBackgroundWork()
+	}
+	if drop(); !f.exists(f.snapshot(unrecorded)) {
+		t.Error("the snapshot of an imported Restore Point was deleted")
+	}
+	if err := f.d.DeleteRestorePoint(importedID); err != nil {
+		t.Fatal(err)
+	}
+	if drop(); f.exists(f.snapshot(unrecorded)) {
+		t.Error("the snapshot is still there")
 	}
 }

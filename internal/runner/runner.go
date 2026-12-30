@@ -205,6 +205,9 @@ type Runner struct {
 	// for this Runner (e.g. in unit tests that don't need it).
 	evaluator anomalyEnqueuer
 
+	// filesDeleted holds the IDs of the Jobs that were deleted with their backups.
+	filesDeleted sync.Map
+
 	// containerLister optionally overrides container discovery for tests.
 	// When nil, engine.NewContainerHandler().ListItems() is used.
 	containerLister func() ([]engine.BackupItem, error)
