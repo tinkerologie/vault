@@ -225,4 +225,15 @@ func TestJobAdvisoriesUnencryptedSecondaryFlash(t *testing.T) {
 	if len(adv) != 1 || adv[0].Code != AdvisoryFlashUnencrypted {
 		t.Fatalf("expected flash_unencrypted_destination advisory for unencrypted secondary, got %+v", adv)
 	}
+
+	// A PBS keyfile encrypts what every Job stores (#1126).
+	for config, want := range map[string]int{`{}`: 1, `{"encryption_key":"{}"}`: 0} {
+		id, err := d.CreateStorageDestination(db.StorageDestination{Name: "pbs" + config, Type: "pbs", Config: config})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if adv := JobAdvisories(d, db.Job{StorageDestID: id, Encryption: "none"}, items); len(adv) != want {
+			t.Errorf("PBS with %s: %+v", config, adv)
+		}
+	}
 }

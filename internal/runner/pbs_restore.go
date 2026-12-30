@@ -37,10 +37,10 @@ func openPBSSnapshot(ctx context.Context, dest db.StorageDestination, rp db.Rest
 		return nil, nil, record, err
 	}
 	ref := pbs.Ref{Group: pbs.Group{Namespace: record.Namespace, Type: record.BackupType, ID: record.BackupID}, Time: record.BackupTime}
-	snapshot, err := server.Client.OpenSnapshot(ctx, ref)
+	snapshot, err := server.OpenSnapshot(ctx, ref, record.KeyFingerprint)
 	if err != nil {
 		_ = server.Close()
-		return nil, nil, record, fmt.Errorf("opening the snapshot %s: %w", ref, server.Explain(err))
+		return nil, nil, record, fmt.Errorf("opening the snapshot %s: %w", ref, err)
 	}
 	return server, snapshot, record, nil
 }
@@ -98,12 +98,16 @@ func (r *Runner) stagePBSItem(ctx context.Context, dest db.StorageDestination, r
 func (r *Runner) checkPBSPoint(ctx context.Context, dest db.StorageDestination, _ db.Job, rp db.RestorePoint, opts PreflightRestoreOptions) (checks []PreflightCheck, reachable bool) {
 	reach := PreflightCheck{ID: "reachable", Label: "Storage reachable", Status: "ok", Detail: dest.Name}
 	present := PreflightCheck{ID: "present", Label: "Backup present on storage", Status: "fail"}
+	decrypt := PreflightCheck{ID: "decryptable", Label: "Decryptable", Status: "skip", Detail: "backup is not encrypted"}
 	server, snapshot, record, err := openPBSSnapshot(ctx, dest, rp)
 	_, recorded, recordErr := rp.PBSSnapshot()
 	switch {
 	case err == nil:
 		defer func() { _ = server.Close() }()
 		defer snapshot.Close()
+	case errors.Is(err, pbs.ErrEncrypted), errors.Is(err, pbs.ErrWrongKey), errors.Is(err, pbs.ErrTampered):
+		decrypt.Status, decrypt.Detail = "fail", redactStorageError(err.Error())
+		return []PreflightCheck{decrypt}, true
 	case recorded && recordErr == nil && !errors.Is(err, pbs.ErrSnapshotMissing) && !errors.Is(err, pbs.ErrOwner):
 		reach.Status, reach.Detail = "fail", redactStorageError(err.Error())
 		return []PreflightCheck{reach}, false
@@ -127,7 +131,10 @@ func (r *Runner) checkPBSPoint(ctx context.Context, dest db.StorageDestination, 
 		}
 	}
 	present.Status, present.Detail = "ok", fmt.Sprintf("snapshot with %d archive%s", len(stored), plural(len(stored)))
-	return []PreflightCheck{reach, present, {ID: "decryptable", Label: "Decryptable", Status: "skip", Detail: "backup is not encrypted"}}, true
+	if record.KeyFingerprint != "" {
+		decrypt.Status, decrypt.Detail = "ok", "opened with the PBS keyfile of the Destination"
+	}
+	return []PreflightCheck{reach, present, decrypt}, true
 }
 
 // openSavedPBSContainers is openSavedContainers for a PBS Destination.

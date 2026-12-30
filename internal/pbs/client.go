@@ -50,6 +50,11 @@ type Config struct {
 	// is set, only that certificate is accepted. When it is empty, the system's
 	// certificate authorities decide.
 	Fingerprint string
+	// Keyfile is the content of a PBS keyfile. With it, every new snapshot is
+	// encrypted and signed, and encrypted ones can be read. Empty means none.
+	Keyfile string `json:"-"`
+	// KeyPassphrase opens a keyfile that is protected by one.
+	KeyPassphrase string `json:"-"`
 }
 
 // String leaves out the secret.
@@ -70,6 +75,8 @@ type Client struct {
 	// the kind of login, and a function so that printing a Client cannot show
 	// the secret.
 	authorize func(context.Context, http.Header) error
+	// key opens the keyfile. It returns nil when there is none.
+	key func() (*key, error)
 }
 
 var (
@@ -78,7 +85,8 @@ var (
 	hostName  = regexp.MustCompile(`^[A-Za-z0-9._:%-]+$`)
 )
 
-// New checks cfg and returns a client. It does not connect.
+// New checks cfg and returns a client. It does not connect, and does not open
+// the keyfile: KeyFingerprint does that, and so does the start of a session.
 func New(cfg Config) (*Client, error) {
 	host := strings.TrimSuffix(strings.TrimPrefix(cfg.Host, "["), "]")
 	port := cmp.Or(cfg.Port, DefaultPort)
@@ -98,6 +106,10 @@ func New(cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	openKey, err := keyOpener(cfg.Keyfile, cfg.KeyPassphrase)
+	if err != nil {
+		return nil, err
+	}
 	login := "PBSAPIToken " + cfg.TokenID + ":" + url.PathEscape(cfg.TokenSecret)
 	return &Client{
 		addr:      net.JoinHostPort(host, strconv.Itoa(port)),
@@ -113,6 +125,7 @@ func New(cfg Config) (*Client, error) {
 			h.Set("Authorization", login)
 			return nil
 		},
+		key: openKey,
 	}, nil
 }
 

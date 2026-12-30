@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"os"
@@ -18,14 +19,28 @@ import (
 	"github.com/tinkerologie/vault/internal/pbsdest"
 )
 
-func TestRestoreRequestForPBS(t *testing.T) { restoreRequestForPBS(t, pbstest.New(t)) }
+func TestRestoreRequestForPBS(t *testing.T) {
+	for _, encrypted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("encrypted=%t", encrypted), func(t *testing.T) { restoreRequestForPBS(t, pbstest.New(t), encrypted) })
+	}
+}
 
-func TestLiveRestoreRequestForPBS(t *testing.T) { restoreRequestForPBS(t, livePBS(t)) }
+func TestLiveRestoreRequestForPBS(t *testing.T) {
+	for _, encrypted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("encrypted=%t", encrypted), func(t *testing.T) { restoreRequestForPBS(t, livePBS(t), encrypted) })
+	}
+}
 
 // An AI agent's Restore Request for a point on PBS runs only after approval, and
 // only for the content that the operator saw (#1120, ADR 0009).
-func restoreRequestForPBS(t *testing.T, pbsServer *pbstest.Server) {
+func restoreRequestForPBS(t *testing.T, pbsServer *pbstest.Server, encrypted bool) {
+	keyfile, fingerprint, protection := "", "", "none"
+	if encrypted {
+		keyfile, fingerprint = pbstest.Keyfile(t, "none", "")
+		protection = db.EncryptionKeyfile
+	}
 	config, _ := json.Marshal(pbsdest.PBSConfig{
+		EncryptionKey: keyfile, EncryptionKeyFingerprint: fingerprint,
 		Host: pbsServer.Host, Port: pbsServer.Port, Datastore: pbsServer.Datastore,
 		TokenID: pbsServer.TokenID, TokenSecret: pbsServer.TokenSecret, Fingerprint: pbsServer.Fingerprint,
 	})
@@ -85,13 +100,14 @@ func restoreRequestForPBS(t *testing.T, pbsServer *pbstest.Server) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := database.Exec("UPDATE jobs SET storage_dest_id = ? WHERE id = ?", id, job); err != nil {
+			if _, err := database.Exec("UPDATE jobs SET storage_dest_id = ?, encryption = ? WHERE id = ?", id, map[bool]string{true: "age", false: "none"}[encrypted], job); err != nil {
 				t.Fatal(err)
 			}
 			metadata, _ := json.Marshal(map[string]any{
+				"encryption": protection,
 				"item_sizes": map[string]int{"archive": 20},
 				"pbs": db.PBSSnapshot{
-					Version: 1, ServerID: "request-1a2b3c4d", ServerName: "request", BackupType: "host", BackupID: ref.ID, BackupTime: ref.Time,
+					Version: 1, ServerID: "request-1a2b3c4d", ServerName: "request", BackupType: "host", BackupID: ref.ID, BackupTime: ref.Time, KeyFingerprint: fingerprint,
 					Items: []db.PBSItem{{Name: "archive", Type: "folder", Archive: "folder-archive", Size: 20}},
 				},
 			})

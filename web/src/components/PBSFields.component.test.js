@@ -50,6 +50,7 @@ describe('Proxmox Backup Server destination', () => {
     expect(sent(api.createStorage)).toEqual({
       host: 'pbs.example.com', port: 8007, datastore: 'store', namespace: 'unraid',
       token_id: 'vault@pbs!unraid', token_secret: 'typed', fingerprint: '', bandwidth_limit_mbps: 0,
+      encryption_key: '', encryption_key_passphrase: '',
     })
   })
 
@@ -99,6 +100,63 @@ describe('Proxmox Backup Server destination', () => {
       await type('API token ID', 'vault@pbs!unraid')
       expect(screen.queryByTestId('token-changed')).toBeNull()
     })
+
+  describe('keyfile (#1126)', () => {
+    const FINGERPRINT = 'b2:c3'
+    const keyfile = (kdf) => JSON.stringify({ kdf, data: 'bW9jaw==', fingerprint: FINGERPRINT })
+    const pick = (content, name = 'encryption-key.json') =>
+      fireEvent.change(screen.getByLabelText(/^(Import|Replace) keyfile$/), { target: { files: [new File([content], name)] } })
+    const withKey = (extra) => ({ ...saved, config: JSON.stringify({ ...JSON.parse(saved.config), encryption_key: MARKER, encryption_key_fingerprint: 'a1:a1', ...extra }) })
+    const save = async () => {
+      await click('Save')
+      await waitFor(() => expect(api.updateStorage).toHaveBeenCalled())
+      return sent(api.updateStorage, 1)
+    }
+
+    it('imports one, asks for its passphrase only when it has one, and says to keep a copy', async () => {
+      render(StorageForm, { props: { initial: saved, submitLabel: 'Save' } })
+      expect(screen.queryByText(/Keep a copy of the keyfile/)).toBeNull()
+      await pick(keyfile(null))
+      expect(await screen.findByText('Keyfile ready to save.')).toBeTruthy()
+      expect(screen.getByTestId('keyfile-fingerprint').textContent).toBe(FINGERPRINT)
+      expect(screen.getByText(/Keep a copy of the keyfile/)).toBeTruthy()
+      expect(screen.queryByLabelText('Keyfile passphrase')).toBeNull()
+
+      await pick(keyfile({ Scrypt: {} }))
+      await fireEvent.input(await screen.findByLabelText('Keyfile passphrase'), { target: { value: 'pass' } })
+      expect(await save()).toMatchObject({ encryption_key: keyfile({ Scrypt: {} }), encryption_key_passphrase: 'pass' })
+    })
+
+    it.each([['hello'], ['{}'], ['{"data":"x"}'], [' '.repeat(20_000)]])('refuses a file that is no keyfile', async (content) => {
+      render(StorageForm, { props: { initial: withKey(), submitLabel: 'Save' } })
+      await pick(content, 'notes.txt')
+      expect((await screen.findByRole('alert')).textContent).toContain('notes.txt is not a PBS keyfile')
+      expect((await save()).encryption_key).toBe(MARKER)
+    })
+
+    it('keeps the saved one, and takes another passphrase for it', async () => {
+      render(StorageForm, { props: { initial: withKey({ encryption_key_passphrase: MARKER }), submitLabel: 'Save' } })
+      expect(screen.getByText('Keyfile saved.')).toBeTruthy()
+      expect(screen.getByTestId('keyfile-fingerprint').textContent).toBe('a1:a1')
+      expect(screen.getByLabelText('Keyfile passphrase').placeholder).toBe('Saved')
+      expect(await save()).toMatchObject({ encryption_key: MARKER, encryption_key_passphrase: MARKER })
+    })
+
+    it('does not use the saved passphrase for another keyfile', async () => {
+      render(StorageForm, { props: { initial: withKey({ encryption_key_passphrase: MARKER }), submitLabel: 'Save' } })
+      await pick(keyfile(null))
+      await screen.findByText('Keyfile ready to save.')
+      expect(await save()).toMatchObject({ encryption_key: keyfile(null), encryption_key_passphrase: '' })
+    })
+
+    it('removes it', async () => {
+      render(StorageForm, { props: { initial: withKey(), submitLabel: 'Save' } })
+      await click('Remove keyfile')
+      expect(screen.queryByTestId('keyfile-fingerprint')).toBeNull()
+      expect(document.activeElement).toBe(screen.getByLabelText('Import keyfile'))
+      expect((await save()).encryption_key).toBe('')
+    })
+  })
 
   it('is not offered when connecting to existing backups', () => {
     render(StorageForm, { props: { recovery: true } })

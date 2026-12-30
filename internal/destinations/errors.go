@@ -3,6 +3,8 @@ package destinations
 import (
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 )
 
 // ValidationError reports caller-supplied input that Destination Intake
@@ -46,6 +48,35 @@ var ErrLocationEmptying = errors.New("the backup files in this location are bein
 
 // ErrNoRunner is returned when there is no Runner to delete backup files.
 var ErrNoRunner = errors.New("runner not configured")
+
+// KeyfileInUseError refuses to remove or replace the PBS keyfile of a Destination
+// (#1126). Its message is safe to show to the caller.
+type KeyfileInUseError struct {
+	// Jobs are the encrypted Jobs that use the Destination.
+	Jobs []string
+	// RestorePoints counts those that cannot be restored without their keyfile.
+	RestorePoints int
+}
+
+func (e *KeyfileInUseError) Error() string {
+	var why []string
+	if n := len(e.Jobs); n > 0 {
+		names := make([]string, min(n, 5))
+		for i := range names {
+			names[i] = strconv.Quote(e.Jobs[i])
+		}
+		list := strings.Join(names, ", ")
+		if n > len(names) {
+			list += fmt.Sprintf(" and %d more", n-len(names))
+		}
+		why = append(why, "these encrypted Jobs use the Destination: "+list)
+	}
+	if e.RestorePoints > 0 {
+		why = append(why, fmt.Sprintf("%d Restore Point(s) can only be restored with their own keyfile", e.RestorePoints))
+	}
+	return "the PBS keyfile cannot be removed or replaced, because " + strings.Join(why, ", and ") +
+		". To use another keyfile, add a second Proxmox Backup Server Destination"
+}
 
 // InUseError refuses to delete a Destination that Jobs use as their Primary or
 // that still holds Restore Points (#857). SecondaryJobs alone do not refuse it.

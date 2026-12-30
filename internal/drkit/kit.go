@@ -222,6 +222,11 @@ func recoverySteps(kit Kit) []string {
 	if kit.Server.BackupPassphraseConfigured {
 		steps = append(steps, "Enter your Backup Passphrase when Vault asks for it. It is not in this kit.")
 	}
+	for _, d := range kit.Destinations {
+		if key := stringDetail(d.Details, "encryption_key_fingerprint"); key != "" {
+			steps = append(steps, fmt.Sprintf("Import the PBS keyfile with the fingerprint %s in the Destination %q. Without it, nothing can be restored from there. The keyfile and its passphrase are not in this kit: use the copy that you keep outside the server.", key, d.Name))
+		}
+	}
 	if kit.hasAlertingSecrets() {
 		steps = append(steps, "Re-enter Notification Channel secrets and Dead Man's Switch push URLs marked "+SecretPlaceholder+" under Settings → Notifications and each Job's settings so alerting stays active.")
 	}

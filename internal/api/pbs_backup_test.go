@@ -68,7 +68,7 @@ func pbsBackupThroughTheAPI(t *testing.T, pbsServer *pbstest.Server) {
 	item := map[string]any{"item_type": "folder", "item_name": "docs", "settings": `{"path":"/mnt/user/docs"}`}
 	job := map[string]any{"name": "Documents", "storage_dest_id": dest, "retention_count": 1, "items": []any{item}}
 	for change, want := range map[string]string{
-		`"encryption":"age"`:                "Jobs encrypted with the Backup Passphrase",
+		`"encryption":"age"`:                "has no PBS keyfile",
 		`"backup_type_chain":"incremental"`: "incremental and differential backups",
 		`"verify_schedule":"0 1 * * *"`:     "Verification by Vault",
 	} {

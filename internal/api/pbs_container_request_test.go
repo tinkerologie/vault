@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"os"
@@ -20,17 +21,27 @@ import (
 )
 
 func TestContainerRestoreRequestForPBS(t *testing.T) {
-	containerRestoreRequestForPBS(t, pbstest.New(t))
+	for _, encrypted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("encrypted=%t", encrypted), func(t *testing.T) { containerRestoreRequestForPBS(t, pbstest.New(t), encrypted) })
+	}
 }
 
 func TestLiveContainerRestoreRequestForPBS(t *testing.T) {
-	containerRestoreRequestForPBS(t, livePBS(t))
+	for _, encrypted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("encrypted=%t", encrypted), func(t *testing.T) { containerRestoreRequestForPBS(t, livePBS(t), encrypted) })
+	}
 }
 
 // An AI agent's Restore Request for a container on PBS shows the operator what it
 // does, runs only after approval, and only with the reviewed content (#1124).
-func containerRestoreRequestForPBS(t *testing.T, pbsServer *pbstest.Server) {
+func containerRestoreRequestForPBS(t *testing.T, pbsServer *pbstest.Server, encrypted bool) {
+	keyfile, fingerprint, protection := "", "", "none"
+	if encrypted {
+		keyfile, fingerprint = pbstest.Keyfile(t, "none", "")
+		protection = db.EncryptionKeyfile
+	}
 	config, _ := json.Marshal(pbsdest.PBSConfig{
+		EncryptionKey: keyfile, EncryptionKeyFingerprint: fingerprint,
 		Host: pbsServer.Host, Port: pbsServer.Port, Datastore: pbsServer.Datastore,
 		TokenID: pbsServer.TokenID, TokenSecret: pbsServer.TokenSecret, Fingerprint: pbsServer.Fingerprint,
 	})
@@ -99,9 +110,10 @@ func containerRestoreRequestForPBS(t *testing.T, pbsServer *pbstest.Server) {
 				t.Fatal(err)
 			}
 			metadata, _ := json.Marshal(map[string]any{
+				"encryption": protection,
 				"item_sizes": map[string]int{"web": 20}, "item_types": map[string]string{"web": "container"}, "imported": name == "privileged",
 				"pbs": db.PBSSnapshot{
-					Version: 1, ServerID: "container-1a2b3c4d", ServerName: "request", BackupType: "host", BackupID: ref.ID, BackupTime: ref.Time,
+					Version: 1, ServerID: "container-1a2b3c4d", ServerName: "request", BackupType: "host", BackupID: ref.ID, BackupTime: ref.Time, KeyFingerprint: fingerprint,
 					Items: []db.PBSItem{{Name: "web", Type: "container", Archive: "container-web", Size: 20}},
 				},
 			})

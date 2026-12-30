@@ -3,6 +3,7 @@ package deststore
 import (
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/tinkerologie/vault/internal/db"
@@ -22,7 +23,7 @@ func TestPBSRefusesEachNeedOfAJob(t *testing.T) {
 		{ItemType: "other"},
 	}
 	want := []destsupport.Action{
-		destsupport.Primary, destsupport.Encryption, destsupport.BackupContainers,
+		destsupport.Primary, destsupport.BackupContainers,
 		destsupport.BackupContainers, destsupport.BackupVMs, destsupport.BackupFolders, destsupport.BackupPlugins,
 		destsupport.BackupZFS, destsupport.BackupFlash,
 	}
@@ -42,14 +43,14 @@ func TestPBSRefusesEachNeedOfAJob(t *testing.T) {
 	if err := CheckTarget(pbs, false, db.Job{}, []db.JobItem{{ItemType: "folder"}, {ItemType: "container"}}); err != nil {
 		t.Errorf("a Job with a folder and a container: %v", err)
 	}
-	refused(t, CheckTarget(pbs, false, job, items), destsupport.Encryption)
+	refused(t, CheckTarget(pbs, false, job, items), destsupport.BackupVMs)
 	refused(t, CheckTarget(pbs, false, db.Job{}, items), destsupport.BackupVMs)
 	refused(t, CheckTarget(pbs, false, db.Job{}, []db.JobItem{{ItemType: "folder"}, flashItem}), destsupport.BackupFlash)
 	// Next to other Destinations it refuses the same.
 	if err := CheckTarget(pbs, true, db.Job{}, []db.JobItem{{ItemType: "folder"}}); err != nil {
 		t.Errorf("a Secondary for a folder: %v", err)
 	}
-	refused(t, CheckTarget(pbs, true, job, items), destsupport.Encryption)
+	refused(t, CheckTarget(pbs, true, job, items), destsupport.BackupVMs)
 	refused(t, CheckTarget(pbs, true, db.Job{}, []db.JobItem{{ItemType: "folder"}, {ItemType: "vm"}}), destsupport.BackupVMs)
 	refused(t, CheckTarget(pbs, true, db.Job{}, []db.JobItem{{ItemType: "folder"}, {ItemType: "zfs"}}), destsupport.BackupZFS)
 	for action, job := range map[destsupport.Action]db.Job{
@@ -58,6 +59,37 @@ func TestPBSRefusesEachNeedOfAJob(t *testing.T) {
 		destsupport.RestoreDrills:      {DrillSchedule: "0 1 * * *"},
 	} {
 		refused(t, CheckOptions(job, []db.StorageDestination{pbs}), action)
+	}
+}
+
+// An encrypted Job needs the Backup Passphrase or a keyfile of the Destination
+// (#1126).
+func TestEncryptedJobNeedsEncryptionOnTheDestination(t *testing.T) {
+	job := db.Job{Encryption: "age"}
+	const config = `{"host":"pbs.example","encryption_key":"{}","encryption_key_fingerprint":"aa"}`
+	for name, dest := range map[string]db.StorageDestination{
+		"file storage":       {Type: "local"},
+		"PBS with a keyfile": {Type: "pbs", Config: config},
+	} {
+		if err := CheckTarget(dest, false, job, nil); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	bare := db.StorageDestination{Name: "Backup Server", Type: "pbs", Config: `{"host":"pbs.example"}`}
+	err := CheckTarget(bare, false, job, nil)
+	refused(t, err, destsupport.Encryption)
+	if missing, ok := errors.AsType[*KeyfileMissingError](err); !ok || !strings.Contains(missing.Error(), `"Backup Server" has no PBS keyfile`) {
+		t.Errorf("without a keyfile: %v", err)
+	}
+	refusedType(t, CheckEncryption(db.StorageDestination{Type: "nothing"}, job), "nothing", destsupport.Encryption)
+	if err := CheckTarget(bare, false, db.Job{Encryption: "none"}, nil); err != nil {
+		t.Errorf("a Job without encryption: %v", err)
+	}
+	if got := KeyFingerprint(db.StorageDestination{Type: "pbs", Config: config}); got != "aa" {
+		t.Errorf("fingerprint = %q", got)
+	}
+	if got := KeyFingerprint(db.StorageDestination{Type: "local", Config: config}); got != "" {
+		t.Errorf("a local Destination has the key %q", got)
 	}
 }
 
@@ -80,7 +112,7 @@ func TestPBSIsNotFileStorage(t *testing.T) {
 	Close(conn)
 }
 
-func TestConnectAndValidateConfig(t *testing.T) {
+func TestConnectAndCheckConfig(t *testing.T) {
 	local := db.StorageDestination{Type: "local", Config: `{"path":"` + t.TempDir() + `"}`}
 	conn, err := Connect(local)
 	if err != nil {
@@ -90,15 +122,15 @@ func TestConnectAndValidateConfig(t *testing.T) {
 		t.Error(err)
 	}
 	Close(conn)
-	if err := ValidateConfig(local); err != nil {
-		t.Error(err)
+	if out, err := CheckConfig(local, ""); err != nil || out != local.Config {
+		t.Error(out, err)
 	}
 	for _, bad := range []db.StorageDestination{{Type: "pbs", Config: `{}`}, {Type: "local", Config: `{}`}} {
 		if conn, err := Connect(bad); err == nil || conn != nil {
 			t.Errorf("Connect(%s) = %v, %v", bad.Type, conn, err)
 		}
-		if err := ValidateConfig(bad); err == nil {
-			t.Errorf("ValidateConfig accepted an empty %s config", bad.Type)
+		if _, err := CheckConfig(bad, ""); err == nil {
+			t.Errorf("CheckConfig accepted an empty %s config", bad.Type)
 		}
 	}
 	_, err = Connect(db.StorageDestination{Type: "nothing"})

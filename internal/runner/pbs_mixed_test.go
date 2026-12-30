@@ -87,11 +87,23 @@ func (f *pbsFixture) last(dest db.StorageDestination) db.RestorePoint {
 	return rp
 }
 
+// mixedPassphrase is the Backup Passphrase of the encrypted Jobs in these tests.
+const mixedPassphrase = "only for this test"
+
+// passphraseFor returns what a restore of rp has to be given: nothing on PBS,
+// where the keyfile of the Destination opens it.
+func passphraseFor(rp db.RestorePoint) string {
+	if strings.Contains(rp.Metadata, `"encryption":"age"`) {
+		return mixedPassphrase
+	}
+	return ""
+}
+
 // restores checks that a Restore Point gives back what the source folder holds.
 func (f *pbsFixture) restores(rp db.RestorePoint, item string) {
 	f.t.Helper()
 	dest := filepath.Join(f.t.TempDir(), "restored")
-	if err := f.r.RestoreItem(rp, item, "folder", dest, ""); err != nil {
+	if err := f.r.RestoreItem(rp, item, "folder", dest, passphraseFor(rp)); err != nil {
 		f.t.Fatalf("restoring %s from Restore Point %d (%s): %v", item, rp.ID, rp.BackupType, err)
 	}
 	if got, want := tree(f.t, dest), tree(f.t, f.source(item)); got != want {
@@ -107,7 +119,7 @@ func (f *pbsFixture) stored(rp db.RestorePoint, dest db.StorageDestination, item
 		f.t.Fatal(err)
 	}
 	defer storage.CloseAdapter(adapter)
-	idx, ok := f.r.readItemSidecar(adapter, rp, item, ".index.json", "")
+	idx, ok := f.r.readItemSidecar(adapter, rp, item, ".index.json", passphraseFor(rp))
 	if !ok {
 		f.t.Fatalf("Restore Point %d has no index of %s", rp.ID, item)
 	}
@@ -133,68 +145,99 @@ func age(t *testing.T, path string, by time.Duration) {
 func TestPBSNextToClassicKeepsTheBackupChain(t *testing.T) {
 	for _, chain := range []string{"incremental", "differential"} {
 		for _, classicIsPrimary := range []bool{true, false} {
-			t.Run(chain+map[bool]string{true: "/PBS Secondary", false: "/PBS Primary"}[classicIsPrimary], func(t *testing.T) {
-				f := newPBSFixture(t, pbsServer(t), "docs")
-				classic := f.addDest("Local", false, classicIsPrimary)
-				job := f.job()
-				job.BackupTypeChain = chain
-				if err := f.d.UpdateJob(job); err != nil {
-					t.Fatal(err)
+			for _, encrypted := range []bool{false, true} {
+				if encrypted && classicIsPrimary != (chain == "incremental") {
+					continue // the Backup Passphrase makes each case slow: one for each chain
 				}
-				f.write("docs/sub/changed.txt", "one")
-				f.write("docs/sub/deleted.txt", "gone later")
-				f.write("docs/mode.txt", "same content")
-				for _, name := range []string{"first.txt", "sub/changed.txt", "sub/deleted.txt", "mode.txt"} {
-					age(t, f.source("docs/"+name), time.Hour)
-				}
-				f.completed()
-				full := f.last(classic)
-				if full.BackupType != "full" {
-					t.Fatalf("first Restore Point = %+v", full)
-				}
-
-				f.write("docs/sub/changed.txt", "two")
-				f.write("docs/copied.txt", "new, with an old time")
-				age(t, f.source("docs/copied.txt"), 48*time.Hour)
-				if err := os.Remove(f.source("docs/sub/deleted.txt")); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Chmod(f.source("docs/mode.txt"), 0o600); err != nil {
-					t.Fatal(err)
-				}
-				run := f.completed()
-				second := f.last(classic)
-				if second.BackupType != chain || second.ParentRestorePointID != full.ID {
-					t.Errorf("second Restore Point = %s with parent %d, want %s with %d\n%s", second.BackupType, second.ParentRestorePointID, chain, full.ID, f.runLog(run.ID))
-				}
-				if got, want := f.stored(second, classic, "docs"), []string{"copied.txt", "mode.txt", "sub/changed.txt"}; !slices.Equal(got, want) {
-					t.Errorf("the second step holds %v, want %v", got, want)
-				}
-				if second.SizeBytes >= full.SizeBytes+1000 || second.SizeBytes == 0 {
-					t.Errorf("sizes: full %d, second %d", full.SizeBytes, second.SizeBytes)
-				}
-				f.restores(second, "docs")
-				f.restores(f.last(f.dest), "docs")
-				if rp := f.last(f.dest); rp.BackupType != "full" || rp.ParentRestorePointID != 0 {
-					t.Errorf("PBS Restore Point = %+v", rp)
-				}
-
-				// The third step builds on the second, whose listing is the newest.
-				f.write("docs/third.txt", "3")
-				f.completed()
-				third := f.last(classic)
-				wantParent := map[string]int64{"incremental": second.ID, "differential": full.ID}[chain]
-				if third.BackupType != chain || third.ParentRestorePointID != wantParent {
-					t.Errorf("third Restore Point = %s with parent %d, want %d", third.BackupType, third.ParentRestorePointID, wantParent)
-				}
-				f.restores(third, "docs")
-				if list, _ := f.group(); len(list) != 3 {
-					t.Errorf("%d snapshots, want 3", len(list))
-				}
-				noStagingLeft(t, f)
-			})
+				name := chain + map[bool]string{true: "/PBS Secondary", false: "/PBS Primary"}[classicIsPrimary] + map[bool]string{true: "/encrypted", false: "/plain"}[encrypted]
+				t.Run(name, func(t *testing.T) { pbsNextToClassicKeepsTheBackupChain(t, chain, classicIsPrimary, encrypted) })
+			}
 		}
 	}
+}
+
+func pbsNextToClassicKeepsTheBackupChain(t *testing.T, chain string, classicIsPrimary, encrypted bool) {
+	f := newPBSFixture(t, pbsServer(t), "docs")
+	classic := f.addDest("Local", false, classicIsPrimary)
+	job := f.job()
+	job.BackupTypeChain = chain
+	if err := f.d.UpdateJob(job); err != nil {
+		t.Fatal(err)
+	}
+	keyFingerprint := ""
+	if encrypted {
+		var file string
+		file, keyFingerprint = pbstest.Keyfile(t, "scrypt", "pass")
+		f.setKeyfile(file, "pass")
+		f.encryptJob()
+		if err := f.d.SetSetting("encryption_passphrase", mixedPassphrase); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.write("docs/sub/changed.txt", "one")
+	f.write("docs/sub/deleted.txt", "gone later")
+	f.write("docs/mode.txt", "same content")
+	for _, name := range []string{"first.txt", "sub/changed.txt", "sub/deleted.txt", "mode.txt"} {
+		age(t, f.source("docs/"+name), time.Hour)
+	}
+	f.completed()
+	full := f.last(classic)
+	if full.BackupType != "full" {
+		t.Fatalf("first Restore Point = %+v", full)
+	}
+
+	f.write("docs/sub/changed.txt", "two")
+	f.write("docs/copied.txt", "new, with an old time")
+	age(t, f.source("docs/copied.txt"), 48*time.Hour)
+	if err := os.Remove(f.source("docs/sub/deleted.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(f.source("docs/mode.txt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run := f.completed()
+	second := f.last(classic)
+	if second.BackupType != chain || second.ParentRestorePointID != full.ID {
+		t.Errorf("second Restore Point = %s with parent %d, want %s with %d\n%s", second.BackupType, second.ParentRestorePointID, chain, full.ID, f.runLog(run.ID))
+	}
+	if got, want := f.stored(second, classic, "docs"), []string{"copied.txt", "mode.txt", "sub/changed.txt"}; !slices.Equal(got, want) {
+		t.Errorf("the second step holds %v, want %v", got, want)
+	}
+	if second.SizeBytes >= full.SizeBytes+1000 || second.SizeBytes == 0 {
+		t.Errorf("sizes: full %d, second %d", full.SizeBytes, second.SizeBytes)
+	}
+	f.restores(second, "docs")
+	f.restores(f.last(f.dest), "docs")
+	// Each Destination has its own protection.
+	wantEncryption := map[string]string{"Local": "none", "Backup Server": "none"}
+	if encrypted {
+		wantEncryption = map[string]string{"Local": "age", "Backup Server": db.EncryptionKeyfile}
+	}
+	for _, dest := range []db.StorageDestination{classic, f.dest} {
+		if rp := f.last(dest); !strings.Contains(rp.Metadata, `"encryption":"`+wantEncryption[dest.Name]+`"`) {
+			t.Errorf("metadata on %s = %s", dest.Name, rp.Metadata)
+		}
+	}
+	if record, _, err := f.last(f.dest).PBSSnapshot(); err != nil || record.KeyFingerprint != keyFingerprint {
+		t.Errorf("record = %+v, %v; want the key %q", record, err, keyFingerprint)
+	}
+	if rp := f.last(f.dest); rp.BackupType != "full" || rp.ParentRestorePointID != 0 {
+		t.Errorf("PBS Restore Point = %+v", rp)
+	}
+
+	// The third step builds on the second, whose listing is the newest.
+	f.write("docs/third.txt", "3")
+	f.completed()
+	third := f.last(classic)
+	wantParent := map[string]int64{"incremental": second.ID, "differential": full.ID}[chain]
+	if third.BackupType != chain || third.ParentRestorePointID != wantParent {
+		t.Errorf("third Restore Point = %s with parent %d, want %d", third.BackupType, third.ParentRestorePointID, wantParent)
+	}
+	f.restores(third, "docs")
+	if list, _ := f.group(); len(list) != 3 {
+		t.Errorf("%d snapshots, want 3", len(list))
+	}
+	noStagingLeft(t, f)
 }
 
 // noStagingLeft fails when a run left something in its staging folder.
@@ -693,12 +736,12 @@ func TestPBSNextToClassicWithoutAComparison(t *testing.T) {
 	noStagingLeft(t, f)
 }
 
-// An encrypted Job cannot reach PBS yet: a run that gets there anyway fails
-// that Destination alone, before it sends anything.
+// An encrypted Job cannot reach PBS without a keyfile: a run that gets there
+// anyway fails that Destination alone, before it sends anything.
 func TestEncryptedRunFailsPBSAlone(t *testing.T) {
 	f := newPBSFixture(t, pbsServer(t), "docs")
 	classic := f.addDest("Local", false, false)
-	if err := f.d.SetSetting("encryption_passphrase", "only for this test"); err != nil {
+	if err := f.d.SetSetting("encryption_passphrase", mixedPassphrase); err != nil {
 		t.Fatal(err)
 	}
 	job := f.job()

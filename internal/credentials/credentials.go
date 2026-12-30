@@ -50,6 +50,9 @@ var maskedKeys = map[string]bool{
 	"private_key":       true,
 	"token":             true,
 	"token_secret":      true, // API token of a PBS Destination
+	// The PBS keyfile of a Destination, and what opens it.
+	"encryption_key":            true,
+	"encryption_key_passphrase": true,
 	// Notification Channel secrets (ADR 0015). A Discord or Slack webhook URL
 	// is itself the credential, so the whole URL is sealed and masked.
 	"webhook_url": true,
@@ -60,6 +63,10 @@ var maskedKeys = map[string]bool{
 	// query (#788), so it is sealed and masked whole like a webhook URL.
 	"push_url": true,
 }
+
+// neverSentKeys are masked keys that stay on this server. Vault uses them, but
+// never sends them, so another host in the config cannot collect them.
+var neverSentKeys = map[string]bool{"encryption_key": true, "encryption_key_passphrase": true}
 
 // sealedKeys are encrypted at rest. The S3 access key is sealed but stays
 // visible in the edit form, which needs it to show who the destination logs in as.
@@ -524,7 +531,7 @@ func mergeEdit(typeChanged bool, destChanged func(in, ex map[string]any) bool, i
 		if !isStr || !isOldStr || old == "" {
 			continue
 		}
-		if s == RedactionMarker && (IsMaskedKey(k) || isSealed(old)) {
+		if s == RedactionMarker && (IsMaskedKey(k) || isSealed(old)) && !neverSentKeys[strings.ToLower(k)] {
 			reusesSecret = true
 		}
 		// The stored URL carries the login. A typed password takes over from it.
