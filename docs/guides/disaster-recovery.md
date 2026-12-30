@@ -160,7 +160,7 @@ A Proxmox Backup Server (PBS) destination holds no copy of the Vault database, s
 **You need:**
 
 - The host, datastore, namespace and certificate fingerprint of the PBS destination. The Disaster Recovery Kit lists them.
-- An API token. The one of the old server is the easiest. If you do not have its secret, create a new token.
+- The API token with its secret, or the user name and password. The login of the old server is the easiest. If you do not have it, create a new token.
 - For encrypted backups: the PBS keyfile, and its passphrase if it has one.
 
 **Steps:**

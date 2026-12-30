@@ -48,16 +48,19 @@ func (r *restSource) get(ctx context.Context, path string, query url.Values, lim
 	if q.Get("file-name") == manifestName {
 		missing = ErrSnapshotMissing // every snapshot has this file
 	}
-	resp, err := r.c.send(ctx, http.MethodGet, path, q, nil, missing)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	raw, err := bounded.ReadAll(resp.Body, limit)
-	if err != nil {
-		return nil, fmt.Errorf("downloading from Proxmox Backup Server: %w", err)
-	}
-	return raw, nil
+	var raw []byte
+	err := r.c.authorized(ctx, func(auth http.Header) error {
+		resp, err := r.c.open(ctx, http.MethodGet, r.c.target(path, q), auth, nil, missing)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if raw, err = bounded.ReadAll(resp.Body, limit); err != nil {
+			return fmt.Errorf("downloading from Proxmox Backup Server: %w", err)
+		}
+		return nil
+	})
+	return raw, err
 }
 
 // Name is the name of the snapshot inside its namespace, as PBS shows it.

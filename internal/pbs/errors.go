@@ -12,8 +12,11 @@ import (
 
 // The causes a caller can act on. Test for them with errors.Is.
 var (
-	// ErrLogin means PBS does not accept the token.
+	// ErrLogin means PBS does not accept the token or the password.
 	ErrLogin = errors.New("login refused by Proxmox Backup Server")
+	// ErrTwoFactor means the password is right, but the user also needs a second
+	// factor, which Vault cannot give.
+	ErrTwoFactor = errors.New("the user of Proxmox Backup Server has two-factor authentication")
 	// ErrCertificate means the server's certificate is not trusted. The error
 	// is a *CertificateError, which holds the fingerprint that was presented.
 	ErrCertificate = errors.New("the Proxmox Backup Server certificate is not trusted")
@@ -59,11 +62,14 @@ type CertificateError struct {
 	// Pinned is true when a configured fingerprint did not match. It is false
 	// when the certificate authorities do not know the certificate.
 	Pinned bool
-	reason string
+	// CustomCA is true when Config.CACert named the authorities.
+	CustomCA bool
+	// Reason says what is wrong with the certificate.
+	Reason string
 }
 
 func (e *CertificateError) Error() string {
-	return fmt.Sprintf("%v: %s (presented fingerprint %s)", ErrCertificate, e.reason, e.Presented)
+	return fmt.Sprintf("%v: %s (presented fingerprint %s)", ErrCertificate, e.Reason, e.Presented)
 }
 
 // Is makes errors.Is(err, ErrCertificate) work.

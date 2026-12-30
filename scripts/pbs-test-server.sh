@@ -66,7 +66,8 @@ fi
 
 if [ ! -s /root/pbs-test.env ]; then
 	$manager datastore create $store /store >/dev/null
-	$manager user create vault@pbs --password "$(head -c 18 /dev/urandom | base64)"
+	password=$(head -c 18 /dev/urandom | base64)
+	$manager user create vault@pbs --password "$password"
 	secret() { $manager user generate-token vault@pbs "$1" | grep -oE '[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}' | head -1; }
 	umask 077
 	{
@@ -78,6 +79,8 @@ if [ ! -s /root/pbs-test.env ]; then
 		echo "export VAULT_PBS_TEST_OTHER_SECRET=$(secret other)"
 		echo "export VAULT_PBS_TEST_NONE_TOKEN='vault@pbs!none'"
 		echo "export VAULT_PBS_TEST_NONE_SECRET=$(secret none)"
+		echo "export VAULT_PBS_TEST_USER=vault@pbs"
+		echo "export VAULT_PBS_TEST_PASSWORD='$password'"
 		echo "export VAULT_PBS_TEST_FINGERPRINT=$($manager cert info | sed -n 's/^Fingerprint (sha256): //p')"
 	} >/root/pbs-test.env.new
 	# A token can use only rights that its user has, too.

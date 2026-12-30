@@ -299,11 +299,19 @@ export const MOCK_PBS_BACKUP = {
 /** The daemon works out the fingerprint of a keyfile, and drops what is empty. */
 function mockPBSConfig(config: Record<string, unknown>): string {
   const { encryption_key: key, encryption_key_passphrase: passphrase, encryption_key_fingerprint: _, ...rest } = config;
+  delete rest[rest.username ? 'token_secret' : 'password']; // the login that is not used
   if (!key) return JSON.stringify(rest);
   return JSON.stringify({
     ...rest, encryption_key: key, ...(passphrase ? { encryption_key_passphrase: passphrase } : {}),
     encryption_key_fingerprint: JSON.parse(String(key)).fingerprint,
   });
+}
+
+/** Restore Points belong to the login that made them, as in pbsdest.OwnerChange (#1130). */
+function ownerWarnings(before: Record<string, unknown>, after: Record<string, unknown>): string[] {
+  const [from, to] = [before, after].map((c) => String(c.username || c.token_id || ''));
+  if (!from || !to || from === to || (!to.includes('!') && from.startsWith(`${to}!`))) return [];
+  return [`The Restore Points of this Destination were made with the login ${from}. Proxmox Backup Server keeps it as the owner of the backup groups, so ${to} cannot use them. Select Change Owner for these groups in Proxmox Backup Server (Datastore, Content), or the next backup fails and the Restore Points cannot be restored.`];
 }
 
 const keyfileInUse = (names: string[]) =>
@@ -1432,11 +1440,12 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
     // Storage CRUD & Operations
     // An unsaved destination's connection test: a local path that doesn't
     // exist fails, as on the daemon. A Proxmox Backup Server without a
-    // fingerprint has a certificate that is not trusted.
+    // certificate setting has a certificate that is not trusted.
     if (path.endsWith('/storage/test') && method === 'POST') {
       let config = '';
-      if (request.postDataJSON()?.type === 'pbs' && !JSON.parse(request.postDataJSON().config).fingerprint) {
-        return route.fulfill({ json: { success: false, error: MOCK_PBS_UNTRUSTED } });
+      if (request.postDataJSON()?.type === 'pbs') {
+        const { fingerprint, ca_cert, insecure_skip_verify } = JSON.parse(request.postDataJSON().config);
+        if (!fingerprint && !ca_cert && !insecure_skip_verify) return route.fulfill({ json: { success: false, error: MOCK_PBS_UNTRUSTED } });
       }
       try { config = String(request.postDataJSON()?.config ?? ''); } catch { /* empty body */ }
       return route.fulfill({
@@ -1731,6 +1740,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
             consecutive_failures: 0, breaker_state: 'closed', breaker_opened_at: undefined,
           });
         }
+        let warnings: string[] = [];
         if (existingStorage.type === 'pbs' && payload.config) {
           // The marker keeps a saved secret, and a keyfile stays while an
           // encrypted Job needs it (#1126).
@@ -1741,10 +1751,11 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
           if (before.encryption_key && after.encryption_key !== before.encryption_key && encrypted.length > 0) {
             return route.fulfill({ status: 409, json: { error: keyfileInUse(encrypted.map((j) => j.name)) } });
           }
+          if (dependentJobs(storageId).restore_point_count > 0) warnings = ownerWarnings(before, after);
           payload.config = mockPBSConfig(after);
         }
         Object.assign(existingStorage, payload);
-        return route.fulfill({ json: daemonStorage(existingStorage as unknown as Record<string, unknown>) });
+        return route.fulfill({ json: { ...daemonStorage(existingStorage as unknown as Record<string, unknown>), warnings } });
       }
 
       if (method === 'DELETE') {

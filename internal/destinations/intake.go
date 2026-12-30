@@ -130,9 +130,10 @@ func (i *Intake) CheckEditable(id int64) error {
 }
 
 // Update applies change to the Destination at id, runs the effects and returns
-// it as saved.
-func (i *Intake) Update(id int64, change Change) (db.StorageDestination, error) {
-	err := i.locked(func(p *probes) error {
+// it as saved. warnings tells the operator what else to do.
+func (i *Intake) Update(id int64, change Change) (saved db.StorageDestination, warnings []string, err error) {
+	err = i.locked(func(p *probes) error {
+		warnings = nil
 		dest, err := i.editable(id)
 		if err != nil {
 			return err
@@ -141,13 +142,20 @@ func (i *Intake) Update(id int64, change Change) (db.StorageDestination, error) 
 		if err := i.apply(p, &dest, change); err != nil {
 			return err
 		}
+		if from, to, moved := deststore.OwnerChange(before, dest); moved {
+			// When the count fails, a warning too many is the safe side.
+			if count, err := i.db.CountRestorePointsByStorageDestID(id); err != nil || count > 0 {
+				warnings = append(warnings, fmt.Sprintf("The Restore Points of this Destination were made with the login %s. Proxmox Backup Server keeps it as the owner of the backup groups, so %s cannot use them. Select Change Owner for these groups in Proxmox Backup Server (Datastore, Content), or the next backup fails and the Restore Points cannot be restored.", from, to))
+			}
+		}
 		return i.save(before, dest)
 	})
 	if err != nil {
-		return db.StorageDestination{}, err
+		return db.StorageDestination{}, nil, err
 	}
 	i.applyEffects()
-	return i.db.GetStorageDestination(id)
+	saved, err = i.db.GetStorageDestination(id)
+	return saved, warnings, err
 }
 
 // save writes a changed Destination. A PBS keyfile that something still needs

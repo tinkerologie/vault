@@ -267,13 +267,17 @@ var FieldDocs = map[string]string{ // #nosec G101 -- values are human-readable d
 	"PBSConfig.Port":                     "Port of the server. The default is 8007.",
 	"PBSConfig.Datastore":                "Name of the datastore.",
 	"PBSConfig.Namespace":                "Optional. An existing namespace in the datastore, such as `unraid/tower`. Empty uses the root. Vault does not create it.",
+	"PBSConfig.Username":                 "User with its realm, such as `vault@pbs`, to log in with a password instead of an API token. A user with two-factor authentication needs a token.",
+	"PBSConfig.Password":                 "Password of the user. Vault stores it encrypted and never shows it.",
+	"PBSConfig.CACert":                   "Certificate of the authority that signed the server certificate, in PEM format. Vault then trusts only this authority. Use at most one of this, the fingerprint and `insecure_skip_verify`.",
+	"PBSConfig.InsecureSkipVerify":       "If true, Vault accepts every server certificate. Whoever controls the network can then read the login and the backups. The default is false.",
 	"PBSConfig.TokenID":                  "API token with its user, such as `vault@pbs!unraid`. The token and its user need the role DatastorePowerUser.",
 	"PBSConfig.TokenSecret":              "Secret of the API token. Vault stores it encrypted and never shows it.",
 	"PBSConfig.Fingerprint":              "SHA-256 fingerprint of the server certificate. Leave it empty if the certificate comes from a trusted authority.",
 	"PBSConfig.EncryptionKey":            "Optional. Content of a PBS keyfile, the JSON file that `proxmox-backup-client key create` makes. With it, Vault encrypts everything it stores here, and an encrypted Job can use the Destination. Vault stores it encrypted and never shows it. Keep a copy outside this server.",
 	"PBSConfig.EncryptionKeyPassphrase":  "Passphrase of the keyfile, if it has one. Vault stores it encrypted and never shows it.",
 	"PBSConfig.EncryptionKeyFingerprint": "Fingerprint of the key in the keyfile. Read-only: Vault works it out when you save.",
-	"PBSConfig.BandwidthLimitMbps":       "Upload speed limit in megabits per second. Vault stores it, but does not apply it yet.",
+	"PBSConfig.BandwidthLimitMbps":       "Speed limit for backups and restores in megabits per second. 0 means no limit.",
 	"PBSConfig.RetentionMode":            "Who deletes old backups: `pbs` (default), the prune jobs of Proxmox Backup Server, or `vault`, the Retention Policy of each Job.",
 
 	// storage.GDriveConfig

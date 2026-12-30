@@ -32,7 +32,7 @@ var pbsCleanupWait = 30 * time.Minute
 
 // Why a snapshot cannot be found now. The operator reads these texts.
 const (
-	pbsGroupMissing = "Proxmox Backup Server shows no backup of this Job. They were all deleted there, or the API token lost its rights, or the Destination now names another server, datastore or namespace."
+	pbsGroupMissing = "Proxmox Backup Server shows no backup of this Job. They were all deleted there, or the login changed or lost its rights, or the Destination now names another server, datastore or namespace."
 	pbsNeverSeen    = "Proxmox Backup Server has other backups of this Job but not this one, and Vault never saw it on the server and datastore that the Destination names now."
 )
 
