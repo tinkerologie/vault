@@ -3798,7 +3798,7 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 				}
 			}
 		}
-		if slices.ContainsFunc(chain, db.RestorePoint.MadeElsewhere) {
+		if chainMadeElsewhere(chain, itemName) {
 			ctx = engine.WithPathFromOtherServer(ctx)
 		}
 		// A chain replay can take its config from any step, so every step has
@@ -3873,6 +3873,30 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 	}
 	settleApprovalsIfNoneApply(ctx, itemType)
 	return r.restoreSinglePoint(ctx, restorePoint, itemName, itemType, destination, passphrase, filePaths, cleanDestination, reporter)
+}
+
+// chainMadeElsewhere reports whether a step of chain that has the item was not made
+// by this server. The other steps give the restore nothing.
+func chainMadeElsewhere(chain []db.RestorePoint, itemName string) bool {
+	return slices.ContainsFunc(chain, func(step db.RestorePoint) bool {
+		return step.MadeElsewhere() && rpContainsItem(step, itemName)
+	})
+}
+
+// itemMadeElsewhere is chainMadeElsewhere for the steps that a restore of the item
+// from rp uses. A chain that is broken is reported by the restore itself.
+func (r *Runner) itemMadeElsewhere(rp db.RestorePoint, itemName string) bool {
+	if rp.MadeElsewhere() {
+		return true
+	}
+	if rp.BackupType != "incremental" && rp.BackupType != "differential" {
+		return false
+	}
+	if _, chunked, err := rp.ItemManifest(itemName); err != nil || chunked {
+		return false // a complete manifest needs no other step
+	}
+	chain, failure := walkRestoreChain(context.Background(), r.db, rp, 0)
+	return failure == nil && chainMadeElsewhere(chain, itemName)
 }
 
 // chainListing reads the effective listing of a chain's newest point, or nil

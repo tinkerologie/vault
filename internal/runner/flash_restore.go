@@ -50,7 +50,7 @@ func (r *Runner) CheckFlashRestoreTarget(rp db.RestorePoint, itemName, itemType,
 
 // checkBootDriveRoot applies flash.CheckBootRootTarget to where a restore
 // writes: destination when set, otherwise a folder item's original path. A
-// folder that this server did not back up also gets
+// folder with a backup step that this server did not make also gets
 // engine.CheckOtherServerFolderTarget.
 func (r *Runner) checkBootDriveRoot(rp db.RestorePoint, itemName, itemType, destination string) error {
 	target := destination
@@ -63,7 +63,7 @@ func (r *Runner) checkBootDriveRoot(rp db.RestorePoint, itemName, itemType, dest
 	if err := flash.CheckBootRootTarget(target); err != nil {
 		return err
 	}
-	if rp.MadeElsewhere() && target != "" && (itemType == "folder" || destination == "") {
+	if target != "" && (itemType == "folder" || destination == "") && r.itemMadeElsewhere(rp, itemName) {
 		return engine.CheckOtherServerFolderTarget(target)
 	}
 	return nil

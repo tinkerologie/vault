@@ -3,6 +3,7 @@ package runner
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -75,6 +76,61 @@ func TestFolderOfAnImportedBackupAvoidsSystemLocations(t *testing.T) {
 			}
 			if _, err := os.Stat(filepath.Join(target, "changed.txt")); err != nil {
 				t.Error(err)
+			}
+		})
+	}
+}
+
+// A backup of this server can continue an imported Backup Chain. Then only the steps
+// that have the folder count, for the pre-flight check as for the restore.
+func TestFolderOfAMixedChain(t *testing.T) {
+	for name, tc := range map[string]struct {
+		imported string // metadata of the imported full backup
+		refused  bool
+	}{
+		"imported step has the folder":            {`{"imported":true,"item_sizes":{"src":1,"other":1}}`, true},
+		"imported step may have the folder":       {`{"imported":true}`, true},
+		"imported step is from before the folder": {`{"imported":true,"item_sizes":{"other":1}}`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, d := newTestRunner(t)
+			jobID, err := d.CreateJob(db.Job{Name: "mixed"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := d.AddJobItem(db.JobItem{JobID: jobID, ItemType: "folder", ItemName: "src", Settings: `{"path":"/opt/zz"}`}); err != nil {
+				t.Fatal(err)
+			}
+			run, err := d.CreateJobRun(db.JobRun{JobID: jobID, Status: "completed"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var parent int64
+			var rp db.RestorePoint
+			for i, metadata := range []string{tc.imported, `{"item_sizes":{"src":1}}`, `{"item_sizes":{"src":1}}`} {
+				rp = db.RestorePoint{JobRunID: run, JobID: jobID, BackupType: "incremental", StoragePath: fmt.Sprintf("mixed/%d", i), Metadata: metadata, ParentRestorePointID: parent}
+				if i == 0 {
+					rp.BackupType = "full"
+				}
+				if rp.ID, err = d.CreateRestorePoint(rp); err != nil {
+					t.Fatal(err)
+				}
+				parent = rp.ID
+			}
+			if err := r.checkBootDriveRoot(rp, "src", "folder", ""); (err != nil) != tc.refused {
+				t.Errorf("the check before a restore gave %v", err)
+			}
+			_, found := r.checkFlashPreflight(rp, PreflightRestoreOptions{Items: []string{"src"}, ItemTypes: map[string]string{"src": "folder"}})
+			if found != tc.refused {
+				t.Errorf("the pre-flight check refused: %v", found)
+			}
+			chain, failure := walkRestoreChain(t.Context(), d, rp, 0)
+			if failure != nil || chainMadeElsewhere(chain, "src") != tc.refused {
+				t.Errorf("the restore refuses: %v, %v", !tc.refused, failure)
+			}
+			rp.Metadata = `{"item_sizes":{"src":1},"item_manifests":{"src":"` + strings.Repeat("ab", 32) + `"}}`
+			if r.itemMadeElsewhere(rp, "src") {
+				t.Error("a complete manifest of this server counts as imported")
 			}
 		})
 	}
