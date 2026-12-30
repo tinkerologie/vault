@@ -2274,6 +2274,7 @@
             bind:enabled={form.container_image_digest_only}
             hasClassicDestination={jobDestinationModes.hasClassic}
             allDedupDestinations={jobDestinationModes.allDedup}
+            hasPBSDestination={jobDestinationModes.hasPBS}
           />
         {/if}
 

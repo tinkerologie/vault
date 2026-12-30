@@ -142,6 +142,8 @@ type VolumeManifestEntry struct {
 	RootMode uint32 `json:"root_mode,omitempty"`
 	RootUID  int    `json:"root_uid,omitempty"`
 	RootGID  int    `json:"root_gid,omitempty"`
+	// RootModTime is zero in backups from before it was recorded.
+	RootModTime time.Time `json:"root_mod_time,omitzero"`
 }
 
 // LeftOut reports whether the backup skipped the mount on purpose, rather than
@@ -1672,6 +1674,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 			if srcInfo.IsDir() {
 				entry.RootMode = recordedMode(srcInfo)
 				entry.RootUID, entry.RootGID = fileOwner(srcInfo)
+				entry.RootModTime = srcInfo.ModTime().UTC()
 				volExclusions := mapExclusionsToVolume(exclusions, mount.Destination)
 
 				// Replace the volume's SQLite databases with verified
@@ -1698,6 +1701,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 					volSkipped[i] = filepath.Join(mount.Source, volSkipped[i])
 				}
 				recordSkippedFiles(result, volSkipped)
+				recordSpecialFiles(volCtx, result, mount.Source)
 
 				if len(volExclusions) > 0 {
 					entry.ExcludedPaths = volExclusions
@@ -2307,6 +2311,7 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 				return fmt.Errorf("restoring volume %s: %w", targetPath, err)
 			}
 			applyVolumeRootMeta(targetPath, savedEntry.RootMode, savedEntry.RootUID, savedEntry.RootGID)
+			applyModTimeFromTime(targetPath, savedEntry.RootModTime)
 			if len(volIncludes) == 0 {
 				inspect.restored.add(mount.Destination)
 			}
@@ -4415,6 +4420,7 @@ func tarDirectoryReporting(ctx context.Context, srcDir, destPath string, exclusi
 		// Skip special file types that tar cannot archive (sockets, devices, pipes).
 		if info.Mode()&(os.ModeSocket|os.ModeCharDevice|os.ModeDevice|os.ModeNamedPipe) != 0 {
 			log.Printf("engine: skipping special file %s (mode %s)", rel, info.Mode().String())
+			itemProgressFrom(ctx).addSpecial(rel)
 			return nil
 		}
 
@@ -4548,6 +4554,7 @@ func tarDirectoryFilteredReporting(ctx context.Context, srcDir, destPath string,
 		// Skip special file types that tar cannot archive (sockets, devices, pipes).
 		if info.Mode()&(os.ModeSocket|os.ModeCharDevice|os.ModeDevice|os.ModeNamedPipe) != 0 {
 			log.Printf("engine: skipping special file %s (mode %s)", rel, info.Mode().String())
+			itemProgressFrom(ctx).addSpecial(rel)
 			return nil
 		}
 
