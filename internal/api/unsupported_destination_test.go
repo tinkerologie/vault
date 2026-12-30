@@ -80,7 +80,7 @@ func refusedByEveryEndpoint(t *testing.T, typ string) {
 		{"Secondary", "POST", "/api/v1/jobs", jobBody(local, fmt.Sprintf(`,"secondary_destinations":[{"storage_dest_id":%d}]`, bare)), 0, destsupport.Secondary},
 		{"Replication Source", "POST", "/api/v1/replication", fmt.Sprintf(`{"name":"r","url":"http://192.0.2.1:24085","storage_dest_id":%d}`, bare), 422, destsupport.Replication},
 	} {
-		if typ == "pbs" && slices.Contains([]string{"connection test", "unsaved connection test", "new Destination", "capacity", "Primary", "contents"}, tc.name) {
+		if typ == "pbs" && slices.Contains([]string{"connection test", "unsaved connection test", "new Destination", "capacity", "Primary", "Secondary", "contents"}, tc.name) {
 			continue // it supports these
 		}
 		t.Run(tc.name, func(t *testing.T) {

@@ -6,6 +6,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"strconv"
 )
 
 // ListingSuffix is appended to an archive path to derive the effective-listing
@@ -84,17 +85,7 @@ func writeEffectiveListing(srcPath, archivePath string, exclusions, skipped []st
 		if info.Mode()&(os.ModeSocket|os.ModeCharDevice|os.ModeDevice|os.ModeNamedPipe) != 0 {
 			return nil
 		}
-		entry := TarIndexEntry{
-			Path:      slashRel,
-			Size:      info.Size(),
-			Mode:      listingMode(info),
-			ModTime:   listingModTime(info),
-			IsDir:     info.IsDir(),
-			IsSymlink: info.Mode()&os.ModeSymlink != 0,
-		}
-		if uid, gid := fileOwner(info); uid >= 0 && gid >= 0 {
-			entry.UID, entry.GID = &uid, &gid
-		}
+		entry := listingEntry(slashRel, info)
 		idx.Files = append(idx.Files, entry)
 		if _, snap := snapshots[slashRel]; snap && !info.IsDir() {
 			idx.Files[len(idx.Files)-1].SQLiteSnapshot = true
@@ -138,6 +129,22 @@ const (
 	rootAccessListing     = "/root-access-recorded"
 )
 
+// listingEntry describes a path as an effective listing records it.
+func listingEntry(rel string, info os.FileInfo) TarIndexEntry {
+	entry := TarIndexEntry{
+		Path:      rel,
+		Size:      info.Size(),
+		Mode:      listingMode(info),
+		ModTime:   listingModTime(info),
+		IsDir:     info.IsDir(),
+		IsSymlink: info.Mode()&os.ModeSymlink != 0,
+	}
+	if uid, gid := fileOwner(info); uid >= 0 && gid >= 0 {
+		entry.UID, entry.GID = &uid, &gid
+	}
+	return entry
+}
+
 func listingMode(info os.FileInfo) string {
 	return fmt.Sprintf("%04o", recordedMode(info))
 }
@@ -168,24 +175,35 @@ func VolumeRootAccess(mode uint32, uid, gid int) []string {
 // v2026.12.00 did not, and of a directory they recorded only the permissions:
 // those are compared here, and the mode of a file in parentHolds.
 func accessChanged(prev map[string]struct{}, rel string, info os.FileInfo) bool {
+	if _, held := prev[rel]; !held && rel != "." {
+		return false
+	}
+	return entryAccessChanged(prev, listingEntry(rel, info))
+}
+
+// entryAccessChanged is accessChanged for a path that a listing describes.
+func entryAccessChanged(prev map[string]struct{}, e TarIndexEntry) bool {
 	recorded := accessRecordedListing
-	if rel == "." {
+	if e.Path == "." {
 		recorded = rootAccessListing
-	} else if _, held := prev[rel]; !held {
+	} else if _, held := prev[e.Path]; !held {
 		return false
 	}
 	if _, ok := prev[recorded]; !ok {
-		if _, earlier := prev[unmarkedLinksListing]; !earlier || !info.IsDir() || rel == "." {
+		if _, earlier := prev[unmarkedLinksListing]; !earlier || !e.IsDir || e.Path == "." {
 			return false
 		}
-		_, same := prev[accessListingEntry(rel, fmt.Sprintf("%04o", info.Mode().Perm()), -1, -1)]
+		mode, err := strconv.ParseUint(e.Mode, 8, 32)
+		if err != nil {
+			return true
+		}
+		_, same := prev[accessListingEntry(e.Path, fmt.Sprintf("%04o", mode&0o777), -1, -1)]
 		return !same
 	}
-	uid, gid := fileOwner(info)
-	if uid < 0 || gid < 0 {
+	if e.UID == nil || e.GID == nil {
 		return false
 	}
-	_, same := prev[accessListingEntry(rel, listingMode(info), uid, gid)]
+	_, same := prev[accessListingEntry(e.Path, e.Mode, *e.UID, *e.GID)]
 	return !same
 }
 
@@ -240,19 +258,26 @@ func parentHolds(prev map[string]struct{}, rel string, info os.FileInfo) bool {
 	if _, held := prev[rel]; !held {
 		return false
 	}
-	if _, wasDir := prev[dirListingMark+rel]; wasDir != info.IsDir() {
+	return parentHoldsEntry(prev, listingEntry(rel, info))
+}
+
+// parentHoldsEntry is parentHolds for a path that a listing describes.
+func parentHoldsEntry(prev map[string]struct{}, e TarIndexEntry) bool {
+	if _, held := prev[e.Path]; !held {
 		return false
 	}
-	isLink := info.Mode()&os.ModeSymlink != 0
-	if prevSnapshotted(prev, rel) {
-		return !isLink
+	if _, wasDir := prev[dirListingMark+e.Path]; wasDir != e.IsDir {
+		return false
+	}
+	if prevSnapshotted(prev, e.Path) {
+		return !e.IsSymlink
 	}
 	if _, unmarked := prev[unmarkedLinksListing]; unmarked {
-		_, same := prev[metadataListingEntry(rel, info.Size(), listingMode(info), listingModTime(info))]
+		_, same := prev[metadataListingEntry(e.Path, e.Size, e.Mode, e.ModTime)]
 		return same
 	}
-	_, wasLink := prev[symlinkListingMark+rel]
-	return wasLink == isLink && !accessChanged(prev, rel, info)
+	_, wasLink := prev[symlinkListingMark+e.Path]
+	return wasLink == e.IsSymlink && !entryAccessChanged(prev, e)
 }
 
 // prevListingSet parses the "prev_listing_paths" setting (injected by the
