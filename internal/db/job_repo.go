@@ -1177,12 +1177,14 @@ func (d *DB) ListRestorePointsPage(ctx context.Context, jobID int64, limit int) 
 
 // ListRestorePointsForRetention returns what retention evaluation needs of a
 // Job's Restore Points, in no particular order: identity, time, parent,
-// Destination, import fields and availability. The other fields are empty. Metadata can be
-// large, and a sweep usually deletes nothing.
+// Destination, import fields and availability. The other fields are empty. Metadata
+// can be large, and a sweep usually deletes nothing. So only a point without files,
+// which is on a PBS Destination, has it: ImportedFromPBS needs it.
 func (d *DB) ListRestorePointsForRetention(ctx context.Context, jobID int64) ([]RestorePoint, error) {
 	rows, err := d.QueryContext(ctx, `SELECT rp.id, rp.job_id, COALESCE(rp.parent_restore_point_id, 0),
 			COALESCE(rp.legacy_source, ''), COALESCE(rp.legacy_set_id, 0), rp.unavailable_reason,
-			COALESCE(NULLIF(rp.storage_dest_id, 0), j.storage_dest_id, 0), rp.created_at
+			COALESCE(NULLIF(rp.storage_dest_id, 0), j.storage_dest_id, 0), rp.created_at,
+			CASE WHEN rp.storage_path = '' THEN rp.metadata ELSE '' END
 		FROM restore_points rp
 		LEFT JOIN jobs j ON j.id = rp.job_id
 		WHERE rp.job_id = ?`, jobID)
@@ -1193,7 +1195,7 @@ func (d *DB) ListRestorePointsForRetention(ctx context.Context, jobID int64) ([]
 	var rps []RestorePoint
 	for rows.Next() {
 		var rp RestorePoint
-		if err := rows.Scan(&rp.ID, &rp.JobID, &rp.ParentRestorePointID, &rp.LegacySource, &rp.LegacySetID, &rp.UnavailableReason, &rp.StorageDestID, &rp.CreatedAt); err != nil {
+		if err := rows.Scan(&rp.ID, &rp.JobID, &rp.ParentRestorePointID, &rp.LegacySource, &rp.LegacySetID, &rp.UnavailableReason, &rp.StorageDestID, &rp.CreatedAt, &rp.Metadata); err != nil {
 			return nil, fmt.Errorf("list restore points of job %d for retention: %w", jobID, err)
 		}
 		rps = append(rps, rp)

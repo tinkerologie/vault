@@ -595,15 +595,18 @@ func (h *StorageHandler) Scan(w http.ResponseWriter, r *http.Request) {
 
 	scan, err := h.runner.ScanStorageManifestsContext(r.Context(), dest, req.Passphrase)
 	if err != nil {
-		respondInternalError(w, err)
+		respondImportError(w, err)
 		return
 	}
 
 	// Detect appdata.backup (ab_*) directories without returning them as
 	// importable native container backups (#765); guide users to /migration.
-	appdataSetsFound, abErr := h.runner.CountAppdataBackupSets(dest, path)
-	if abErr != nil {
-		log.Printf("Warning: appdata.backup set detection failed: %v", abErr)
+	appdataSetsFound := 0
+	if dest.Supports(destsupport.FileStorage) {
+		var abErr error
+		if appdataSetsFound, abErr = h.runner.CountAppdataBackupSets(dest, path); abErr != nil {
+			log.Printf("Warning: appdata.backup set detection failed: %v", abErr)
+		}
 	}
 
 	manifests, skipped := scan.Manifests, scan.Skipped
@@ -640,6 +643,8 @@ func (h *StorageHandler) Scan(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]any{
 		"backups":                    manifests,
 		"skipped":                    skipped,
+		"already_imported":           scan.AlreadyImported,
+		"notice":                     scan.Notice,
 		"vault_db":                   vaultDB,
 		"appdata_migration_required": appdataSetsFound > 0,
 		"appdata_sets_found":         appdataSetsFound,
@@ -649,6 +654,26 @@ func (h *StorageHandler) Scan(w http.ResponseWriter, r *http.Request) {
 	}
 
 	respondJSON(w, http.StatusOK, resp)
+}
+
+// StorageImportWriteTimeout is the write deadline of a scan and an import, which
+// read a manifest for each backup (#1129). Layer order: runner 90 s < daemon
+// 120 s < Unraid PHP proxy 125 s (VAULT_HTTP_TIMEOUT_CONTENTS in
+// plugin/pages/include/api.php) < browser 130 s (LONG_REQUEST_TIMEOUT_MS in
+// web/src/lib/api.js).
+const StorageImportWriteTimeout = 120 * time.Second
+
+// respondImportError answers why a scan or an import could not start.
+func respondImportError(w http.ResponseWriter, err error) {
+	if source, ok := errors.AsType[*runner.ImportSourceError](err); ok {
+		respondError(w, http.StatusServiceUnavailable, source.Error())
+		return
+	}
+	if errors.Is(err, runner.ErrImportRunning) {
+		respondError(w, http.StatusConflict, err.Error())
+		return
+	}
+	respondInternalError(w, err)
 }
 
 // Import creates job and restore point records from previously scanned
@@ -677,13 +702,13 @@ func (h *StorageHandler) Import(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, err := h.runner.ImportBackups(id, req.Backups, req.Passphrase)
+	result, err := h.runner.ImportBackupsContext(r.Context(), id, req.Backups, req.Passphrase)
 	if err != nil {
 		if errors.Is(err, runner.ErrAppdataMigrationRequired) {
 			respondError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		respondInternalError(w, err)
+		respondImportError(w, err)
 		return
 	}
 

@@ -2209,6 +2209,7 @@
     "POST /api/v1/storage/{id}/scan": {
       "body": {},
       "shape": {
+        "already_imported": "number",
         "appdata_migration_required": "boolean",
         "appdata_sets_found": "number",
         "backups": [
@@ -2219,6 +2220,7 @@
             "version": "number"
           }
         ],
+        "notice": "string",
         "skipped": [
           {
             "job_name": "string",

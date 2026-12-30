@@ -13,6 +13,8 @@ Use this guide to recover Vault after a server failure, an array rebuild, or an 
 7. Change any folder paths that are different on the new server.
 8. Restore your data from **Restore**.
 
+If your backups are only on a Proxmox Backup Server, there is no Vault database backup. Follow [Recovering from Proxmox Backup Server](#recovering-from-proxmox-backup-server) instead of steps 3 to 8.
+
 Make sure that you can connect to the backup storage. For a classic backup with age encryption, the Backup Passphrase is necessary. For a deduplicated backup, use the original `vault.key`, or the Backup Passphrase if a backup saved a recovery copy of the key on the destination.
 
 <!-- prettier-ignore -->
@@ -148,6 +150,32 @@ The wizard uses the passphrase from step 2 or asks for it in this step. Vault en
 ### Step 5 — Done
 
 The wizard shows the restored jobs and storage destinations. Open **Restore** to recover container appdata, VM disks, or folders from the restore points.
+
+---
+
+## Recovering from Proxmox Backup Server
+
+A Proxmox Backup Server (PBS) destination holds no copy of the Vault database, so the wizard cannot use it. If another destination has a database backup, recover that with the wizard first: it brings back the PBS destination, the Jobs and the Restore Points. Otherwise, import the backups into the new Vault.
+
+**You need:**
+
+- The host, datastore, namespace and certificate fingerprint of the PBS destination. The Disaster Recovery Kit lists them.
+- The API token with its secret, or the user name and password. The login of the old server is the easiest. If you do not have it, create a new token.
+- For encrypted backups: the PBS keyfile, and its passphrase if it has one.
+
+**Steps:**
+
+1. Install the Vault plugin on the new server and open it.
+2. If you made a new token, let it read the backups of the old one. PBS shows a token only its own backups, and does not say that it hides others. Under **Configuration** → **Access Control** in PBS, give the token **and** its user the role `DatastoreReader` on the datastore or the namespace. New backups need `DatastorePowerUser` as well.
+3. In Vault, open **Storage**, click **Add Storage** and select **Proxmox Backup Server**. Enter the same datastore and namespace as before. For encrypted backups, click **Import keyfile**. Click **Test connection**, then save. See [Proxmox Backup Server](storage-destinations.md#proxmox-backup-server).
+4. Click **Import** on the card of the destination. Vault lists the backups with the server and the Job that made them.
+5. Select the backups and click **Import**. For each old Job, Vault adds a Job with the same name. It is disabled.
+6. Open **Restore**. Select the items, then a Restore Point, then where to restore them. To restore only some files, browse the contents in the last step. Click **Run checks**, then **Start Restore**. Restore a Flash Drive Backup as in [Restoring a Flash Drive Backup](#restoring-a-flash-drive-backup).
+7. Open each Job in **Jobs**. Check its items, its paths and its schedule, then enable it.
+
+A container with access to the host, such as privileged mode, a device or the Docker socket, needs your approval in the Restore wizard, because the backup comes from another server.
+
+The Jobs of the new server write to backup groups of their own. The first run reads everything, but PBS still stores data that it already has only once. Vault's retention never deletes the imported backups. See [Importing backups from Proxmox Backup Server](storage-destinations.md#importing-backups-from-proxmox-backup-server) for this, and for a scan that finds nothing.
 
 ---
 

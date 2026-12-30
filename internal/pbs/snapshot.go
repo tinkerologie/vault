@@ -33,9 +33,16 @@ const maxEncodedBlob = datastore.MaxBlobSize + datastore.EncryptedBlobHeaderSize
 // Folders nested without end would make each path longer than the one before.
 const maxPath = 64 << 10
 
+// source is where the files of a snapshot come from: a reader session, or the
+// REST API for Look.
+type source interface {
+	get(ctx context.Context, path string, query url.Values, limit int64, missing error) ([]byte, error)
+	close()
+}
+
 // Snapshot is a session that reads one snapshot. It is safe for concurrent use.
 type Snapshot struct {
-	conn  *session
+	conn  source
 	files map[string]datastore.BackupFileInfo
 	key   *key // set only when it has verified the signature
 }
@@ -192,9 +199,13 @@ func (s *Snapshot) ReadBlob(ctx context.Context, name string) ([]byte, error) {
 		return nil, err
 	}
 	if sum := sha256.Sum256(raw); hex.EncodeToString(sum[:]) != info.CSum {
-		return nil, fmt.Errorf("%s does not match the PBS manifest", info.Filename)
+		return nil, fmt.Errorf("%w: %s does not match the PBS manifest", ErrDamaged, info.Filename)
 	}
-	return k.decode(raw)
+	data, err := k.decode(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s: %w", ErrDamaged, info.Filename, err)
+	}
+	return data, nil
 }
 
 // index lists the chunks of a stream. key opens them.

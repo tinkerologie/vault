@@ -360,7 +360,8 @@
     { value: 'webdav', label: 'WebDAV' },
     { value: 's3', label: 'S3', srLabel: ' / S3-Compatible' },
     { value: 'gdrive', label: 'Google Drive' },
-    // Vault cannot import from it yet, so recovery does not offer it (#1129).
+    // Recovery needs a Database Backup, which it cannot hold. The wizard points to
+    // the import on the Storage page instead (#1129).
     ...(recovery ? [] : [{ value: 'pbs', label: 'Proxmox Backup Server' }]),
   ]
 

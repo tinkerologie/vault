@@ -137,6 +137,7 @@ var table = map[string]entry{
 			BackupFlash:      true,
 			Restore:          true,
 			Browse:           true,
+			Import:           true,
 			// Whether Vault also applies Retention Policies is a setting of the
 			// Destination: see deststore.AppliesRetention.
 			DeleteBackups:     true,
