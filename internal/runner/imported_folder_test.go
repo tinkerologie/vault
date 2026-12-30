@@ -47,7 +47,7 @@ func TestFolderOfAnImportedBackupAvoidsSystemLocations(t *testing.T) {
 				}
 			}
 			preflight := func() string {
-				check, found := c.r.checkFlashPreflight(rp, PreflightRestoreOptions{Items: []string{"src"}, ItemTypes: map[string]string{"src": "folder"}})
+				check, found := c.r.checkFlashPreflight(t.Context(), rp, PreflightRestoreOptions{Items: []string{"src"}, ItemTypes: map[string]string{"src": "folder"}})
 				if !found {
 					return ""
 				}
@@ -117,10 +117,10 @@ func TestFolderOfAMixedChain(t *testing.T) {
 				}
 				parent = rp.ID
 			}
-			if err := r.checkBootDriveRoot(rp, "src", "folder", ""); (err != nil) != tc.refused {
+			if err := r.checkBootDriveRoot(t.Context(), rp, "src", "folder", ""); (err != nil) != tc.refused {
 				t.Errorf("the check before a restore gave %v", err)
 			}
-			_, found := r.checkFlashPreflight(rp, PreflightRestoreOptions{Items: []string{"src"}, ItemTypes: map[string]string{"src": "folder"}})
+			_, found := r.checkFlashPreflight(t.Context(), rp, PreflightRestoreOptions{Items: []string{"src"}, ItemTypes: map[string]string{"src": "folder"}})
 			if found != tc.refused {
 				t.Errorf("the pre-flight check refused: %v", found)
 			}
@@ -129,7 +129,7 @@ func TestFolderOfAMixedChain(t *testing.T) {
 				t.Errorf("the restore refuses: %v, %v", !tc.refused, failure)
 			}
 			rp.Metadata = `{"item_sizes":{"src":1},"item_manifests":{"src":"` + strings.Repeat("ab", 32) + `"}}`
-			if r.itemMadeElsewhere(rp, "src") {
+			if r.itemMadeElsewhere(t.Context(), rp, "src") {
 				t.Error("a complete manifest of this server counts as imported")
 			}
 		})
@@ -147,11 +147,11 @@ func TestFolderOfAnOwnBackupKeepsItsLocation(t *testing.T) {
 		if _, err := d.AddJobItem(db.JobItem{JobID: jobID, ItemType: "folder", ItemName: path, Settings: `{"path":"` + path + `"}`}); err != nil {
 			t.Fatal(err)
 		}
-		if err := r.checkBootDriveRoot(db.RestorePoint{JobID: jobID, Metadata: `{}`}, path, "folder", ""); err != nil {
+		if err := r.checkBootDriveRoot(t.Context(), db.RestorePoint{JobID: jobID, Metadata: `{}`}, path, "folder", ""); err != nil {
 			t.Errorf("%s: %v", path, err)
 		}
 	}
-	if err := r.checkBootDriveRoot(db.RestorePoint{JobID: jobID, SourceID: 1}, "/boot/config/plugins/zz", "folder", ""); !errors.Is(err, flash.ErrBootOverwrite) || strings.Contains(err.Error(), "Flash Drive") {
+	if err := r.checkBootDriveRoot(t.Context(), db.RestorePoint{JobID: jobID, SourceID: 1}, "/boot/config/plugins/zz", "folder", ""); !errors.Is(err, flash.ErrBootOverwrite) || strings.Contains(err.Error(), "Flash Drive") {
 		t.Errorf("replica: %v", err)
 	}
 }

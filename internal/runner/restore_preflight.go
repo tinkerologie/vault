@@ -95,7 +95,7 @@ func (r *Runner) PreflightRestore(ctx context.Context, job db.Job, rp db.Restore
 	if c, ok := r.checkChainPreflight(rp, opts); ok {
 		add(c)
 	}
-	if c, ok := r.checkFlashPreflight(rp, opts); ok {
+	if c, ok := r.checkFlashPreflight(ctx, rp, opts); ok {
 		add(c)
 	}
 	if c, ok := r.checkLocationsPreflight(rp, opts); ok {
@@ -652,7 +652,7 @@ func humanBytes(b int64) string {
 // or a folder that contains them. A whole-point restore of a point that
 // records no item list checks the Job's items, as the restore itself does.
 // It reports nothing when no item touches the boot drive.
-func (r *Runner) checkFlashPreflight(rp db.RestorePoint, opts PreflightRestoreOptions) (PreflightCheck, bool) {
+func (r *Runner) checkFlashPreflight(ctx context.Context, rp db.RestorePoint, opts PreflightRestoreOptions) (PreflightCheck, bool) {
 	names := opts.Items
 	if len(names) == 0 {
 		if members, known := rp.BackedUpItems(); known {
@@ -681,7 +681,7 @@ func (r *Runner) checkFlashPreflight(rp db.RestorePoint, opts PreflightRestoreOp
 			return c, true
 		}
 		if !isFlash {
-			if err := r.checkBootDriveRoot(rp, name, itemType, destinations[name]); err != nil {
+			if err := r.checkBootDriveRoot(ctx, rp, name, itemType, destinations[name]); err != nil {
 				c.Status, c.Detail = "fail", name+": "+err.Error()
 				return c, true
 			}

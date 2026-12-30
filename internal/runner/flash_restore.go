@@ -37,7 +37,7 @@ func (r *Runner) FlashRestorePoint(rp db.RestorePoint, itemName, itemType string
 // drive. Any other item may not be restored over /boot, /boot/config or a
 // folder that contains them (flash.ErrBootDriveRoot): that also covers an
 // older Flash Drive Restore Point whose Job item has since lost the preset.
-func (r *Runner) CheckFlashRestoreTarget(rp db.RestorePoint, itemName, itemType, destination string) error {
+func (r *Runner) CheckFlashRestoreTarget(ctx context.Context, rp db.RestorePoint, itemName, itemType, destination string) error {
 	_, ok, err := r.FlashRestorePoint(rp, itemName, itemType)
 	if err != nil {
 		return err
@@ -45,14 +45,14 @@ func (r *Runner) CheckFlashRestoreTarget(rp db.RestorePoint, itemName, itemType,
 	if ok {
 		return checkFlashDestination(destination)
 	}
-	return r.checkBootDriveRoot(rp, itemName, itemType, destination)
+	return r.checkBootDriveRoot(ctx, rp, itemName, itemType, destination)
 }
 
 // checkBootDriveRoot applies flash.CheckBootRootTarget to where a restore
 // writes: destination when set, otherwise a folder item's original path. A
 // folder with a backup step that this server did not make also gets
 // engine.CheckOtherServerFolderTarget.
-func (r *Runner) checkBootDriveRoot(rp db.RestorePoint, itemName, itemType, destination string) error {
+func (r *Runner) checkBootDriveRoot(ctx context.Context, rp db.RestorePoint, itemName, itemType, destination string) error {
 	target := destination
 	if strings.TrimSpace(target) == "" {
 		if itemType != "" && itemType != "folder" {
@@ -63,7 +63,7 @@ func (r *Runner) checkBootDriveRoot(rp db.RestorePoint, itemName, itemType, dest
 	if err := flash.CheckBootRootTarget(target); err != nil {
 		return err
 	}
-	if target != "" && (itemType == "folder" || destination == "") && r.itemMadeElsewhere(rp, itemName) {
+	if target != "" && (itemType == "folder" || destination == "") && r.itemMadeElsewhere(ctx, rp, itemName) {
 		return engine.CheckOtherServerFolderTarget(target)
 	}
 	return nil

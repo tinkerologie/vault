@@ -3741,7 +3741,7 @@ func (r *Runner) restoreItemChain(ctx context.Context, restorePoint db.RestorePo
 			return r.restoreItemChainTo(ctx, restorePoint, itemName, itemType, dest, passphrase, filePaths, cleanDestination, reporter)
 		})
 	}
-	if err := r.checkBootDriveRoot(restorePoint, itemName, itemType, destination); err != nil {
+	if err := r.checkBootDriveRoot(ctx, restorePoint, itemName, itemType, destination); err != nil {
 		return err
 	}
 	return r.restoreItemChainTo(ctx, restorePoint, itemName, itemType, destination, passphrase, filePaths, cleanDestination, reporter)
@@ -3885,7 +3885,7 @@ func chainMadeElsewhere(chain []db.RestorePoint, itemName string) bool {
 
 // itemMadeElsewhere is chainMadeElsewhere for the steps that a restore of the item
 // from rp uses. A chain that is broken is reported by the restore itself.
-func (r *Runner) itemMadeElsewhere(rp db.RestorePoint, itemName string) bool {
+func (r *Runner) itemMadeElsewhere(ctx context.Context, rp db.RestorePoint, itemName string) bool {
 	if rp.MadeElsewhere() {
 		return true
 	}
@@ -3895,7 +3895,7 @@ func (r *Runner) itemMadeElsewhere(rp db.RestorePoint, itemName string) bool {
 	if _, chunked, err := rp.ItemManifest(itemName); err != nil || chunked {
 		return false // a complete manifest needs no other step
 	}
-	chain, failure := walkRestoreChain(context.Background(), r.db, rp, 0)
+	chain, failure := walkRestoreChain(ctx, r.db, rp, 0)
 	return failure == nil && chainMadeElsewhere(chain, itemName)
 }
 
