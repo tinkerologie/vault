@@ -28,6 +28,7 @@ import (
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
 
+	"github.com/tinkerologie/vault/internal/bounded"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/fsstat"
 	"github.com/tinkerologie/vault/internal/safepath"
@@ -1202,7 +1203,7 @@ func (h *ContainerHandler) drillIntoTarget(ctx context.Context, req DumpDrillReq
 		if err != nil {
 			return finish(DumpDrillFailed, "Opening the restored dump failed: "+err.Error())
 		}
-		placed, err := PlaceRedisRDB(p.hostDataDir, p.redis, ctxReader{ctx: ctx, r: f})
+		placed, err := PlaceRedisRDB(p.hostDataDir, p.redis, bounded.WithContext(ctx, f))
 		_ = f.Close()
 		switch {
 		case err != nil:

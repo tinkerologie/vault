@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"math/rand/v2"
@@ -598,5 +599,13 @@ func TestPBSUnusableVolumeList(t *testing.T) {
 	files, err := readPBSRootFiles(t.Context(), archiveOf(t, [2]string{"config.json", ""}), map[string]int64{"config.json": 10})
 	if err != nil || files.content["config.json"] == nil || !slices.Equal(files.names, []string{"config.json"}) {
 		t.Errorf("files = %+v, %v", files, err)
+	}
+	// Names cost memory too.
+	var many [][2]string
+	for i := range engine.ContainerReviewMetadataLimit/(pbsEntryCost+240) + 1 {
+		many = append(many, [2]string{fmt.Sprintf("%0240d", i), ""})
+	}
+	if _, err := readPBSRootFiles(t.Context(), archiveOf(t, many...), nil); err == nil || !strings.Contains(err.Error(), "too many files") {
+		t.Errorf("endless names: %v", err)
 	}
 }

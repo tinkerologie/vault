@@ -4894,13 +4894,13 @@ func (r *Runner) stageRestorePointItem(ctx context.Context, restorePoint db.Rest
 		return fmt.Errorf("getting storage destination: %w", err)
 	}
 
-	if isPBS(dest) {
-		return r.stagePBSItem(ctx, dest, restorePoint, itemName, tmpDir, phaseStart, phaseEnd, reporter, nil)
-	}
 	return r.stageRestorePointItemFrom(ctx, job, dest, restorePoint, itemName, tmpDir, passphrase, phaseStart, phaseEnd, reporter, nil)
 }
 
 func (r *Runner) stageRestorePointItemFrom(ctx context.Context, job db.Job, dest db.StorageDestination, restorePoint db.RestorePoint, itemName, tmpDir, passphrase string, phaseStart, phaseEnd int, reporter restoreProgressReporter, files []storage.FileInfo) error {
+	if isPBS(dest) {
+		return r.stagePBSItem(ctx, dest, restorePoint, itemName, tmpDir, phaseStart, phaseEnd, reporter, files)
+	}
 	adapter, err := newRunAdapter(ctx, dest, destsupport.Restore)
 	if err != nil {
 		return fmt.Errorf("creating storage adapter: %w", err)

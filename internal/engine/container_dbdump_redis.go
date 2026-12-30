@@ -23,6 +23,7 @@ import (
 	mounttypes "github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/client"
 
+	"github.com/tinkerologie/vault/internal/bounded"
 	"github.com/tinkerologie/vault/internal/safepath"
 )
 
@@ -908,7 +909,7 @@ func placeDumpBeforeStart(ctx context.Context, itemName string, r dumpReplay, du
 		return notPlaced(fmt.Sprintf("decompressing the dump failed: %v", err))
 	}
 	defer func() { _ = closeReader() }()
-	res, err := PlaceRedisRDB(hostDir, layout, ctxReader{ctx: ctx, r: reader})
+	res, err := PlaceRedisRDB(hostDir, layout, bounded.WithContext(ctx, reader))
 	if err != nil {
 		return notPlaced(fmt.Sprintf("placing the snapshot failed: %v", err))
 	}
@@ -1027,24 +1028,11 @@ func validatedRDB(ctx context.Context, dumpPath string, w io.Writer) (int64, err
 	}
 	defer func() { _ = closeReader() }()
 	v := NewRDBValidator(w)
-	n, err := io.Copy(v, ctxReader{ctx: ctx, r: reader})
+	n, err := io.Copy(v, bounded.WithContext(ctx, reader))
 	if err != nil {
 		return n, err
 	}
 	return n, v.Finish()
-}
-
-// ctxReader stops a copy once ctx is cancelled.
-type ctxReader struct {
-	ctx context.Context
-	r   io.Reader
-}
-
-func (c ctxReader) Read(p []byte) (int, error) {
-	if err := c.ctx.Err(); err != nil {
-		return 0, err
-	}
-	return c.r.Read(p)
 }
 
 // restoredHostMounts lists the host paths the restore itself wrote or set up

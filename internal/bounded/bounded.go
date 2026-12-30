@@ -5,6 +5,7 @@
 package bounded
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -46,4 +47,20 @@ func DecodeJSON(r io.Reader, limit int64, v any) error {
 		return fmt.Errorf("%w of %d bytes", ErrTooLarge, limit)
 	}
 	return err
+}
+
+// WithContext returns a reader that fails with the cause of ctx once ctx ends, so
+// that a long copy stops.
+func WithContext(ctx context.Context, r io.Reader) io.Reader { return contextReader{ctx, r} }
+
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c contextReader) Read(p []byte) (int, error) {
+	if err := context.Cause(c.ctx); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
 }

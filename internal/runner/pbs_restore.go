@@ -36,7 +36,7 @@ func openPBSSnapshot(ctx context.Context, dest db.StorageDestination, rp db.Rest
 	if err != nil {
 		return nil, nil, record, err
 	}
-	ref := pbs.Ref{Group: pbs.Group{Namespace: record.Namespace, Type: record.BackupType, ID: record.BackupID}, Time: record.BackupTime}
+	ref := pbsRef(record)
 	snapshot, err := server.OpenSnapshot(ctx, ref, record.KeyFingerprint)
 	if err != nil {
 		_ = server.Close()
@@ -59,6 +59,9 @@ func (r *Runner) stagePBSItem(ctx context.Context, dest db.StorageDestination, r
 			return errors.Join(ErrReviewedRestoreChanged, err)
 		}
 	}
+	if err := item.checkSize(); err != nil {
+		return err
+	}
 	archive, err := item.open(ctx)
 	if err != nil {
 		return err
@@ -74,7 +77,7 @@ func (r *Runner) stagePBSItem(ctx context.Context, dest db.StorageDestination, r
 		map[string]any{"item_name": itemName, "archive": item.Archive, "size_bytes": size})
 	var done int64
 	due := everySecond()
-	err = stageArchive(ctx, archive, tmpDir, pick, func(n int64) {
+	err = stageArchive(ctx, archive, tmpDir, pick, item.Size, func(n int64) {
 		done += n
 		engine.ReportDetail(ctx, itemName, engine.ProgressDetail{Phase: engine.PhaseTransferring, BytesDone: min(done, size), BytesTotal: size})
 		if due() {

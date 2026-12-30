@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tinkerologie/vault/internal/bounded"
 	"github.com/tinkerologie/vault/internal/dedup"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/pbs"
@@ -115,7 +116,7 @@ func addUnpacked(ctx context.Context, w *pbs.TreeWriter, name string, f *os.File
 	var size int64
 	// The first pass only shows that the item is still being worked on.
 	err := read(func(int64) { onBytes(0) }, func(r io.Reader) (err error) {
-		size, err = io.Copy(io.Discard, ctxReader{ctx, r})
+		size, err = io.Copy(io.Discard, bounded.WithContext(ctx, r))
 		return err
 	})
 	if err != nil {
@@ -169,19 +170,6 @@ func unixDirMode(mode uint32) fs.FileMode {
 	return (&tar.Header{Typeflag: tar.TypeDir, Mode: int64(mode)}).FileInfo().Mode()
 }
 
-// ctxReader ends a long read when ctx is cancelled.
-type ctxReader struct {
-	ctx context.Context
-	r   io.Reader
-}
-
-func (c ctxReader) Read(p []byte) (int, error) {
-	if err := context.Cause(c.ctx); err != nil {
-		return 0, err
-	}
-	return c.r.Read(p)
-}
-
 // pbsOwner converts a numeric owner of the local system.
 func pbsOwner(id int) uint32 { return uint32(max(id, 0)) } // #nosec G115 -- it came from one
 
@@ -229,13 +217,14 @@ func addTar(ctx context.Context, w *pbs.TreeWriter, folder string, r io.Reader) 
 
 // stageArchive is the reverse of stagedTree: it writes the staged files of an
 // archive to the empty folder dir. pick says which files are needed, by their
-// path in the archive; nil is all of them. onBytes is told about each part of a
-// file that arrived.
+// path in the archive; nil is all of them. The files may have at most limit bytes
+// together: an archive can name the same contents many times. onBytes is told
+// about each part of a file that arrived.
 //
 // The snapshot can come from anywhere. Only names in the root of the archive
 // become file names here. Everything below becomes entries of a tar, which the
 // restore checks like that of any other Destination.
-func stageArchive(ctx context.Context, archive *pbs.Archive, dir string, pick func(string) bool, onBytes func(int64)) error {
+func stageArchive(ctx context.Context, archive *pbs.Archive, dir string, pick func(string) bool, limit int64, onBytes func(int64)) error {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return fmt.Errorf("opening the staging folder: %w", err)
@@ -256,6 +245,13 @@ func stageArchive(ctx context.Context, archive *pbs.Archive, dir string, pick fu
 	if pick != nil {
 		walk = archive.WalkSome
 	}
+	// take refuses a file before anything of it is written.
+	take := func(e pbs.Entry) error {
+		if limit -= e.Size; limit < 0 {
+			return errors.New("the archive has more data than the Restore Point recorded")
+		}
+		return nil
+	}
 	err = walk(ctx, func(e pbs.Entry, content io.Reader) error {
 		if content != nil {
 			content = &countingReader{reader: content, onRead: onBytes}
@@ -270,6 +266,9 @@ func stageArchive(ctx context.Context, archive *pbs.Archive, dir string, pick fu
 			}
 			if pick != nil && !e.Mode.IsDir() && !pick(e.Path) {
 				return nil
+			}
+			if err := take(e); err != nil {
+				return err
 			}
 			return open.add(e, name, content)
 		}
@@ -287,6 +286,9 @@ func stageArchive(ctx context.Context, archive *pbs.Archive, dir string, pick fu
 			}
 			open = &stagedTar{folder: folder, file: f, w: tar.NewWriter(f)}
 			return nil
+		}
+		if err := take(e); err != nil {
+			return err
 		}
 		f, err := create(e.Path)
 		if err != nil {
@@ -310,13 +312,19 @@ type stagedTar struct {
 	w      *tar.Writer
 }
 
+// specialModes pairs the mode bits that Go and tar number differently.
+var specialModes = [...]struct {
+	mode fs.FileMode
+	bit  int64
+}{{fs.ModeSetuid, 0o4000}, {fs.ModeSetgid, 0o2000}, {fs.ModeSticky, 0o1000}}
+
 // stagedHeader is the entry of a staged tar for e, or an error for an entry that
 // Vault never stores.
 func stagedHeader(e pbs.Entry, name string) (*tar.Header, error) {
 	hdr := &tar.Header{Name: name, ModTime: e.ModTime.Truncate(time.Second), Uid: int(e.UID), Gid: int(e.GID), Mode: int64(e.Mode.Perm())}
-	for mode, bit := range map[fs.FileMode]int64{fs.ModeSetuid: 0o4000, fs.ModeSetgid: 0o2000, fs.ModeSticky: 0o1000} {
-		if e.Mode&mode != 0 {
-			hdr.Mode |= bit
+	for _, b := range specialModes {
+		if e.Mode&b.mode != 0 {
+			hdr.Mode |= b.bit
 		}
 	}
 	switch {

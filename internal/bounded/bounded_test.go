@@ -1,6 +1,7 @@
 package bounded
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -46,3 +47,16 @@ var errRead = errors.New("read failed")
 type failingReader struct{}
 
 func (failingReader) Read([]byte) (int, error) { return 0, errRead }
+
+func TestWithContext(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	r := WithContext(ctx, strings.NewReader("ab"))
+	if n, err := r.Read(make([]byte, 1)); n != 1 || err != nil {
+		t.Errorf("read = %d, %v", n, err)
+	}
+	stopped := errors.New("stopped")
+	cancel(stopped)
+	if n, err := r.Read(make([]byte, 1)); n != 0 || !errors.Is(err, stopped) {
+		t.Errorf("read after the end = %d, %v", n, err)
+	}
+}

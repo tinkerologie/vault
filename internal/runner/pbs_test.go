@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/rand"
@@ -682,6 +683,8 @@ func TestPBSStagingRefusesOddArchives(t *testing.T) {
 		"same staged file twice": {[]pbs.Entry{folder("data"), file("data/a"), file("data.tar")}, "two entries"},
 		"link at the top":        {[]pbs.Entry{file("a"), link("b", "a")}, "unexpected"},
 		"symlink at the top":     {[]pbs.Entry{{Path: "a", Mode: fs.ModeSymlink | 0o777, LinkTarget: "/etc/passwd"}}, "unexpected"},
+		"more than was recorded": {[]pbs.Entry{{Path: "a", Mode: 0o644, Size: 700_000}, {Path: "b", Mode: 0o644, Size: 700_000}}, "more data than"},
+		"more in a folder":       {[]pbs.Entry{folder("data"), {Path: "data/a", Mode: 0o644, Size: 1 << 21}}, "more data than"},
 		"link in a folder":       {[]pbs.Entry{folder("data"), file("data/a"), link("data/b", "data/a")}, "unexpected hard link"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -693,7 +696,7 @@ func TestPBSStagingRefusesOddArchives(t *testing.T) {
 			}
 			_, err = b.AddArchive(t.Context(), "folder-odd", func(_ context.Context, w *pbs.TreeWriter) error {
 				for _, e := range append([]pbs.Entry{folder(".")}, tc.entries...) {
-					if err := w.Add(e, strings.NewReader("")); err != nil {
+					if err := w.Add(e, bytes.NewReader(make([]byte, e.Size))); err != nil {
 						return err
 					}
 				}
@@ -714,7 +717,7 @@ func TestPBSStagingRefusesOddArchives(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := stageArchive(t.Context(), archive, t.TempDir(), nil, func(int64) {}); err == nil || !strings.Contains(err.Error(), tc.want) {
+			if err := stageArchive(t.Context(), archive, t.TempDir(), nil, 1<<20, func(int64) {}); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("error = %v, want %q", err, tc.want)
 			}
 		})
@@ -827,4 +830,25 @@ func TestPBSTwiceInOneGroup(t *testing.T) {
 		t.Errorf("run = %+v\n%s", run, f.runLog(run.ID))
 	}
 	mustContain(t, outcome(run, second).Error, "same datastore and namespace")
+}
+
+// Somebody who can write to the datastore put a larger archive in the place of
+// an unencrypted one: nothing of it reaches the disk (#1093).
+func TestPBSStagingComparesTheSize(t *testing.T) {
+	f := newPBSFixture(t, pbstest.New(t), "docs")
+	f.run()
+	rp := f.points()[0]
+	snap, _, err := rp.PBSSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rp.Metadata = strings.ReplaceAll(rp.Metadata, fmt.Sprintf(`"size":%d`, snap.Items[0].Size), fmt.Sprintf(`"size":%d`, snap.Items[0].Size-1))
+	dir := t.TempDir()
+	err = f.r.stagePBSItem(t.Context(), f.dest, rp, "docs", dir, 0, 100, restoreProgressReporter{ItemType: "folder"}, nil)
+	if err == nil || !strings.Contains(err.Error(), "not the one that Vault recorded") {
+		t.Errorf("error = %v", err)
+	}
+	if list, _ := os.ReadDir(dir); len(list) != 0 {
+		t.Errorf("staged %v", list)
+	}
 }
