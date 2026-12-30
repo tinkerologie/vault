@@ -178,12 +178,14 @@ func (s *chunkSequence) Read(p []byte) (int, error) {
 }
 
 // loadChunkedImage gives Docker the image of the backup and lets the tag of the
-// container name it. rollback puts the tag back when the restore fails.
-func (h *ContainerHandler) loadChunkedImage(ctx context.Context, item BackupItem, repo ContainerRestoreRepository, m dedup.Manifest, inspect restoreInspect, progress ProgressFunc) (rollback func(error), err error) {
+// container name it. loadedID is the ID that Docker has for it, which the restore
+// keeps until it creates the container. rollback puts the tag back when the restore
+// fails.
+func (h *ContainerHandler) loadChunkedImage(ctx context.Context, item BackupItem, repo ContainerRestoreRepository, m dedup.Manifest, inspect restoreInspect, progress ProgressFunc) (loadedID string, rollback func(error), err error) {
 	image := inspect.Config.Image
 	prior, err := tagTarget(ctx, h.cli, image)
 	if err != nil {
-		return nil, fmt.Errorf("container restore: %w; nothing was changed", err)
+		return "", nil, fmt.Errorf("container restore: %w; nothing was changed", err)
 	}
 	ApprovalsSettled(ctx)
 	if progress != nil {
@@ -207,7 +209,7 @@ func (h *ContainerHandler) loadChunkedImage(ctx context.Context, item BackupItem
 	if !present() {
 		loaded, err := h.cli.ImageLoad(ctx, &chunkSequence{repo: repo, chunks: m.Files[containerImageKey].Chunks})
 		if err != nil {
-			return nil, fmt.Errorf("loading the image from the backup: %w", err)
+			return "", nil, fmt.Errorf("loading the image from the backup: %w", err)
 		}
 		names, loadErr := loadedImages(loaded)
 		_ = loaded.Close()
@@ -216,32 +218,32 @@ func (h *ContainerHandler) loadChunkedImage(ctx context.Context, item BackupItem
 		if err := errors.Join(loadErr, tagErr); err != nil {
 			tagged = now // "" when unknown: put the tag back without a check
 			rollback(err)
-			return nil, fmt.Errorf("loading the image from the backup: %w", err)
+			return "", nil, fmt.Errorf("loading the image from the backup: %w", err)
 		}
 		tagged = now
 		named = slices.ContainsFunc(names, func(name string) bool { return sameImageName(name, image) })
 	}
 	if inspect.ImageID == "" || tagged == inspect.ImageID {
-		return rollback, nil
+		return tagged, rollback, nil
 	}
 	if present() {
 		// The archive had only the ID, or the image was here under another name.
 		if _, err := h.cli.ImageTag(ctx, client.ImageTagOptions{Source: inspect.ImageID, Target: image}); err != nil {
 			err = fmt.Errorf("the image of the backup cannot be used as %s: %w", image, err)
 			rollback(err)
-			return nil, err
+			return "", nil, err
 		}
 		tagged = inspect.ImageID
-		return rollback, nil
+		return tagged, rollback, nil
 	}
 	// Another kind of image store gives the same image another ID.
 	if !named {
 		err := fmt.Errorf("the backup does not contain the image of the container (%s)", image)
 		rollback(err)
-		return nil, err
+		return "", nil, err
 	}
 	log.Printf("engine: container %s: Docker loaded %s as %s, and the backup has it as %s", item.Name, image, tagged, inspect.ImageID)
-	return rollback, nil
+	return tagged, rollback, nil
 }
 
 // sameImageName reports whether two references name the same image and tag.

@@ -73,6 +73,11 @@ func pinBackupImage(ctx context.Context, cli dockerClient, image, digestRef stri
 	if err != nil {
 		return err
 	}
+	// An image loaded from the backup is pinned by its ID. When the container
+	// names it by that ID too, there is no tag to move, and Docker refuses one.
+	if digestRef == pinned.ID && priorID == pinned.ID {
+		return nil
+	}
 	if _, err := cli.ImageTag(ctx, client.ImageTagOptions{Source: digestRef, Target: image}); err != nil {
 		return fmt.Errorf("pointing %s at %s: %w", image, digestRef, err)
 	}

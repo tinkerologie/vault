@@ -2522,8 +2522,9 @@ type restoreInspect struct {
 		Destination string `json:"Destination"`
 	} `json:"Mounts"`
 
-	// pinnedImage is the backup-time digest the tag was pointed at, or "". It is
-	// decided during the restore and never read from the backup.
+	// pinnedImage is the backup-time digest the tag was pointed at, the ID of the
+	// image that was loaded from a chunked backup, or "". It is decided during
+	// the restore and never read from the backup.
 	pinnedImage string
 	// digestOnly marks a restore whose image was already loaded from a chunked
 	// backup, or a classic Digest-Only Container Backup restore whose
@@ -3667,14 +3668,9 @@ func (h *ContainerHandler) RestorePreparedChunked(ctx context.Context, item Back
 		}
 		var rollbackTag func(error)
 		if hasChunkedImage(m) {
-			rollbackTag, err = h.loadChunkedImage(ctx, item, repo, m, inspect, progress)
+			inspect.pinnedImage, rollbackTag, err = h.loadChunkedImage(ctx, item, repo, m, inspect, progress)
 			// A pull could move the tag to an image of the same name in a registry.
 			inspect.digestOnly = true
-			if _, reviewed := reviewedContainerFrom(ctx); reviewed && err == nil {
-				if err = h.checkReviewedClassicImage(ctx, inspect); err != nil {
-					rollbackTag(err)
-				}
-			}
 		} else {
 			inspect.pinnedImage, rollbackTag, err = h.pinAndSettleDigestImage(ctx, item, inspect.Config.Image, meta.RepoDigests, progress, "chunked restore")
 		}

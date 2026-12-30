@@ -13,6 +13,7 @@ import (
 	"testing/iotest"
 	"time"
 
+	cerrdefs "github.com/containerd/errdefs"
 	imagetypes "github.com/moby/moby/api/types/image"
 	"github.com/moby/moby/client"
 
@@ -205,7 +206,7 @@ func TestChunkedRestoreLoadsTheStoredImage(t *testing.T) {
 		}
 		var inspect restoreInspect
 		inspect.ImageID, inspect.Config.Image = localImageID, "own:dev"
-		_, err := (&ContainerHandler{cli: r}).loadChunkedImage(t.Context(), BackupItem{Name: "web"}, repo, m, inspect, nil)
+		_, _, err := (&ContainerHandler{cli: r}).loadChunkedImage(t.Context(), BackupItem{Name: "web"}, repo, m, inspect, nil)
 		if err == nil || r.tags["own:dev"] != "sha256:newer" {
 			t.Fatalf("tag on %q, err %v", r.tags["own:dev"], err)
 		}
@@ -232,7 +233,7 @@ func TestChunkedRestoreLoadsTheStoredImage(t *testing.T) {
 	inspect := restoreInspect{ImageID: localImageID}
 	inspect.Config.Image = "own:dev"
 	load := func(r *imageRegistry, m dedup.Manifest) error {
-		_, err := handler(r).loadChunkedImage(t.Context(), BackupItem{Name: "web"}, repo, m, inspect, nil)
+		_, _, err := handler(r).loadChunkedImage(t.Context(), BackupItem{Name: "web"}, repo, m, inspect, nil)
 		return err
 	}
 	t.Run("Docker refuses", func(t *testing.T) {
@@ -279,6 +280,68 @@ func TestChunkedRestoreLoadsTheStoredImage(t *testing.T) {
 			t.Errorf("err = %v", err)
 		}
 	})
+}
+
+// The restore of the volumes can take long. An update that moves the tag meanwhile
+// must not change the image of the container, also when another image store gave the
+// loaded image another ID.
+func TestStoredImageStaysUntilTheContainerIsCreated(t *testing.T) {
+	source, _ := localImageHost(t)
+	repo := newChunkTestRepo(t)
+	id, m := backUpLocalImage(t, source, repo, nil, nil)
+	for _, loadedID := range []string{localImageID, "sha256:converted"} {
+		for _, reviewed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s reviewed %v", loadedID, reviewed), func(t *testing.T) {
+				r := newImageRegistry()
+				r.tags["own:dev"] = "sha256:newer"
+				r.imageLoad = func(context.Context, io.Reader) (client.ImageLoadResult, error) {
+					r.tags["own:dev"] = loadedID
+					return io.NopCloser(strings.NewReader(`{"stream":"Loaded image: own:dev\n"}`)), nil
+				}
+				r.containerInspect = func(context.Context, string) (client.ContainerInspectResult, error) {
+					return client.ContainerInspectResult{}, cerrdefs.ErrNotFound
+				}
+				var created string
+				r.containerCreate = func(_ context.Context, o client.ContainerCreateOptions) (client.ContainerCreateResult, error) {
+					created = r.tags[o.Config.Image]
+					return client.ContainerCreateResult{ID: "c1"}, nil
+				}
+				r.containerStart = func(context.Context, string) (client.ContainerStartResult, error) {
+					return client.ContainerStartResult{}, nil
+				}
+				h := &ContainerHandler{cli: r}
+				ctx := trustedCtrcovContext(t)
+				if reviewed {
+					review, err := h.ReviewChunkedRestore(ctx, BackupItem{Name: "web"}, m, repo, "", false)
+					if err != nil {
+						t.Fatal(err)
+					}
+					ctx = WithReviewedContainerRestore(ctx, review, func(string) {})
+				}
+				moved := false
+				err := h.RestoreChunked(ctx, BackupItem{Name: "web"}, repo, id, "", func(_ string, percent int, text string) {
+					if !moved && r.tags["own:dev"] == loadedID && percent > 20 {
+						moved = true
+						r.tags["loaded"], r.tags["own:dev"] = loadedID, "sha256:update"
+					}
+				})
+				if err != nil || !moved || created != loadedID {
+					t.Errorf("created with %q, tag moved %v, err %v", created, moved, err)
+				}
+			})
+		}
+	}
+}
+
+// A container can name its image by ID. Docker refuses an ID as a tag, and a pin to
+// that ID has nothing to move.
+func TestPinOfAnImageNamedByItsID(t *testing.T) {
+	r := newImageRegistry()
+	r.tags[localImageID] = localImageID
+	r.tagErr = errors.New("refusing to create a tag with a digest reference")
+	if err := pinBackupImage(t.Context(), r, localImageID, localImageID); err != nil {
+		t.Error(err)
+	}
 }
 
 func TestReviewedRestoreShowsTheStoredImage(t *testing.T) {
