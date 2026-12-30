@@ -8,6 +8,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/docsmeta"
+	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/flash"
 	"github.com/tinkerologie/vault/internal/tempdir"
 )
@@ -56,6 +57,9 @@ func (r *Runner) StageFlashExport(ctx context.Context, rp db.RestorePoint, itemN
 	ctx = withFlashKeepAutostart(ctx, keepAutostart)
 	if err := r.restoreItemChain(ctx, rp, itemName, "folder", dir, passphrase, filePaths, false, restoreProgressReporter{}); err != nil {
 		cleanup()
+		if _, onPBS, _ := rp.PBSSnapshot(); onPBS && ctx.Err() == nil && !errors.Is(err, engine.ErrEntriesMissing) {
+			err = &ContentsError{Gone: pbsGone(err), err: err}
+		}
 		return FlashExport{}, err
 	}
 	return FlashExport{Dir: dir, Options: opts, Cleanup: cleanup}, nil

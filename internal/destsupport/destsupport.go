@@ -133,6 +133,8 @@ var table = map[string]entry{
 			Secondary:        true,
 			BackupFolders:    true,
 			BackupContainers: true,
+			BackupPlugins:    true,
+			BackupFlash:      true,
 			Restore:          true,
 			Browse:           true,
 			// Whether Vault also applies Retention Policies is a setting of the

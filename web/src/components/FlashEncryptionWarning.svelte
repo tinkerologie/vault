@@ -23,8 +23,8 @@
       <p class="text-sm font-medium text-warning">Warning: Flash Drive Backup without encryption</p>
       <p class="text-xs text-text-muted">
         <code class="font-mono">/boot/config</code> holds server secrets such as your licence key, user passwords, WireGuard keys and
-        <code class="font-mono">vault.key</code>. Turn on age encryption, or use a Deduplicated Destination, unless this Destination is
-        already encrypted or kept offline.
+        <code class="font-mono">vault.key</code>. Encrypt the Job, or use a Destination that encrypts what it stores, such as a
+        Deduplicated Destination, unless this Destination is already encrypted or kept offline.
       </p>
     </div>
   </div>

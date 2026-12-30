@@ -102,8 +102,9 @@ func TestLockedKeyfile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, secret := range []string{"pass\"", "kdf"} {
-		if strings.Contains(sealed, secret) {
+	// The quote is not in base64, so a sealed value never matches by chance.
+	for _, secret := range []string{`pass"`, `kdf\"`} {
+		if !strings.Contains(saved, secret) || strings.Contains(sealed, secret) {
 			t.Errorf("the stored config contains %s: %s", secret, sealed)
 		}
 	}

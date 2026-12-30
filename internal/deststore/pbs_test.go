@@ -35,17 +35,17 @@ func TestPBSRefusesEachNeedOfAJob(t *testing.T) {
 	}
 	pbs := db.StorageDestination{Type: "pbs"}
 	for _, action := range append(want, destsupport.Streaming, destsupport.FileStorage) {
-		if action == destsupport.Primary || action == destsupport.BackupFolders || action == destsupport.BackupContainers {
+		switch action {
+		case destsupport.Primary, destsupport.BackupFolders, destsupport.BackupContainers, destsupport.BackupPlugins, destsupport.BackupFlash:
 			continue
 		}
 		refused(t, pbs.Check(action), action)
 	}
-	if err := CheckTarget(pbs, false, db.Job{}, []db.JobItem{{ItemType: "folder"}, {ItemType: "container"}}); err != nil {
-		t.Errorf("a Job with a folder and a container: %v", err)
+	if err := CheckTarget(pbs, false, db.Job{}, []db.JobItem{{ItemType: "folder"}, {ItemType: "container"}, {ItemType: "plugin"}, flashItem}); err != nil {
+		t.Errorf("a Job with a folder, a container, a plugin and the flash drive: %v", err)
 	}
 	refused(t, CheckTarget(pbs, false, job, items), destsupport.BackupVMs)
 	refused(t, CheckTarget(pbs, false, db.Job{}, items), destsupport.BackupVMs)
-	refused(t, CheckTarget(pbs, false, db.Job{}, []db.JobItem{{ItemType: "folder"}, flashItem}), destsupport.BackupFlash)
 	// Next to other Destinations it refuses the same.
 	if err := CheckTarget(pbs, true, db.Job{}, []db.JobItem{{ItemType: "folder"}}); err != nil {
 		t.Errorf("a Secondary for a folder: %v", err)
