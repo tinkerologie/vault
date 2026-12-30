@@ -311,6 +311,7 @@ Vault can back up folders, containers, plugins and the flash drive to a Proxmox 
 - PBS keeps a snapshot only when the run completes it. If the connection to PBS is lost before that, the run has no snapshot on PBS, also not of the items that were already sent. The other destinations of the Job are not affected. A server that does not respond for 5 minutes counts as lost.
 - You can restore a whole folder or container, or select single files and folders. Vault shows the file list without downloading the backup, and downloads only the data that it needs for the files you select.
 - You cannot mount a Restore Point from PBS.
+- Extended attributes and ACLs of files are not stored. This is the same on the other destination types.
 
 **Containers:**
 
