@@ -655,9 +655,6 @@ func TestScheduledVerificationSkipsPBS(t *testing.T) {
 
 // Each container is stopped once, whatever the Destinations store of it (#1127).
 func TestPBSNextToClassicStopsEachContainerOnce(t *testing.T) {
-	if !destsupport.Supports("pbs", false, destsupport.BackupContainers) {
-		t.Skip("PBS Destinations do not take containers yet")
-	}
 	fake := newFakeMultiContainerDocker()
 	docker := fake.handler()
 	var mu sync.Mutex

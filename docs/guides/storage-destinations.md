@@ -8,22 +8,22 @@ Vault writes compressed (and optionally encrypted) backup archives to a storage 
 
 ![Storage type picker](../screenshots/13-add-storage-picker.png)
 
-| Type                      | When to use                                                                                  |
-| ------------------------- | -------------------------------------------------------------------------------------------- |
-| **Local**                 | Unraid array share, directly attached USB/SSD, or any locally mounted path                   |
-| **SFTP**                  | Any Linux/BSD server reachable by SSH — another NAS, a VPS, a cloud VM                       |
-| **SMB**                   | Windows shares and Samba servers, including Synology and TrueNAS SCALE                       |
-| **NFS**                   | NFS exports from Linux/BSD servers and most NAS devices                                      |
-| **WebDAV**                | Stateless HTTP backup target — Nextcloud, ownCloud, Synology WebDAV, generic WebDAV servers  |
-| **S3**                    | AWS S3 and S3-compatible object storage — Backblaze B2, MinIO, Cloudflare R2, Wasabi         |
-| **Google Drive**          | An offsite copy in a Google account you already have                                         |
-| **Proxmox Backup Server** | Folder backups with deduplication and verification by the server, next to Proxmox VE backups |
+| Type                      | When to use                                                                                 |
+| ------------------------- | ------------------------------------------------------------------------------------------- |
+| **Local**                 | Unraid array share, directly attached USB/SSD, or any locally mounted path                  |
+| **SFTP**                  | Any Linux/BSD server reachable by SSH — another NAS, a VPS, a cloud VM                      |
+| **SMB**                   | Windows shares and Samba servers, including Synology and TrueNAS SCALE                      |
+| **NFS**                   | NFS exports from Linux/BSD servers and most NAS devices                                     |
+| **WebDAV**                | Stateless HTTP backup target — Nextcloud, ownCloud, Synology WebDAV, generic WebDAV servers |
+| **S3**                    | AWS S3 and S3-compatible object storage — Backblaze B2, MinIO, Cloudflare R2, Wasabi        |
+| **Google Drive**          | An offsite copy in a Google account you already have                                        |
+| **Proxmox Backup Server** | Folders and containers, with deduplication by the server, next to Proxmox VE backups        |
 
 ---
 
 ### What a destination supports
 
-Every type except [Proxmox Backup Server](#proxmox-backup-server), which holds folders only, can hold the backups of all Backup Item types. Some features depend on deduplication:
+Every type except [Proxmox Backup Server](#proxmox-backup-server), which holds folders and containers only, can hold the backups of all Backup Item types. Some features depend on deduplication:
 
 | Feature                         | Classic | Deduplicated                    |
 | ------------------------------- | ------- | ------------------------------- |
@@ -269,9 +269,9 @@ Keep the client. Without it, Vault cannot see the backups that were made with it
 
 ## Proxmox Backup Server
 
-Vault can back up folders to a Proxmox Backup Server (PBS) and restore them. Vault is tested with PBS 4.2.
+Vault can back up folders and containers to a Proxmox Backup Server (PBS) and restore them. Vault is tested with PBS 4.2.
 
-**What works now:** a Job with folder items only. PBS can be its only destination, or the Primary or an [additional destination](backup-jobs.md#multiple-storage-destinations-primary--secondary) next to others. Vault refuses a Job with containers, VMs, plugins, ZFS datasets or a Flash Drive Backup, and an encrypted Job on a PBS destination without a [keyfile](#encryption-on-proxmox-backup-server). The Job editor says why.
+**What works now:** a Job with folder and container items only. PBS can be its only destination, or the Primary or an [additional destination](backup-jobs.md#multiple-storage-destinations-primary--secondary) next to others. Vault refuses a Job with VMs, plugins, ZFS datasets or a Flash Drive Backup, and an encrypted Job on a PBS destination without a [keyfile](#encryption-on-proxmox-backup-server). The Job editor says why.
 
 **In Proxmox Backup Server:**
 
@@ -295,19 +295,27 @@ Vault can back up folders to a Proxmox Backup Server (PBS) and restore them. Vau
 
 **How Vault stores the backups:**
 
-- Each Backup Run makes one snapshot with one archive for each folder. The files are not packed, so you can browse and download them in PBS, unless they are encrypted.
+- Each Backup Run makes one snapshot with one archive for each folder or container. The files are not packed, so you can browse and download them in PBS, unless they are encrypted.
 - Each snapshot is a full backup, but Vault sends only the data that PBS does not have. A second run without changes sends almost nothing.
-- Vault first copies a folder to the [staging folder](backup-jobs.md), so that folder needs enough free space.
+- Vault first copies a folder or a container to the [staging folder](backup-jobs.md), so that folder needs enough free space. A container starts again before Vault sends its data to PBS.
 - All snapshots of a Job are in one backup group, `host/<server>-<random ID>-job-<number>`. The group stays the same when you rename the Job or the server. The Job name is in the notes of each snapshot.
-- If one folder fails, the snapshot has the others and the run is **partial**. If all fail, there is no snapshot.
-- If you cancel a run, the snapshot has the folders that had fully reached PBS. If none had, there is no snapshot.
-- PBS keeps a snapshot only when the run completes it. If the connection to PBS is lost before that, the run has no snapshot on PBS, also not of the folders that were already sent. The other destinations of the Job are not affected. A server that does not respond for 5 minutes counts as lost.
-- You can restore a whole folder, or select single files and folders. Vault shows the file list without downloading the backup, and downloads only the data that it needs for the files you select.
+- If one item fails, the snapshot has the others and the run is **partial**. If all fail, there is no snapshot.
+- If you cancel a run, the snapshot has the items that had fully reached PBS. If none had, there is no snapshot.
+- PBS keeps a snapshot only when the run completes it. If the connection to PBS is lost before that, the run has no snapshot on PBS, also not of the items that were already sent. The other destinations of the Job are not affected. A server that does not respond for 5 minutes counts as lost.
+- You can restore a whole folder or container, or select single files and folders. Vault shows the file list without downloading the backup, and downloads only the data that it needs for the files you select.
 - You cannot mount a Restore Point from PBS.
+
+**Containers:**
+
+- The archive of a container has its settings, its template, its [Database Dump](backup-jobs.md) and one folder for each volume, `volume_<number>`. The file `volumes.json` names the volume of each folder.
+- Vault stores the digest of the image, not the image. A restore downloads that image from its registry, or uses it when it is still on the server. If it is not available, the restore stops before it changes anything, and you can select **Use the image's current tag**.
+- An image that you built has no digest. Vault then stores the image too, with a warning in the run log, and the restore needs no registry.
+- Stop and start, Container Groups, Snapshot-and-Resume, Database Dumps and automatic updates work as with other destinations.
+- Sockets, pipes and devices are not stored. The run log names them, and programs make them again. Each hard link becomes a separate file, and a sparse file is restored with its full size on disk.
 
 **Next to other destinations:**
 
-- PBS always gets the complete folders, so each run with PBS stages every folder in full, also for an incremental or differential Job. Each folder is still read from the source once.
+- PBS always gets the complete items, so each run with PBS stages every folder and container in full, also for an incremental or differential Job. Each item is still read from the source once, and a container stops once.
 - Classic destinations keep their Backup Chains: from the same copy, each stores only what changed since its own last Restore Point. This needs extra staging space for the changes.
 - If PBS is offline when a run starts, the run continues without it and reads only the changes, as in a Job without PBS.
 

@@ -52,9 +52,9 @@ import Jobs from './Jobs.svelte'
 // Vault neither deletes nor verifies backups on a PBS Destination, and has no
 // Backup Chains there (#1119).
 const only = (...actions) => Object.fromEntries(
-  ['primary', 'backup_folder', 'restore', 'incremental', 'delete_backups', 'verification', 'encryption', 'restore_drills'].map((a) => [a, actions.includes(a)]))
+  ['primary', 'backup_folder', 'backup_container', 'restore', 'incremental', 'delete_backups', 'verification', 'encryption', 'restore_drills'].map((a) => [a, actions.includes(a)]))
 const local = { id: 10, name: 'Local', type: 'local', read_only: false, dedup_enabled: false }
-const pbs = { id: 11, name: 'Backup Server', type: 'pbs', read_only: false, dedup_enabled: false, supports: only('primary', 'secondary', 'backup_folder', 'restore', 'delete_backups') }
+const pbs = { id: 11, name: 'Backup Server', type: 'pbs', read_only: false, dedup_enabled: false, supports: only('primary', 'secondary', 'backup_folder', 'backup_container', 'restore', 'delete_backups') }
 const managed = { ...pbs, config: '{"retention_mode":"vault"}' }
 const job = {
   id: 1, name: 'Documents', job_kind: 'standard', enabled: true, schedule: '0 2 * * *',
@@ -94,6 +94,17 @@ describe('Jobs page with a PBS Destination (#1119)', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
     await waitFor(() => expect(api.updateJob).toHaveBeenCalled())
     expect(api.updateJob.mock.calls[0][1]).toMatchObject({ storage_dest_id: 11, backup_type_chain: 'full' })
+  })
+
+  it('accepts containers, and says how their images are stored (#1124)', async () => {
+    const items = [{ item_type: 'container', item_name: 'plex', item_id: 'plex', settings: '{}' }]
+    api.getJob.mockResolvedValueOnce({ job: { ...job, storage_dest_id: 11, container_image_digest_only: true, items }, items })
+    render(Jobs)
+    await fireEvent.click(await screen.findByRole('button', { name: 'Edit job: Documents' }))
+    expect(await screen.findByTestId('container-image-digest-pbs-note')).toBeTruthy()
+    expect(screen.queryByRole('checkbox', { name: 'Digest-only container images' })).toBeNull()
+    expect(screen.queryByText(/does not support container backups/)).toBeNull()
+    expect(screen.queryByText('Container Images')).toBeNull()
   })
 
   // The keyfile of the Destination protects the data, not the Backup Passphrase (#1126).

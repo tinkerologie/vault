@@ -76,6 +76,7 @@ func TestPBSSupports(t *testing.T) {
 		destsupport.Primary:           true,
 		destsupport.Secondary:         true,
 		destsupport.BackupFolders:     true,
+		destsupport.BackupContainers:  true,
 		destsupport.Restore:           true,
 		destsupport.Browse:            true,
 		destsupport.KeyfileEncryption: true,

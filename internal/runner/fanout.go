@@ -640,6 +640,7 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 				skippedFilesMessage(c.dbItem.ItemName, c.dbItem.ItemType, skipped),
 				map[string]any{"item_name": c.dbItem.ItemName, "item_type": c.dbItem.ItemType, "skipped_files": skipped})
 		}
+		r.noteSpecialFiles(runID, c.dbItem, c.result)
 		if r.noteDatabaseDump(runID, jobID, c.dbItem.ItemName, resEntry, c.result) {
 			itemsWithDumpFailures++
 		}
