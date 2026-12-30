@@ -169,41 +169,28 @@ func (c *Client) Close() { c.rest.CloseIdleConnections() }
 // call makes one REST request below the datastore. in, when not nil, is sent
 // as JSON. out, when not nil, receives the "data" field of the answer.
 func (c *Client) call(ctx context.Context, method, path string, query url.Values, in, out any, missing error) error {
-	target := "admin/datastore/" + c.datastore + "/" + path
-	if len(query) > 0 {
-		target += "?" + query.Encode()
-	}
+	target := c.target(path, query)
 	return c.authorized(ctx, func(auth http.Header) error {
 		return c.send(ctx, method, target, auth, in, out, missing)
 	})
 }
 
+// target is the address of a call below the datastore.
+func (c *Client) target(path string, query url.Values) string {
+	target := "admin/datastore/" + c.datastore + "/" + path
+	if len(query) > 0 {
+		target += "?" + query.Encode()
+	}
+	return target
+}
+
 // send makes one REST request with the headers of a login.
 func (c *Client) send(ctx context.Context, method, target string, auth http.Header, in, out any, missing error) error {
-	var body io.Reader
-	if in != nil {
-		raw, err := json.Marshal(in)
-		if err != nil {
-			return fmt.Errorf("encoding the request: %w", err)
-		}
-		body = bytes.NewReader(raw)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, "https://"+c.addr+"/api2/json/"+target, body)
+	resp, err := c.open(ctx, method, target, auth, in, missing)
 	if err != nil {
-		return fmt.Errorf("building the request: %w", err)
-	}
-	if in != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	maps.Copy(req.Header, auth)
-	resp, err := c.rest.Do(req)
-	if err != nil {
-		return c.connectionError(err)
+		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return serverError(resp, missing)
-	}
 	if out == nil {
 		return nil
 	}
@@ -214,6 +201,35 @@ func (c *Client) send(ctx context.Context, method, target string, auth http.Head
 		return fmt.Errorf("reading the answer of Proxmox Backup Server: %w", err)
 	}
 	return nil
+}
+
+// open is send for a caller that reads the answer, which PBS has accepted.
+func (c *Client) open(ctx context.Context, method, target string, auth http.Header, in any, missing error) (*http.Response, error) {
+	var body io.Reader
+	if in != nil {
+		raw, err := json.Marshal(in)
+		if err != nil {
+			return nil, fmt.Errorf("encoding the request: %w", err)
+		}
+		body = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, "https://"+c.addr+"/api2/json/"+target, body)
+	if err != nil {
+		return nil, fmt.Errorf("building the request: %w", err)
+	}
+	if in != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	maps.Copy(req.Header, auth)
+	resp, err := c.rest.Do(req)
+	if err != nil {
+		return nil, c.connectionError(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		defer resp.Body.Close()
+		return nil, serverError(resp, missing)
+	}
+	return resp, nil
 }
 
 // Status is the space of the datastore in bytes. All fields are zero when the

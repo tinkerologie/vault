@@ -81,6 +81,7 @@ func TestPBSSupports(t *testing.T) {
 		destsupport.BackupContainers:  true,
 		destsupport.Restore:           true,
 		destsupport.Browse:            true,
+		destsupport.Import:            true,
 		destsupport.KeyfileEncryption: true,
 		destsupport.DeleteBackups:     true,
 	}

@@ -71,8 +71,8 @@ type Destinations interface {
 // Each Destination is judged by its own policy (ADR 0014). Besides what the
 // policy keeps, these stay:
 //   - on a former Destination, the Job's newest Restore Point;
-//   - imported history, a point whose backup was not found, and everything on a
-//     Destination no sweep deletes from;
+//   - imported history, a point imported from Proxmox Backup Server, a point whose
+//     backup was not found, and everything on a Destination no sweep deletes from;
 //   - every ancestor of a point that stays, and of any point still recorded on
 //     another Destination, even one that is about to expire there. That
 //     Destination may be skipped, so the ancestor waits for a later sweep
@@ -86,13 +86,14 @@ type Evaluation struct {
 	destOf    []int64           // by position in points
 	parentOf  []int             // position of the parent, or -1
 	untouched map[int64]bool    // Destinations no sweep deletes from
+	apart     []bool            // by position in points: imported from PBS
 	now       time.Time
 	loc       *time.Location // where days, weeks, months and years begin
 }
 
 // New prepares the evaluation of points, which are all of the Job's Restore
-// Points in any order. Only their identity, time, parent, Destination and
-// import fields matter.
+// Points in any order. Only their identity, time, parent, Destination, import
+// fields and metadata matter.
 func New(ctx context.Context, dests Destinations, job db.Job, points []db.RestorePoint) (Evaluation, error) {
 	untouched := make(map[int64]bool)
 	for _, rp := range points {
@@ -119,12 +120,13 @@ func newEvaluation(job db.Job, points []db.RestorePoint, untouched map[int64]boo
 	})
 	e := Evaluation{
 		job: job, points: points, untouched: untouched, now: now, loc: loc,
-		destOf: make([]int64, len(points)), parentOf: make([]int, len(points)),
+		destOf: make([]int64, len(points)), parentOf: make([]int, len(points)), apart: make([]bool, len(points)),
 	}
 	at := make(map[int64]int, len(points))
 	for i, rp := range points {
 		at[rp.ID] = i
 		e.destOf[i] = db.EffectiveStorageDestID(rp, job)
+		e.apart[i] = rp.ImportedFromPBS()
 	}
 	for i, rp := range points {
 		e.parentOf[i] = -1
@@ -188,8 +190,9 @@ func (e Evaluation) judge(destID int64, gone []bool, verdicts []Verdict) (direct
 	var here []int
 	newest := -1
 	for i := range e.points {
-		// A backup that was not found must not take the place of one that exists.
-		if gone[i] || e.points[i].UnavailableReason != "" {
+		// A backup that was not found must not take the place of one that exists,
+		// nor an imported one, which stays anyway, that of one made here.
+		if gone[i] || e.apart[i] || e.points[i].UnavailableReason != "" {
 			continue
 		}
 		if newest < 0 {
@@ -206,7 +209,7 @@ func (e Evaluation) judge(destID int64, gone []bool, verdicts []Verdict) (direct
 	}
 
 	exempt := func(i int) bool {
-		return e.untouched[destID] || e.job.IsLegacyHistory() || e.points[i].IsLegacy() || e.points[i].UnavailableReason != ""
+		return e.untouched[destID] || e.apart[i] || e.job.IsLegacyHistory() || e.points[i].IsLegacy() || e.points[i].UnavailableReason != ""
 	}
 	needed := make([]bool, len(e.points))
 	for i := range e.points {
@@ -343,8 +346,8 @@ const (
 	// on any Destination.
 	KeptAsAncestor
 	// Exempt means the policy does not keep it, but retention never deletes
-	// it: imported history, a backup that was not found, or a Destination
-	// that no sweep deletes from.
+	// it: imported history, a point imported from Proxmox Backup Server, a
+	// backup that was not found, or a Destination that no sweep deletes from.
 	Exempt
 	// Expired means a sweep deletes it.
 	Expired

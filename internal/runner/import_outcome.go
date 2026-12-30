@@ -32,6 +32,11 @@ const (
 	ImportReasonJobConflict ImportReason = "job_conflict"
 	// ImportReasonStorageUnreadable: the Destination could not be read.
 	ImportReasonStorageUnreadable ImportReason = "storage_unreadable"
+	// ImportReasonChanged: the manifest does not match the snapshot that holds
+	// it, on Proxmox Backup Server only.
+	ImportReasonChanged ImportReason = "changed"
+	// ImportReasonNotReached: the time ran out before this backup.
+	ImportReasonNotReached ImportReason = "not_reached"
 	// ImportReasonInternal: Vault failed to save the backup's records.
 	ImportReasonInternal ImportReason = "internal_error"
 )
@@ -129,6 +134,11 @@ func (o *ImportOutcome) failUnsupported() {
 type ManifestScan struct {
 	Manifests []map[string]any
 	Skipped   []ImportOutcome
+	// AlreadyImported counts the backups that Vault has already, which are not in
+	// Manifests. Notice explains the result to the operator. Both are for Proxmox
+	// Backup Server only.
+	AlreadyImported int
+	Notice          string
 }
 
 // skip records a backup the scan cannot offer. cause is one of the

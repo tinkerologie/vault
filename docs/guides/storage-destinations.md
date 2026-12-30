@@ -395,6 +395,7 @@ The **Retention** setting of the destination says who deletes old backups there.
 - In both modes, add a garbage collection job in PBS. It frees the space of deleted snapshots.
 - Vault deletes only a snapshot that one of its Restore Points names. It never deletes other snapshots, or a whole backup group.
 - A snapshot that is **protected** in PBS stays, and the Activity Log says so. To delete it, remove the protection in PBS first.
+- A retention policy never deletes an [imported backup](#importing-backups-from-proxmox-backup-server), and does not count it.
 - When you change the setting to **Managed by Vault**, the next run deletes every snapshot that the policy of the Job does not keep. With Long-Term Retention, the preview in the Job editor shows how many these are after you save the destination.
 
 **Snapshots that were deleted on PBS.** After each run and with each health check, Vault looks which snapshots still exist:
@@ -403,6 +404,28 @@ The **Retention** setting of the destination says who deletes old backups there.
 - If PBS shows no backup of the Job at all, Vault keeps the Restore Points and marks them **Unavailable**. PBS gives the same answer when all backups were deleted and when the login changed or lost its rights. Check the login and the destination. When the backups are visible again, the mark goes away at the next check.
 - A Restore Point is also marked **Unavailable**, and kept, if you changed the destination to another server or datastore that does not have its snapshot.
 - If PBS does not answer, Vault changes nothing.
+
+### Importing backups from Proxmox Backup Server
+
+A Vault that does not have the Restore Points, such as one on a new server, can read them from PBS. For all steps after a server failure, see [Recovering from Proxmox Backup Server](disaster-recovery.md#recovering-from-proxmox-backup-server).
+
+1. Add the PBS destination with the datastore and the namespace of the backups, and import the [keyfile](#encryption-on-proxmox-backup-server) if they are encrypted.
+2. Click **Import** on its card. Vault lists the backups of all Vault servers in that namespace that it does not have yet, and names the server and the Job of each. It ignores the backups of other programs.
+3. Select the backups and click **Import**.
+
+- **Jobs.** Each Job of the other server becomes a new, disabled Job. If a Job with that name exists here, the new one gets the name of the server too. Vault never adds the backups of another server to one of your own Jobs.
+- **New backups** of such a Job go to a new backup group. Vault never writes into the group of the other server.
+- **Retention.** Vault's retention never deletes an imported backup, also with **Managed by Vault**, because the other server may still use it. Delete it yourself in Vault or in PBS, or with a prune job in PBS. With **Managed by Vault**, deleting an imported Restore Point in Vault, or its Job with the backup files, deletes the snapshot too.
+- **Again.** You can scan and import as often as you like. Vault adds only what it does not have.
+- **Refused backups.** The list shows each backup that Vault cannot import, and why: the keyfile is missing or is another one, a newer Vault made it, or its manifest was changed. Items that are not in the snapshot are left out, and the list says how many.
+- **Many backups.** One scan reads at most 5000 backups and takes at most 90 seconds. If some are left, Vault says so. Import what it found, then scan again.
+
+**If the scan finds nothing,** the login may not see the backups. PBS hides the backups of another token, and gives an empty list instead of an error. Do one of these, then click **Scan again**:
+
+- Give the role `DatastoreReader` on the datastore or the namespace to the token **and** to its user, or to the user if you log in with a password. Vault can then import and restore these backups, but cannot delete them.
+- In PBS, open **Datastore** → **Content** and select **Change Owner** for each group. The new owner is the token or user of this Vault. Do this only when the old server no longer uses the group, because its backups fail afterwards.
+
+Also check that the destination has the right datastore and namespace.
 
 ---
 
@@ -454,6 +477,8 @@ If you have existing native Vault backups on a storage destination, you can impo
 5. Select the backups to import and click **Import**
 
 Vault shows imported native Vault backups as restore points on their jobs.
+
+A Proxmox Backup Server destination has no sub-folders, and its Jobs are imported in another way. See [Importing backups from Proxmox Backup Server](#importing-backups-from-proxmox-backup-server).
 
 ### AppData Backup (`ab_*`) Archives and Previous-Import Repair
 
