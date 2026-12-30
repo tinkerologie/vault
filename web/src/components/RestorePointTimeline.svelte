@@ -294,6 +294,9 @@
                       <svg aria-hidden="true" class="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={badge.icon}/></svg>{badge.label}
                     </span>
                   {/if}
+                  {#if rp.unavailable_reason}
+                    <span class="text-xs px-1.5 py-0.5 rounded-full font-medium bg-warning/15 text-warning">Unavailable</span>
+                  {/if}
                   {#if rp.chain_status === 'broken'}
                     <span class="text-xs px-1.5 py-0.5 rounded-full font-medium bg-danger/15 text-danger">Broken chain</span>
                   {:else if chainDeps(rp) > 0}
@@ -352,6 +355,9 @@
                   </span>
                 {/if}
 
+                {#if rp.unavailable_reason}
+                  <span class="block mt-2 text-xs text-warning">{rp.unavailable_reason}</span>
+                {/if}
                 {#if rp.chain_status === 'broken'}
                   <span class="block mt-2 text-xs text-danger">{rp.chain_warning}</span>
                 {:else if chainDeps(rp) > 0}

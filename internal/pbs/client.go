@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -323,6 +324,12 @@ type SnapshotInfo struct {
 	Notes     string // first line only
 	Protected bool
 	Files     []File
+}
+
+// Finished reports whether the snapshot is complete. PBS already lists a
+// snapshot while its backup runs. The manifest is written last.
+func (s SnapshotInfo) Finished() bool {
+	return slices.ContainsFunc(s.Files, func(f File) bool { return f.Name == manifestName })
 }
 
 // File is one file of a snapshot.

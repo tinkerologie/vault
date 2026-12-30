@@ -8,7 +8,8 @@ import (
 // CountRetainedRestorePointsByDestination returns, per storage destination,
 // how many retained Restore Points this server's own Jobs hold there (#785, #803).
 // Imported history (ADR 0011) and replicated Jobs, which hold another
-// server's backups, are left out: neither is this server's current backup.
+// server's backups, are left out: neither is this server's current backup. A
+// point whose backup was not found is left out too.
 // Counts both Primary and Secondary Destination copies via
 // COALESCE(NULLIF(rp.storage_dest_id, 0), j.storage_dest_id).
 func (d *DB) CountRetainedRestorePointsByDestination(ctx context.Context) (map[int64]int, error) {
@@ -22,6 +23,7 @@ func (d *DB) CountRetainedRestorePointsByDestination(ctx context.Context) (map[i
 		  AND COALESCE(j.source_id, 0) = 0
 		  AND COALESCE(rp.legacy_source, '') = ''
 		  AND COALESCE(rp.legacy_set_id, 0) = 0
+		  AND rp.unavailable_reason = ''
 		GROUP BY dest_id`, JobKindLegacyHistory)
 	if err != nil {
 		return nil, fmt.Errorf("counting restore points by destination: %w", err)

@@ -76,7 +76,7 @@ var ignoredFields = map[string][]string{
 	"webdav": {"timeout_seconds", "stall_timeout_seconds", "chunk_size_mb"},
 	// A secret nobody can write down: vault recover signs in to Google instead.
 	"gdrive": {"refresh_token"},
-	"pbs":    {"bandwidth_limit_mbps"},
+	"pbs":    {"bandwidth_limit_mbps", "retention_mode"},
 }
 
 var alwaysSecret = map[string]bool{"s3/access_key": true, "s3/secret_key": true}

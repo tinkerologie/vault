@@ -54,7 +54,7 @@
   import SecondaryDestinationsSection from '../components/SecondaryDestinationsSection.svelte'
   import { flashUnencrypted, isFlashItem } from '../lib/flash.js'
   import { hasKeyfile } from '../lib/keyfile.js'
-  import { anySupports, encryptionRefusal, jobDestinations, jobRefusal, supports, targetRefusal } from '../lib/supports.js'
+  import { anySupports, appliesRetention, encryptionRefusal, jobDestinations, jobRefusal, supports, targetRefusal } from '../lib/supports.js'
   import {
     supportsSecondaryDestinations,
     hydrateSecondaryDestinations,
@@ -1102,8 +1102,12 @@
     confirmDelete = { show: true, id, name, deleteFiles: false }
   }
 
+  let deleteDestinations = $derived(jobDestinations(jobs.find((j) => j.id === confirmDelete.id), storageList))
+  // Destinations where Proxmox Backup Server keeps the backups of a deleted Job.
+  let serverManagedDeletes = $derived(deleteDestinations.filter((d) => supports(d, 'delete_backups') && !appliesRetention(d)))
   let canDeleteJobFiles = $derived(
-    jobDestinations(jobs.find((j) => j.id === confirmDelete.id), storageList).every((d) => supports(d, 'delete_backups')),
+    deleteDestinations.every((d) => supports(d, 'delete_backups')) &&
+    (deleteDestinations.length === 0 || serverManagedDeletes.length < deleteDestinations.length),
   )
 
   async function doDeleteJob() {
@@ -1286,7 +1290,7 @@
   const usesPassphrase = $derived(formDestinations.length === 0 || formDestinations.some((d) => supports(d, 'encryption')))
   const noEncryption = $derived(formDestinations.map((d) => [d.name, encryptionRefusal(d)]).find(([, why]) => why)?.join(' '))
   const namesWithout = (action) => formDestinations.filter((d) => !supports(d, action)).map((d) => d.name).join(', ')
-  let noRetentionNames = $derived(namesWithout('delete_backups'))
+  let noRetentionNames = $derived(formDestinations.filter((d) => !appliesRetention(d)).map((d) => d.name).join(', '))
   let unverifiedNames = $derived(namesWithout('verification'))
   let alwaysFullNames = $derived(namesWithout('incremental'))
   let undrilledNames = $derived(namesWithout('restore_drills'))
@@ -2440,6 +2444,11 @@
                         <p class="text-text-muted mt-1">
                           {retentionPreview.would_delete.length} would be pruned · {retentionPreview.kept_directly.length} kept directly · {retentionPreview.kept_with_ancestors.length - retentionPreview.kept_directly.length} kept as chain ancestors
                         </p>
+                        {#if retentionPreview.server_managed?.length > 0}
+                          <p class="text-text-muted mt-1">
+                            {retentionPreview.server_managed.length} of the kept ones {retentionPreview.server_managed.length === 1 ? 'is' : 'are'} on Proxmox Backup Server, which manages the retention there. Its prune jobs can delete them.
+                          </p>
+                        {/if}
                       </div>
                     {:else if retentionPreviewError}
                       <span class="text-danger">Preview unavailable: {retentionPreviewError}</span>
@@ -3148,7 +3157,7 @@
           {/if}
           <div class="flex justify-between">
             <span class="text-text-muted">Retention</span>
-            {#if formDestinations.length > 0 && !anySupports(formDestinations, 'delete_backups')}
+            {#if formDestinations.length > 0 && !formDestinations.some(appliesRetention)}
               <span class="text-text">Managed by {noRetentionNames}</span>
             {:else if (form.keep_latest || 0) + (form.keep_daily || 0) + (form.keep_weekly || 0) + (form.keep_monthly || 0) + (form.keep_yearly || 0) > 0}
               <span class="text-text">
@@ -3336,7 +3345,9 @@
         <div>
           <p class="text-sm font-medium text-text">Delete backup files</p>
           <p class="text-xs text-text-dim mt-0.5">Remove the job <strong class="text-danger">and permanently delete all backup files</strong> from storage. This cannot be undone.</p>
-          {#if !canDeleteJobFiles}
+          {#if serverManagedDeletes.length > 0}
+            <p class="text-xs text-warning mt-0.5">Proxmox Backup Server manages the retention on {serverManagedDeletes.map((d) => d.name).join(', ')}. Vault removes only its records and leaves the backups there. Delete them in Proxmox Backup Server.</p>
+          {:else if !canDeleteJobFiles}
             <p class="text-xs text-warning mt-0.5">A Destination of this Job does not support deleting its backup files from Vault.</p>
           {/if}
         </div>
@@ -3357,7 +3368,7 @@
 
 {#snippet noRetentionNote()}
   {#if noRetentionNames}
-    <p class="mt-3 pl-6 text-xs text-text-muted">Vault does not delete backups on {noRetentionNames}, so this policy does not apply there. Proxmox Backup Server manages the retention: add a prune job there.</p>
+    <p class="mt-3 pl-6 text-xs text-text-muted">Vault does not delete backups on {noRetentionNames}, so this policy does not apply there. Proxmox Backup Server manages the retention: add a prune job there, or change <strong>Retention</strong> in the Destination.</p>
   {/if}
 {/snippet}
 

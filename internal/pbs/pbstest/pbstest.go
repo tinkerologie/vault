@@ -6,8 +6,8 @@
 // and text that PBS 4.2.16 gave. It is not built on the PXAR library, so that a
 // mistake in the library cannot hide in both ends.
 //
-// One difference: a snapshot appears when its session commits. The real server
-// already lists it while the session runs.
+// Like the real server, it lists a snapshot while its session runs, without the
+// manifest, and refuses to remove it.
 package pbstest
 
 import (
@@ -69,7 +69,7 @@ type Server struct {
 	groups     map[groupKey]*group
 	chunks     map[string][]byte // digest in hex to the stored blob
 	uploads    int
-	conns      map[net.Conn]bool
+	conns      map[net.Conn]*writer // nil for a reader
 }
 
 type token struct {
@@ -118,7 +118,7 @@ func New(t testing.TB) *Server {
 		namespaces:  map[string]bool{"": true},
 		groups:      map[groupKey]*group{},
 		chunks:      map[string][]byte{},
-		conns:       map[net.Conn]bool{},
+		conns:       map[net.Conn]*writer{},
 	}
 	s.AddToken(s.TokenID, s.TokenSecret, PowerUser)
 	s.http = httptest.NewUnstartedServer(http.HandlerFunc(s.serve))
@@ -434,6 +434,11 @@ func (s *Server) rest(r *http.Request, store, call, login string, role Role, q u
 		if role != PowerUser {
 			return nil, denied("Datastore.Modify|Datastore.Prune", "/datastore/"+store)
 		}
+		for _, b := range s.conns {
+			if b != nil && b.key == keyFrom(q) && b.at == number(q, "backup-time") && !s.committed(b) {
+				return nil, bad(`failed to delete snapshot - while destroying snapshot "x": unable to acquire snapshot lock "x"`)
+			}
+		}
 		g, snap, err := s.find(login, q)
 		if errors.Is(err, errNotFound) {
 			return nil, bad(`failed to delete snapshot - removing backup snapshot "x" failed - No such file or directory (os error 2)`)
@@ -445,6 +450,9 @@ func (s *Server) rest(r *http.Request, store, call, login string, role Role, q u
 			return nil, bad("failed to delete snapshot - cannot remove protected snapshot")
 		}
 		delete(g.snapshots, number(q, "backup-time"))
+		if len(g.snapshots) == 0 {
+			delete(s.groups, keyFrom(q))
+		}
 		return nil, nil
 	case "PUT notes":
 		var in struct {
@@ -527,7 +535,24 @@ func (s *Server) list(ns, login, call string, q url.Values) []map[string]any {
 			rows = append(rows, row)
 		}
 	}
+	for _, b := range s.conns {
+		if call == "groups" || b == nil || b.key.ns != ns || b.login != login || s.committed(b) ||
+			q.Has("backup-id") && b.key.id != q.Get("backup-id") ||
+			q.Has("backup-type") && b.key.kind != q.Get("backup-type") {
+			continue
+		}
+		rows = append(rows, map[string]any{
+			"backup-type": b.key.kind, "backup-id": b.key.id, "backup-time": b.at, "owner": b.login,
+			"protected": false, "size": 0, "files": []any{},
+		})
+	}
 	return rows
+}
+
+// committed reports whether a backup session made its snapshot. The caller holds mu.
+func (s *Server) committed(b *writer) bool {
+	g := s.groups[b.key]
+	return g != nil && g.snapshots[b.at] != nil
 }
 
 // listFiles reads the manifest, which a commit has checked.
@@ -548,7 +573,7 @@ const manifestName = "index.json.blob"
 
 // upgrade starts a session. The connection then speaks HTTP/2.
 func (s *Server) upgrade(w http.ResponseWriter, r *http.Request, kind, login string, role Role, q url.Values) {
-	handler, err := s.startSession(kind, login, role, q)
+	handler, backup, err := s.startSession(kind, login, role, q)
 	if err != nil {
 		reply(w, nil, err)
 		return
@@ -566,7 +591,7 @@ func (s *Server) upgrade(w http.ResponseWriter, r *http.Request, kind, login str
 	_, _ = fmt.Fprintf(raw, "HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: %s\r\n\r\n", protocol)
 	conn := &sessionConn{Conn: raw, r: buffered, s: s}
 	s.mu.Lock()
-	s.conns[conn] = true
+	s.conns[conn] = backup
 	s.mu.Unlock()
 	protocols := new(http.Protocols)
 	protocols.SetUnencryptedHTTP2(true)
@@ -611,7 +636,7 @@ func (l *oneConn) Accept() (net.Conn, error) {
 func (l *oneConn) Close() error   { return nil }
 func (l *oneConn) Addr() net.Addr { return &net.TCPAddr{} }
 
-func (s *Server) startSession(kind, login string, role Role, q url.Values) (func(*http.Request) (any, error), error) {
+func (s *Server) startSession(kind, login string, role Role, q url.Values) (func(*http.Request) (any, error), *writer, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	store := q.Get("store")
@@ -619,25 +644,25 @@ func (s *Server) startSession(kind, login string, role Role, q url.Values) (func
 	g := s.groups[key]
 	if kind == "reader" {
 		if role == NoAccess || store != s.Datastore {
-			return nil, bad("no permissions on /datastore/%s", store)
+			return nil, nil, bad("no permissions on /datastore/%s", store)
 		}
 		if g == nil {
-			return nil, bad(`unable to read "/store/x/owner" - No such file or directory (os error 2)`)
+			return nil, nil, bad(`unable to read "/store/x/owner" - No such file or directory (os error 2)`)
 		}
 		if !owns(login, g.owner) {
-			return nil, bad("backup owner check failed!")
+			return nil, nil, bad("backup owner check failed!")
 		}
 		snap := g.snapshots[at]
 		if snap == nil {
-			return nil, bad(`snapshot "%s/%s/%d" does not exist.`, key.kind, key.id, at)
+			return nil, nil, bad(`snapshot "%s/%s/%d" does not exist.`, key.kind, key.id, at)
 		}
-		return (&reader{s: s, snap: snap, allowed: map[string]bool{}}).serve, nil
+		return (&reader{s: s, snap: snap, allowed: map[string]bool{}}).serve, nil, nil
 	}
 	if role == NoAccess || store != s.Datastore {
-		return nil, &refusal{http.StatusForbidden, "missing permissions 'Datastore.Backup' on '/datastore/" + store + "'"}
+		return nil, nil, &refusal{http.StatusForbidden, "missing permissions 'Datastore.Backup' on '/datastore/" + store + "'"}
 	}
 	if !s.namespaces[key.ns] {
-		return nil, &refusal{http.StatusNotFound, "namespace not found"}
+		return nil, nil, &refusal{http.StatusNotFound, "namespace not found"}
 	}
 	b := &writer{
 		s: s, key: key, at: at, login: login,
@@ -645,17 +670,17 @@ func (s *Server) startSession(kind, login string, role Role, q url.Values) (func
 	}
 	if g != nil {
 		if !owns(login, g.owner) {
-			return nil, bad("backup owner check failed (%s != %s)", login, g.owner)
+			return nil, nil, bad("backup owner check failed (%s != %s)", login, g.owner)
 		}
 		if len(g.snapshots) > 0 {
 			last := slices.Max(slices.Collect(maps.Keys(g.snapshots)))
 			if at <= last {
-				return nil, bad("backup timestamp is older than last backup.")
+				return nil, nil, bad("backup timestamp is older than last backup.")
 			}
 			b.previous = g.snapshots[last]
 		}
 	}
-	return b.serve, nil
+	return b.serve, b, nil
 }
 
 // writer is a backup session.

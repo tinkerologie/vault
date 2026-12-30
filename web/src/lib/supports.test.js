@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { anySupports, jobRefusal, pointSupports, supports, targetRefusal } from './supports.js'
+import { anySupports, jobRefusal, pointSupports, supports, targetRefusal, appliesRetention } from './supports.js'
 
 const nothing = { id: 2, name: 'Bare', supports: { primary: false, secondary: false, mount: false } }
 const foldersOnly = {
@@ -69,5 +69,16 @@ describe('jobRefusal', () => {
     expect(jobRefusal(job, [foldersOnly, older])).toBe('')
     expect(jobRefusal({ ...job, storage_dest_id: 4, secondary_destinations: [{ storage_dest_id: 3 }] }, [foldersOnly, older]))
       .toBe('Folders does not support being a Secondary Destination')
+  })
+})
+
+describe('appliesRetention (#1128)', () => {
+  it('follows the retention mode of a PBS Destination', () => {
+    const pbs = (config) => ({ type: 'pbs', config, supports: { delete_backups: true } })
+    expect(appliesRetention(pbs('{"retention_mode":"vault"}'))).toBe(true)
+    for (const config of ['{"retention_mode":"pbs"}', '{}', '', 'broken']) expect(appliesRetention(pbs(config))).toBe(false)
+    expect(appliesRetention({ type: 'local', config: '{}', supports: { delete_backups: true } })).toBe(true)
+    expect(appliesRetention({ type: 'local', supports: { delete_backups: false } })).toBe(false)
+    expect(appliesRetention(older)).toBe(true)
   })
 })

@@ -49,9 +49,20 @@ describe('Proxmox Backup Server destination', () => {
     expect(api.createStorage.mock.calls[0][0]).toMatchObject({ type: 'pbs', dedup_enabled: false, counts_as_offsite: null })
     expect(sent(api.createStorage)).toEqual({
       host: 'pbs.example.com', port: 8007, datastore: 'store', namespace: 'unraid',
-      token_id: 'vault@pbs!unraid', token_secret: 'typed', fingerprint: '', bandwidth_limit_mbps: 0,
+      token_id: 'vault@pbs!unraid', token_secret: 'typed', fingerprint: '', retention_mode: 'pbs', bandwidth_limit_mbps: 0,
       encryption_key: '', encryption_key_passphrase: '',
     })
+  })
+
+  it('says what each retention mode does, and saves it (#1128)', async () => {
+    render(StorageForm, { props: { initial: saved, submitLabel: 'Save' } })
+    expect(field('Retention').value).toBe('pbs') // a Destination saved before the setting
+    expect(screen.getByText(/Set up a prune job in Proxmox Backup Server/)).toBeTruthy()
+    await fireEvent.change(field('Retention'), { target: { value: 'vault' } })
+    expect(screen.getByText(/Vault deletes the snapshots that the Retention Policy of the Job does not keep/)).toBeTruthy()
+    await click('Save')
+    await waitFor(() => expect(api.updateStorage).toHaveBeenCalled())
+    expect(sent(api.updateStorage, 1)).toMatchObject({ retention_mode: 'vault', host: 'pbs.example.com' })
   })
 
   it('keeps the saved secret when the server stays the same', async () => {

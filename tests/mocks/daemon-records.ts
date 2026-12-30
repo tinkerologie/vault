@@ -159,7 +159,7 @@ const SUPPORT_ACTIONS = [
 /** What a Destination supports, as the table in internal/destsupport says it. */
 function daemonSupports(type: string, dedup: boolean): Record<string, boolean> {
   if (type === 'pbs') { // #1093 adds the rest one by one
-    const has = ['primary', 'secondary', 'backup_folder', 'backup_container', 'restore', 'browse', 'keyfile_encryption'];
+    const has = ['primary', 'secondary', 'backup_folder', 'backup_container', 'restore', 'browse', 'delete_backups', 'keyfile_encryption'];
     return Object.fromEntries(SUPPORT_ACTIONS.map((a) => [a, has.includes(a)]));
   }
   const missing = dedup ? ['orphan_cleanup'] : ['deduplication', 'streaming', 'mount'];
@@ -240,7 +240,7 @@ const RESTORE_POINT_DEFAULTS = {
 /** Fields of a Restore Point the daemon sends only when set (omitempty). */
 const RESTORE_POINT_OMITEMPTY = [
   'manifest_id', 'legacy_source', 'legacy_set_id', 'chain_warning', 'missing_parent_restore_point_id', 'retention_preserved',
-  'retention_preserved_for',
+  'retention_preserved_for', 'unavailable_reason',
 ];
 
 /**

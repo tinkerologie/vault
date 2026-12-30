@@ -43,7 +43,7 @@ func createRestorePointWithAge(t *testing.T, database *db.DB, jobID int64, backu
 func enforcePolicy(ctx context.Context, r *Runner, dest db.StorageDestination, jobID int64, policy retention.Policy) {
 	r.enforceRetention(ctx, dest, db.Job{
 		ID: jobID, StorageDestID: dest.ID, RetentionCount: policy.Count, RetentionDays: policy.Days, KeepLatest: policy.Latest,
-	})
+	}, 0)
 }
 
 // TestEnforceRetentionKeepCountTrimsOlder confirms the count-based retention

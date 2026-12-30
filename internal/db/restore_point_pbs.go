@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -73,6 +74,12 @@ func (rp RestorePoint) PBSSnapshot() (snap PBSSnapshot, found bool, err error) {
 	return snap, true, nil
 }
 
+// SameSnapshot reports whether both name one snapshot of a datastore.
+func (s PBSSnapshot) SameSnapshot(other PBSSnapshot) bool {
+	return s.Namespace == other.Namespace && s.BackupType == other.BackupType &&
+		s.BackupID == other.BackupID && s.BackupTime == other.BackupTime
+}
+
 func (s PBSSnapshot) check() error {
 	switch {
 	case s.Version > PBSSnapshotVersion:
@@ -124,4 +131,56 @@ func (d *DB) NewestPBSBackupTime(jobID int64, namespace, backupID string) (int64
 		}
 	}
 	return newest, nil
+}
+
+// SetPBSAvailability records what Vault saw when it looked for the snapshot of a
+// Restore Point: why it was not found, or an empty reason and where it was.
+func (d *DB) SetPBSAvailability(id int64, reason, seenOn string) error {
+	_, err := d.Exec("UPDATE restore_points SET unavailable_reason = ?, pbs_seen_on = ? WHERE id = ?", reason, seenOn, id)
+	if err != nil {
+		return fmt.Errorf("recording the availability of restore point %d: %w", id, err)
+	}
+	return nil
+}
+
+// ListPBSRestorePointsNaming returns every Restore Point, of any Job and on any
+// Destination, whose record names the snapshot of snap.
+func (d *DB) ListPBSRestorePointsNaming(ctx context.Context, snap PBSSnapshot) ([]RestorePoint, error) {
+	rows, err := d.QueryContext(ctx, selectRestorePoint+` WHERE instr(rp.metadata, ?) > 0`, snap.BackupID)
+	if err != nil {
+		return nil, fmt.Errorf("listing the restore points of a snapshot: %w", err)
+	}
+	defer rows.Close()
+	var points []RestorePoint
+	for rows.Next() {
+		rp, err := scanRestorePoint(rows)
+		if err != nil {
+			return nil, fmt.Errorf("listing the restore points of a snapshot: %w", err)
+		}
+		if other, found, err := rp.PBSSnapshot(); found && err == nil && other.SameSnapshot(snap) {
+			points = append(points, rp)
+		}
+	}
+	return points, rows.Err()
+}
+
+// ListJobsWithRestorePointsOn returns the Jobs that have Restore Points on a
+// Destination, in ascending order.
+func (d *DB) ListJobsWithRestorePointsOn(ctx context.Context, destID int64) ([]int64, error) {
+	rows, err := d.QueryContext(ctx, `SELECT DISTINCT rp.job_id FROM restore_points rp
+		LEFT JOIN jobs j ON j.id = rp.job_id
+		WHERE COALESCE(NULLIF(rp.storage_dest_id, 0), j.storage_dest_id, 0) = ? ORDER BY rp.job_id`, destID)
+	if err != nil {
+		return nil, fmt.Errorf("listing the jobs with restore points on destination %d: %w", destID, err)
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("listing the jobs with restore points on destination %d: %w", destID, err)
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }

@@ -72,7 +72,7 @@ func BenchmarkRetentionSweep(b *testing.B) {
 			r, _, dest, job := benchmarkJob(b, 5000, chain)
 			b.ReportAllocs()
 			for b.Loop() {
-				r.enforceRetention(b.Context(), dest, job)
+				r.enforceRetention(b.Context(), dest, job, 0)
 			}
 		})
 	}

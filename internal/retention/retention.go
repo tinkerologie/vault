@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
-	"github.com/tinkerologie/vault/internal/destsupport"
+	"github.com/tinkerologie/vault/internal/deststore"
 )
 
 // Policy is one Retention Policy. Long-term buckets, when any is set, apply
@@ -71,7 +71,8 @@ type Destinations interface {
 // Each Destination is judged by its own policy (ADR 0014). Besides what the
 // policy keeps, these stay:
 //   - on a former Destination, the Job's newest Restore Point;
-//   - imported history, and everything on a Destination no sweep deletes from;
+//   - imported history, a point whose backup was not found, and everything on a
+//     Destination no sweep deletes from;
 //   - every ancestor of a point that stays, and of any point still recorded on
 //     another Destination, even one that is about to expire there. That
 //     Destination may be skipped, so the ancestor waits for a later sweep
@@ -103,7 +104,7 @@ func New(ctx context.Context, dests Destinations, job db.Job, points []db.Restor
 		if err != nil && !errors.Is(err, db.ErrNotFound) {
 			return Evaluation{}, fmt.Errorf("read storage destination %d: %w", destID, err)
 		}
-		untouched[destID] = err != nil || dest.IsReadOnlyLegacy() || !dest.Supports(destsupport.DeleteBackups)
+		untouched[destID] = err != nil || dest.IsReadOnlyLegacy() || !deststore.AppliesRetention(dest)
 	}
 	return newEvaluation(job, points, untouched, time.Now(), time.Local), nil
 }
@@ -187,7 +188,8 @@ func (e Evaluation) judge(destID int64, gone []bool, verdicts []Verdict) (direct
 	var here []int
 	newest := -1
 	for i := range e.points {
-		if gone[i] {
+		// A backup that was not found must not take the place of one that exists.
+		if gone[i] || e.points[i].UnavailableReason != "" {
 			continue
 		}
 		if newest < 0 {
@@ -204,7 +206,7 @@ func (e Evaluation) judge(destID int64, gone []bool, verdicts []Verdict) (direct
 	}
 
 	exempt := func(i int) bool {
-		return e.untouched[destID] || e.job.IsLegacyHistory() || e.points[i].IsLegacy()
+		return e.untouched[destID] || e.job.IsLegacyHistory() || e.points[i].IsLegacy() || e.points[i].UnavailableReason != ""
 	}
 	needed := make([]bool, len(e.points))
 	for i := range e.points {
@@ -216,8 +218,9 @@ func (e Evaluation) judge(destID int64, gone []bool, verdicts []Verdict) (direct
 			needed[p] = true
 		}
 	}
-	for _, i := range here {
+	for i := range e.points {
 		switch {
+		case gone[i] || e.destOf[i] != destID:
 		case direct[i]:
 			verdicts[i].Outcome = KeptDirectly
 		case needed[i]:
@@ -340,7 +343,8 @@ const (
 	// on any Destination.
 	KeptAsAncestor
 	// Exempt means the policy does not keep it, but retention never deletes
-	// it: imported history, or a Destination that no sweep deletes from.
+	// it: imported history, a backup that was not found, or a Destination
+	// that no sweep deletes from.
 	Exempt
 	// Expired means a sweep deletes it.
 	Expired
