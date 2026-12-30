@@ -13,6 +13,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/engine"
 )
 
 // A health message quotes the status Docker reports. This one holds credentials,
@@ -145,6 +146,7 @@ func TestRunJob_PerItemHealthMessageIsRedacted(t *testing.T) {
 	const id = "leaky-per-item"
 	fakeContainerDocker(t, id, false)
 	r, d := newTestRunner(t)
+	r.containerHealth = engine.VerifyContainerHealth
 	next := watchHealthBroadcasts(t, r)
 
 	r.RunJob(createContainerJob(t, d, "", id))
@@ -156,6 +158,7 @@ func TestRunJob_StopAllHealthMessageIsRedacted(t *testing.T) {
 	const id = "leaky-stop-all"
 	fakeContainerDocker(t, id, true)
 	r, d := newTestRunner(t)
+	r.containerHealth = engine.VerifyContainerHealth
 	next := watchHealthBroadcasts(t, r)
 
 	r.RunJob(createContainerJob(t, d, "stop_all", id))

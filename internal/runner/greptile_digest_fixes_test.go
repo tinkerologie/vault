@@ -199,7 +199,9 @@ func TestImportBackups_ReconnectsDigestOnlyChainAndRestoresBaseFiles(t *testing.
 
 		dstRunner.RunRestore(importedInc, []RestoreTarget{{Name: "app", Type: "container", AllowHostPrivileges: true}}, "", "")
 		runs, rErr := dstDB.GetJobRuns(dstJob.ID, 5)
-		if rErr != nil || len(runs) == 0 || runs[0].Status != "completed" || runs[0].ItemsDone != 1 || runs[0].ItemsFailed != 0 {
+		// The imported runs can have started in the same second.
+		runs = slices.DeleteFunc(runs, func(run db.JobRun) bool { return run.RunType != "restore" })
+		if rErr != nil || len(runs) != 1 || runs[0].Status != "completed" || runs[0].ItemsDone != 1 || runs[0].ItemsFailed != 0 {
 			t.Fatalf("imported chain RunRestore runs = %+v, err = %v", runs, rErr)
 		}
 		if got, err := os.ReadFile(filepath.Join(volDir, "base.txt")); err != nil || string(got) != "from-full" {

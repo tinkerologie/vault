@@ -603,8 +603,10 @@ func TestPBSImportOfAContainer(t *testing.T) {
 	target := t.TempDir()
 	for _, approved := range []bool{false, true} {
 		f.r.RunRestore(rp, []RestoreTarget{{Name: "web", Type: "container", AllowHostPrivileges: approved}}, target, "")
-		runs, err := f.d.GetJobRuns(rp.JobID, 1)
-		if err != nil || (runs[0].Status == "completed") != approved {
+		runs, err := f.d.GetJobRuns(rp.JobID, 5)
+		// The imported run can have started in the same second.
+		runs = slices.DeleteFunc(runs, func(run db.JobRun) bool { return run.RunType != "restore" })
+		if err != nil || len(runs) == 0 || (runs[0].Status == "completed") != approved {
 			t.Fatalf("restore, approved %t: %+v, %v", approved, runs, err)
 		}
 	}
