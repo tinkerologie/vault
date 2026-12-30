@@ -157,6 +157,11 @@ func (r *Runner) checkApprovedFlashTarget(plan ApprovedRestorePlan, work FolderR
 	if err != nil {
 		return err
 	}
+	if plan.Point.ImportedFromPBS() {
+		if err := engine.CheckOtherServerFolderTarget(work.Target.Resolved); err != nil {
+			return err
+		}
+	}
 	if !isFlash && !work.Flash {
 		return flash.CheckBootRootTarget(work.Target.Resolved)
 	}

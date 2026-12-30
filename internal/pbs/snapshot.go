@@ -24,10 +24,16 @@ import (
 	"github.com/pbs-plus/pxar/datastore"
 	"github.com/pbs-plus/pxar/decoder"
 	"github.com/pbs-plus/pxar/format"
+
+	"github.com/tinkerologie/vault/internal/bounded"
 )
 
-// maxEncodedBlob is the largest blob with the largest header.
-const maxEncodedBlob = datastore.MaxBlobSize + datastore.EncryptedBlobHeaderSize
+// The limits of index.json, which can come from anybody who may write to the
+// datastore. A snapshot of 5,000 items stays below them.
+const (
+	maxIndex       = 4 << 20
+	maxIndexValues = 100_000
+)
 
 // maxChunk is the largest chunk that PBS accepts.
 const maxChunk = 16 << 20
@@ -77,12 +83,15 @@ func (c *Client) OpenSnapshot(ctx context.Context, ref Ref) (*Snapshot, error) {
 }
 
 func (s *Snapshot) loadManifest(ctx context.Context, ref Ref, k *key) error {
-	raw, err := s.download(ctx, manifestName, maxEncodedBlob)
+	raw, err := s.download(ctx, manifestName, maxIndex+datastore.EncryptedBlobHeaderSize)
 	if err != nil {
 		return err
 	}
-	data, err := (*key)(nil).decode(raw)
+	data, err := (*key)(nil).decode(raw, maxIndex)
 	if err != nil {
+		return err
+	}
+	if err := bounded.CheckJSON(data, maxIndexValues); err != nil {
 		return err
 	}
 	manifest, err := datastore.UnmarshalManifest(data)
@@ -191,20 +200,20 @@ func (s *Snapshot) lookup(file string) (info datastore.BackupFileInfo, k *key, e
 }
 
 // ReadBlob returns a file that was stored with [Backup.AddBlob]. A missing file
-// is fs.ErrNotExist.
-func (s *Snapshot) ReadBlob(ctx context.Context, name string) ([]byte, error) {
+// is fs.ErrNotExist, and one that holds more than max bytes is [bounded.ErrTooLarge].
+func (s *Snapshot) ReadBlob(ctx context.Context, name string, max int) ([]byte, error) {
 	info, k, err := s.lookup(name + blobSuffix)
 	if err != nil {
 		return nil, err
 	}
-	raw, err := s.download(ctx, info.Filename, maxEncodedBlob)
+	raw, err := s.download(ctx, info.Filename, int64(max)+datastore.EncryptedBlobHeaderSize)
 	if err != nil {
 		return nil, err
 	}
 	if sum := sha256.Sum256(raw); hex.EncodeToString(sum[:]) != info.CSum {
 		return nil, fmt.Errorf("%w: %s does not match the PBS manifest", ErrDamaged, info.Filename)
 	}
-	data, err := k.decode(raw)
+	data, err := k.decode(raw, max)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s: %w", ErrDamaged, info.Filename, err)
 	}

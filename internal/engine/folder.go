@@ -314,7 +314,8 @@ func (h *FolderHandler) Restore(ctx context.Context, item BackupItem, sourceDir 
 	if destPath == "" {
 		destPath, _ = item.Settings["path"].(string)
 	}
-	fromJob := !isCustom && destPath != ""
+	imported := ctx.Value(pathFromOtherServerKey{}) != nil
+	fromJob := !isCustom && destPath != "" && !imported
 
 	// Try reading stored metadata if settings don't have the path. It comes
 	// from backup storage, so it gets the operator-destination policy below
@@ -335,6 +336,12 @@ func (h *FolderHandler) Restore(ctx context.Context, item BackupItem, sourceDir 
 	}
 	if err := refuseFlashBootRestore(item, sourceDir, destPath); err != nil {
 		return err
+	}
+
+	if imported {
+		if err := CheckOtherServerFolderTarget(destPath); err != nil {
+			return err
+		}
 	}
 
 	var err error

@@ -25,6 +25,7 @@ import (
 	destintake "github.com/tinkerologie/vault/internal/destinations"
 	"github.com/tinkerologie/vault/internal/deststore"
 	"github.com/tinkerologie/vault/internal/destsupport"
+	"github.com/tinkerologie/vault/internal/pbsdest"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/storage"
 )
@@ -581,6 +582,8 @@ func (h *StorageHandler) Scan(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Path       string `json:"path"`
 		Passphrase string `json:"passphrase"`
+		// After is the "next" of an earlier scan, for a PBS Destination only.
+		After string `json:"after"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
@@ -593,7 +596,15 @@ func (h *StorageHandler) Scan(w http.ResponseWriter, r *http.Request) {
 		path = r.URL.Query().Get("path")
 	}
 
-	scan, err := h.runner.ScanStorageManifestsContext(r.Context(), dest, req.Passphrase)
+	var scan runner.ManifestScan
+	switch {
+	case req.After == "":
+		scan, err = h.runner.ScanStorageManifestsContext(r.Context(), dest, req.Passphrase)
+	case dest.Type == pbsdest.Type:
+		scan, err = h.runner.ScanPBSAfter(r.Context(), dest, req.After)
+	default:
+		err = runner.ErrScanPosition
+	}
 	if err != nil {
 		respondImportError(w, err)
 		return
@@ -645,6 +656,7 @@ func (h *StorageHandler) Scan(w http.ResponseWriter, r *http.Request) {
 		"skipped":                    skipped,
 		"already_imported":           scan.AlreadyImported,
 		"notice":                     scan.Notice,
+		"next":                       scan.Next,
 		"vault_db":                   vaultDB,
 		"appdata_migration_required": appdataSetsFound > 0,
 		"appdata_sets_found":         appdataSetsFound,
@@ -667,6 +679,10 @@ const StorageImportWriteTimeout = 120 * time.Second
 func respondImportError(w http.ResponseWriter, err error) {
 	if source, ok := errors.AsType[*runner.ImportSourceError](err); ok {
 		respondError(w, http.StatusServiceUnavailable, source.Error())
+		return
+	}
+	if errors.Is(err, runner.ErrScanPosition) {
+		respondError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if errors.Is(err, runner.ErrImportRunning) {

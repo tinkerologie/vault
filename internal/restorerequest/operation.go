@@ -297,10 +297,21 @@ func (op *Operation) captureTarget(ctx context.Context, database *db.DB) error {
 		}
 		op.Reasons = append(op.Reasons, "boot_drive_target")
 	}
+	// The path of an imported Job is a claim of the backup, see
+	// engine.WithPathFromOtherServer.
+	point, err := database.GetRestorePoint(op.RestorePoint.ID)
+	if err != nil {
+		return fmt.Errorf("reading restore point %d: %w", op.RestorePoint.ID, err)
+	}
+	imported := point.ImportedFromPBS()
+	trusted := original && !imported
 	if target == "" {
 		op.Reasons = append(op.Reasons, "original_target_unknown")
 	} else {
-		resolved, err := engine.ResolveFolderRestoreTarget(target, original)
+		resolved, err := engine.ResolveFolderRestoreTarget(target, trusted)
+		if err == nil && imported {
+			err = engine.CheckOtherServerFolderTarget(target)
+		}
 		if err != nil {
 			if !original {
 				return Invalid("alternate restore location is outside the allowed folder restore policy")
@@ -315,7 +326,7 @@ func (op *Operation) captureTarget(ctx context.Context, database *db.DB) error {
 		}
 	}
 	op.plan.Work = runner.FolderRestoreWork{Target: engine.ReviewedFolderTarget{
-		Configured: target, Resolved: op.ResolvedPath, Original: original, Clean: op.EffectiveWriteMode == "replace",
+		Configured: target, Resolved: op.ResolvedPath, Original: trusted, Clean: op.EffectiveWriteMode == "replace",
 	}, Flash: isFlash, FlashRoot: flashRoot}
 	if isFlash {
 		op.Warnings = append(op.Warnings, "flash_start_array_disabled")

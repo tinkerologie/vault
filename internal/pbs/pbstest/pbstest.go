@@ -300,8 +300,14 @@ func (s *Server) Put(login, ns, id string, at int64, archives []string, blobs ma
 	s.groups[key].snapshots[at] = &snapshot{files: files}
 }
 
+// plainBlob stores a large content compressed, as every client does.
 func plainBlob(content []byte) []byte {
-	raw := append(slices.Clone(plainMagic), 0, 0, 0, 0)
+	magic := plainMagic
+	if len(content) > 1<<20 {
+		enc, _ := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
+		magic, content = compressedMagic, enc.EncodeAll(content, nil)
+	}
+	raw := append(slices.Clone(magic), 0, 0, 0, 0)
 	binary.LittleEndian.PutUint32(raw[8:], crc32.ChecksumIEEE(content))
 	return append(raw, content...)
 }

@@ -14,6 +14,8 @@ import (
 
 	"github.com/pbs-plus/pxar/datastore"
 	"golang.org/x/crypto/scrypt"
+
+	"github.com/tinkerologie/vault/internal/bounded"
 )
 
 // Limits for a keyfile, which the operator imports from anywhere. The official
@@ -205,8 +207,17 @@ func (k *key) encode(dst, data []byte) ([]byte, error) {
 
 // decode opens a blob. What must be encrypted and is not, or the other way
 // round, is refused.
-func (k *key) decode(raw []byte) ([]byte, error) {
-	return k.open(raw, datastore.DecodeBlob, datastore.DecodeEncryptedBlob)
+// Past max bytes the error is [bounded.ErrTooLarge], before it uses the memory.
+func (k *key) decode(raw []byte, max int) ([]byte, error) {
+	data, err := k.open(raw,
+		func(_, raw []byte) ([]byte, error) { return datastore.DecodeBlobMax(raw, nil, max) },
+		func(_, raw []byte, cc *datastore.CryptConfig) ([]byte, error) {
+			return datastore.DecodeBlobMax(raw, cc, max)
+		})
+	if errors.Is(err, datastore.ErrBlobTooLarge) {
+		return nil, bounded.ErrTooLarge
+	}
+	return data, err
 }
 
 // decodeChunk opens a chunk that must hold exactly size bytes. It does not use

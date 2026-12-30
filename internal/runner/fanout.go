@@ -2213,7 +2213,11 @@ func (p *fanoutRun) recordRestorePoint(t *fanoutTarget, record db.RestorePointRe
 	r, job, runID := p.r, p.job, p.runID
 	rp := record.RestorePoint(job.Name)
 	rp.JobRunID, rp.JobID, rp.StorageDestID, rp.StoragePath = runID, job.ID, t.dest.ID, t.basePath
-	rpID, err := r.db.CreateRestorePoint(rp)
+	create := r.db.CreateRestorePoint
+	if t.pbs != nil {
+		create = func(rp db.RestorePoint) (int64, error) { return r.db.CreatePBSRestorePoint(context.Background(), rp) }
+	}
+	rpID, err := create(rp)
 	if err != nil {
 		log.Printf("runner: failed to create restore point for run %d dest %d: %v", runID, t.dest.ID, err)
 		t.status = "failed"

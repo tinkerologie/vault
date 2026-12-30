@@ -273,7 +273,7 @@ func TestPBSFolderBackupAndRestore(t *testing.T) {
 	if err := walkFor(t, opened, "folder-docs", "data/a/b/deep.txt"); err != nil {
 		t.Error(err)
 	}
-	raw, err := opened.ReadBlob(t.Context(), "vault-manifest.json")
+	raw, err := opened.ReadBlob(t.Context(), "vault-manifest.json", 1<<20)
 	var manifest struct {
 		Version int            `json:"version"`
 		JobName string         `json:"job_name"`

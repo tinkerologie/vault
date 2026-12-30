@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"hash/crc32"
 	"strings"
 	"testing"
@@ -87,6 +88,14 @@ func TestDecodeSizedBlob(t *testing.T) {
 		}{{plain, nil}, {sealed, cc}} {
 			if got, err := DecodeSizedBlob(blob.raw, blob.cc, len(data)); err != nil || !bytes.Equal(got, data) {
 				t.Errorf("%s: %d bytes, %v", name, len(got), err)
+			}
+			for _, max := range []int{len(data), len(data) + 1} {
+				if got, err := DecodeBlobMax(blob.raw, blob.cc, max); err != nil || !bytes.Equal(got, data) {
+					t.Errorf("%s: at most %d: %d bytes, %v", name, max, len(got), err)
+				}
+			}
+			if _, err := DecodeBlobMax(blob.raw, blob.cc, len(data)-1); !errors.Is(err, ErrBlobTooLarge) {
+				t.Errorf("%s: a blob past the limit: %v", name, err)
 			}
 			for _, size := range []int{0, len(data) - 1, len(data) + 1} {
 				if _, err := DecodeSizedBlob(blob.raw, blob.cc, size); err == nil {

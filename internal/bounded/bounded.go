@@ -49,6 +49,27 @@ func DecodeJSON(r io.Reader, limit int64, v any) error {
 	return err
 }
 
+// CheckJSON refuses a document with more than limit values with ErrTooLarge. A
+// decoded value can need 50 times the memory of its text, such as an empty
+// object, so a limit of the size alone does not bound the memory.
+func CheckJSON(data []byte, limit int) error {
+	values, quoted := 1, false
+	for i := 0; i < len(data); i++ {
+		switch c := data[i]; {
+		case quoted && c == '\\':
+			i++
+		case c == '"':
+			quoted = !quoted
+		case !quoted && (c == ',' || c == '{' || c == '['):
+			values++
+		}
+	}
+	if values > limit {
+		return fmt.Errorf("%w: more than %d values", ErrTooLarge, limit)
+	}
+	return nil
+}
+
 // WithContext returns a reader that fails with the cause of ctx once ctx ends, so
 // that a long copy stops.
 func WithContext(ctx context.Context, r io.Reader) io.Reader { return contextReader{ctx, r} }

@@ -56,7 +56,13 @@ func (f *pbsFixture) imported() []db.RestorePoint {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	return slices.DeleteFunc(all, func(rp db.RestorePoint) bool { return rp.JobID == f.jobID })
+	all = slices.DeleteFunc(all, func(rp db.RestorePoint) bool { return rp.JobID == f.jobID })
+	for i := range all { // the list leaves out most of the metadata
+		if all[i], err = f.d.GetRestorePoint(all[i].ID); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+	return all
 }
 
 func TestPBSImportIntoANewServer(t *testing.T) {
@@ -495,7 +501,7 @@ func TestPBSScanStopsAndGoesOn(t *testing.T) {
 	}
 	slow, pbsImportTime = true, 300*time.Millisecond
 	scan := f.scan()
-	if len(scan.Manifests) != 0 || !strings.Contains(scan.Notice, fmt.Sprintf("did not read %d more", count)) {
+	if len(scan.Manifests) != 0 || !strings.Contains(scan.Notice, "too slow") || scan.Next != "" {
 		t.Errorf("slow scan = %d backups, notice %q", len(scan.Manifests), scan.Notice)
 	}
 	result := f.importAll(all)

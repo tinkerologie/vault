@@ -26,7 +26,9 @@ func TestImportedPBSPointIsNoSignOfLife(t *testing.T) {
 	if !point.ImportedFromPBS() {
 		t.Fatal("the point is not an imported one")
 	}
-	if _, err := f.d.CreateImportedPBSPoint(db.JobRun{JobID: jobID, Status: db.JobRunStatusImported, BackupType: "full"}, point, checkInNow, "pbs"); err != nil {
+	if _, _, err := f.d.CreateImportedPBSPoint(t.Context(), db.ImportedPBSBackup{
+		Job: db.Job{ID: jobID}, Run: db.JobRun{Status: db.JobRunStatusImported, BackupType: "full"}, Point: point, At: checkInNow, SeenOn: "pbs",
+	}); err != nil {
 		t.Fatal(err)
 	}
 	f.run(jobID, "completed", 60*24*time.Hour, nil)

@@ -215,7 +215,7 @@ func TestTamperedSnapshot(t *testing.T) {
 				}
 				defer s.Close()
 				if tc.file == "b.blob" {
-					_, err = s.ReadBlob(t.Context(), "b")
+					_, err = s.ReadBlob(t.Context(), "b", 1<<20)
 					return err
 				}
 				a, err := s.OpenArchive(t.Context(), "data")

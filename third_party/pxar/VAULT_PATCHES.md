@@ -99,7 +99,9 @@ keyfiles.
 
 The index says how many bytes a chunk holds. `DecodeSizedBlob` allocates exactly
 that, and refuses a chunk that expands to more or holds less. `DecodeBlob` allows
-128 MiB for each.
+128 MiB for each. `DecodeBlobMax` is for a blob of unknown size that comes from
+another server: it stops at the limit of the caller, and uses memory only for
+what the blob holds.
 
 ## Patch 6: a cut archive is not a clean end
 

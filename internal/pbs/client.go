@@ -147,7 +147,7 @@ func New(cfg Config) (*Client, error) {
 		tls:       tlsConfig,
 		rest: &http.Client{
 			Timeout:   restTimeout,
-			Transport: &http.Transport{TLSClientConfig: tlsConfig.Clone(), IdleConnTimeout: time.Minute},
+			Transport: &http.Transport{TLSClientConfig: tlsConfig.Clone(), IdleConnTimeout: time.Minute, MaxIdleConnsPerHost: 16},
 			// A redirect could carry the login to another server.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},

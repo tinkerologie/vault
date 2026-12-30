@@ -18,6 +18,8 @@ import (
 
 	"github.com/pbs-plus/pxar/buzhash"
 	"github.com/pbs-plus/pxar/datastore"
+
+	"github.com/tinkerologie/vault/internal/bounded"
 )
 
 const (
@@ -279,6 +281,9 @@ func (b *Backup) Commit(ctx context.Context) error {
 	raw, err := manifest.Marshal()
 	if err != nil {
 		return fmt.Errorf("encoding the PBS manifest: %w", err)
+	}
+	if err := bounded.CheckJSON(raw, maxIndexValues); err != nil || len(raw) > maxIndex {
+		return errors.New("the backup has too many items for one snapshot: use more than one Job") // nobody could read it
 	}
 	// PBS reads the manifest, so it is signed but never encrypted.
 	if _, err := b.putBlob(ctx, manifestName, raw, nil); err != nil {

@@ -4768,6 +4768,9 @@ func (r *Runner) restoreSinglePoint(ctx context.Context, restorePoint db.Restore
 	storedFilesFrom(ctx).unneededIn(tmpDir, restorePoint.ID, missing)
 	ctx = engine.WithUnneededArchives(ctx, missing)
 	digestOnly := itemType == "container" && restorePoint.ItemImageFormats()[itemName] == db.ImageFormatDigest
+	if restorePoint.ImportedFromPBS() {
+		ctx = engine.WithPathFromOtherServer(ctx)
+	}
 	err = r.restoreStagedItem(ctx, restorePoint.JobID, itemName, itemType, destination, tmpDir, filePaths, cleanDestination, digestOnly, reporter, 40, 100)
 	tally := engine.RestoreTallyFrom(ctx)
 	extract.end(err, map[string]any{"files_restored": tally.Files(), "bytes_restored": tally.Bytes()})
@@ -6269,7 +6272,7 @@ func (r *Runner) ScanStorageManifestsContext(ctx context.Context, dest db.Storag
 		pass = passphrase[0]
 	}
 	if isPBS(dest) {
-		return r.scanPBS(ctx, dest)
+		return r.ScanPBSAfter(ctx, dest, "")
 	}
 
 	adapter, err := deststore.Open(dest, destsupport.Import)
