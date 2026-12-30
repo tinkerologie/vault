@@ -844,14 +844,14 @@ All other fields — including `verified`, `unchanged`, `database_dump.warnings`
 
 Vault masks secrets in storage responses. Send the masked value to keep the stored secret on update. If you change a connection field in this list, enter the secret again.
 
-| Storage type          | Connection fields                                               |
-| --------------------- | --------------------------------------------------------------- |
-| SFTP                  | `host`, `port`, `host_key`, `known_hosts_file`                  |
-| SMB                   | `host`, `port`                                                  |
-| WebDAV                | The scheme, host, and port of `url`, and `insecure_skip_verify` |
-| S3                    | `endpoint`, `bucket`, `region`                                  |
-| Google Drive          | `client_id`                                                     |
-| Proxmox Backup Server | `host`, `port`, `datastore`, `fingerprint`                      |
+| Storage type          | Connection fields                                                                         |
+| --------------------- | ----------------------------------------------------------------------------------------- |
+| SFTP                  | `host`, `port`, `host_key`, `known_hosts_file`                                            |
+| SMB                   | `host`, `port`                                                                            |
+| WebDAV                | The scheme, host, and port of `url`, and `insecure_skip_verify`                           |
+| S3                    | `endpoint`, `bucket`, `region`                                                            |
+| Google Drive          | `client_id`                                                                               |
+| Proxmox Backup Server | `host`, `port`, `datastore`, `username`, `fingerprint`, `ca_cert`, `insecure_skip_verify` |
 
 `POST /storage/test` accepts an optional `id` to test an edit. It uses the same rule for stored secrets. Without `id`, Vault rejects a masked secret.
 
@@ -1018,15 +1018,21 @@ Restoring a database preserves the configured API Key and the current AI Agent K
 
 The response's `locked_credentials` counts restored storage destinations, replication sources and Notification Channels sealed with a different `vault.key`. See [Stored credentials and vault.key](guides/disaster-recovery.md#stored-credentials-and-vaultkey).
 
-`POST /storage` answers `400` when a remote destination has no host (SFTP, SMB, NFS), user (SFTP), share (SMB), export (NFS), URL (WebDAV), bucket or region (S3), `refresh_token` (Google Drive), or host, datastore, `token_id` or `token_secret` (Proxmox Backup Server).
+`POST /storage` answers `400` when a remote destination has no host (SFTP, SMB, NFS), user (SFTP), share (SMB), export (NFS), URL (WebDAV), bucket or region (S3), `refresh_token` (Google Drive), or host, datastore or login (Proxmox Backup Server).
 
 ### Proxmox Backup Server (`pbs`)
 
-`config` takes `host`, `port` (default `8007`), `datastore`, `namespace` (optional, must exist), `token_id` (`user@realm!token`), `token_secret`, `fingerprint` (SHA-256, optional for a certificate from a trusted authority), `bandwidth_limit_mbps` (stored only for now), and for encryption `encryption_key` (the content of a PBS keyfile, at most 16 KiB) and `encryption_key_passphrase`. Vault opens the keyfile when you save, and answers `400` when it cannot. Reads mask both and have `encryption_key_fingerprint`, which Vault works out itself: a value that you send is ignored. With a keyfile, Vault encrypts everything it stores there. `dedup_enabled` and `backup_database_enabled` are refused.
+`config` takes `host`, `port` (default `8007`), `datastore`, `namespace` (optional, must exist), a login, a certificate setting, `bandwidth_limit_mbps` (limits the data of backups and restores), and for encryption `encryption_key` (the content of a PBS keyfile, at most 16 KiB) and `encryption_key_passphrase`. Vault opens the keyfile when you save, and answers `400` when it cannot. Reads mask both and have `encryption_key_fingerprint`, which Vault works out itself: a value that you send is ignored. With a keyfile, Vault encrypts everything it stores there. `dedup_enabled` and `backup_database_enabled` are refused.
+
+The login is either `token_id` (`user@realm!token`) with `token_secret`, or `username` (`user@realm`) with `password`. Vault answers `400` for both, and removes the secret of the login that is not used. A user with two-factor authentication needs a token.
+
+Without a certificate setting, the certificate must come from a trusted authority. Otherwise set one of `fingerprint` (SHA-256), `ca_cert` (the certificate of your authority in PEM format, without a private key) or `insecure_skip_verify` (`true` accepts every certificate, which is not secure). Vault answers `400` for more than one.
+
+The answer of `PUT /storage/{id}` has `warnings`, a list of texts for the operator. It is empty for most changes. After a change of the login while Restore Points exist, it says to change the owner of the backup groups in Proxmox Backup Server.
 
 `PUT /storage/{id}` answers `409` when it would remove or replace a keyfile that an encrypted Job or a Restore Point needs, or while a backup is running. Add a second destination for another keyfile. `POST /jobs` and `PUT /jobs/{id}` answer `400` for an encrypted Job on a destination without a keyfile.
 
-`supports` is `true` for `primary`, `secondary`, `backup_folder`, `restore`, `browse` and `keyfile_encryption` only: a Job with folder items can use it, alone or next to other Destinations. `POST /jobs/{id}/drills` then tests the newest Restore Point on another Destination. Such a Restore Point has an empty `storage_path`, the backup type `full`, and a `pbs` object in its `metadata` that names the snapshot. `encryption` in the metadata is `keyfile` for an encrypted one, and `pbs.key_fingerprint` names the key. See [Format of a Proxmox Backup Server snapshot](pbs-snapshot-format.md). `DELETE` of such a Restore Point, its Verification and mounting it answer `422`. Its contents listing reads only the metadata of the snapshot. It answers `410` when the snapshot or the item in it is gone from the server, and `503` for another problem with the server; the error text says what is wrong. A restore with `file_paths` downloads only the data of those files. Retention does not touch it. When you change `token_id`, change the owner of the backup groups in Proxmox Backup Server too: it refuses backups from another token. A failed test names the cause. For a certificate that is not trusted, the message has the fingerprint that the server presented. `capacity.source` is `pbs-status`; with it, `total_bytes` `0` means that the server hides the space from the token.
+`supports` is `true` for `primary`, `secondary`, `backup_folder`, `restore`, `browse` and `keyfile_encryption` only: a Job with folder items can use it, alone or next to other Destinations. `POST /jobs/{id}/drills` then tests the newest Restore Point on another Destination. Such a Restore Point has an empty `storage_path`, the backup type `full`, and a `pbs` object in its `metadata` that names the snapshot. `encryption` in the metadata is `keyfile` for an encrypted one, and `pbs.key_fingerprint` names the key. See [Format of a Proxmox Backup Server snapshot](pbs-snapshot-format.md). `DELETE` of such a Restore Point, its Verification and mounting it answer `422`. Its contents listing reads only the metadata of the snapshot. It answers `410` when the snapshot or the item in it is gone from the server, and `503` for another problem with the server; the error text says what is wrong. A restore with `file_paths` downloads only the data of those files. Retention does not touch it. When you change the login, change the owner of the backup groups in Proxmox Backup Server too: it refuses backups and restores from another login. Only a change from a token to its own user needs no new owner. A failed test names the cause. For a certificate that is not trusted, the message has the fingerprint that the server presented. `capacity.source` is `pbs-status`; with it, `total_bytes` `0` means that the server hides the space from the token.
 
 ### Google Drive sign-in (`/storage/gdrive/connect`)
 

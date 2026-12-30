@@ -366,6 +366,34 @@ test.describe('Proxmox Backup Server (#1118)', () => {
     });
   }
 
+  for (const width of [375, 1280]) {
+    test(`takes a password and a CA, and warns about no check and the owner, at ${width}px (#1130)`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 900 });
+      await setupVaultMockApi(page, { storage: [...createInitialMockStorage(), { ...server }] });
+      await page.route('**/storage/9/jobs', (route) => route.fulfill({ json: { jobs: [], restore_point_count: 2 } }));
+      await page.goto('/#/storage');
+      const edit = page.getByRole('button', { name: 'Edit storage: Backup Server' });
+      await edit.click();
+      const dialog = page.getByRole('dialog');
+      await dialog.getByLabel('Certificate check').selectOption('none');
+      await expect(dialog.getByText(/accepts every certificate/)).toBeVisible();
+      await dialog.getByLabel('Certificate check').selectOption('ca');
+      await dialog.getByLabel('CA certificate', { exact: true }).fill('-----BEGIN CERTIFICATE-----\nbW9jaw==\n-----END CERTIFICATE-----\n');
+      await dialog.getByLabel('Log in with').selectOption('password');
+      await dialog.getByLabel('User name').fill('other@pbs');
+      await dialog.getByLabel('Password', { exact: true }).fill('mock');
+      await expect(dialog.getByTestId('owner-changed')).toContainText('2 Restore Points were made with the login vault@pbs!unraid');
+      expect(await dialog.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
+      await dialog.locator('button[type="submit"]').click();
+      await expect(dialog).toHaveCount(0);
+
+      await edit.click();
+      await expect(dialog.getByLabel('User name')).toHaveValue('other@pbs');
+      await expect(dialog.getByLabel('CA certificate', { exact: true })).toHaveValue(/BEGIN CERTIFICATE/);
+      await expect(dialog.getByLabel('Password', { exact: true })).toHaveAttribute('placeholder', 'Saved');
+    });
+  }
+
   test('the card shows hidden space as unavailable and cannot delete files', async ({ page }) => {
     await setupVaultMockApi(page, { storage: [...createInitialMockStorage(), server] });
     await page.goto('/#/storage');

@@ -48,12 +48,19 @@ func CheckConfig(config, saved string) (string, error) {
 	if lockedKey {
 		probe.EncryptionKey, probe.EncryptionKeyPassphrase = "", ""
 	}
+	want := map[string]string{}
+	// Vault keeps no secret that it does not use.
+	if strings.TrimSpace(cfg.Username) != "" {
+		want["token_secret"], probe.TokenSecret = "", ""
+	} else {
+		want["password"], probe.Password = "", ""
+	}
 	d, err := openConfig(probe)
 	if err != nil {
 		return "", err
 	}
 	defer func() { _ = d.Close() }()
-	want := map[string]string{keyField: cfg.EncryptionKey, keyPassphraseField: cfg.EncryptionKeyPassphrase}
+	want[keyField], want[keyPassphraseField] = cfg.EncryptionKey, cfg.EncryptionKeyPassphrase
 	if lockedKey {
 		// A sealed key can only be the stored one: clients cannot send one.
 		want[keyFingerprintField] = KeyFingerprint(saved)

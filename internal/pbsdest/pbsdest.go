@@ -29,14 +29,21 @@ const testTimeout = 20 * time.Second
 // PBSConfig is the stored config of a PBS Destination. internal/credentials
 // says which fields are secret and which ones name the server.
 type PBSConfig struct {
-	Host               string `json:"host"`
-	Port               int    `json:"port"`
-	Datastore          string `json:"datastore"`
-	Namespace          string `json:"namespace"`
-	TokenID            string `json:"token_id"`
-	TokenSecret        string `json:"token_secret"`
+	Host      string `json:"host"`
+	Port      int    `json:"port"`
+	Datastore string `json:"datastore"`
+	Namespace string `json:"namespace"`
+	// The login is a token or a user with a password.
+	TokenID     string `json:"token_id"`
+	TokenSecret string `json:"token_secret"`
+	Username    string `json:"username"`
+	Password    string `json:"password"`
+	// At most one of these replaces the trusted authorities of the system.
 	Fingerprint        string `json:"fingerprint"`
-	BandwidthLimitMbps int    `json:"bandwidth_limit_mbps"`
+	CACert             string `json:"ca_cert"`
+	InsecureSkipVerify bool   `json:"insecure_skip_verify"`
+
+	BandwidthLimitMbps int `json:"bandwidth_limit_mbps"`
 	// See keyfile.go.
 	EncryptionKey            string `json:"encryption_key"`
 	EncryptionKeyPassphrase  string `json:"encryption_key_passphrase"`
@@ -49,7 +56,10 @@ type Destination struct {
 	// Namespace is the PBS namespace that holds the backups. Empty is the root.
 	Namespace string
 
-	datastore, addr string // for messages
+	// SkipsVerify is true when the operator turned the certificate check off.
+	SkipsVerify bool
+
+	datastore, addr, user string // for messages; user is empty with a token
 }
 
 // Open checks a stored config and returns its Destination. The caller closes it.
@@ -67,10 +77,18 @@ func Open(config string) (*Destination, error) {
 
 func openConfig(cfg PBSConfig) (*Destination, error) {
 	host := strings.TrimSpace(cfg.Host)
+	for _, secret := range []string{cfg.TokenSecret, cfg.Password} {
+		// The mask of a secret that Vault does not have.
+		if secret == credentials.RedactionMarker {
+			return nil, errors.New("enter the password or the API token secret: Vault has none saved for this login")
+		}
+	}
 	d := &Destination{
-		Namespace: strings.Trim(strings.TrimSpace(cfg.Namespace), "/"),
-		datastore: strings.TrimSpace(cfg.Datastore),
-		addr:      fmt.Sprintf("%s:%d", host, cmp.Or(cfg.Port, pbs.DefaultPort)),
+		SkipsVerify: cfg.InsecureSkipVerify,
+		user:        strings.TrimSpace(cfg.Username),
+		Namespace:   strings.Trim(strings.TrimSpace(cfg.Namespace), "/"),
+		datastore:   strings.TrimSpace(cfg.Datastore),
+		addr:        fmt.Sprintf("%s:%d", host, cmp.Or(cfg.Port, pbs.DefaultPort)),
 	}
 	if err := pbs.CheckNamespaceName(d.Namespace); err != nil {
 		return nil, err
@@ -82,7 +100,12 @@ func openConfig(cfg PBSConfig) (*Destination, error) {
 		Datastore:   d.datastore,
 		TokenID:     strings.TrimSpace(cfg.TokenID),
 		TokenSecret: strings.TrimSpace(cfg.TokenSecret),
+		Username:    d.user,
+		Password:    cfg.Password, // a space can be part of it
 		Fingerprint: cfg.Fingerprint,
+		CACert:      strings.TrimSpace(cfg.CACert),
+		SkipVerify:  cfg.InsecureSkipVerify,
+		Limiter:     storage.NewThrottle(cfg.BandwidthLimitMbps),
 
 		Keyfile:       cfg.EncryptionKey,
 		KeyPassphrase: cfg.EncryptionKeyPassphrase,
@@ -153,8 +176,11 @@ func (d *Destination) explain(err error) error {
 	}
 	if cert, ok := errors.AsType[*pbs.CertificateError](err); ok {
 		problem := "The certificate of the server is not trusted, and no fingerprint is set."
-		if cert.Pinned {
+		switch {
+		case cert.Pinned:
 			problem = "The certificate of the server does not match the fingerprint of this Destination."
+		case cert.CustomCA:
+			problem = fmt.Sprintf("The CA certificate of this Destination does not confirm the certificate of the server (%s). Enter the certificate of the authority that signed it, or use the fingerprint instead.", cert.Reason)
 		}
 		return say("%s The server presented %s. Enter this fingerprint only if Proxmox Backup Server shows the same one under Dashboard, Show Fingerprint.",
 			problem, cert.Presented)
@@ -163,6 +189,10 @@ func (d *Destination) explain(err error) error {
 		return err
 	}
 	switch {
+	case errors.Is(err, pbs.ErrTwoFactor):
+		return say("The user %q has two-factor authentication, so Vault cannot log in with its password. Create an API token for this user in Proxmox Backup Server, and use the token in the Destination. A token needs no second factor.", d.user)
+	case errors.Is(err, pbs.ErrLogin) && d.user != "":
+		return say("Proxmox Backup Server refused the login. Check the user name with its realm, such as vault@pbs, and the password, and that the user is enabled and has not expired.")
 	case errors.Is(err, pbs.ErrLogin):
 		return say("Proxmox Backup Server refused the login. Check the API token ID and the secret, and that the token is enabled and has not expired.")
 	case errors.Is(err, pbs.ErrDatastoreMissing):
@@ -170,9 +200,11 @@ func (d *Destination) explain(err error) error {
 	case errors.Is(err, pbs.ErrNamespaceMissing):
 		return say("The namespace %q does not exist in the datastore %q. Create it in Proxmox Backup Server, or correct the name. Vault does not create namespaces.", d.Namespace, d.datastore)
 	case errors.Is(err, pbs.ErrPermission):
-		return say("Proxmox Backup Server denied access to the %s. Either it does not exist, or the API token has no rights on it. Check the name, and give the token and its user the role DatastorePowerUser there.", d.place())
+		return say("Proxmox Backup Server denied access to the %s. Either it does not exist, or the %s has no rights on it. Check the name, and give the %s the role DatastorePowerUser there.",
+			d.place(), d.login("API token"), d.login("token and its user"))
 	case errors.Is(err, pbs.ErrOwner):
-		return say("The Backup Group belongs to another login of Proxmox Backup Server, so this API token cannot use it. Change the owner of the group to this token in Proxmox Backup Server (Datastore, Content, Change Owner), or enter the token that made the earlier backups in the Destination.")
+		return say("The Backup Group belongs to another login of Proxmox Backup Server, so this %s cannot use it. Change the owner of the group to this %s in Proxmox Backup Server (Datastore, Content, Change Owner), or enter the login that made the earlier backups in the Destination.",
+			d.login("API token"), d.login("token"))
 	case d.keyProblem(err) != "":
 		return say("%s", d.keyProblem(err))
 	case errors.Is(err, pbs.ErrSnapshotMissing):
@@ -184,7 +216,7 @@ func (d *Destination) explain(err error) error {
 
 // known reports whether explain has a text for the refusal err.
 func (d *Destination) known(err error) bool {
-	for _, cause := range []error{pbs.ErrLogin, pbs.ErrDatastoreMissing, pbs.ErrNamespaceMissing, pbs.ErrPermission, pbs.ErrOwner, pbs.ErrSnapshotMissing} {
+	for _, cause := range []error{pbs.ErrLogin, pbs.ErrTwoFactor, pbs.ErrDatastoreMissing, pbs.ErrNamespaceMissing, pbs.ErrPermission, pbs.ErrOwner, pbs.ErrSnapshotMissing} {
 		if errors.Is(err, cause) {
 			return true
 		}
@@ -197,4 +229,30 @@ func (d *Destination) place() string {
 		return fmt.Sprintf("datastore %q", d.datastore)
 	}
 	return fmt.Sprintf("datastore %q or its namespace %q", d.datastore, d.Namespace)
+}
+
+// login is what logs in: a user, or else what token says.
+func (d *Destination) login(token string) string {
+	if d.user != "" {
+		return "user"
+	}
+	return token
+}
+
+// OwnerChange compares the logins of two stored configs. moved is true when to
+// cannot use the backup groups that from made: PBS gives each group to the login
+// that made it. A user can use the groups of its own tokens, but not the other
+// way round.
+func OwnerChange(before, after string) (from, to string, moved bool) {
+	from, to = loginName(before), loginName(after)
+	ownToken := !strings.Contains(to, "!") && strings.HasPrefix(from, to+"!")
+	return from, to, from != "" && to != "" && from != to && !ownToken
+}
+
+func loginName(config string) string {
+	var cfg PBSConfig
+	if json.Unmarshal([]byte(config), &cfg) != nil {
+		return ""
+	}
+	return cmp.Or(strings.TrimSpace(cfg.Username), strings.TrimSpace(cfg.TokenID))
 }

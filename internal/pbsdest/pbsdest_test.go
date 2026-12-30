@@ -1,15 +1,21 @@
 package pbsdest_test
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tinkerologie/vault/internal/credentials"
 	"github.com/tinkerologie/vault/internal/pbs"
@@ -69,6 +75,132 @@ func TestConnectionTestNamesCauseAndRemedy(t *testing.T) {
 	checkFailures(t, func(changes map[string]any) string { return config(t, srv, changes) }, srv.TokenSecret, srv.Fingerprint, "none@pbs!x", "s")
 }
 
+// The messages for a user with a password speak of the user, not of a token.
+func TestPasswordLoginNamesCauseAndRemedy(t *testing.T) {
+	srv := pbstest.New(t)
+	srv.AddUser("vault@pbs", " right password ", pbstest.PowerUser, false)
+	srv.AddUser("none@pbs", "right-password", pbstest.NoAccess, false)
+	srv.AddUser("two@pbs", "right-password", pbstest.PowerUser, true)
+	user := func(name, password string, more map[string]any) string {
+		changes := map[string]any{"token_id": "", "token_secret": "", "username": name, "password": password}
+		for k, v := range more {
+			changes[k] = v
+		}
+		return config(t, srv, changes)
+	}
+	for name, more := range map[string]map[string]any{
+		"fingerprint": nil,
+		"CA":          {"fingerprint": "", "ca_cert": srv.CACert},
+		"no check":    {"fingerprint": "", "insecure_skip_verify": true},
+	} {
+		d := open(t, user(" vault@pbs", " right password ", more))
+		if err := d.TestConnection(); err != nil || d.SkipsVerify != (name == "no check") {
+			t.Errorf("%s: %v, skips %v", name, err, d.SkipsVerify)
+		}
+	}
+	for _, tc := range []struct {
+		user, password string
+		cause          error
+		want           []string
+	}{
+		{"vault@pbs", "wrong", pbs.ErrLogin, []string{"user name with its realm", "the password"}},
+		{"none@pbs", "right-password", pbs.ErrPermission, []string{"the user has no rights", "give the user the role"}},
+		{"two@pbs", "right-password", pbs.ErrTwoFactor, []string{`"two@pbs" has two-factor authentication`, "Create an API token"}},
+	} {
+		err := open(t, user(tc.user, tc.password, nil)).TestConnection()
+		if !errors.Is(err, tc.cause) {
+			t.Errorf("%s: %v, want %v", tc.user, err, tc.cause)
+			continue
+		}
+		for _, want := range tc.want {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%q does not contain %q", err, want)
+			}
+		}
+		if strings.Contains(err.Error(), tc.password) && tc.password != "wrong" || strings.Contains(err.Error(), "token and its user") {
+			t.Errorf("message %q", err)
+		}
+	}
+}
+
+// Saving drops the secret of the login that is not used, and refuses a mask that
+// stands for nothing.
+func TestCheckConfigKeepsOneLogin(t *testing.T) {
+	srv := pbstest.New(t)
+	for name, tc := range map[string]struct {
+		changes map[string]any
+		has, no string
+		refused string
+	}{
+		"token":       {map[string]any{"password": "old"}, "token_secret", "password", ""},
+		"password":    {map[string]any{"token_id": "", "username": "vault@pbs", "password": "new"}, "password", "token_secret", ""},
+		"both":        {map[string]any{"username": "vault@pbs", "password": "new"}, "", "", "not both"},
+		"mask":        {map[string]any{"token_id": "", "username": "vault@pbs", "password": credentials.RedactionMarker}, "", "", "none saved"},
+		"two checks":  {map[string]any{"insecure_skip_verify": true}, "", "", "only one"},
+		"private key": {map[string]any{"fingerprint": "", "ca_cert": "-----BEGIN " + "PRIVATE KEY-----\nAAAA\n-----END " + "PRIVATE KEY-----\n"}, "", "", "private key"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := pbsdest.CheckConfig(config(t, srv, tc.changes), "")
+			if tc.refused != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.refused) {
+					t.Errorf("error = %v, want %q", err, tc.refused)
+				}
+				return
+			}
+			var fields map[string]any
+			if err != nil || json.Unmarshal([]byte(got), &fields) != nil {
+				t.Fatalf("%s, %v", got, err)
+			}
+			if _, left := fields[tc.no]; left || fields[tc.has] == nil {
+				t.Errorf("config = %s, want %s and not %s", got, tc.has, tc.no)
+			}
+		})
+	}
+}
+
+// PBS gives a backup group to the login that made it.
+func TestOwnerChange(t *testing.T) {
+	token, other, user, stranger := `{"token_id":"a@pbs!t"}`, `{"token_id":"a@pbs!u"}`, `{"username":" a@pbs"}`, `{"username":"a@pb"}`
+	for _, tc := range []struct {
+		from, to string
+		moved    bool
+	}{
+		{token, token, false},
+		{token, other, true},
+		{token, user, false}, // a user may use what its tokens made
+		{user, token, true},
+		{token, stranger, true},
+		{user, stranger, true},
+		{"{}", token, false},
+		{"broken", token, false},
+	} {
+		if _, _, moved := pbsdest.OwnerChange(tc.from, tc.to); moved != tc.moved {
+			t.Errorf("%s to %s: %v", tc.from, tc.to, moved)
+		}
+	}
+}
+
+// The limit of the Destination applies to what a backup sends (#1130).
+func TestBandwidthLimitOfTheDestination(t *testing.T) {
+	srv := pbstest.New(t)
+	d := open(t, config(t, srv, map[string]any{"bandwidth_limit_mbps": 8}))
+	b, err := d.Client.StartBackup(t.Context(), pbs.Ref{Group: pbs.Group{ID: "limit"}, Time: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	noise := make([]byte, 1_700_000)
+	_, _ = rand.Read(noise)
+	start := time.Now()
+	if err := b.AddBlob(t.Context(), "noise", noise); err != nil {
+		t.Fatal(err)
+	}
+	// 1 MB/s, after a first second at full speed.
+	if took := time.Since(start); took < 600*time.Millisecond {
+		t.Errorf("1.7 MB at 8 Mbps took %s", took)
+	}
+}
+
 func checkFailures(t *testing.T, config func(map[string]any) string, secret, fingerprint, noRightsToken, noRightsSecret string) {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -90,6 +222,7 @@ func checkFailures(t *testing.T, config func(map[string]any) string, secret, fin
 		"no rights":         {map[string]any{"token_id": noRightsToken, "token_secret": noRightsSecret}, pbs.ErrPermission, []string{"does not exist", "no rights", "DatastorePowerUser"}},
 		"missing namespace": {map[string]any{"namespace": "zz/none"}, pbs.ErrNamespaceMissing, []string{`"zz/none"`, "Create it in Proxmox Backup Server"}},
 		"no rights, nested": {map[string]any{"token_id": noRightsToken, "token_secret": noRightsSecret, "namespace": "a/b"}, pbs.ErrPermission, []string{`or its namespace "a/b"`, "DatastorePowerUser"}},
+		"wrong CA":          {map[string]any{"fingerprint": "", "ca_cert": otherCA}, pbs.ErrCertificate, []string{fingerprint, "CA certificate of this Destination", "authority that signed it"}},
 		"nothing listens":   {map[string]any{"host": "127.0.0.1", "port": closedPort}, nil, []string{"Could not connect", "host and port"}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -225,6 +358,36 @@ func TestLockedSecret(t *testing.T) {
 // TestLive runs the same checks against a real server. See
 // docs/agents/pbs-testing.md for the variables.
 func TestLive(t *testing.T) {
+	live := liveServer(t)
+	env := func(name string) string { return os.Getenv("VAULT_PBS_TEST_" + name) }
+	good := open(t, config(t, live, nil))
+	if err := good.TestConnection(); err != nil {
+		t.Fatal(err)
+	}
+	space, err := good.GetCapacity(t.Context())
+	if err != nil || space.TotalBytes <= 0 || space.UsedBytes < 0 || space.FreeBytes <= 0 {
+		t.Errorf("capacity = %+v, %v", space, err)
+	}
+	checkFailures(t, func(changes map[string]any) string { return config(t, live, changes) },
+		live.TokenSecret, live.Fingerprint, env("NONE_TOKEN"), env("NONE_SECRET"))
+}
+
+// otherCA is an authority that signed no server certificate.
+var otherCA = func() string {
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true}
+	raw, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, public, private)
+	if err != nil {
+		panic(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: raw}))
+}()
+
+func liveServer(t *testing.T) *pbstest.Server {
+	t.Helper()
 	addr := os.Getenv("VAULT_PBS_TEST_ADDR")
 	if addr == "" {
 		t.Skip("VAULT_PBS_TEST_ADDR is not set")
@@ -238,17 +401,7 @@ func TestLive(t *testing.T) {
 		t.Fatal(err)
 	}
 	env := func(name string) string { return os.Getenv("VAULT_PBS_TEST_" + name) }
-	live := &pbstest.Server{
+	return &pbstest.Server{
 		Host: host, Port: number, Datastore: env("DATASTORE"), Fingerprint: env("FINGERPRINT"), TokenID: env("TOKEN"), TokenSecret: env("SECRET"),
 	}
-	good := open(t, config(t, live, nil))
-	if err := good.TestConnection(); err != nil {
-		t.Fatal(err)
-	}
-	space, err := good.GetCapacity(t.Context())
-	if err != nil || space.TotalBytes <= 0 || space.UsedBytes < 0 || space.FreeBytes <= 0 {
-		t.Errorf("capacity = %+v, %v", space, err)
-	}
-	checkFailures(t, func(changes map[string]any) string { return config(t, live, changes) },
-		live.TokenSecret, live.Fingerprint, env("NONE_TOKEN"), env("NONE_SECRET"))
 }

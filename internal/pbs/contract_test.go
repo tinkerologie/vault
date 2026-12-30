@@ -4,11 +4,17 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/ed25519"
+	crand "crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"math/big"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -37,6 +43,8 @@ var contract = map[string]func(*testing.T, *target){
 	"LoginErrors":        testLoginErrors,
 	"Fingerprint":        testFingerprint,
 	"Encryption":         testEncryption,
+	"PasswordLogin":      testPasswordLogin,
+	"CertificateChecks":  testCertificateChecks,
 }
 
 // target is a server to test against.
@@ -46,6 +54,10 @@ type target struct {
 	other pbs.Config
 	// none is a token without any right.
 	none pbs.Config
+	// user logs in with a password. The token of cfg is one of its tokens.
+	user pbs.Config
+	// caCert is the PEM of an authority that signed the certificate.
+	caCert string
 }
 
 func TestContract(t *testing.T) {
@@ -72,10 +84,18 @@ func newFake(t *testing.T) (*pbstest.Server, *target) {
 		Host: srv.Host, Port: srv.Port, Datastore: srv.Datastore,
 		TokenID: srv.TokenID, TokenSecret: srv.TokenSecret, Fingerprint: srv.Fingerprint,
 	}
-	tgt := &target{cfg: cfg, other: cfg, none: cfg}
+	srv.AddUser("vault@pbs", "pass word/with%signs;", pbstest.PowerUser, false)
+	tgt := &target{cfg: cfg, other: cfg, none: cfg, user: withPassword(cfg, "vault@pbs", "pass word/with%signs;"), caCert: srv.CACert}
 	tgt.other.TokenID, tgt.other.TokenSecret = "vault@pbs!other", "other-secret"
 	tgt.none.TokenID, tgt.none.TokenSecret = "vault@pbs!none", "none-secret"
 	return srv, tgt
+}
+
+// withPassword returns cfg with another login.
+func withPassword(cfg pbs.Config, user, password string) pbs.Config {
+	cfg.TokenID, cfg.TokenSecret = "", ""
+	cfg.Username, cfg.Password = user, password
+	return cfg
 }
 
 // waitSessions gives the server a moment to see closed connections.
@@ -602,4 +622,105 @@ func testFingerprint(t *testing.T, tgt *target) {
 	plain.Fingerprint = strings.ToUpper(strings.ReplaceAll(plain.Fingerprint, ":", ""))
 	_, err := connect(t, plain).Status(t.Context())
 	must(t, err)
+}
+
+// Every kind of call works with a user and a password (#1130).
+func testPasswordLogin(t *testing.T, tgt *target) {
+	if tgt.user.Username == "" {
+		t.Skip("no user with a password")
+	}
+	c, ref, ctx := connect(t, tgt.user), newRef(t), t.Context()
+	commitSmall(t, c, ref)
+	extract(t, open(t, c, ref), "data")
+	must(t, c.CheckNamespace(ctx, ""))
+	must(t, c.SetNotes(ctx, ref, "a note"))
+	list, err := c.ListSnapshots(ctx, ref.Group)
+	must(t, err)
+	if len(list) != 1 || list[0].Notes != "a note" || list[0].Owner != tgt.user.Username {
+		t.Errorf("list = %+v", list)
+	}
+	gone := newRef(t) // PBS keeps the lock of a snapshot that was just read
+	gone.ID += "-gone"
+	commitSmall(t, c, gone)
+	must(t, c.Forget(ctx, gone))
+
+	// A user may use the groups of its own tokens. A token may not use the ones
+	// of its user.
+	token := connect(t, tgt.cfg)
+	byUser, byToken := newRef(t), newRef(t)
+	byUser.ID, byToken.ID = byUser.ID+"-user", byToken.ID+"-token"
+	commitSmall(t, c, byUser)
+	commitSmall(t, token, byToken)
+	open(t, c, byToken)
+	_, err = token.OpenSnapshot(ctx, byUser)
+	wantErr(t, err, pbs.ErrOwner)
+	again := newRef(t)
+	again.ID = byToken.ID
+	commitSmall(t, c, again)
+	again = newRef(t)
+	again.ID = byUser.ID
+	_, err = token.StartBackup(ctx, again)
+	wantErr(t, err, pbs.ErrOwner)
+
+	wrong := tgt.user
+	wrong.Password = "not-the-password"
+	c = connect(t, wrong)
+	_, status := c.Status(ctx)
+	_, backup := c.StartBackup(ctx, newRef(t))
+	_, reader := c.OpenSnapshot(ctx, ref)
+	for call, err := range map[string]error{"status": status, "backup": backup, "reader": reader} {
+		wantErr(t, err, pbs.ErrLogin)
+		if err != nil && strings.Contains(err.Error(), wrong.Password) {
+			t.Errorf("%s: the error holds the password", call)
+		}
+	}
+}
+
+// Each way to check the certificate counts for all three connections (#1130).
+func testCertificateChecks(t *testing.T, tgt *target) {
+	if tgt.user.Username == "" {
+		t.Skip("no user with a password")
+	}
+	ref := newRef(t)
+	commitSmall(t, connect(t, tgt.cfg), ref)
+	system := tgt.cfg
+	system.Fingerprint = ""
+	ca, wrongCA, skip := system, system, system
+	ca.CACert = tgt.caCert
+	wrongCA.CACert = otherCA(t)
+	skip.SkipVerify = true
+	for name, tc := range map[string]struct {
+		cfg     pbs.Config
+		refused bool
+	}{"system": {system, true}, "CA": {ca, false}, "wrong CA": {wrongCA, true}, "skip": {skip, false}} {
+		for _, cfg := range []pbs.Config{tc.cfg, withPassword(tc.cfg, tgt.user.Username, tgt.user.Password)} {
+			c := connect(t, cfg)
+			_, rest := c.Status(t.Context())
+			next := newRef(t)
+			b, backup := c.StartBackup(t.Context(), next)
+			if backup == nil {
+				b.Close()
+			}
+			s, reader := c.OpenSnapshot(t.Context(), ref)
+			if reader == nil {
+				s.Close()
+			}
+			for call, err := range map[string]error{"rest": rest, "backup": backup, "reader": reader} {
+				if refused := errors.Is(err, pbs.ErrCertificate); refused != tc.refused || !refused && err != nil {
+					t.Errorf("%s, %s as %s: %v", name, call, cfg, err)
+				}
+			}
+		}
+	}
+}
+
+// otherCA is the PEM of an authority that signed nothing here.
+func otherCA(t *testing.T) string {
+	t.Helper()
+	public, private, err := ed25519.GenerateKey(nil)
+	must(t, err)
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "other"}, NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true}
+	raw, err := x509.CreateCertificate(crand.Reader, tmpl, tmpl, public, private)
+	must(t, err)
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: raw}))
 }

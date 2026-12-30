@@ -41,7 +41,8 @@ docker exec zz-pbs bash -c '. /root/pbs-test.env; /pbs.test -test.v -test.run Te
 docker rm -f zz-pbs
 ```
 
-`internal/pbsdest` (`TestLive`) and `internal/api` (`TestLivePBSDestination`) test
+`TestLiveBandwidth` in `internal/pbsdest` measures the network traffic of a backup
+and a restore at a limit, and deletes its snapshots. `internal/pbsdest` (`TestLive`) and `internal/api` (`TestLivePBSDestination`) test
 the Destination itself with the same variables. They write nothing to PBS, so you
 can run them from any machine that reaches the server.
 
@@ -54,18 +55,36 @@ The run takes about half a minute and needs about 200 MB. PBS delays its answer
 to a wrong login, which takes half of that time. Set `VAULT_PBS_TEST_IDLE=10m` to
 also test a session that is idle for ten minutes before each use.
 
-| Variable (`VAULT_PBS_TEST_…`) | Meaning                                                 |
-| ----------------------------- | ------------------------------------------------------- |
-| `ADDR`                        | Host and port. The live tests are skipped without it    |
-| `DATASTORE`                   | A datastore for the tests only                          |
-| `TOKEN`, `SECRET`             | A token with the role `DatastorePowerUser`              |
-| `OTHER_TOKEN`, `OTHER_SECRET` | A token with `DatastoreBackup` that owns no snapshots   |
-| `NONE_TOKEN`, `NONE_SECRET`   | A token without any right                               |
-| `FINGERPRINT`                 | The SHA-256 fingerprint of the certificate              |
-| `IDLE`                        | How long `TestLiveIdle` waits. It is skipped without it |
+| Variable (`VAULT_PBS_TEST_…`) | Meaning                                                                                                          |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `ADDR`                        | Host and port. The live tests are skipped without it                                                             |
+| `DATASTORE`                   | A datastore for the tests only                                                                                   |
+| `TOKEN`, `SECRET`             | A token with the role `DatastorePowerUser`                                                                       |
+| `OTHER_TOKEN`, `OTHER_SECRET` | A token with `DatastoreBackup` that owns no snapshots                                                            |
+| `NONE_TOKEN`, `NONE_SECRET`   | A token without any right                                                                                        |
+| `USER`, `PASSWORD`            | The user of `TOKEN`, without two-factor authentication. The tests of the password login are skipped without them |
+| `CLOCK`                       | File with the clock offset of the server, see below. `TestLiveTickets` is skipped without it                     |
+| `MBPS`, `MB`                  | Limit and amount of data of `TestLiveBandwidth` in `internal/pbsdest`: 80 and 100 by default                     |
+| `FINGERPRINT`                 | The SHA-256 fingerprint of the certificate                                                                       |
+| `IDLE`                        | How long `TestLiveIdle` waits. It is skipped without it                                                          |
 
 The tests of keyfiles let the official client make them, which needs `script` on
 the server. `pbstest.Keyfile` makes them for the other tests.
+
+## Move the clock of the server
+
+A login with a password ends after two hours. `TestLiveTickets` moves the clock of
+the server by hours while a backup and a restore are open. Install `libfaketime`
+in the container, then start both PBS daemons with these variables:
+
+```bash
+mkdir -p /clock && echo +0 > /clock/t
+export LD_PRELOAD=/usr/lib/x86_64-linux-gnu/faketime/libfaketimeMT.so.1
+export FAKETIME_TIMESTAMP_FILE=/clock/t FAKETIME_NO_CACHE=1 FAKETIME_DONT_FAKE_MONOTONIC=1
+```
+
+Run the test with `VAULT_PBS_TEST_CLOCK=/clock/t`. Replace that file with `mv`: PBS
+stops when it reads an empty one.
 
 ## What PBS does not tell
 
@@ -80,6 +99,12 @@ These answers of PBS 4.2 are easy to misread. The live tests check them.
   rights on every datastore. The client cannot tell the two causes apart.
 - **The namespace call confirms namespaces that do not exist.** The client lists
   the groups of a namespace instead, which fails when the namespace is missing.
+- **A user can use the groups of its own tokens, but a token cannot use the groups
+  of its user.** Both have the same rights otherwise.
+- **A user with two-factor authentication gets HTTP 200** and a ticket that starts
+  with `PBS:!tfa!`, which opens nothing.
+- **An open session continues after its ticket has ended.** Only new requests need
+  a new ticket.
 - **An index without chunks cannot be closed, and an open index blocks the
   commit.** The client adds one small chunk to the index of an item that failed
   before its first chunk.

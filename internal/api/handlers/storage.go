@@ -210,12 +210,14 @@ func (h *StorageHandler) Update(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	saved, err := h.intake.Update(id, change)
+	saved, warnings, err := h.intake.Update(id, change)
 	if err != nil {
 		respondDestinationError(w, err)
 		return
 	}
-	respondJSON(w, http.StatusOK, storageResponseWithCapacity(saved))
+	resp := storageResponseWithCapacity(saved)
+	resp["warnings"] = append([]string{}, warnings...) // [] and not null
+	respondJSON(w, http.StatusOK, resp)
 }
 
 // decodeDestinationChange reads a partial edit, in which an omitted field

@@ -174,6 +174,10 @@ func (r *Runner) startPBSSnapshot(ctx context.Context, job db.Job, runID int64, 
 	if p.backup, err = p.dest.Client.StartBackup(ctx, p.ref); err != nil {
 		return fmt.Errorf("starting the snapshot %s: %w", p.ref, p.dest.Explain(err))
 	}
+	if p.dest.SkipsVerify {
+		r.runLog(runID, runLogLevelWarn, fmt.Sprintf("Vault does not check the certificate of Proxmox Backup Server for %q, because the Destination says so. Another server could receive the login and the backups. Use a fingerprint or a CA certificate instead.", t.dest.Name),
+			map[string]any{"destination": t.dest.Name})
+	}
 	protection := "not encrypted"
 	if keyFingerprint != "" {
 		protection = "encrypted with the PBS keyfile " + keyFingerprint

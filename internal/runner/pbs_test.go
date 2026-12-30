@@ -4,7 +4,9 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -499,6 +501,75 @@ func TestPBSKeepsWhatWasDelivered(t *testing.T) {
 	}
 	if err := f.r.RestoreItem(points[0], "refused", "folder", filepath.Join(t.TempDir(), "x"), ""); err == nil || !strings.Contains(err.Error(), `does not hold "refused"`) {
 		t.Errorf("restoring an item that was not delivered: %v", err)
+	}
+}
+
+// Each way to log in and to check the certificate backs up and restores, also
+// when a ticket ends during the run (#1130).
+func TestPBSLoginAndCertificateOptions(t *testing.T) {
+	srv := pbsServer(t)
+	user, password := os.Getenv("VAULT_PBS_TEST_USER"), os.Getenv("VAULT_PBS_TEST_PASSWORD")
+	if os.Getenv("VAULT_PBS_TEST_ADDR") == "" {
+		user, password = "vault@pbs", "pass word"
+		srv.AddUser(user, password, pbstest.PowerUser, false)
+	} else if user == "" {
+		t.Skip("VAULT_PBS_TEST_USER is not set")
+	}
+	conn, err := tls.Dial("tcp", net.JoinHostPort(srv.Host, strconv.Itoa(srv.Port)), &tls.Config{InsecureSkipVerify: true}) // #nosec G402 -- a test server
+	if err != nil {
+		t.Fatal(err)
+	}
+	certs := conn.ConnectionState().PeerCertificates
+	_ = conn.Close()
+	ca := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certs[len(certs)-1].Raw}))
+	life := pbs.TicketLifetime
+	t.Cleanup(func() { pbs.TicketLifetime = life })
+
+	for name, tc := range map[string]struct {
+		change func(*pbsdest.PBSConfig)
+		life   time.Duration
+	}{
+		"password":            {func(c *pbsdest.PBSConfig) { c.Fingerprint = srv.Fingerprint }, life},
+		"tickets end at once": {func(c *pbsdest.PBSConfig) { c.Fingerprint = srv.Fingerprint }, time.Millisecond},
+		"CA":                  {func(c *pbsdest.PBSConfig) { c.CACert = ca }, life},
+		"no check":            {func(c *pbsdest.PBSConfig) { c.InsecureSkipVerify = true }, life},
+		"limit":               {func(c *pbsdest.PBSConfig) { c.Fingerprint, c.BandwidthLimitMbps = srv.Fingerprint, 1 }, life},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pbs.TicketLifetime = tc.life
+			f := newPBSFixture(t, srv, "docs")
+			cfg := pbsdest.PBSConfig{Host: srv.Host, Port: srv.Port, Datastore: srv.Datastore, Username: user, Password: password}
+			tc.change(&cfg)
+			raw, _ := json.Marshal(cfg)
+			f.dest.Config = string(raw)
+			if err := f.d.UpdateStorageDestination(f.dest); err != nil {
+				t.Fatal(err)
+			}
+			server, err := pbsdest.Open(string(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = server.Close() })
+			f.client = server.Client // the token cannot delete what its user made
+			run := f.run()
+			log := f.runLog(run.ID)
+			if run.Status != "completed" {
+				t.Fatalf("run = %+v\n%s", run, log)
+			}
+			if warned := strings.Contains(log, "does not check the certificate"); warned != cfg.InsecureSkipVerify {
+				t.Errorf("warned about the check: %v\n%s", warned, log)
+			}
+			if strings.Contains(log+run.Log, password) {
+				t.Error("the password is in the log")
+			}
+			target := filepath.Join(t.TempDir(), "x")
+			if err := f.r.RestoreItem(f.points()[0], "docs", "folder", target, ""); err != nil {
+				t.Fatal(err)
+			}
+			if got, want := tree(t, target), tree(t, f.source("docs")); got != want {
+				t.Errorf("restored\n%s\nwant\n%s", got, want)
+			}
+		})
 	}
 }
 

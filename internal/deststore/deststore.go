@@ -89,6 +89,15 @@ func KeyFingerprint(dest db.StorageDestination) string {
 	return pbsdest.KeyFingerprint(dest.Config)
 }
 
+// OwnerChange reports whether after has a login that cannot use what the login of
+// before stored: Proxmox Backup Server gives each backup group an owner.
+func OwnerChange(before, after db.StorageDestination) (from, to string, moved bool) {
+	if before.Type != pbsdest.Type || after.Type != pbsdest.Type {
+		return "", "", false
+	}
+	return pbsdest.OwnerChange(before.Config, after.Config)
+}
+
 // KeyfileMissingError refuses an encrypted Job on a Destination that could
 // encrypt it, but has no keyfile: the backup would be readable there.
 type KeyfileMissingError struct{ Destination db.StorageDestination }

@@ -825,7 +825,7 @@ type createStorageInput struct {
 func (s *MCPServer) addCreateStorageTool() {
 	mcp.AddTool(s.server, &mcp.Tool{
 		Name:        "create_storage",
-		Description: "Create a new storage destination. Type is one of: local, smb, nfs, sftp, webdav, s3, pbs. Google Drive needs a sign-in, so add it in the Vault UI. Config is a JSON string with the backend-specific configuration. For pbs (Proxmox Backup Server) it has host, port (default 8007), datastore, namespace (optional, must exist), token_id (user@realm!token), token_secret and fingerprint (SHA-256 of the certificate; leave it out if the certificate is from a trusted authority). To encrypt what Vault stores on pbs, add encryption_key (the content of a PBS keyfile) and encryption_key_passphrase (if it has one); a Job with encryption needs this. The keyfile cannot be removed or replaced while an encrypted Job or Restore Point needs it: add a second pbs destination for another keyfile. Tell the user to keep a copy of the keyfile outside the server. Only Jobs with folder items can use a pbs destination, as Primary or Secondary Destination. After a change of token_id, the owner of the backup groups must be changed in Proxmox Backup Server.",
+		Description: "Create a new storage destination. Type is one of: local, smb, nfs, sftp, webdav, s3, pbs. Google Drive needs a sign-in, so add it in the Vault UI. Config is a JSON string with the backend-specific configuration. For pbs (Proxmox Backup Server) it has host, port (default 8007), datastore, namespace (optional, must exist), token_id (user@realm!token) and token_secret, or username (user@realm) and password; prefer a token, and a user with two-factor authentication needs one. If the certificate is not from a trusted authority, add one of fingerprint (SHA-256 of the certificate), ca_cert (PEM of the authority) or insecure_skip_verify (true accepts every certificate; use it only when the user asks for it). bandwidth_limit_mbps limits backups and restores. To encrypt what Vault stores on pbs, add encryption_key (the content of a PBS keyfile) and encryption_key_passphrase (if it has one); a Job with encryption needs this. The keyfile cannot be removed or replaced while an encrypted Job or Restore Point needs it: add a second pbs destination for another keyfile. Tell the user to keep a copy of the keyfile outside the server. Only Jobs with folder items can use a pbs destination, as Primary or Secondary Destination. After a change of the login, the owner of the backup groups must be changed in Proxmox Backup Server.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, input createStorageInput) (*mcp.CallToolResult, any, error) {
 		dest := db.StorageDestination{
 			Name:                input.Name,
@@ -856,7 +856,7 @@ type updateStorageInput struct {
 func (s *MCPServer) addUpdateStorageTool() {
 	mcp.AddTool(s.server, &mcp.Tool{
 		Name:        "update_storage",
-		Description: "Update an existing storage destination. Only provided fields are changed. The type cannot be changed, and read-only legacy destinations cannot be updated.",
+		Description: "Update an existing storage destination. Only provided fields are changed. The type cannot be changed, and read-only legacy destinations cannot be updated. Tell the user about each entry of warnings in the answer.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, input updateStorageInput) (*mcp.CallToolResult, any, error) {
 		if input.ResetCountsAsOffsite && input.CountsAsOffsite != nil {
 			return nil, nil, fmt.Errorf("cannot specify both counts_as_offsite and reset_counts_as_offsite")
@@ -874,10 +874,15 @@ func (s *MCPServer) addUpdateStorageTool() {
 		if input.ResetCountsAsOffsite || input.CountsAsOffsite != nil {
 			change.CountsAsOffsite = &destintake.OffsiteOverride{Value: input.CountsAsOffsite}
 		}
-		if _, err := s.destinations.Update(input.ID, change); err != nil {
+		_, warnings, err := s.destinations.Update(input.ID, change)
+		if err != nil {
 			return nil, nil, fmt.Errorf("updating storage %d: %w", input.ID, err)
 		}
-		r, _ := textResult(map[string]any{"message": "storage updated", "id": input.ID})
+		resp := map[string]any{"message": "storage updated", "id": input.ID}
+		if len(warnings) > 0 {
+			resp["warnings"] = warnings
+		}
+		r, _ := textResult(resp)
 		return r, nil, nil
 	})
 }

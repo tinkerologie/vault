@@ -288,9 +288,16 @@ Vault can back up folders to a Proxmox Backup Server (PBS) and restore them. Vau
 | **Port**                    | The default is `8007`.                                                                                                                                                                 |
 | **Datastore**               | Name of the datastore.                                                                                                                                                                 |
 | **Namespace**               | Optional. An existing namespace, such as `unraid/tower`. Blank uses the root of the datastore.                                                                                         |
+| **Log in with**             | An API token (recommended), or a user name and password.                                                                                                                               |
 | **API token ID**            | The token with its user, such as `vault@pbs!unraid`.                                                                                                                                   |
 | **API token secret**        | Vault stores it encrypted and never shows it again.                                                                                                                                    |
+| **User name**, **Password** | The user with its realm, such as `vault@pbs`. Vault stores the password encrypted and never shows it again.                                                                            |
+| **Certificate check**       | How Vault knows that it talks to your server. See [Certificate check](#certificate-check-for-proxmox-backup-server).                                                                   |
 | **Certificate fingerprint** | The SHA-256 fingerprint of the server certificate. PBS makes its own certificate by default, so you usually need it. Leave it blank if the certificate comes from a trusted authority. |
+| **CA certificate**          | The certificate of your own authority, in PEM format. Shown when you select **Own CA certificate**.                                                                                    |
+| **Bandwidth limit (Mbps)**  | Limits the data of backups and restores with this server. All parallel transfers share the limit. `0` means no limit.                                                                  |
+
+**Token or password:** use an API token. You can revoke it without a new password for the user. A user with two-factor authentication cannot log in with a password here, and the test says so. With a password, Vault logs in by itself again when a login of PBS ends after two hours, so long runs continue.
 
 **How Vault stores the backups:**
 
@@ -318,15 +325,27 @@ Vault can back up folders to a Proxmox Backup Server (PBS) and restore them. Vau
 
 **Notes:**
 
-- **Another API token.** PBS makes the token that created a backup group its owner, and refuses backups from another token. When you change the token, select **Change Owner** for each group of Vault in PBS (**Datastore** → **Content**).
+- **Another login.** PBS makes the token or user that created a backup group its owner, and refuses backups and restores from another login. When you change the token or the user, select **Change Owner** for each group of Vault in PBS (**Datastore** → **Content**). Vault warns you when Restore Points exist. Only a change from a token to its own user needs no new owner.
 - **A second server with a copy of the Vault database** writes into the same backup groups. Set up a second server without the copy.
 - **If the certificate is not trusted,** the test shows the fingerprint that the server presented. Compare it with the one on the PBS dashboard before you enter it. If they are different, another server can be answering.
-- **When you change the host, port, datastore or fingerprint,** enter the token secret again. Vault does not send a saved secret to a different server.
+- **When you change the host, port, datastore, user or certificate check,** enter the token secret or password again. Vault does not send a saved secret to a different server.
 - **PBS gives the same answer for a datastore that does not exist and for a token without rights.** The message of the test names both causes.
 - **Space.** PBS hides the size of the datastore from a token that has rights on a namespace only. The storage card then shows the space as unavailable.
 - **Deduplication.** PBS deduplicates by itself, so the destination has no deduplication option.
 - Deleting the destination removes it from Vault only. Vault cannot delete files on PBS, so **Delete Vault backup files** is not available.
 - `vault recover` does not support PBS. The Disaster Recovery Kit lists the connection details without the secret.
+
+### Certificate check for Proxmox Backup Server
+
+| Choice                               | Use it when                                                                                                                                     |
+| ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Trusted authority or fingerprint** | The normal choice. Enter the fingerprint for the certificate that PBS made itself, or leave it blank for a certificate from a public authority. |
+| **Own CA certificate**               | Your own authority signed the certificate. Vault then trusts only this authority, and **Host** must be a name in the certificate.               |
+| **No check (not secure)**            | Only for a short test.                                                                                                                          |
+
+> **Warning:** With **No check**, Vault accepts every certificate. Someone on the network can pretend to be your server, and receive the login and the backups. A fingerprint also works with a self-signed certificate, so you do not need this choice. Each Backup Run writes a warning to its log while the check is off.
+
+A fingerprint must be entered again when PBS gets a new certificate. A CA certificate stays valid for new certificates of the same authority.
 
 ### Encryption on Proxmox Backup Server
 

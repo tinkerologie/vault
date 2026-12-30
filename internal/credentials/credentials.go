@@ -35,7 +35,7 @@ var ErrLocked = errors.New("stored credentials cannot be opened with this server
 
 // ErrSecretRetarget reports an edit that would send a stored secret to a
 // different destination without the secret being entered again.
-var ErrSecretRetarget = errors.New("re-enter the password or secret when changing the server this destination connects to")
+var ErrSecretRetarget = errors.New("re-enter the password or secret when changing the server, the user or the certificate check of this destination")
 
 // maskedKeys are masked on every read path.
 var maskedKeys = map[string]bool{
@@ -384,7 +384,7 @@ var destinationFields = map[string][]string{
 	"smb":    {"host", "port"},
 	"webdav": {"url", "insecure_skip_verify"},
 	"s3":     {"endpoint", "bucket", "region"},
-	"pbs":    {"host", "port", "datastore", "fingerprint"},
+	"pbs":    {"host", "port", "datastore", "username", "fingerprint", "ca_cert", "insecure_skip_verify"},
 	"gdrive": {"client_id"}, // the server is always Google; the secrets belong to this client
 }
 
@@ -404,6 +404,8 @@ func destinationValue(storageType, field string, v any) string {
 		if s == "" || s == "0" {
 			return defaultPorts[storageType]
 		}
+	case "ca_cert":
+		return strings.ReplaceAll(s, "\r\n", "\n")
 	case "fingerprint":
 		return strings.ToLower(strings.ReplaceAll(s, ":", ""))
 	case "insecure_skip_verify":

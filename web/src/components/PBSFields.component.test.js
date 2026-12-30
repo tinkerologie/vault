@@ -84,7 +84,7 @@ describe('Proxmox Backup Server destination', () => {
       expect(sent(api.updateStorage, 1).token_secret).toBe('typed')
     })
 
-  it.each([[3, /^3 Restore Points were made with the token vault@pbs!unraid\./], [1, /^1 Restore Point was made/], [-1, /^Restore Points can exist/], [0, null]])(
+  it.each([[3, /^3 Restore Points were made with the login vault@pbs!unraid\./], [1, /^1 Restore Point was made/], [-1, /^Restore Points can exist/], [0, null]])(
     'warns about another token when the Destination has %i Restore Points', async (count, text) => {
       if (count < 0) api.getDependentJobs.mockRejectedValue(new Error('offline'))
       else api.getDependentJobs.mockResolvedValue({ restore_point_count: count })
@@ -93,13 +93,83 @@ describe('Proxmox Backup Server destination', () => {
       expect(api.getDependentJobs).not.toHaveBeenCalled()
       await type('API token ID', 'vault@pbs!other')
       await waitFor(() => expect(api.getDependentJobs).toHaveBeenCalledWith(7))
-      if (!text) return expect(screen.queryByTestId('token-changed')).toBeNull()
-      const notice = await screen.findByTestId('token-changed')
+      if (!text) return expect(screen.queryByTestId('owner-changed')).toBeNull()
+      const notice = await screen.findByTestId('owner-changed')
       expect(notice.textContent.trim()).toMatch(text)
       expect(notice.textContent).toContain('Change Owner')
       await type('API token ID', 'vault@pbs!unraid')
-      expect(screen.queryByTestId('token-changed')).toBeNull()
+      expect(screen.queryByTestId('owner-changed')).toBeNull()
     })
+
+  describe('login and certificate check (#1130)', () => {
+    const select = (name, value) => fireEvent.change(field(name), { target: { value } })
+    const withPassword = { ...saved, config: JSON.stringify({ host: 'pbs.example.com', port: 8007, datastore: 'store', username: 'vault@pbs', password: MARKER, insecure_skip_verify: true }) }
+    const save = async () => {
+      await click('Save')
+      await waitFor(() => expect(api.updateStorage).toHaveBeenCalled())
+      return sent(api.updateStorage, 1)
+    }
+
+    it('saves a user with a password and a CA certificate, and nothing of the other choices', async () => {
+      render(StorageForm, { props: { initial: saved, submitLabel: 'Save' } })
+      await select('Log in with', 'password')
+      expect(screen.queryByLabelText('API token ID')).toBeNull()
+      expect(screen.getByText(/two-factor authentication cannot log in here/)).toBeTruthy()
+      await select('Certificate check', 'ca')
+      await click('Save')
+      expect(screen.getByRole('alert').textContent).toBe('Enter the user name and the password and the CA certificate.')
+      await type('User name', 'vault@pbs')
+      await type('Password', 'typed')
+      await type('CA certificate', 'PEM')
+      expect(await save()).toEqual({
+        host: 'pbs.example.com', port: 8007, datastore: 'store', username: 'vault@pbs', password: 'typed', ca_cert: 'PEM',
+      })
+    })
+
+    it('keeps the values of the other choice until it is saved', async () => {
+      render(StorageForm, { props: { initial: saved, submitLabel: 'Save' } })
+      await select('Log in with', 'password')
+      await select('Certificate check', 'none')
+      await select('Log in with', 'token')
+      await select('Certificate check', 'fingerprint')
+      expect(await save()).toEqual(JSON.parse(saved.config))
+    })
+
+    it('opens a saved user, warns that nothing is checked, and keeps the password', async () => {
+      render(StorageForm, { props: { initial: withPassword, submitLabel: 'Save' } })
+      expect(field('User name').value).toBe('vault@pbs')
+      expect(field('Certificate check').value).toBe('none')
+      expect(screen.getByText(/accepts every certificate/)).toBeTruthy()
+      expect(await save()).toEqual(JSON.parse(withPassword.config))
+    })
+
+    it.each([['User name', 'other@pbs'], ['Certificate check', 'fingerprint']])('asks for the password again when the %s changes', async (name, value) => {
+      render(StorageForm, { props: { initial: withPassword, submitLabel: 'Save' } })
+      await (name === 'User name' ? type(name, value) : select(name, value))
+      expect(screen.getByText(/Enter the password again/)).toBeTruthy()
+      await click('Save')
+      expect(screen.getByRole('alert').textContent).toBe('Enter the password.')
+      expect(api.updateStorage).not.toHaveBeenCalled()
+    })
+
+    it('never sends the saved secret when the check is turned off', async () => {
+      render(StorageForm, { props: { initial: saved, submitLabel: 'Save' } })
+      await select('Certificate check', 'none')
+      await click('Save')
+      expect(screen.getByRole('alert').textContent).toBe('Enter the API token secret.')
+      expect(api.updateStorage).not.toHaveBeenCalled()
+    })
+
+    it('warns about the owner, except when a token changes to its own user', async () => {
+      api.getDependentJobs.mockResolvedValue({ restore_point_count: 2 })
+      render(StorageForm, { props: { initial: saved, submitLabel: 'Save' } })
+      await select('Log in with', 'password')
+      await type('User name', 'other@pbs')
+      expect((await screen.findByTestId('owner-changed')).textContent).toContain('made with the login vault@pbs!unraid')
+      await type('User name', 'vault@pbs')
+      expect(screen.queryByTestId('owner-changed')).toBeNull()
+    })
+  })
 
   describe('keyfile (#1126)', () => {
     const FINGERPRINT = 'b2:c3'

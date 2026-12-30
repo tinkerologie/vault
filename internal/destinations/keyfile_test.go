@@ -47,7 +47,7 @@ func TestKeyfileStaysWhileSomethingNeedsIt(t *testing.T) {
 	dest := create(t, i, db.StorageDestination{Name: "pbs", Type: "pbs", Config: pbsConfig(nil)})
 
 	update := func(changes map[string]string) error {
-		_, err := i.Update(dest.ID, Change{Config: new(pbsConfig(changes))})
+		_, _, err := i.Update(dest.ID, Change{Config: new(pbsConfig(changes))})
 		return err
 	}
 	keep := map[string]string{"encryption_key": credentials.RedactionMarker, "encryption_key_passphrase": credentials.RedactionMarker, "token_secret": credentials.RedactionMarker}
@@ -115,7 +115,7 @@ func TestKeyfileStaysWhileSomethingNeedsIt(t *testing.T) {
 	if err := update(keep); err != nil {
 		t.Errorf("another host: %v", err)
 	}
-	if _, err := i.Update(dest.ID, Change{Name: new("renamed")}); err != nil {
+	if _, _, err := i.Update(dest.ID, Change{Name: new("renamed")}); err != nil {
 		t.Errorf("rename: %v", err)
 	}
 	if got := fingerprintOf(t, d, dest.ID); got != fingerprint {
@@ -154,7 +154,7 @@ func TestEncryptedJobRacesWithKeyfileRemoval(t *testing.T) {
 		var jobErr, destErr error
 		var wg sync.WaitGroup
 		wg.Go(func() { _, _, jobErr = intake.Create(encryptedJob(name, dest.ID), nil) })
-		wg.Go(func() { _, destErr = i.Update(dest.ID, Change{Config: new(pbsConfig(nil))}) })
+		wg.Go(func() { _, _, destErr = i.Update(dest.ID, Change{Config: new(pbsConfig(nil))}) })
 		wg.Wait()
 		if (jobErr == nil) == (destErr == nil) {
 			t.Fatalf("Job: %v, keyfile removal: %v", jobErr, destErr)

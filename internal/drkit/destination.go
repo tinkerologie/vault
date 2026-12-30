@@ -48,7 +48,7 @@ var publicFields = map[string][]string{
 	"nfs":    {"host", "export", "base_path", "version", "options"},
 	"webdav": {"url", "username", "base_path", "insecure_skip_verify"},
 	"gdrive": {"client_id", "base_path"},
-	"pbs":    {"host", "port", "datastore", "namespace", "token_id", "fingerprint", "encryption_key_fingerprint"},
+	"pbs":    {"host", "port", "datastore", "namespace", "token_id", "username", "fingerprint", "ca_cert", "insecure_skip_verify", "encryption_key_fingerprint"},
 }
 
 // secretFields lists, per backend, the secret fields the recover CLI reads.
@@ -60,7 +60,7 @@ var secretFields = map[string][]string{
 	"smb":    {"password"},
 	"webdav": {"password"},
 	"gdrive": {"client_secret"},
-	"pbs":    {"token_secret", "encryption_key", "encryption_key_passphrase"},
+	"pbs":    {"token_secret", "password", "encryption_key", "encryption_key_passphrase"},
 }
 
 // ignoredFields lists, per backend, adapter config fields that are deliberately

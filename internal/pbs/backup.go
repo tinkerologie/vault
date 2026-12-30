@@ -366,7 +366,7 @@ func (b *Backup) settle(ctx context.Context, method, path string, q url.Values, 
 	defer stop()
 	contentType := ""
 	if body != nil {
-		contentType = "application/json"
+		contentType = jsonContent
 	}
 	err := b.conn.post(ctx, method, path, q, body, contentType, out)
 	if refused := (*ServerError)(nil); err != nil && !errors.As(err, &refused) {

@@ -188,6 +188,17 @@ func TestMergeStorageEdit(t *testing.T) {
 		{"pbs fingerprint", "pbs", `{"host":"a","fingerprint":"abcd","token_secret":"s"}`, `{"host":"a","fingerprint":"abce","token_secret":"` + m + `"}`, true},
 		{"pbs fingerprint added", "pbs", `{"host":"a","token_secret":"s"}`, `{"host":"a","fingerprint":"abce","token_secret":"` + m + `"}`, true},
 		{"pbs fingerprint removed", "pbs", `{"host":"a","fingerprint":"abcd","token_secret":"s"}`, `{"host":"a","token_secret":"` + m + `"}`, true},
+		// Each of these would let another server get the secret, and the last one
+		// any server (#1130).
+		{"pbs CA", "pbs", `{"host":"a","ca_cert":"A\nB","token_secret":"s"}`, `{"host":"a","ca_cert":"C","token_secret":"` + m + `"}`, true},
+		{"pbs CA line ends", "pbs", `{"host":"a","ca_cert":"A\nB\n","token_secret":"s"}`, `{"host":"a","ca_cert":"A\r\nB","token_secret":"` + m + `"}`, false},
+		{"pbs CA instead of fingerprint", "pbs", `{"host":"a","fingerprint":"abcd","password":"p","username":"u"}`, `{"host":"a","ca_cert":"C","password":"` + m + `","username":"u"}`, true},
+		{"pbs skip verify", "pbs", `{"host":"a","password":"p","username":"u"}`, `{"host":"a","insecure_skip_verify":true,"password":"` + m + `","username":"u"}`, true},
+		{"pbs skip verify, other spelling", "pbs", `{"host":"a","insecure_skip_verify":false,"token_secret":"s"}`, `{"host":"a","insecure_skip_verify":false,"Insecure_Skip_Verify":true,"token_secret":"` + m + `"}`, true},
+		{"pbs verify again", "pbs", `{"host":"a","insecure_skip_verify":true,"token_secret":"s"}`, `{"host":"a","insecure_skip_verify":false,"token_secret":"` + m + `"}`, true},
+		{"pbs user", "pbs", `{"host":"a","username":"u","password":"p"}`, `{"host":"a","username":"v","password":"` + m + `"}`, true},
+		{"pbs same user", "pbs", `{"host":"a","username":"u","password":"p"}`, `{"host":"a","insecure_skip_verify":false,"username":"u ","password":"` + m + `"}`, false},
+		{"pbs login type", "pbs", `{"host":"a","token_id":"t","token_secret":"s"}`, `{"host":"a","username":"v","token_secret":"` + m + `"}`, true},
 		// The keyfile never leaves this server, so it can stay with a new one.
 		{"pbs keyfile", "pbs", `{"host":"a","token_secret":"s","encryption_key":"k","encryption_key_passphrase":"p"}`, `{"host":"b","token_secret":"typed","encryption_key":"` + m + `","encryption_key_passphrase":"` + m + `"}`, false},
 		{"pbs keyfile and secret", "pbs", `{"host":"a","token_secret":"s","encryption_key":"k"}`, `{"host":"b","token_secret":"` + m + `","encryption_key":"` + m + `"}`, true},
