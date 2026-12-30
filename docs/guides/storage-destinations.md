@@ -271,7 +271,7 @@ Keep the client. Without it, Vault cannot see the backups that were made with it
 
 Vault can back up folders to a Proxmox Backup Server (PBS) and restore them. Vault is tested with PBS 4.2.
 
-**What works now:** a Job with folder items only. PBS can be its only destination, or the Primary or an [additional destination](backup-jobs.md#multiple-storage-destinations-primary--secondary) next to others. Vault refuses a Job with containers, VMs, plugins, ZFS datasets or a Flash Drive Backup, and an encrypted Job. The Job editor says why.
+**What works now:** a Job with folder items only. PBS can be its only destination, or the Primary or an [additional destination](backup-jobs.md#multiple-storage-destinations-primary--secondary) next to others. Vault refuses a Job with containers, VMs, plugins, ZFS datasets or a Flash Drive Backup, and an encrypted Job on a PBS destination without a [keyfile](#encryption-on-proxmox-backup-server). The Job editor says why.
 
 **In Proxmox Backup Server:**
 
@@ -295,7 +295,7 @@ Vault can back up folders to a Proxmox Backup Server (PBS) and restore them. Vau
 
 **How Vault stores the backups:**
 
-- Each Backup Run makes one snapshot with one archive for each folder. The files are not packed, so you can browse and download them in PBS.
+- Each Backup Run makes one snapshot with one archive for each folder. The files are not packed, so you can browse and download them in PBS, unless they are encrypted.
 - Each snapshot is a full backup, but Vault sends only the data that PBS does not have. A second run without changes sends almost nothing.
 - Vault first copies a folder to the [staging folder](backup-jobs.md), so that folder needs enough free space.
 - All snapshots of a Job are in one backup group, `host/<server>-<random ID>-job-<number>`. The group stays the same when you rename the Job or the server. The Job name is in the notes of each snapshot.
@@ -328,6 +328,26 @@ Vault can back up folders to a Proxmox Backup Server (PBS) and restore them. Vau
 - **Deduplication.** PBS deduplicates by itself, so the destination has no deduplication option.
 - Deleting the destination removes it from Vault only. Vault cannot delete files on PBS, so **Delete Vault backup files** is not available.
 - `vault recover` does not support PBS. The Disaster Recovery Kit lists the connection details without the secret.
+
+### Encryption on Proxmox Backup Server
+
+A PBS destination encrypts with a **PBS keyfile**, not with the Backup Passphrase. It is the same keyfile that `proxmox-backup-client` uses, so the official client can restore the backups of Vault with it, and Vault can read encrypted snapshots of the official client.
+
+1. Use a keyfile that you have, or make one on a computer with the official client: `proxmox-backup-client key create encryption-key.json`. The passphrase is optional (`--kdf none` makes a keyfile without one). Vault does not make keyfiles.
+2. **Keep a copy of the keyfile and its passphrase outside the server.** Without them, nobody can restore the backups. They are not in the Disaster Recovery Kit, which only shows the fingerprint of the key.
+3. In the destination, click **Import keyfile**, pick the file, enter its passphrase if it has one, and save. Vault opens the keyfile before it saves it, and stores both encrypted with `vault.key`.
+
+What it does:
+
+- Vault encrypts everything that it stores on this destination before it leaves the server, for every Job, also for a Job with **Encryption** set to **None**. Backups from before the import stay unencrypted.
+- A Job with encryption can use a PBS destination only when it has a keyfile. Vault refuses it otherwise. The other destinations of the Job still use the Backup Passphrase.
+- You can browse encrypted backups and restore single files in Vault as usual, without a passphrase.
+- PBS still sees the backup group, the time, the Job name in the notes, the archive names (`folder-<item name>`) and the sizes. It cannot see the names or the contents of the files.
+- The PBS web UI cannot browse encrypted snapshots. A PBS verify job works, but it can only check that the data did not change on the disk.
+- Unchanged data is still not sent again. The first backup after the import sends everything once.
+- Vault checks the signature of the snapshot before a restore, and restores nothing when somebody changed it or put another snapshot in its place.
+
+**Another keyfile:** you cannot remove or replace the keyfile while an encrypted Job uses the destination, or while a Restore Point needs it. To use another keyfile, add a second Proxmox Backup Server destination, and select it in the Job. Keep the first destination until you do not need its Restore Points. You can import the same key again, for example with another passphrase.
 
 ### Retention on Proxmox Backup Server
 

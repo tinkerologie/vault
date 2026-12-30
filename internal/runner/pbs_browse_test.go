@@ -42,7 +42,18 @@ func countChunks(srv *pbstest.Server) func() int64 {
 // The picker lists an item from its metadata, and a partial restore downloads
 // only the files that were picked (#1120).
 func TestPBSBrowseAndPartialRestore(t *testing.T) {
+	for _, encrypted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("encrypted=%t", encrypted), func(t *testing.T) { pbsBrowseAndPartialRestore(t, encrypted) })
+	}
+}
+
+func pbsBrowseAndPartialRestore(t *testing.T, encrypted bool) {
 	f := newPBSFixture(t, pbsServer(t), "docs")
+	if encrypted {
+		file, _ := pbstest.Keyfile(t, "pbkdf2", "pass")
+		f.setKeyfile(file, "pass")
+		f.encryptJob()
+	}
 	big := make([]byte, 24<<20)
 	_, _ = rand.NewChaCha8([32]byte{7}).Read(big)
 	f.write("docs/huge.bin", string(big))

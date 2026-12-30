@@ -31,8 +31,19 @@ var (
 	ErrProtected = errors.New("the snapshot is protected")
 	// ErrSnapshotMissing means the snapshot does not exist.
 	ErrSnapshotMissing = errors.New("the snapshot does not exist")
-	// ErrEncrypted means the content needs a PBS keyfile.
+	// ErrEncrypted means the content needs a PBS keyfile, and there is none. From
+	// OpenSnapshot the error is a *KeyError.
 	ErrEncrypted = errors.New("the snapshot is encrypted with a PBS keyfile")
+	// ErrWrongKey means the snapshot was made with another keyfile. The error is
+	// a *KeyError.
+	ErrWrongKey = errors.New("the snapshot was made with another PBS keyfile")
+	// ErrTampered means that an encrypted or signed snapshot is not what the
+	// owner of the key stored: it is damaged, or somebody changed it.
+	ErrTampered = errors.New("the snapshot was changed or is damaged")
+	// ErrKeyfile means the keyfile cannot be used.
+	ErrKeyfile = errors.New("the PBS keyfile is not valid")
+	// ErrKeyPassphrase means the passphrase does not fit the keyfile.
+	ErrKeyPassphrase = errors.New("wrong passphrase for the PBS keyfile")
 	// ErrNoArchive means a session had nothing to commit.
 	ErrNoArchive = errors.New("no archive was delivered")
 )
@@ -54,6 +65,31 @@ func (e *CertificateError) Error() string {
 
 // Is makes errors.Is(err, ErrCertificate) work.
 func (e *CertificateError) Is(target error) bool { return target == ErrCertificate }
+
+// KeyError reports a snapshot that the keyfile, or the lack of one, cannot open.
+type KeyError struct {
+	// Needed is the fingerprint of the key that made the snapshot. PBS stores
+	// it unprotected, so use it only in messages. It can be empty.
+	Needed string
+	// Have is the fingerprint of the keyfile that was tried, or empty.
+	Have string
+}
+
+func (e *KeyError) Error() string {
+	text := e.Unwrap().Error()
+	if e.Needed != "" {
+		text += " (fingerprint " + e.Needed + ")"
+	}
+	return text
+}
+
+// Unwrap makes errors.Is work with ErrEncrypted and ErrWrongKey.
+func (e *KeyError) Unwrap() error {
+	if e.Have == "" {
+		return ErrEncrypted
+	}
+	return ErrWrongKey
+}
 
 // ServerError is a refusal by PBS. It unwraps to one of the causes above when
 // the answer names one.

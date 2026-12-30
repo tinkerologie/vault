@@ -20,7 +20,7 @@
   // The value the API returns in place of a stored secret
   // (internal/credentials RedactionMarker). Sending it back keeps the secret.
   const REDACTED = '••••••••'
-  const SECRET_KEYS = ['password', 'secret_key', 'client_secret', 'refresh_token', 'token_secret']
+  const SECRET_KEYS = ['password', 'secret_key', 'client_secret', 'refresh_token', 'token_secret', 'encryption_key', 'encryption_key_passphrase']
 
   let {
     initial = null, // existing destination object when editing, null when adding
@@ -329,7 +329,7 @@
       webdav: { url: '', username: '', password: '', base_path: '', insecure_skip_verify: false, timeout_seconds: 0, stall_timeout_seconds: 300, chunk_size_mb: 0, bandwidth_limit_mbps: 0 },
       s3: { bucket: '', region: '', access_key: '', secret_key: '', endpoint: '', base_path: '', force_path_style: false, upload_timeout_minutes: 0, part_size_mb: 0, bandwidth_limit_mbps: 0 },
       gdrive: { client_id: '', client_secret: '', refresh_token: '', base_path: 'Vault', bandwidth_limit_mbps: 0 },
-      pbs: { host: '', port: 8007, datastore: '', namespace: '', token_id: '', token_secret: '', fingerprint: '', retention_mode: 'pbs', bandwidth_limit_mbps: 0 },
+      pbs: { host: '', port: 8007, datastore: '', namespace: '', token_id: '', token_secret: '', fingerprint: '', encryption_key: '', encryption_key_passphrase: '', retention_mode: 'pbs', bandwidth_limit_mbps: 0 },
     }
     // Reassign the full form object so Svelte always re-renders the keyed
     // config block when switching destination type.
@@ -788,7 +788,7 @@
     <GDriveFields bind:config={form.config} {savedSecrets} destinationId={init?.id} {configForServer}
       invalid={requiredTried && missing.length > 0} describedby="{uid}-missing" />
   {:else if form.type === 'pbs'}
-    <PBSFields bind:config={form.config} secretSaved={savedSecrets.has('token_secret')} serverChanged={pbsServerChanged} {requiredProps} />
+    <PBSFields bind:config={form.config} {savedSecrets} serverChanged={pbsServerChanged} {requiredProps} />
   {/if}
   {/key}
   {#if requiredTried && missing.length > 0}

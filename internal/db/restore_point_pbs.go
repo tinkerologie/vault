@@ -31,6 +31,10 @@ type PBSSnapshot struct {
 	BackupID   string `json:"backup_id"`
 	BackupTime int64  `json:"backup_time"` // Unix seconds
 
+	// KeyFingerprint names the PBS keyfile that encrypted the snapshot. It is
+	// empty for a snapshot without encryption.
+	KeyFingerprint string `json:"key_fingerprint,omitempty"`
+
 	Items []PBSItem `json:"items"`
 }
 
@@ -44,6 +48,9 @@ type PBSItem struct {
 
 // pbsName is what PBS accepts as a group or archive name.
 var pbsName = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]*$`)
+
+// keyFingerprint is the form in which PBS shows the fingerprint of a keyfile.
+var keyFingerprint = regexp.MustCompile(`^[0-9a-f]{2}(:[0-9a-f]{2}){31}$`)
 
 // PBSSnapshot returns the snapshot that holds the Restore Point. found is false
 // for a point that is not on a PBS Destination. The metadata can come from
@@ -85,6 +92,8 @@ func (s PBSSnapshot) check() error {
 		return errors.New("the group name is not valid")
 	case s.BackupTime <= 0:
 		return errors.New("the backup time is not valid")
+	case s.KeyFingerprint != "" && !keyFingerprint.MatchString(s.KeyFingerprint):
+		return errors.New("the key fingerprint is not valid")
 	}
 	archives := map[string]bool{}
 	for _, it := range s.Items {

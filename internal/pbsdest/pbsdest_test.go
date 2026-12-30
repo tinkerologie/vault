@@ -215,11 +215,11 @@ func TestLockedSecret(t *testing.T) {
 	if _, err := pbsdest.Open(sealed); !errors.Is(err, credentials.ErrLocked) {
 		t.Errorf("Open = %v, want ErrLocked", err)
 	}
-	if err := pbsdest.ValidateConfig(sealed); err != nil {
-		t.Errorf("ValidateConfig = %v", err)
+	if _, err := pbsdest.CheckConfig(sealed, ""); err != nil {
+		t.Errorf("CheckConfig = %v", err)
 	}
-	if err := pbsdest.ValidateConfig(strings.Replace(sealed, "pbs.example", "a b", 1)); err == nil {
-		t.Error("ValidateConfig accepted a bad host")
+	if _, err := pbsdest.CheckConfig(strings.Replace(sealed, "pbs.example", "a b", 1), ""); err == nil {
+		t.Error("CheckConfig accepted a bad host")
 	}
 }
 

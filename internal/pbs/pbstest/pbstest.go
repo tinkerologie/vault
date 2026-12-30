@@ -155,6 +155,59 @@ func (s *Server) Sessions() int {
 	return len(s.conns)
 }
 
+// Stored returns every byte that the server keeps: the files of all snapshots,
+// the chunks and the notes. Compressed parts are unpacked.
+func (s *Server) Stored() []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var all bytes.Buffer
+	add := func(raw []byte) {
+		all.Write(raw)
+		if data, err := decodeBlob(raw); err == nil {
+			all.Write(data)
+		}
+	}
+	for _, g := range s.groups {
+		for _, snap := range g.snapshots {
+			all.WriteString(snap.notes)
+			for name, raw := range snap.files {
+				all.WriteString(name)
+				add(raw)
+			}
+		}
+	}
+	for _, raw := range s.chunks {
+		add(raw)
+	}
+	return all.Bytes()
+}
+
+// Rewrite changes what the server keeps, as an attacker on the server can.
+// change gets the name of a snapshot file, or "chunk", and its stored blob.
+func (s *Server) Rewrite(change func(file string, raw []byte) []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, g := range s.groups {
+		for _, snap := range g.snapshots {
+			for name, raw := range snap.files {
+				snap.files[name] = change(name, raw)
+			}
+		}
+	}
+	for digest, raw := range s.chunks {
+		s.chunks[digest] = change("chunk", raw)
+	}
+}
+
+// Copy puts the files of one snapshot of a group in the place of another one.
+// The namespace is the root, and the backup type is host.
+func (s *Server) Copy(id string, from, to int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g := s.groups[groupKey{"", "host", id}]
+	g.snapshots[to] = &snapshot{files: maps.Clone(g.snapshots[from].files)}
+}
+
 // DropSessions cuts every open session, as a network failure does.
 func (s *Server) DropSessions() {
 	s.mu.Lock()
@@ -574,6 +627,9 @@ func (b *writer) serve(r *http.Request) (any, error) {
 		if _, err := decodeBlob(body); err != nil || number(q, "encoded-size") != int64(len(body)) {
 			return nil, bad("invalid blob")
 		}
+		if q.Get("file-name") == manifestName && encrypted(body) {
+			return nil, bad("invalid blob") // PBS has to read it
+		}
 		b.files[q.Get("file-name")] = body
 		return nil, nil
 	case "POST /finish":
@@ -608,10 +664,12 @@ func (b *writer) addChunk(q url.Values, body []byte) error {
 	}
 	sum := sha256.Sum256(data)
 	digest := q.Get("digest")
-	if hex.EncodeToString(sum[:]) != digest || number(q, "size") != int64(len(data)) || number(q, "encoded-size") != int64(len(body)) {
+	// PBS cannot check the digest and the size of an encrypted chunk either.
+	if !encrypted(body) && (hex.EncodeToString(sum[:]) != digest || number(q, "size") != int64(len(data))) ||
+		number(q, "encoded-size") != int64(len(body)) || len(digest) != 2*sha256.Size || number(q, "size") < 1 {
 		return bad("chunk does not match its description")
 	}
-	b.known[digest] = int64(len(data))
+	b.known[digest] = number(q, "size")
 	b.s.mu.Lock()
 	defer b.s.mu.Unlock()
 	b.s.chunks[digest] = body
@@ -733,6 +791,9 @@ var (
 	indexMagic      = []byte{28, 145, 78, 165, 25, 186, 179, 205}
 	plainMagic      = []byte{66, 171, 56, 7, 190, 131, 112, 161}
 	compressedMagic = []byte{49, 185, 88, 66, 111, 182, 163, 127}
+
+	encryptedMagic           = []byte{123, 103, 133, 190, 34, 45, 76, 240}
+	encryptedCompressedMagic = []byte{230, 89, 27, 191, 11, 191, 216, 11}
 )
 
 // indexEntries yields the end offset and the digest of each chunk.
@@ -746,7 +807,18 @@ func indexEntries(raw []byte) func(func(int64, string) bool) {
 	}
 }
 
+func encrypted(raw []byte) bool {
+	return bytes.HasPrefix(raw, encryptedMagic) || bytes.HasPrefix(raw, encryptedCompressedMagic)
+}
+
+// decodeBlob returns nil for an encrypted blob, after the checks that PBS makes.
 func decodeBlob(raw []byte) ([]byte, error) {
+	if encrypted(raw) {
+		if len(raw) < 44 || crc32.ChecksumIEEE(raw[44:]) != binary.LittleEndian.Uint32(raw[8:]) {
+			return nil, bad("blob crc check failed")
+		}
+		return nil, nil
+	}
 	if len(raw) < 12 || crc32.ChecksumIEEE(raw[12:]) != binary.LittleEndian.Uint32(raw[8:]) {
 		return nil, bad("blob crc check failed")
 	}

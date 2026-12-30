@@ -793,6 +793,7 @@
               <p class="truncate">Server: {cfg.host || '–'}:{cfg.port || 8007}</p>
               <p class="truncate">Datastore: {cfg.datastore || '–'}</p>
               {#if cfg.namespace}<p class="truncate">Namespace: {cfg.namespace}</p>{/if}
+              <p class="truncate" title={cfg.encryption_key_fingerprint || undefined}>Encryption: {cfg.encryption_key ? `PBS keyfile ${(cfg.encryption_key_fingerprint || '').slice(0, 23)}` : 'none'}</p>
             {/if}
           </div>
 

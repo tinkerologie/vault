@@ -64,6 +64,9 @@ also test a session that is idle for ten minutes before each use.
 | `FINGERPRINT`                 | The SHA-256 fingerprint of the certificate              |
 | `IDLE`                        | How long `TestLiveIdle` waits. It is skipped without it |
 
+The tests of keyfiles let the official client make them, which needs `script` on
+the server. `pbstest.Keyfile` makes them for the other tests.
+
 ## What PBS does not tell
 
 These answers of PBS 4.2 are easy to misread. The live tests check them.

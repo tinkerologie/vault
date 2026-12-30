@@ -2,6 +2,7 @@
 // refuses the rest itself; the UI hides or disables it before that.
 
 import { isFlashItem, settingsOf } from './flash.js'
+import { hasKeyfile } from './keyfile.js'
 import { resolveRestorePointDestId } from './multi-dest.js'
 import { parseConfig } from './utils.js'
 
@@ -75,14 +76,25 @@ function isCoordinateOnly(item) {
  */
 export function targetRefusal(dest, role, job) {
   const needs = [[role, role === 'primary' ? 'being a Primary Destination' : 'being a Secondary Destination']]
-  if (job?.encryption === 'age') needs.push(['encryption', 'Jobs encrypted with the Backup Passphrase'])
   for (const item of job?.items || []) {
     if (isCoordinateOnly(item)) continue
     const need = isFlashItem(item) ? FLASH_NEED : ITEM_NEEDS[item.item_type]
     if (need) needs.push(need)
   }
   const missing = needs.find(([action]) => !supports(dest, action))
-  return missing ? `does not support ${missing[1]}` : ''
+  if (missing) return `does not support ${missing[1]}`
+  return job?.encryption === 'age' ? encryptionRefusal(dest) : ''
+}
+
+/**
+ * Why dest cannot hold encrypted backups, or ''. A Destination encrypts with the
+ * Backup Passphrase, or with a keyfile of its own (#1126).
+ */
+export function encryptionRefusal(dest) {
+  if (supports(dest, 'encryption') || hasKeyfile(dest)) return ''
+  return dest.supports.keyfile_encryption === true
+    ? 'has no PBS keyfile to encrypt with'
+    : 'does not support Jobs encrypted with the Backup Passphrase'
 }
 
 /** The first Destination of the Job that refuses it, as a sentence, or ''. */

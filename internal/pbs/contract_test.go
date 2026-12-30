@@ -37,6 +37,7 @@ var contract = map[string]func(*testing.T, *target){
 	"running snapshot":   testRunningSnapshot,
 	"LoginErrors":        testLoginErrors,
 	"Fingerprint":        testFingerprint,
+	"Encryption":         testEncryption,
 }
 
 // target is a server to test against.
@@ -122,9 +123,12 @@ func begin(t *testing.T, c *pbs.Client, ref pbs.Ref) *pbs.Backup {
 	}
 	t.Cleanup(func() {
 		b.Close()
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = c.Forget(ctx, ref)
+		// PBS releases the lock of a closed reader session a moment later.
+		for err := c.Forget(ctx, ref); err != nil && !errors.Is(err, pbs.ErrSnapshotMissing) && ctx.Err() == nil; err = c.Forget(ctx, ref) {
+			time.Sleep(200 * time.Millisecond)
+		}
 	})
 	return b
 }

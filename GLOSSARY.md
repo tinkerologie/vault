@@ -168,6 +168,10 @@ _Avoid_: prune mode
 The Proxmox Backup Server snapshot group that holds all snapshots of one Job from one Vault server on a PBS Destination.
 _Avoid_: backup chain, job folder
 
+**PBS Keyfile**:
+The Proxmox Backup Server encryption key that the operator imports into a PBS Destination, and that encrypts everything Vault stores there.
+_Avoid_: Backup Passphrase, Server Key, PBS password
+
 **Staging Area**:
 Temporary local space used while preparing, transferring or restoring backup data.
 _Avoid_: destination

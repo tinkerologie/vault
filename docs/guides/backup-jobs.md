@@ -557,7 +557,7 @@ Vault postpones scheduled deep verification if a backup runs on the same storage
 
 ## Encryption
 
-Set a Backup Passphrase under **Settings** → **Security** → **Encryption**. In the job, select **Age Encryption** in **Encryption**. For a classic backup, Vault encrypts the archives before it uploads them. Use the Backup Passphrase to restore a classic backup with age encryption. This procedure applies to all storage types.
+Set a Backup Passphrase under **Settings** → **Security** → **Encryption**. In the job, select **Age Encryption** in **Encryption**. For a classic backup, Vault encrypts the archives before it uploads them. Use the Backup Passphrase to restore a classic backup with age encryption. This procedure applies to all storage types except Proxmox Backup Server, which [encrypts with a keyfile](storage-destinations.md#encryption-on-proxmox-backup-server).
 
 The encryption status is shown on the Dashboard's 3-2-1 compliance widget, and on each restore point's chain-health badge (along with details on the referenced full backup for chained restores).
 

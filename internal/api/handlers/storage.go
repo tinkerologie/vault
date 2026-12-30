@@ -162,6 +162,10 @@ func respondDestinationError(w http.ResponseWriter, err error) {
 		respondStorageInUse(w, inUse)
 		return
 	}
+	if inUse, ok := errors.AsType[*destintake.KeyfileInUseError](err); ok {
+		respondError(w, http.StatusConflict, inUse.Error())
+		return
+	}
 	switch {
 	case errors.Is(err, destintake.ErrNotFound):
 		respondError(w, http.StatusNotFound, "not found")

@@ -29,6 +29,9 @@ func TestFileDestinationsKeepWhatTheySupported(t *testing.T) {
 				return !dedup
 			}
 		}
+		if a == destsupport.KeyfileEncryption {
+			return false // only a server with its own encryption
+		}
 		for _, x := range onlyLocal {
 			if a == x {
 				return typ == "local"
@@ -70,12 +73,13 @@ func TestPBSSupports(t *testing.T) {
 		t.Fatal("pbs is not in the table")
 	}
 	supported := map[destsupport.Action]bool{
-		destsupport.Primary:       true,
-		destsupport.Secondary:     true,
-		destsupport.BackupFolders: true,
-		destsupport.Restore:       true,
-		destsupport.Browse:        true,
-		destsupport.DeleteBackups: true,
+		destsupport.Primary:           true,
+		destsupport.Secondary:         true,
+		destsupport.BackupFolders:     true,
+		destsupport.Restore:           true,
+		destsupport.Browse:            true,
+		destsupport.KeyfileEncryption: true,
+		destsupport.DeleteBackups:     true,
 	}
 	for _, dedup := range []bool{false, true} {
 		for a, got := range destsupport.All("pbs", dedup) {

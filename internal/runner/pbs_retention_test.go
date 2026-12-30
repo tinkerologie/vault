@@ -691,3 +691,21 @@ func TestPBSCheckLeavesOtherDestinationsAlone(t *testing.T) {
 	f.r.checkPBSPointsOn(cancelled, f.dest.ID)
 	f.want("cancelled", []int64{1, 2}, nil)
 }
+
+// Retention needs the names of the snapshots only, so a keyfile changes nothing,
+// and the snapshot that stays can still be restored.
+func TestVaultManagedRetentionWithAKeyfile(t *testing.T) {
+	f := newPBSFixture(t, pbsServer(t), "docs")
+	file, _ := pbstest.Keyfile(t, "scrypt", "pass")
+	f.setKeyfile(file, "pass")
+	f.managedByVault()
+	f.keep(1)
+	f.run()
+	expired := f.snapshot(f.points()[0])
+	f.run()
+	f.want("with a keyfile", []int64{2}, nil)
+	if f.exists(expired) {
+		t.Error("the expired snapshot is still there")
+	}
+	f.restores(f.points()[0], "docs")
+}
