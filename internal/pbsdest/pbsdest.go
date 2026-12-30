@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -37,10 +38,44 @@ type PBSConfig struct {
 	TokenSecret        string `json:"token_secret"`
 	Fingerprint        string `json:"fingerprint"`
 	BandwidthLimitMbps int    `json:"bandwidth_limit_mbps"`
+	// RetentionMode says who deletes old snapshots. Empty is RetentionByPBS.
+	RetentionMode string `json:"retention_mode"`
 	// See keyfile.go.
 	EncryptionKey            string `json:"encryption_key"`
 	EncryptionKeyPassphrase  string `json:"encryption_key_passphrase"`
 	EncryptionKeyFingerprint string `json:"encryption_key_fingerprint"`
+}
+
+// The values of PBSConfig.RetentionMode.
+const (
+	RetentionByPBS   = "pbs"   // prune jobs on the server; Vault never deletes by policy
+	RetentionByVault = "vault" // Vault applies the Retention Policy of each Job
+)
+
+// VaultManaged reports whether Vault applies Retention Policies on the
+// Destination with this config. A config that cannot be read gives false,
+// because true deletes backups.
+func VaultManaged(config string) bool {
+	var cfg PBSConfig
+	return json.Unmarshal([]byte(config), &cfg) == nil && cfg.RetentionMode == RetentionByVault
+}
+
+// SameStore reports whether two configs can name the same datastore. A server
+// can have two names, so an equal fingerprint is enough too.
+func SameStore(a, b string) bool {
+	var x, y PBSConfig
+	if json.Unmarshal([]byte(a), &x) != nil || json.Unmarshal([]byte(b), &y) != nil {
+		return true // the answer that deletes nothing
+	}
+	pin := func(c PBSConfig) string {
+		return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(c.Fingerprint), ":", ""))
+	}
+	return strings.TrimSpace(x.Datastore) == strings.TrimSpace(y.Datastore) &&
+		(x.addr() == y.addr() || pin(x) != "" && pin(x) == pin(y))
+}
+
+func (c PBSConfig) addr() string {
+	return fmt.Sprintf("%s:%d", strings.ToLower(strings.TrimSpace(c.Host)), cmp.Or(c.Port, pbs.DefaultPort))
 }
 
 // Destination is an open PBS Destination. Opening it does not connect.
@@ -66,11 +101,14 @@ func Open(config string) (*Destination, error) {
 }
 
 func openConfig(cfg PBSConfig) (*Destination, error) {
+	if !slices.Contains([]string{"", RetentionByPBS, RetentionByVault}, cfg.RetentionMode) {
+		return nil, fmt.Errorf("retention_mode must be %q or %q", RetentionByPBS, RetentionByVault)
+	}
 	host := strings.TrimSpace(cfg.Host)
 	d := &Destination{
 		Namespace: strings.Trim(strings.TrimSpace(cfg.Namespace), "/"),
 		datastore: strings.TrimSpace(cfg.Datastore),
-		addr:      fmt.Sprintf("%s:%d", host, cmp.Or(cfg.Port, pbs.DefaultPort)),
+		addr:      cfg.addr(),
 	}
 	if err := pbs.CheckNamespaceName(d.Namespace); err != nil {
 		return nil, err
@@ -92,6 +130,9 @@ func openConfig(cfg PBSConfig) (*Destination, error) {
 	}
 	return d, nil
 }
+
+// Location names the server and the datastore.
+func (d *Destination) Location() string { return d.addr + "/" + d.datastore }
 
 // Close drops idle connections.
 func (d *Destination) Close() error {
@@ -173,6 +214,8 @@ func (d *Destination) explain(err error) error {
 		return say("Proxmox Backup Server denied access to the %s. Either it does not exist, or the API token has no rights on it. Check the name, and give the token and its user the role DatastorePowerUser there.", d.place())
 	case errors.Is(err, pbs.ErrOwner):
 		return say("The Backup Group belongs to another login of Proxmox Backup Server, so this API token cannot use it. Change the owner of the group to this token in Proxmox Backup Server (Datastore, Content, Change Owner), or enter the token that made the earlier backups in the Destination.")
+	case errors.Is(err, pbs.ErrProtected):
+		return say("The snapshot is protected in Proxmox Backup Server, so it stays. To delete it, remove its protection there first (Datastore, Content).")
 	case d.keyProblem(err) != "":
 		return say("%s", d.keyProblem(err))
 	case errors.Is(err, pbs.ErrSnapshotMissing):
@@ -184,7 +227,7 @@ func (d *Destination) explain(err error) error {
 
 // known reports whether explain has a text for the refusal err.
 func (d *Destination) known(err error) bool {
-	for _, cause := range []error{pbs.ErrLogin, pbs.ErrDatastoreMissing, pbs.ErrNamespaceMissing, pbs.ErrPermission, pbs.ErrOwner, pbs.ErrSnapshotMissing} {
+	for _, cause := range []error{pbs.ErrLogin, pbs.ErrDatastoreMissing, pbs.ErrNamespaceMissing, pbs.ErrPermission, pbs.ErrOwner, pbs.ErrProtected, pbs.ErrSnapshotMissing} {
 		if errors.Is(err, cause) {
 			return true
 		}

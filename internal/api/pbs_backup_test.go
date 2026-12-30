@@ -14,6 +14,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/diagnostics"
+	"github.com/tinkerologie/vault/internal/maintlock"
 	"github.com/tinkerologie/vault/internal/pbs"
 	"github.com/tinkerologie/vault/internal/pbs/pbstest"
 	"github.com/tinkerologie/vault/internal/pbsdest"
@@ -151,7 +152,7 @@ func pbsBackupThroughTheAPI(t *testing.T, pbsServer *pbstest.Server) {
 	// What shows or counts Restore Points.
 	for path, want := range map[string]string{
 		jobURL + "/history":                         `"status":"completed"`,
-		jobURL + "/retention-preview?keep_latest=1": `"would_delete":[]`,
+		jobURL + "/retention-preview?keep_latest=1": `"server_managed":[2,1]`,
 		"/recovery/plan":                            `"docs"`,
 		"/recovery/catalog":                         `"Documents"`,
 		storageURL + "/jobs":                        `"restore_point_count":2`,
@@ -176,15 +177,13 @@ func pbsBackupThroughTheAPI(t *testing.T, pbsServer *pbstest.Server) {
 	}
 	call("PUT", "/settings", map[string]string{db.PBSServerIDSetting: "other"}, 400)
 
-	// What checks or deletes them is refused, and keeps the record.
+	// What Vault cannot do with them is refused, and keeps the record.
 	for _, tc := range []struct {
 		method, path string
 		body         any
 		status       int
 		want         string
 	}{
-		{"DELETE", pointURL, nil, 422, "deleting backups"},
-		{"DELETE", jobURL + "?deleteFiles=true", nil, 400, "deleting backups"},
 		{"POST", pointURL + "/verify", map[string]string{"mode": "quick"}, 422, "Verification by Vault"},
 		{"POST", pointURL + "/mount", map[string]string{}, 422, "mounting a Restore Point"},
 		{"POST", storageURL + "/scan-orphans", nil, 422, "orphan cleanup"},
@@ -234,5 +233,62 @@ func pbsBackupThroughTheAPI(t *testing.T, pbsServer *pbstest.Server) {
 		t.Errorf("evidence of a pruned snapshot = %s", out)
 	}
 
-	call("DELETE", jobURL, nil, 204) // keeps the snapshots
+	// The next look at the server: the older snapshot is still there, so this one
+	// was pruned.
+	call("POST", storageURL+"/health-check", nil, 200)
+	if left, err := d.ListRestorePoints(jobID); err != nil || len(left) != 1 {
+		t.Errorf("%d Restore Points left, %v", len(left), err)
+	}
+
+	// Deleting: only the record while PBS manages the retention, and then both.
+	group := pbs.Group{Type: snap.BackupType, ID: snap.BackupID}
+	snapshots := func() int {
+		t.Helper()
+		list, err := server.Client.ListSnapshots(t.Context(), group)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(list)
+	}
+	point := func() string {
+		t.Helper()
+		points, err := d.ListRestorePoints(jobID)
+		if err != nil || len(points) == 0 {
+			t.Fatalf("points = %v, %v", points, err)
+		}
+		return fmt.Sprintf("%s/restore-points/%d", jobURL, points[0].ID)
+	}
+	call("DELETE", point(), nil, 204)
+	if n := snapshots(); n != 1 {
+		t.Errorf("%d snapshots, want 1", n)
+	}
+	var managed map[string]any
+	_ = json.Unmarshal(config, &managed)
+	managed["retention_mode"] = "sometimes"
+	update := func(status int) {
+		t.Helper()
+		raw, _ := json.Marshal(managed)
+		call("PUT", storageURL, map[string]any{"name": "Backup Server", "type": "pbs", "config": string(raw)}, status)
+	}
+	update(400)
+	managed["retention_mode"] = "vault"
+	update(200)
+	call("POST", jobURL+"/run", nil, 202)
+	wait("the backup", func() bool { return len(runs("backup")) == 3 })
+	if out := call("GET", jobURL+"/retention-preview?keep_latest=1", nil, 200); !strings.Contains(out, `"server_managed":[]`) {
+		t.Errorf("preview = %s", out)
+	}
+	release := maintlock.HoldDestination(d, dest)
+	if out := call("DELETE", point(), nil, 409); !strings.Contains(out, "in use") {
+		t.Errorf("busy = %s", out)
+	}
+	release()
+	call("DELETE", point(), nil, 204)
+	if n := snapshots(); n != 1 { // the one whose record went before
+		t.Errorf("%d snapshots, want 1", n)
+	}
+	call("POST", jobURL+"/run", nil, 202)
+	wait("the backup", func() bool { return len(runs("backup")) == 4 })
+	call("DELETE", jobURL+"?deleteFiles=true", nil, 202)
+	wait("the deletion", func() bool { return snapshots() == 1 })
 }

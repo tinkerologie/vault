@@ -1,6 +1,7 @@
 package jobs_test
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -19,6 +20,16 @@ type recordingCleanupRunner struct {
 func (r *recordingCleanupRunner) Status() runner.RunStatus { return runner.RunStatus{} }
 func (r *recordingCleanupRunner) CancelJob(int64) error    { return nil }
 func (r *recordingCleanupRunner) Broadcast(map[string]any) {}
+func (r *recordingCleanupRunner) ForgetJobSnapshotsAsync(_ int64, _ string, dest db.StorageDestination, points []db.RestorePoint) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cleanups == nil {
+		r.cleanups = map[int64][]string{}
+	}
+	for _, rp := range points {
+		r.cleanups[dest.ID] = append(r.cleanups[dest.ID], fmt.Sprintf("snapshot of point %d", rp.ID))
+	}
+}
 func (r *recordingCleanupRunner) CleanupJobStorageAsync(_ int64, _ string, dest db.StorageDestination, paths []string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -296,5 +307,47 @@ func TestIntakeSecondaryDestinationsValidationAndLifecycle(t *testing.T) {
 		SecondaryDestinations: []db.JobDestination{{StorageDestID: secID, InheritRetention: true}},
 	}, nil); err == nil || !strings.Contains(err.Error(), "replicated jobs") {
 		t.Fatalf("expected Update replicated secondary rejection, got %v", err)
+	}
+}
+
+// A Job on PBS Destinations has its snapshots deleted only where Vault manages
+// the retention, also on a former Destination (#1128).
+func TestDeleteJobWithBackupsOnPBS(t *testing.T) {
+	d, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	id := func(id int64, err error) int64 {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	byVault := id(d.CreateStorageDestination(db.StorageDestination{Name: "vault", Type: "pbs", Config: `{"retention_mode":"vault"}`}))
+	byPBS := id(d.CreateStorageDestination(db.StorageDestination{Name: "pbs", Type: "pbs", Config: `{}`}))
+	empty := id(d.CreateStorageDestination(db.StorageDestination{Name: "empty", Type: "pbs", Config: `{"retention_mode":"vault"}`}))
+	for name, tc := range map[string]struct {
+		points []int64
+		want   int
+	}{
+		"both":        {[]int64{byVault, byPBS, byVault}, 2},
+		"only by PBS": {[]int64{byPBS}, 0},
+		"no backups":  {nil, 0},
+	} {
+		job := id(d.CreateJob(db.Job{Name: name, StorageDestID: empty}))
+		run := id(d.CreateJobRun(db.JobRun{JobID: job, Status: "completed"}))
+		for _, dest := range tc.points {
+			id(d.CreateRestorePoint(db.RestorePoint{JobRunID: run, JobID: job, StorageDestID: dest}))
+		}
+		fake := &recordingCleanupRunner{}
+		outcome, err := jobs.New(d, fake, nil, nil, nil).Delete(job, jobs.DeleteOptions{DeleteFiles: true})
+		if err != nil || outcome.CleanupStarted != (tc.want > 0) {
+			t.Errorf("%s: %+v, %v", name, outcome, err)
+		}
+		if len(fake.cleanups[byVault]) != tc.want || len(fake.cleanups[byPBS]) != 0 || len(fake.cleanups[empty]) != 0 {
+			t.Errorf("%s: cleanups = %v", name, fake.cleanups)
+		}
 	}
 }

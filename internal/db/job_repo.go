@@ -1093,6 +1093,7 @@ func (d *DB) GetLastSuccessfulBackupAt(jobID int64) (*time.Time, error) {
 const selectRestorePoint = `SELECT rp.id, rp.job_run_id, rp.job_id, rp.backup_type, rp.storage_path, rp.metadata, rp.size_bytes,
 			COALESCE(rp.parent_restore_point_id, 0), COALESCE(rp.source_id, 0), rp.manifest_id,
 			COALESCE(rp.legacy_source, ''), COALESCE(rp.legacy_set_id, 0), COALESCE(rp.legacy_available, 1),
+			rp.unavailable_reason, rp.pbs_seen_on,
 			COALESCE(NULLIF(rp.storage_dest_id, 0), j.storage_dest_id, 0),
 			COALESCE(sd.name, ''),
 			rp.created_at
@@ -1106,6 +1107,7 @@ func scanRestorePoint(row interface{ Scan(...any) error }) (RestorePoint, error)
 		&rp.StoragePath, &rp.Metadata, &rp.SizeBytes,
 		&rp.ParentRestorePointID, &rp.SourceID, &rp.ManifestID,
 		&rp.LegacySource, &rp.LegacySetID, &rp.LegacyAvailable,
+		&rp.UnavailableReason, &rp.PBSSeenOn,
 		&rp.StorageDestID, &rp.StorageDestName,
 		&rp.CreatedAt)
 	return rp, err
@@ -1175,11 +1177,11 @@ func (d *DB) ListRestorePointsPage(ctx context.Context, jobID int64, limit int) 
 
 // ListRestorePointsForRetention returns what retention evaluation needs of a
 // Job's Restore Points, in no particular order: identity, time, parent,
-// Destination and import fields. The other fields are empty. Metadata can be
+// Destination, import fields and availability. The other fields are empty. Metadata can be
 // large, and a sweep usually deletes nothing.
 func (d *DB) ListRestorePointsForRetention(ctx context.Context, jobID int64) ([]RestorePoint, error) {
 	rows, err := d.QueryContext(ctx, `SELECT rp.id, rp.job_id, COALESCE(rp.parent_restore_point_id, 0),
-			COALESCE(rp.legacy_source, ''), COALESCE(rp.legacy_set_id, 0),
+			COALESCE(rp.legacy_source, ''), COALESCE(rp.legacy_set_id, 0), rp.unavailable_reason,
 			COALESCE(NULLIF(rp.storage_dest_id, 0), j.storage_dest_id, 0), rp.created_at
 		FROM restore_points rp
 		LEFT JOIN jobs j ON j.id = rp.job_id
@@ -1191,7 +1193,7 @@ func (d *DB) ListRestorePointsForRetention(ctx context.Context, jobID int64) ([]
 	var rps []RestorePoint
 	for rows.Next() {
 		var rp RestorePoint
-		if err := rows.Scan(&rp.ID, &rp.JobID, &rp.ParentRestorePointID, &rp.LegacySource, &rp.LegacySetID, &rp.StorageDestID, &rp.CreatedAt); err != nil {
+		if err := rows.Scan(&rp.ID, &rp.JobID, &rp.ParentRestorePointID, &rp.LegacySource, &rp.LegacySetID, &rp.UnavailableReason, &rp.StorageDestID, &rp.CreatedAt); err != nil {
 			return nil, fmt.Errorf("list restore points of job %d for retention: %w", jobID, err)
 		}
 		rps = append(rps, rp)

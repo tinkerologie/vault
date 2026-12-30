@@ -70,14 +70,14 @@ func (c *ProtectionClassifier) AddJob(job db.Job, items []db.JobItem, rps []db.R
 func ItemKey(itemType, name string) string { return itemType + ":" + name }
 
 // NewestRestorePoints maps the ItemKey of each of a Job's items to the newest
-// of the Job's Restore Points that holds it. Legacy imported points are
-// skipped. A point recorded before per-item membership counts for every item
+// of the Job's Restore Points that holds it. Legacy imported points and
+// points whose backup was not found are skipped. A point recorded before per-item membership counts for every item
 // in the Job, and a point that recorded a different type for the name does
 // not count for the item.
 func NewestRestorePoints(items []db.JobItem, rps []db.RestorePoint) map[string]db.RestorePoint {
 	newest := make(map[string]db.RestorePoint, len(items))
 	for _, rp := range rps {
-		if rp.IsLegacy() {
+		if rp.IsLegacy() || rp.UnavailableReason != "" {
 			continue
 		}
 		lacks, types := rp.Lacks(), rp.RecordedItemTypes()

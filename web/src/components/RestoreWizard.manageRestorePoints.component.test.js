@@ -64,4 +64,19 @@ describe('RestoreWizard step 2 leaves Restore Point deletion to the Job (#936)',
     expect(screen.getByRole('link', { name: 'Manage Restore Points for Web Apps' }).getAttribute('href'))
       .toBe('#/jobs?restore-points=2')
   })
+
+  it('recommends the newest backup that exists, and warns about one that was not found (#1128)', async () => {
+    api.getRestorePoints.mockResolvedValue([
+      { ...point(11, 1, 'plex', '2026-12-14T02:00:00Z'), unavailable_reason: 'The server shows no backup of this Job.' },
+      point(10, 1, 'plex', '2026-12-13T02:00:00Z'),
+    ])
+    render(RestoreWizard, { jobs: [job(1, 'Docker & Appdata', 'plex')], initialJobId: 1 })
+    await fireEvent.click(await screen.findByRole('button', { name: /^Next/ }))
+    const [missing, stored] = await screen.findAllByRole('button', { name: /^Restore point / })
+    expect(missing.textContent).toContain('Unavailable')
+    expect(missing.textContent).not.toContain('Recommended')
+    expect(stored.textContent).toContain('Recommended')
+    await fireEvent.click(missing)
+    expect(await screen.findByText(/This backup was not found the last time Vault looked/)).toBeTruthy()
+  })
 })

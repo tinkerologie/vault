@@ -75,4 +75,19 @@
   <input id="pbs_fingerprint" type="text" bind:value={config.fingerprint} autocomplete="off" spellcheck="false" aria-describedby="{uid}-fingerprint" placeholder="e.g. 0a:1b:2c:…" class="{inputClass} font-mono" />
   <p id="{uid}-fingerprint" class="text-xs text-text-dim mt-1">Copy it from the Dashboard of Proxmox Backup Server, under <strong>Show Fingerprint</strong>.</p>
 </div>
+<div>
+  <label for="pbs_retention" class={labelClass}>Retention</label>
+  <select id="pbs_retention" aria-describedby="{uid}-retention"
+    bind:value={() => config.retention_mode || 'pbs', (mode) => { config.retention_mode = mode }} class={inputClass}>
+    <option value="pbs">Managed by Proxmox Backup Server</option>
+    <option value="vault">Managed by Vault</option>
+  </select>
+  <div id="{uid}-retention" class="mt-1">
+    {#if config.retention_mode === 'vault'}
+      <InlineNotice>After each Backup Run, Vault deletes the snapshots that the Retention Policy of the Job does not keep. It deletes only snapshots it has a Restore Point for, and leaves protected ones.</InlineNotice>
+    {:else}
+      <p class="text-xs text-text-dim">Set up a prune job in Proxmox Backup Server. Vault deletes no backups there, and removes a Restore Point from its list after its snapshot was pruned.</p>
+    {/if}
+  </div>
+</div>
 <PBSKeyfile bind:config {savedSecrets} />
