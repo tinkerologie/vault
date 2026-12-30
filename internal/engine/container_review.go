@@ -195,7 +195,10 @@ func (h *ContainerHandler) ReviewChunkedRestore(ctx context.Context, item Backup
 	}
 	// A non-nil slice selects chunked image handling, including backups
 	// that did not record a registry digest.
-	digests := append([]string{}, meta.RepoDigests...)
+	digests, format := append([]string{}, meta.RepoDigests...), ImageFormatDigest
+	if hasChunkedImage(m) {
+		digests, format = nil, ImageFormatArchive
+	}
 	dump, hasDump := m.Files[ContainerDBDumpKey]
 	hasDump = hasDump && len(dump.Chunks) > 0
 	_, replay := m.Files[ContainerDBReplayKey]
@@ -209,7 +212,7 @@ func (h *ContainerHandler) ReviewChunkedRestore(ctx context.Context, item Backup
 			}
 			return "configuration_only", nil
 		})
-	result.Effects.ImageFormat = ImageFormatDigest
+	result.Effects.ImageFormat = format
 	return result, err
 }
 
@@ -505,6 +508,13 @@ func checkReviewedVolumeTarget(ctx context.Context, mount, target string) error 
 // The daemon can report a load failure in a successful HTTP response. Stop
 // before touching the live container or extracting volumes in that case.
 func checkContainerImageLoad(body io.Reader) error {
+	_, err := loadedImages(body)
+	return err
+}
+
+// loadedImages reads the answer of Docker to an image load and returns the names of
+// the images in the archive.
+func loadedImages(body io.Reader) (names []string, err error) {
 	reader := bufio.NewScanner(body)
 	reader.Buffer(make([]byte, 4096), 1<<20)
 	for reader.Scan() {
@@ -512,19 +522,23 @@ func checkContainerImageLoad(body io.Reader) error {
 			continue
 		}
 		var message struct {
+			Stream      string `json:"stream"`
 			Error       string `json:"error"`
 			ErrorDetail *struct {
 				Message string `json:"message"`
 			} `json:"errorDetail"`
 		}
 		if err := json.Unmarshal(reader.Bytes(), &message); err != nil {
-			return errors.New("invalid image load response from Docker")
+			return nil, errors.New("invalid image load response from Docker")
 		}
 		if message.Error != "" || (message.ErrorDetail != nil && message.ErrorDetail.Message != "") {
-			return errors.New("saved image rejected by Docker")
+			return nil, errors.New("saved image rejected by Docker")
+		}
+		if name, ok := strings.CutPrefix(message.Stream, "Loaded image: "); ok {
+			names = append(names, strings.TrimSpace(name))
 		}
 	}
-	return reader.Err()
+	return names, reader.Err()
 }
 
 func (h *ContainerHandler) checkReviewedClassicImage(ctx context.Context, inspect restoreInspect) error {

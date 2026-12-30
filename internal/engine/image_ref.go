@@ -195,7 +195,7 @@ func resolveRunningImageDigest(ctx context.Context, cli dockerClient, imageTag, 
 	if err != nil {
 		return "", fmt.Sprintf("could not inspect running image for %q (%v); saving image archive instead", imageTag, err)
 	}
-	sha256Digests := filterSHA256RepoDigests(imgInspect.RepoDigests)
+	sha256Digests := filterSHA256RepoDigests(registryDigests(imgInspect.InspectResponse))
 	digestRef, err := backupImageRef(imageTag, sha256Digests)
 	if err != nil {
 		return "", fmt.Sprintf("no immutable sha256 repository digest found for %q (%v); saving image archive instead", imageTag, err)

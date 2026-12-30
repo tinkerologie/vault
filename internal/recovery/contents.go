@@ -261,6 +261,7 @@ func walkDedup(repo *dedup.Repo, itemType string, m dedup.Manifest, visit dedupV
 var containerMetadataNames = map[string]string{
 	engine.ContainerInspectKey:    "inspect.json",
 	engine.ContainerImageMetaKey:  "image_meta.json",
+	engine.ContainerImageKey:      "image.tar",
 	engine.ContainerTemplateKey:   "template.xml",
 	engine.ContainerDBDumpKey:     "database-dump",
 	engine.ContainerDBDumpMetaKey: engine.DatabaseDumpMetaFile,

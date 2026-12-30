@@ -39,6 +39,7 @@ type fakeDockerDigestServer struct {
 	containerImg   map[string]string // container ID -> image ID
 	mounts         []map[string]any  // instead of volSource at /config
 	networkMode    string
+	created        string // when the container was created
 	loaded         []byte // the body of the last image load
 }
 
@@ -102,10 +103,11 @@ func (s *fakeDockerDigestServer) handler() http.Handler {
 				mounts = []map[string]any{{"Type": "bind", "Source": s.volSource, "Destination": "/config", "RW": true}}
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"Id":     s.name + "-id",
-				"Name":   "/" + s.name,
-				"Image":  s.runningImageID,
-				"Config": map[string]any{"Image": s.imageTag, "Labels": map[string]string{}},
+				"Id":      s.name + "-id",
+				"Name":    "/" + s.name,
+				"Image":   s.runningImageID,
+				"Created": s.created,
+				"Config":  map[string]any{"Image": s.imageTag, "Labels": map[string]string{}},
 				"HostConfig": map[string]any{
 					"Binds":       []string{s.volSource + ":/config"},
 					"NetworkMode": s.networkMode,
