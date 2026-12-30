@@ -4,12 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
 
+	"github.com/tinkerologie/vault/internal/bounded"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/engine"
@@ -45,42 +45,45 @@ func openPBSSnapshot(ctx context.Context, dest db.StorageDestination, rp db.Rest
 	return server, snapshot, record, nil
 }
 
-// stagePBSItem fills tmpDir with the staged files of one item of any type.
-func (r *Runner) stagePBSItem(ctx context.Context, dest db.StorageDestination, rp db.RestorePoint, itemName, tmpDir string, phaseStart, phaseEnd int, reporter restoreProgressReporter) error {
-	server, snapshot, record, err := openPBSSnapshot(ctx, dest, rp)
+// stagePBSItem fills tmpDir with the staged files of one item of any type, or
+// with what withPBSSelection asks for. reviewed is what an operator approved:
+// anything else in the snapshot is an error. It is nil for a direct restore.
+func (r *Runner) stagePBSItem(ctx context.Context, dest db.StorageDestination, rp db.RestorePoint, itemName, tmpDir string, phaseStart, phaseEnd int, reporter restoreProgressReporter, reviewed []storage.FileInfo) error {
+	item, err := openPBSItem(ctx, dest, rp, itemName, reporter.ItemType)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = server.Close() }()
-	defer snapshot.Close()
-	item, found := record.Item(itemName, reporter.ItemType)
-	if !found {
-		return fmt.Errorf("the snapshot of restore point %d does not hold %q", rp.ID, itemName)
+	defer item.close()
+	if reviewed != nil {
+		if stored, err := item.objects(); err != nil || !slices.Equal(stored, reviewed) {
+			return errors.Join(ErrReviewedRestoreChanged, err)
+		}
 	}
-	archive, err := snapshot.OpenArchive(ctx, item.Archive)
-	if errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("the snapshot no longer holds the archive %s of %q", item.Archive, itemName)
-	}
+	archive, err := item.open(ctx)
 	if err != nil {
-		return fmt.Errorf("opening the archive of %q: %w", itemName, server.Explain(err))
+		return err
+	}
+	pick, size, err := item.pickFiles(ctx, archive)
+	if err != nil {
+		return item.explain("reading", err)
 	}
 
 	r.reportRestoreProgress(reporter, phaseStart, "Preparing restore data")
 	r.runLog(reporter.RunID, runLogLevelInfo,
-		fmt.Sprintf("Downloading %s: archive=%s, size=%s", itemName, item.Archive, format.Bytes(float64(item.Size))),
-		map[string]any{"item_name": itemName, "archive": item.Archive, "size_bytes": item.Size})
+		fmt.Sprintf("Downloading %s: archive=%s, size=%s", itemName, item.Archive, format.Bytes(float64(size))),
+		map[string]any{"item_name": itemName, "archive": item.Archive, "size_bytes": size})
 	var done int64
 	due := everySecond()
-	err = stageArchive(ctx, archive, tmpDir, func(n int64) {
+	err = stageArchive(ctx, archive, tmpDir, pick, func(n int64) {
 		done += n
-		engine.ReportDetail(ctx, itemName, engine.ProgressDetail{Phase: engine.PhaseTransferring, BytesDone: min(done, item.Size), BytesTotal: item.Size})
+		engine.ReportDetail(ctx, itemName, engine.ProgressDetail{Phase: engine.PhaseTransferring, BytesDone: min(done, size), BytesTotal: size})
 		if due() {
-			r.reportRestoreProgress(reporter, scaleRestorePhaseProgress(phaseStart, phaseEnd, done, item.Size), "Downloading")
+			r.reportRestoreProgress(reporter, scaleRestorePhaseProgress(phaseStart, phaseEnd, done, size), "Downloading")
 		}
 	})
 	storage.DiagStatsFrom(ctx).AddBytesRead(done)
 	if err != nil {
-		return fmt.Errorf("downloading %q: %w", itemName, server.Explain(err))
+		return item.explain("downloading", err)
 	}
 	if reporter.ItemType == "container" && rp.ItemImageFormats()[itemName] == db.ImageFormatDigest {
 		if _, err := os.Stat(filepath.Join(tmpDir, engine.ContainerImageRefFile)); err != nil {
@@ -139,11 +142,15 @@ func openSavedPBSContainers(ctx context.Context, dest db.StorageDestination, rp 
 			if !found {
 				return engine.ContainerNetworkNeeds{}, fmt.Errorf("the snapshot does not hold %q", name)
 			}
-			config, err := readPBSRootFile(ctx, snapshot, item.Archive, "config.json", engine.ContainerReviewMetadataLimit)
+			archive, err := (&pbsItem{item, server, snapshot}).open(ctx)
+			if err != nil {
+				return engine.ContainerNetworkNeeds{}, err
+			}
+			files, err := readPBSRootFiles(ctx, archive, map[string]int64{"config.json": engine.ContainerReviewMetadataLimit})
 			if err != nil {
 				return engine.ContainerNetworkNeeds{}, server.Explain(err)
 			}
-			return engine.SavedContainerNetworkNeeds(config)
+			return engine.SavedContainerNetworkNeeds(files.content["config.json"])
 		},
 		close: func() {
 			snapshot.Close()
@@ -152,32 +159,45 @@ func openSavedPBSContainers(ctx context.Context, dest db.StorageDestination, rp 
 	}, nil
 }
 
-// readPBSRootFile reads a small file in the root of an archive.
-func readPBSRootFile(ctx context.Context, snapshot *pbs.Snapshot, archiveName, name string, limit int64) ([]byte, error) {
-	archive, err := snapshot.OpenArchive(ctx, archiveName)
+// reviewPBSContainer reads what the review of a container restore needs, from
+// exactly the content that objects names.
+func reviewPBSContainer(ctx context.Context, dest db.StorageDestination, step ApprovedRestoreStep, name string) (engine.ContainerBackupMetadata, error) {
+	var none engine.ContainerBackupMetadata
+	fail := func(err error) error {
+		if pbsGone(err) {
+			return ErrReviewedRestoreChanged
+		}
+		log.Printf("runner: reviewing container %q on Proxmox Backup Server: %s", name, redactStorageError(err.Error()))
+		return ErrApprovedStorageUnavailable
+	}
+	item, err := openPBSItem(ctx, dest, step.Point, name, "container")
 	if err != nil {
-		return nil, err
+		return none, fail(err)
 	}
-	var data []byte
-	stop := errors.New("found")
-	err = archive.Walk(ctx, func(e pbs.Entry, content io.Reader) error {
-		if e.Path != name || content == nil {
-			return nil
-		}
-		if e.Size > limit {
-			return fmt.Errorf("%s in the archive %s is too large", name, archiveName)
-		}
-		var err error
-		if data, err = io.ReadAll(io.LimitReader(content, limit)); err != nil {
-			return err
-		}
-		return stop
+	defer item.close()
+	stored, err := item.objects()
+	if err != nil {
+		return none, fail(err)
+	}
+	if !slices.Equal(stored, step.Objects) {
+		return none, ErrReviewedRestoreChanged
+	}
+	archive, err := item.open(ctx)
+	if err != nil {
+		return none, fail(err)
+	}
+	const limit = engine.ContainerReviewMetadataLimit
+	files, err := readPBSRootFiles(ctx, archive, map[string]int64{
+		"config.json": limit, "volumes.json": limit, "template.xml": limit, engine.ContainerImageRefFile: engine.MaxContainerImageRefBytes,
 	})
-	if errors.Is(err, stop) {
-		return data, nil
+	if errors.Is(err, bounded.ErrTooLarge) {
+		return none, err
 	}
-	if err == nil {
-		err = fmt.Errorf("the archive %s has no %s", archiveName, name)
+	if err != nil {
+		return none, fail(item.explain("reading", err))
 	}
-	return nil, err
+	return engine.ContainerBackupMetadata{
+		Files: files.names, Inspect: files.content["config.json"], Volumes: files.content["volumes.json"],
+		Template: files.content["template.xml"], ImageRef: files.content[engine.ContainerImageRefFile],
+	}, nil
 }

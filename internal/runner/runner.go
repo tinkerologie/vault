@@ -4749,9 +4749,9 @@ func (r *Runner) restoreSinglePoint(ctx context.Context, restorePoint db.Restore
 
 	download := r.beginPhase(reporter.RunID, itemName, "download")
 	readBefore := storage.DiagStatsFrom(ctx).Snapshot().BytesRead
-	stageCtx := ctx
+	stageCtx := withPBSSelection(ctx, filePaths)
 	if itemType == "container" && engine.IsIsolatedDrill(ctx) {
-		stageCtx = withDrillContainer(ctx)
+		stageCtx = withDrillContainer(stageCtx)
 	}
 	err = r.stageRestorePointItem(stageCtx, restorePoint, itemName, tmpDir, passphrase, 0, 40, reporter)
 	download.end(err, map[string]any{"bytes_read": storage.DiagStatsFrom(ctx).Snapshot().BytesRead - readBefore})
@@ -4892,7 +4892,7 @@ func (r *Runner) stageRestorePointItem(ctx context.Context, restorePoint db.Rest
 	}
 
 	if isPBS(dest) {
-		return r.stagePBSItem(ctx, dest, restorePoint, itemName, tmpDir, phaseStart, phaseEnd, reporter)
+		return r.stagePBSItem(ctx, dest, restorePoint, itemName, tmpDir, phaseStart, phaseEnd, reporter, nil)
 	}
 	return r.stageRestorePointItemFrom(ctx, job, dest, restorePoint, itemName, tmpDir, passphrase, phaseStart, phaseEnd, reporter, nil)
 }

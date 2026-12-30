@@ -228,13 +228,14 @@ func addTar(ctx context.Context, w *pbs.TreeWriter, folder string, r io.Reader) 
 }
 
 // stageArchive is the reverse of stagedTree: it writes the staged files of an
-// archive to the empty folder dir. onBytes is told about each part of a file
-// that arrived.
+// archive to the empty folder dir. pick says which files are needed, by their
+// path in the archive; nil is all of them. onBytes is told about each part of a
+// file that arrived.
 //
 // The snapshot can come from anywhere. Only names in the root of the archive
 // become file names here. Everything below becomes entries of a tar, which the
 // restore checks like that of any other Destination.
-func stageArchive(ctx context.Context, archive *pbs.Archive, dir string, onBytes func(int64)) error {
+func stageArchive(ctx context.Context, archive *pbs.Archive, dir string, pick func(string) bool, onBytes func(int64)) error {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return fmt.Errorf("opening the staging folder: %w", err)
@@ -251,7 +252,11 @@ func stageArchive(ctx context.Context, archive *pbs.Archive, dir string, onBytes
 		names = append(names, name)
 		return root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	}
-	err = archive.Walk(ctx, func(e pbs.Entry, content io.Reader) error {
+	walk := archive.Walk
+	if pick != nil {
+		walk = archive.WalkSome
+	}
+	err = walk(ctx, func(e pbs.Entry, content io.Reader) error {
 		if content != nil {
 			content = &countingReader{reader: content, onRead: onBytes}
 		}
@@ -262,6 +267,9 @@ func stageArchive(ctx context.Context, archive *pbs.Archive, dir string, onBytes
 		if below {
 			if open == nil || open.folder != folder {
 				return fmt.Errorf("the archive has %q outside its folder", e.Path)
+			}
+			if pick != nil && !e.Mode.IsDir() && !pick(e.Path) {
+				return nil
 			}
 			return open.add(e, name, content)
 		}
@@ -302,7 +310,9 @@ type stagedTar struct {
 	w      *tar.Writer
 }
 
-func (t *stagedTar) add(e pbs.Entry, name string, content io.Reader) error {
+// stagedHeader is the entry of a staged tar for e, or an error for an entry that
+// Vault never stores.
+func stagedHeader(e pbs.Entry, name string) (*tar.Header, error) {
 	hdr := &tar.Header{Name: name, ModTime: e.ModTime.Truncate(time.Second), Uid: int(e.UID), Gid: int(e.GID), Mode: int64(e.Mode.Perm())}
 	for mode, bit := range map[fs.FileMode]int64{fs.ModeSetuid: 0o4000, fs.ModeSetgid: 0o2000, fs.ModeSticky: 0o1000} {
 		if e.Mode&mode != 0 {
@@ -311,7 +321,7 @@ func (t *stagedTar) add(e pbs.Entry, name string, content io.Reader) error {
 	}
 	switch {
 	case e.HardLink: // Vault stores each name as a file of its own
-		return fmt.Errorf("the archive has an unexpected hard link %q", e.Path)
+		return nil, fmt.Errorf("the archive has an unexpected hard link %q", e.Path)
 	case e.Mode.IsDir():
 		hdr.Typeflag, hdr.Name = tar.TypeDir, name+"/"
 	case e.Mode.Type() == fs.ModeSymlink:
@@ -319,7 +329,15 @@ func (t *stagedTar) add(e pbs.Entry, name string, content io.Reader) error {
 	case e.Mode.IsRegular():
 		hdr.Typeflag, hdr.Size = tar.TypeReg, e.Size
 	default:
-		return fmt.Errorf("the archive has an unexpected entry %q", e.Path)
+		return nil, fmt.Errorf("the archive has an unexpected entry %q", e.Path)
+	}
+	return hdr, nil
+}
+
+func (t *stagedTar) add(e pbs.Entry, name string, content io.Reader) error {
+	hdr, err := stagedHeader(e, name)
+	if err != nil {
+		return err
 	}
 	if err := t.w.WriteHeader(hdr); err != nil {
 		return fmt.Errorf("staging %q: %w", e.Path, err)

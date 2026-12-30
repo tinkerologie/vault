@@ -82,6 +82,9 @@ func (d *itemReader) close() {
 // backup or holds the item deduplicated. It fills in q.Chain. The restore file
 // picker and Restore Drills both list through it.
 func (r *Runner) ItemContents(ctx context.Context, dest db.StorageDestination, chain []db.RestorePoint, q contents.Query) (contents.Listing, error) {
+	if isPBS(dest) {
+		return pbsItemContents(ctx, dest, chain[len(chain)-1], q)
+	}
 	d := r.newItemReader(ctx, dest)
 	defer d.close()
 	return d.list(ctx, itemSteps(chain, q))

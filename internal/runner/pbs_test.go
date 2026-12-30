@@ -639,7 +639,7 @@ func TestPBSStagingRefusesOddArchives(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := stageArchive(t.Context(), archive, t.TempDir(), func(int64) {}); err == nil || !strings.Contains(err.Error(), tc.want) {
+			if err := stageArchive(t.Context(), archive, t.TempDir(), nil, func(int64) {}); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("error = %v, want %q", err, tc.want)
 			}
 		})

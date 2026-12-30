@@ -558,6 +558,10 @@ func (h *JobHandler) GetRestorePoints(w http.ResponseWriter, r *http.Request) {
 // Returns 404 when no index sidecar exists (e.g. backups produced before
 // this feature was added); the restore wizard falls back to whole-archive
 // extraction in that case.
+//
+// A point on Proxmox Backup Server is listed from its snapshot. The answer is 410
+// when the snapshot or the item in it is gone, and 503 for another problem with
+// the server. Both say what is wrong.
 func (h *JobHandler) RestorePointContents(w http.ResponseWriter, r *http.Request) {
 	jobID, ok := parseID(w, r, "id")
 	if !ok {
@@ -631,6 +635,15 @@ func (h *JobHandler) RestorePointContents(w http.ResponseWriter, r *http.Request
 	listing, err := h.runner.ItemContents(r.Context(), dest, chain, contents.Query{
 		Name: itemName, Type: itemType, FromArchives: true, Archive: archiveName,
 	})
+	if problem, ok := errors.AsType[*runner.ContentsError](err); ok {
+		log.Printf("api: restore point %d: listing contents: %v", rp.ID, problem) // #nosec G706 //nolint:gosec // IDs are validated int64s, the text is redacted
+		status := http.StatusServiceUnavailable
+		if problem.Gone {
+			status = http.StatusGone
+		}
+		respondError(w, status, problem.Error())
+		return
+	}
 	if err != nil {
 		if !errors.Is(err, contents.ErrNoListing) {
 			respondInternalError(w, err)

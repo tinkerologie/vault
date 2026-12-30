@@ -568,6 +568,74 @@ func TestDamagedSnapshot(t *testing.T) {
 	}
 }
 
+// hostileArchive stores an archive with one file named "evil", and serves edit's
+// version of its metadata with a correct index and manifest.
+func hostileArchive(t *testing.T, edit func([]byte) []byte) *pbs.Archive {
+	t.Helper()
+	srv, tgt := newFake(t)
+	c, ref := connect(t, tgt.cfg), newRef(t)
+	b := begin(t, c, ref)
+	var meta []byte
+	var manifest map[string]any
+	srv.SetHook(func(_ http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != "/dynamic_chunk" && r.URL.Path != "/blob" {
+			return false
+		}
+		raw, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		data := decode(t, raw)
+		if bytes.Contains(data, []byte("evil\x00")) {
+			meta = data
+		}
+		_ = json.Unmarshal(data, &manifest)
+		return false
+	})
+	_, err := b.AddArchive(t.Context(), "data", func(_ context.Context, w *pbs.TreeWriter) error {
+		if err := w.Add(pbs.Entry{Path: ".", Mode: fs.ModeDir | 0o755}, nil); err != nil {
+			return err
+		}
+		return w.Add(pbs.Entry{Path: "evil", Mode: 0o644, Size: 5}, strings.NewReader("hello"))
+	})
+	must(t, err)
+	must(t, b.Commit(t.Context()))
+
+	// Serve the changed stream with a correct index and manifest.
+	hostile := edit(meta)
+	if bytes.Equal(hostile, meta) {
+		t.Fatal("nothing changed")
+	}
+	sum := sha256.Sum256(hostile)
+	entry := append(binary.LittleEndian.AppendUint64(nil, uint64(len(hostile))), sum[:]...)
+	csum := sha256.Sum256(entry)
+	index := append([]byte{28, 145, 78, 165, 25, 186, 179, 205}, make([]byte, 4088)...)
+	copy(index[32:], csum[:])
+	index = append(index, entry...)
+	for _, f := range manifest["files"].([]any) {
+		if f := f.(map[string]any); f["filename"] == "data.mpxar.didx" {
+			f["csum"], f["size"] = hex.EncodeToString(csum[:]), len(hostile)
+		}
+	}
+	listing, err := json.Marshal(manifest)
+	must(t, err)
+	srv.SetHook(func(w http.ResponseWriter, r *http.Request) bool {
+		q := r.URL.Query()
+		switch {
+		case q.Get("file-name") == "index.json.blob":
+			_, _ = w.Write(blob(listing))
+		case q.Get("file-name") == "data.mpxar.didx":
+			_, _ = w.Write(index)
+		case q.Get("digest") == hex.EncodeToString(sum[:]):
+			_, _ = w.Write(blob(hostile))
+		default:
+			return false
+		}
+		return true
+	})
+	a, err := open(t, c, ref).OpenArchive(t.Context(), "data")
+	must(t, err)
+	return a
+}
+
 // A stream that lies about its names or offsets must not reach the disk.
 func TestHostileArchive(t *testing.T) {
 	// The archive has one file, named "f". Replacing bytes in its metadata keeps
@@ -597,67 +665,7 @@ func TestHostileArchive(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			srv, tgt := newFake(t)
-			c, ref := connect(t, tgt.cfg), newRef(t)
-			b := begin(t, c, ref)
-			var meta []byte
-			var manifest map[string]any
-			srv.SetHook(func(_ http.ResponseWriter, r *http.Request) bool {
-				if r.URL.Path != "/dynamic_chunk" && r.URL.Path != "/blob" {
-					return false
-				}
-				raw, _ := io.ReadAll(r.Body)
-				r.Body = io.NopCloser(bytes.NewReader(raw))
-				data := decode(t, raw)
-				if bytes.Contains(data, []byte("evil\x00")) {
-					meta = data
-				}
-				_ = json.Unmarshal(data, &manifest)
-				return false
-			})
-			_, err := b.AddArchive(t.Context(), "data", func(_ context.Context, w *pbs.TreeWriter) error {
-				if err := w.Add(pbs.Entry{Path: ".", Mode: fs.ModeDir | 0o755}, nil); err != nil {
-					return err
-				}
-				return w.Add(pbs.Entry{Path: "evil", Mode: 0o644, Size: 5}, strings.NewReader("hello"))
-			})
-			must(t, err)
-			must(t, b.Commit(t.Context()))
-
-			// Serve the changed stream with a correct index and manifest.
-			hostile := edit(meta)
-			if bytes.Equal(hostile, meta) {
-				t.Fatal("nothing changed")
-			}
-			sum := sha256.Sum256(hostile)
-			entry := append(binary.LittleEndian.AppendUint64(nil, uint64(len(hostile))), sum[:]...)
-			csum := sha256.Sum256(entry)
-			index := append([]byte{28, 145, 78, 165, 25, 186, 179, 205}, make([]byte, 4088)...)
-			copy(index[32:], csum[:])
-			index = append(index, entry...)
-			for _, f := range manifest["files"].([]any) {
-				if f := f.(map[string]any); f["filename"] == "data.mpxar.didx" {
-					f["csum"], f["size"] = hex.EncodeToString(csum[:]), len(hostile)
-				}
-			}
-			listing, err := json.Marshal(manifest)
-			must(t, err)
-			srv.SetHook(func(w http.ResponseWriter, r *http.Request) bool {
-				q := r.URL.Query()
-				switch {
-				case q.Get("file-name") == "index.json.blob":
-					_, _ = w.Write(blob(listing))
-				case q.Get("file-name") == "data.mpxar.didx":
-					_, _ = w.Write(index)
-				case q.Get("digest") == hex.EncodeToString(sum[:]):
-					_, _ = w.Write(blob(hostile))
-				default:
-					return false
-				}
-				return true
-			})
-			a, err := open(t, c, ref).OpenArchive(t.Context(), "data")
-			must(t, err)
+			a := hostileArchive(t, edit)
 			parent := t.TempDir()
 			if _, err := a.Extract(t.Context(), filepath.Join(parent, "x")); err == nil {
 				t.Error("the archive was restored")

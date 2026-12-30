@@ -127,6 +127,7 @@ var table = map[string]entry{
 			BackupFolders:    true,
 			BackupContainers: true,
 			Restore:          true,
+			Browse:           true,
 		},
 	},
 }

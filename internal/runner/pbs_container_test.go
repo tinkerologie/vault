@@ -6,14 +6,18 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
+	"math/rand/v2"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/tinkerologie/vault/internal/contents"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/pbs"
@@ -303,7 +307,7 @@ func TestPBSUnpacksDumpsAndImages(t *testing.T) {
 		t.Fatalf("run = %+v\n%s", run, f.runLog(run.ID))
 	}
 	dir := t.TempDir()
-	if err := f.r.stagePBSItem(t.Context(), f.dest, f.points()[0], "db", dir, 0, 100, restoreProgressReporter{ItemType: "container"}); err != nil {
+	if err := f.r.stagePBSItem(t.Context(), f.dest, f.points()[0], "db", dir, 0, 100, restoreProgressReporter{ItemType: "container"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	for name, want := range map[string]string{
@@ -325,7 +329,7 @@ func TestPBSUnpacksDumpsAndImages(t *testing.T) {
 	// A record that names a digest needs the file with that digest.
 	rp := f.points()[0]
 	rp.Metadata = strings.Replace(rp.Metadata, "{", `{"item_image_formats":{"db":"digest"},`, 1)
-	err := f.r.stagePBSItem(t.Context(), f.dest, rp, "db", t.TempDir(), 0, 100, restoreProgressReporter{ItemType: "container"})
+	err := f.r.stagePBSItem(t.Context(), f.dest, rp, "db", t.TempDir(), 0, 100, restoreProgressReporter{ItemType: "container"}, nil)
 	if err == nil || !strings.Contains(err.Error(), engine.ContainerImageRefFile) {
 		t.Errorf("restore without the digest = %v", err)
 	}
@@ -372,4 +376,86 @@ func TestPBSKeepsContainerOrchestration(t *testing.T) {
 			t.Error(log)
 		}
 	})
+}
+
+// A partial restore of a container downloads only the files that were picked.
+// Mounts can nest, and two mounts can show the same folder.
+func TestPBSContainerSingleFiles(t *testing.T) {
+	base := t.TempDir()
+	random := rand.NewChaCha8([32]byte{9})
+	for name, size := range map[string]int{"config/a/deep.txt": 10, "config/a/other.txt": 10, "config/huge.bin": 24 << 20, "cache/file": 10, "cache/huge.bin": 24 << 20, "app.conf": 10} {
+		p := filepath.Join(base, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		content := make([]byte, size)
+		_, _ = random.Read(content)
+		if err := os.WriteFile(p, content, 0o640); err != nil {
+			t.Fatal(err)
+		}
+	}
+	digest := "docker.io/library/nginx@" + runnerTestDigestA
+	docker := newFakeDockerDigestServer("web", base, "nginx:1.27", "sha256:img-v1", []string{"nginx@" + runnerTestDigestA})
+	docker.remote[digest], docker.remoteDigests[digest] = "sha256:img-v1", []string{"nginx@" + runnerTestDigestA}
+	for _, m := range [][2]string{{"/config", "config"}, {"/config/cache", "cache"}, {"/mirror", "config"}, {"/etc/app.conf", "app.conf"}} {
+		docker.mounts = append(docker.mounts, map[string]any{"Type": "bind", "Source": filepath.Join(base, m[1]), "Destination": m[0], "RW": true})
+	}
+	f := containerOnPBS(t, docker)
+	if run := f.run(); run.Status != "completed" {
+		t.Fatalf("run = %+v\n%s", run, f.runLog(run.ID))
+	}
+	rp := f.points()[0]
+	chunks := countChunks(f.srv)
+	listing, err := f.r.ItemContents(t.Context(), f.dest, []db.RestorePoint{rp}, contents.Query{Name: "web", Type: "container", FromArchives: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listed []string
+	for _, e := range listing.Files {
+		listed = append(listed, e.Path)
+	}
+	for _, want := range []string{"/config/a/deep.txt", "/config/cache/huge.bin", "/etc/app.conf"} {
+		if !slices.Contains(listed, want) {
+			t.Errorf("the picker has no %s: %v", want, listed)
+		}
+	}
+	if chunks != nil {
+		chunks()
+	}
+	for _, tc := range []struct {
+		pick   string
+		want   []string
+		chunks int64
+	}{
+		{"/config/a/deep.txt", []string{"config/a/deep.txt"}, 7},
+		{"/mirror/a", []string{"config/a/deep.txt", "config/a/other.txt"}, 7},
+		{"/config/cache/file", []string{"cache/file"}, 7},
+		{"/etc/app.conf", []string{"app.conf"}, 7},
+	} {
+		for _, name := range []string{"config", "cache", "app.conf"} {
+			if err := os.RemoveAll(filepath.Join(base, name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := f.r.restoreItemWithReporter(t.Context(), rp, "web", "container", "", "", []string{tc.pick}, false, restoreProgressReporter{ItemType: "container"}); err != nil {
+			t.Errorf("restoring %s: %v", tc.pick, err)
+			continue
+		}
+		var got []string
+		_ = filepath.WalkDir(base, func(p string, e fs.DirEntry, _ error) error {
+			if !e.IsDir() {
+				rel, _ := filepath.Rel(base, p)
+				got = append(got, rel)
+			}
+			return nil
+		})
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%s restored %v, want %v", tc.pick, got, tc.want)
+		}
+		if chunks != nil {
+			if n := chunks(); n > tc.chunks {
+				t.Errorf("%s took %d chunks", tc.pick, n)
+			}
+		}
+	}
 }

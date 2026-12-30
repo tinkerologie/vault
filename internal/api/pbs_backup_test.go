@@ -156,8 +156,9 @@ func pbsBackupThroughTheAPI(t *testing.T, pbsServer *pbstest.Server) {
 		"/recovery/catalog":                         `"Documents"`,
 		storageURL + "/jobs":                        `"restore_point_count":2`,
 		"/recovery/restore-points?item_name=docs&item_type=folder": `"membership":"confirmed"`,
-		"/anomalies": `[`,
-		fmt.Sprintf("/recovery/restore-points/%v/evidence?item_name=docs&item_type=folder", rp["id"]): `"artifact_evidence_unavailable"`,
+		"/anomalies":                     `[`,
+		pointURL + "/contents?item=docs": `"path":"a.txt","size":7`,
+		fmt.Sprintf("/recovery/restore-points/%v/evidence?item_name=docs&item_type=folder", rp["id"]): `"eligible_for_approval":true`,
 	} {
 		if out := call("GET", path, nil, 200); !strings.Contains(out, want) {
 			t.Errorf("%s = %s, want %s", path, out, want)
@@ -185,7 +186,7 @@ func pbsBackupThroughTheAPI(t *testing.T, pbsServer *pbstest.Server) {
 		{"DELETE", pointURL, nil, 422, "deleting backups"},
 		{"DELETE", jobURL + "?deleteFiles=true", nil, 400, "deleting backups"},
 		{"POST", pointURL + "/verify", map[string]string{"mode": "quick"}, 422, "Verification by Vault"},
-		{"GET", pointURL + "/contents?item=docs", nil, 422, "browsing backup contents"},
+		{"POST", pointURL + "/mount", map[string]string{}, 422, "mounting a Restore Point"},
 		{"POST", storageURL + "/scan-orphans", nil, 422, "orphan cleanup"},
 	} {
 		if out := call(tc.method, tc.path, tc.body, tc.status); !strings.Contains(out, tc.want) {
@@ -208,6 +209,29 @@ func pbsBackupThroughTheAPI(t *testing.T, pbsServer *pbstest.Server) {
 		if raw, err = os.ReadFile(filepath.Join(restored, "a.txt")); err != nil || string(raw) != "content" {
 			t.Errorf("restored %q, %v: %+v", raw, err, runs("restore"))
 		}
+	}
+
+	server, err := pbsdest.Open(string(config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = server.Close() }()
+	stored, err := d.GetRestorePoint(int64(rp["id"].(float64)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, _, err := stored.PBSSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.Client.Forget(t.Context(), pbs.Ref{Group: pbs.Group{Type: snap.BackupType, ID: snap.BackupID}, Time: snap.BackupTime}); err != nil {
+		t.Fatal(err)
+	}
+	if out := call("GET", pointURL+"/contents?item=docs", nil, 410); !strings.Contains(out, "no longer exists on Proxmox Backup Server") {
+		t.Errorf("contents of a pruned snapshot = %s", out)
+	}
+	if out := call("GET", fmt.Sprintf("/recovery/restore-points/%v/evidence?item_name=docs&item_type=folder", rp["id"]), nil, 200); !strings.Contains(out, `"artifacts":"missing"`) {
+		t.Errorf("evidence of a pruned snapshot = %s", out)
 	}
 
 	call("DELETE", jobURL, nil, 204) // keeps the snapshots
