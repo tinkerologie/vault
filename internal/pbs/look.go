@@ -15,7 +15,7 @@ import (
 // Look opens a snapshot to read its small files only, for a caller that looks
 // at many snapshots. It uses REST calls, because PBS writes a task log for each
 // reader session. The checks are those of OpenSnapshot. Archives can be listed
-// but not opened.
+// but not read.
 func (c *Client) Look(ctx context.Context, ref Ref) (*Snapshot, error) {
 	if err := ref.check(); err != nil {
 		return nil, err

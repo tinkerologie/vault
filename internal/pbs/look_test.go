@@ -2,6 +2,7 @@ package pbs_test
 
 import (
 	"errors"
+	"io"
 	"io/fs"
 	"testing"
 
@@ -9,8 +10,8 @@ import (
 	"github.com/tinkerologie/vault/internal/pbs/pbstest"
 )
 
-// Look reads the small files of a snapshot without a reader session, also with a
-// password login whose ticket just ended.
+// Look reads the small files of a snapshot, but no archive, without a reader
+// session, also with a password login whose ticket just ended.
 func TestLook(t *testing.T) {
 	srv := pbstest.New(t)
 	srv.Put("vault@pbs", "", "tower-job-1", 1000, []string{"docs"}, map[string][]byte{"note": []byte("hello")})
@@ -36,8 +37,12 @@ func TestLook(t *testing.T) {
 	if _, err := s.ReadBlob(t.Context(), "other"); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("a blob that is not there: %v", err)
 	}
-	if _, err := s.OpenArchive(t.Context(), "docs"); err == nil {
-		t.Error("an archive opened without a reader session")
+	archive, err := s.OpenArchive(t.Context(), "docs")
+	if err == nil {
+		err = archive.Walk(t.Context(), func(pbs.Entry, io.Reader) error { return nil })
+	}
+	if err == nil {
+		t.Error("an archive was read without a reader session")
 	}
 	for what, wrong := range map[string]pbs.Ref{"no name": {}, "gone": {Group: ref.Group, Time: 1001}} {
 		if _, err := c.Look(t.Context(), wrong); err == nil || what == "gone" && !errors.Is(err, pbs.ErrSnapshotMissing) {
