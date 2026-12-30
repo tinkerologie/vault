@@ -116,6 +116,7 @@
   let skippedBackups = $state([])
   // Why a scan of a Proxmox Backup Server shows nothing new, or not all (#1129).
   let scanNotice = $state('')
+  let scanNext = $state('') // where the scan can go on, for Proxmox Backup Server
   // The Destination as it was when the dialog opened. PBS has no folders to choose,
   // and its keyfile unlocks a backup, not the Backup Passphrase.
   let importDest = $state(null)
@@ -485,6 +486,7 @@
     scannedBackups = []
     skippedBackups = []
     scanNotice = ''
+    scanNext = ''
     importResult = null
     importFoundLocked = false
     appdataNotice = { required: false, setsFound: 0, migrationUrl: '/migration' }
@@ -499,24 +501,32 @@
   // opened for another destination meanwhile (#1050).
   let scanSeq = 0
 
-  async function scanStorage() {
+  // after adds the older backups to the list instead of starting again.
+  async function scanStorage({ after = '' } = {}) {
     const seq = ++scanSeq
     scanning = true
     importResult = null
     importFoundLocked = false
     try {
-      const results = await api.scanStorage(importStorageId, importBasePath, importPassphrase)
+      const results = after
+        ? await api.scanStorage(importStorageId, '', '', after)
+        : await api.scanStorage(importStorageId, importBasePath, importPassphrase)
       if (seq !== scanSeq) return
-      scannedBackups = results?.backups || []
-      skippedBackups = results?.skipped || []
+      const found = results?.backups || []
+      const from = after ? scannedBackups.length : 0
+      scannedBackups = after ? [...scannedBackups, ...found] : found
+      skippedBackups = after ? [...skippedBackups, ...(results?.skipped || [])] : results?.skipped || []
       scanNotice = results?.notice || ''
+      scanNext = results?.next || ''
       vaultDBInfo = results?.vault_db || null
       appdataNotice = {
         required: Boolean(results?.appdata_migration_required),
         setsFound: results?.appdata_sets_found || 0,
         migrationUrl: results?.migration_url || '/migration',
       }
-      selectedBackups = new SvelteSet(scannedBackups.map((_b, i) => i))
+      // A backup that anybody could have made is imported only by choice.
+      const offered = found.flatMap((b, i) => (b.unsigned ? [] : [from + i]))
+      selectedBackups = new SvelteSet(after ? [...selectedBackups, ...offered] : offered)
     } catch (e) {
       if (seq === scanSeq) showToast(`Scan failed: ${e.message}`, 'error')
     } finally {
@@ -546,6 +556,13 @@
     const missing = backup.items_missing || 0
     return names.join(', ') + (more > 0 ? ` and ${more} more` : '') +
       (missing > 0 ? `. ${missing} item${missing !== 1 ? 's are' : ' is'} not in the snapshot` : '')
+  }
+
+  // What a snapshot says about its server is proved only by the keyfile. The ID is
+  // there because anybody can choose a name.
+  function importServer(backup) {
+    if (backup.this_server) return backup.signed ? 'From this server' : 'Says it is from this server'
+    return `From "${backup.server_name}" (${backup.server_id})`
   }
 
   function importSummary({ imported, total, already_imported: already = 0 }) {
@@ -1228,7 +1245,7 @@
     </p>
     <button
       type="button"
-      onclick={scanStorage}
+      onclick={() => scanStorage()}
       disabled={scanning}
       class="px-3 py-2 max-lg:min-h-11 text-sm font-medium text-text bg-surface-3 hover:bg-surface-4 rounded-lg transition-colors disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
     >
@@ -1252,7 +1269,7 @@
       />
       <button
         type="button"
-        onclick={scanStorage}
+        onclick={() => scanStorage()}
         disabled={scanning}
         class="px-3 py-2 text-sm font-medium text-on-vault bg-vault hover:bg-vault-dark rounded-lg transition-colors disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
       >
@@ -1301,8 +1318,17 @@
     </div>
   {/if}
 
-  {#if !scanning && scanNotice && scannedBackups.length > 0}
+  {#if !scanning && scanNotice && scannedBackups.length + skippedBackups.length > 0}
     <div class="mb-4"><InlineNotice tone="info">{scanNotice}</InlineNotice></div>
+  {/if}
+
+  {#if !scanning && scanNext}
+    <div class="mb-4">
+      <button type="button" onclick={() => scanStorage({ after: scanNext })}
+        class="px-3 py-1.5 max-lg:min-h-11 text-xs font-medium text-text bg-surface-3 hover:bg-surface-4 rounded-lg transition-colors">
+        Look for older backups
+      </button>
+    </div>
   {/if}
 
   {#if scanning}
@@ -1335,7 +1361,7 @@
 
       {#if importFromPBS}
         <InlineNotice tone="info">
-          Each Job of another server becomes a disabled Job here. Vault's retention never deletes an imported backup{appliesRetention(importDest) ? ', although Vault manages the retention of this Destination' : ''}, because the other server may still use it. If you delete a Restore Point or a Job with its backups yourself{appliesRetention(importDest) ? ', Vault also deletes the snapshots on Proxmox Backup Server' : ', the snapshots stay on Proxmox Backup Server'}.
+          Each Job of another server becomes a disabled Job here. Vault's retention never deletes an imported backup{appliesRetention(importDest) ? ', although Vault manages the retention of this Destination' : ''}, because another server may still use it. If you delete a Restore Point or a Job with its backups yourself{appliesRetention(importDest) ? ', Vault also deletes the snapshots on Proxmox Backup Server' : ', the snapshots stay on Proxmox Backup Server'}.
         </InlineNotice>
       {/if}
 
@@ -1360,7 +1386,7 @@
             </div>
             <button
               type="button"
-              onclick={scanStorage}
+              onclick={() => scanStorage()}
               disabled={scanning || !importPassphrase}
               class="px-3 py-1.5 text-xs font-medium text-on-vault bg-vault hover:bg-vault-dark rounded-lg transition-colors disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
             >
@@ -1408,8 +1434,11 @@
               </div>
               {#if importFromPBS}
                 <p class="text-xs text-text-muted mt-0.5 break-words">
-                  {backup.this_server ? 'From this server' : `From ${backup.server_name}`}, Job {backup.job_id}: {importItems(backup)}
+                  {importServer(backup)}, Job {backup.job_id}: {importItems(backup)}
                 </p>
+              {/if}
+              {#if backup.unsigned}
+                <p class="text-xs text-warning mt-0.5 break-words">Not encrypted: anyone who can write to the datastore could have made it</p>
               {/if}
               <p class="text-xs text-text-dim mt-0.5 truncate font-mono" title={backup.storage_path}>{backup.storage_path}</p>
             </div>

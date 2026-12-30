@@ -225,14 +225,27 @@ func (e *connectionError) Unwrap() error { return e.cause }
 // Explain is explain for a backup or a restore, where an error can also come from
 // the files themselves. What it has no text for, it returns as it is.
 func (d *Destination) Explain(err error) error {
-	if _, cert := errors.AsType[*pbs.CertificateError](err); cert || d.known(err) {
-		return d.explain(err)
+	if text := d.remedy(err); text != nil {
+		return text
 	}
 	return err
 }
 
-// explain adds the remedy to an error of the client. It returns nil for nil.
+// explain adds the remedy to an error of the client, or says that the server
+// cannot be reached. It returns nil for nil.
 func (d *Destination) explain(err error) error {
+	if text := d.remedy(err); text != nil {
+		return text
+	}
+	if _, answered := errors.AsType[*pbs.ServerError](err); err == nil || answered {
+		return err
+	}
+	return &connectionError{text: fmt.Sprintf("Could not connect to %s. Check the host and port, and that Proxmox Backup Server is running: %v", d.addr, err), cause: err}
+}
+
+// remedy returns the cause of err in the words of the operator, or nil when it has
+// no text for it.
+func (d *Destination) remedy(err error) error {
 	say := func(format string, args ...any) error {
 		return &connectionError{text: fmt.Sprintf(format, args...), cause: err}
 	}
@@ -246,9 +259,6 @@ func (d *Destination) explain(err error) error {
 		}
 		return say("%s The server presented %s. Enter this fingerprint only if Proxmox Backup Server shows the same one under Dashboard, Show Fingerprint.",
 			problem, cert.Presented)
-	}
-	if _, answered := errors.AsType[*pbs.ServerError](err); err == nil || answered && !d.known(err) {
-		return err
 	}
 	switch {
 	case errors.Is(err, pbs.ErrTwoFactor):
@@ -273,19 +283,8 @@ func (d *Destination) explain(err error) error {
 		return say("%s", d.keyProblem(err))
 	case errors.Is(err, pbs.ErrSnapshotMissing):
 		return say("The snapshot no longer exists on Proxmox Backup Server. It was pruned or deleted there, or the Destination now names another server, datastore or namespace.")
-	default:
-		return say("Could not connect to %s. Check the host and port, and that Proxmox Backup Server is running: %v", d.addr, err)
 	}
-}
-
-// known reports whether explain has a text for the refusal err.
-func (d *Destination) known(err error) bool {
-	for _, cause := range []error{pbs.ErrLogin, pbs.ErrTwoFactor, pbs.ErrDatastoreMissing, pbs.ErrNamespaceMissing, pbs.ErrPermission, pbs.ErrOwner, pbs.ErrProtected, pbs.ErrSnapshotMissing} {
-		if errors.Is(err, cause) {
-			return true
-		}
-	}
-	return d.keyProblem(err) != ""
+	return nil
 }
 
 func (d *Destination) place() string {

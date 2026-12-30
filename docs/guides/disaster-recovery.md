@@ -168,10 +168,10 @@ A Proxmox Backup Server (PBS) destination holds no copy of the Vault database, s
 1. Install the Vault plugin on the new server and open it.
 2. If you made a new token, let it read the backups of the old one. PBS shows a token only its own backups, and does not say that it hides others. Under **Configuration** → **Access Control** in PBS, give the token **and** its user the role `DatastoreReader` on the datastore or the namespace. New backups need `DatastorePowerUser` as well.
 3. In Vault, open **Storage**, click **Add Storage** and select **Proxmox Backup Server**. Enter the same datastore and namespace as before. For encrypted backups, click **Import keyfile**. Click **Test connection**, then save. See [Proxmox Backup Server](storage-destinations.md#proxmox-backup-server).
-4. Click **Import** on the card of the destination. Vault lists the backups with the server and the Job that made them.
+4. Click **Import** on the card of the destination. Vault lists the backups with the server and the Job that made them. It starts with the newest ones, and one scan ends after 1000 backups or 90 seconds. Click **Look for older backups** to see the rest.
 5. Select the backups and click **Import**. For each old Job, Vault adds a Job with the same name. It is disabled.
 6. Open **Restore**. Select the items, then a Restore Point, then where to restore them. To restore only some files, browse the contents in the last step. Click **Run checks**, then **Start Restore**. Restore a Flash Drive Backup as in [Restoring a Flash Drive Backup](#restoring-a-flash-drive-backup).
-7. Open each Job in **Jobs**. Check its items, its paths and its schedule, then enable it.
+7. Open each Job in **Jobs**. Check its items and paths, set a schedule, then enable it. An imported Job has no schedule, no scripts and one destination, and a Job without a schedule never runs on its own. A Job that was encrypted needs the keyfile in the destination before it can run.
 
 A container with access to the host, such as privileged mode, a device or the Docker socket, needs your approval in the Restore wizard, because the backup comes from another server.
 

@@ -287,6 +287,8 @@ export const MOCK_PBS_BACKUP = {
   server_id: 'tower-1a2b3c4d',
   server_name: 'Tower',
   this_server: false,
+  signed: false,
+  unsigned: false,
   backup_type: 'full',
   encryption: 'none',
   created_at: '2026-10-01T02:00:00Z',
@@ -1628,6 +1630,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
             skipped: [],
             already_imported: isNew ? 0 : 1,
             notice: isNew ? '' : 'Vault already has every backup that Proxmox Backup Server shows. If you miss some: Proxmox Backup Server hides the backups of another login without an error.',
+            next: '',
             vault_db: null,
             appdata_migration_required: false,
             appdata_sets_found: 0,
@@ -1638,6 +1641,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
         json: {
           already_imported: 0,
           notice: '',
+          next: '',
           backups: [{ version: 2, job_name: 'Photos', storage_path: 'Photos/2026-10-01_020000', backup_type: 'full' }],
           skipped: [{
             storage_path: 'Photos/2026-10-02_020000', job_name: 'Photos', reason: 'unsupported_format',

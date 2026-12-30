@@ -419,16 +419,34 @@ func TestRetentionMode(t *testing.T) {
 
 func TestSameStore(t *testing.T) {
 	const here = `{"host":"PBS.example","datastore":"store","fingerprint":"AB:CD"}`
-	for other, want := range map[string]bool{
+	for other, want := range map[string]bool{ // whether it is certain
 		`{"host":"pbs.example","port":8007,"datastore":"store"}`:           true,
 		`{"host":"192.0.2.1","datastore":"store","fingerprint":"abcd"}`:    true, // the same certificate
 		`{"host":"192.0.2.1","datastore":"store"}`:                         false,
 		`{"host":"pbs.example","port":9007,"datastore":"store"}`:           false,
 		`{"host":"pbs.example","datastore":"other","fingerprint":"AB:CD"}`: false,
-		`broken`: true, // the answer that deletes nothing
+		`broken`: false,
 	} {
 		if got := pbsdest.SameStore(here, other); got != want {
 			t.Errorf("SameStore with %s = %v", other, got)
+		}
+		// Before a deletion, only another datastore name is a clear no.
+		if got, want := pbsdest.CanBeSameStore(here, other), !strings.Contains(other, `"other"`); got != want {
+			t.Errorf("CanBeSameStore with %s = %v", other, got)
+		}
+	}
+}
+
+func TestSameGroups(t *testing.T) {
+	const here = `{"host":"pbs.example","datastore":"store","namespace":"unraid"}`
+	for other, want := range map[string]bool{
+		`{"host":"pbs.example","datastore":"store","namespace":" /unraid/ "}`:   true,
+		`{"host":"pbs.example","datastore":"store","namespace":"unraid/other"}`: false,
+		`{"host":"pbs.example","datastore":"other","namespace":"unraid"}`:       false,
+		`broken`: false,
+	} {
+		if got := pbsdest.SameGroups(here, other); got != want {
+			t.Errorf("SameGroups with %s = %v", other, got)
 		}
 	}
 }

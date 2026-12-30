@@ -402,7 +402,7 @@ test.describe('Proxmox Backup Server (#1118)', () => {
       const open = page.getByRole('button', { name: 'Import backups: Backup Server' });
       await open.click();
       const dialog = page.getByRole('dialog', { name: /Import Backups/ });
-      await expect(dialog.getByText('From Tower, Job 7: docs')).toBeVisible();
+      await expect(dialog.getByText('From "Tower" (tower-1a2b3c4d), Job 7: docs')).toBeVisible();
       await expect(dialog.getByText(/retention never deletes an imported backup/)).toBeVisible();
       expect(await dialog.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
       await dialog.getByRole('button', { name: 'Import 1 Backup' }).click();

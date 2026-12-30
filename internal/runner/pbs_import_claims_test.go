@@ -18,6 +18,7 @@ import (
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/flash"
+	"github.com/tinkerologie/vault/internal/pbs"
 	"github.com/tinkerologie/vault/internal/pbs/pbstest"
 )
 
@@ -364,5 +365,16 @@ func TestPBSImportedFolderAvoidsTheBootDrive(t *testing.T) {
 	}
 	if !slices.ContainsFunc(f.imported(), db.RestorePoint.ImportedFromPBS) {
 		t.Error("the point is not an imported one")
+	}
+}
+
+// The database checks names from a manifest with the rule of the client.
+func TestPBSNameRulesAgree(t *testing.T) {
+	for _, name := range []string{"srv-job-1", "a", "_a.b-c", "", ".a", "-a", "a b", "a/b", "a\n", "ä", "a:b"} {
+		_, clientErr := pbs.ParseName("", "host/"+name+"/2026-10-01T02:00:00Z")
+		_, _, dbErr := db.RestorePoint{Metadata: fmt.Sprintf(`{"pbs":{"version":1,"backup_type":"host","backup_id":%q,"backup_time":1}}`, name)}.PBSSnapshot()
+		if (clientErr == nil) != (dbErr == nil) {
+			t.Errorf("%q: client %v, database %v", name, clientErr, dbErr)
+		}
 	}
 }

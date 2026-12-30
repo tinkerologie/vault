@@ -271,7 +271,7 @@ Keep the client. Without it, Vault cannot see the backups that were made with it
 
 Vault can back up folders, containers, plugins and the flash drive to a Proxmox Backup Server (PBS) and restore them. Vault is tested with PBS 4.2.
 
-**What works now:** a Job with folders, containers, plugins and the flash drive. PBS can be its only destination, or the Primary or an [additional destination](backup-jobs.md#multiple-storage-destinations-primary--secondary) next to others. Vault refuses a Job with VMs or ZFS datasets, and an encrypted Job on a PBS destination without a [keyfile](#encryption-on-proxmox-backup-server). The Job editor says why.
+**What you can back up:** a Job with folders, containers, plugins and the flash drive. PBS can be its only destination, or the Primary or an [additional destination](backup-jobs.md#multiple-storage-destinations-primary--secondary) next to others. Vault refuses a Job with VMs or ZFS datasets, and an encrypted Job on a PBS destination without a [keyfile](#encryption-on-proxmox-backup-server). The Job editor says why. A Job can use two PBS destinations, but not two with the same server, datastore and namespace: PBS lets only one backup at a time write into a group.
 
 **In Proxmox Backup Server:**
 
@@ -316,6 +316,7 @@ Vault can back up folders, containers, plugins and the flash drive to a Proxmox 
 
 - The archive of a container has its settings, its template, its [Database Dump](backup-jobs.md) and one folder for each volume, `volume_<number>`. The file `volumes.json` names the volume of each folder.
 - Vault stores the digest of the image, not the image. A restore downloads that image from its registry, or uses it when it is still on the server. If it is not available, the restore stops before it changes anything, and you can select **Use the image's current tag**.
+- This is also so when another destination of the Job stores the images. Each destination can restore the container without the others.
 - An image that you built has no digest. Vault then stores the image too, with a warning in the run log, and the restore needs no registry.
 - Stop and start, Container Groups, Snapshot-and-Resume, Database Dumps and automatic updates work as with other destinations.
 - Sockets, pipes and devices are not stored. The run log names them, and programs make them again. Each hard link becomes a separate file, and a sparse file is restored with its full size on disk.
@@ -336,7 +337,7 @@ Vault can back up folders, containers, plugins and the flash drive to a Proxmox 
 **What PBS does instead of Vault:**
 
 - **Retention,** unless you change it. See [below](#retention-on-proxmox-backup-server).
-- **Verification.** Add a verify job in PBS. **Verify backups after writing** has no effect there. Scheduled Verification checks the other destinations of the Job, and the Activity Log says that it skips PBS.
+- **Verification.** Add a verify job in PBS. **Verify backups after writing** has no effect there. Verification after a backup and scheduled Verification check the other destinations of the Job, and Vault reports that it skips PBS.
 - **Restore Drills.** A drill tests the newest backup on another destination of the Job, and the Activity Log says so. If PBS is the only destination, there are no drills.
 
 **Notes:**
@@ -379,7 +380,8 @@ What it does:
 - PBS still sees the backup group, the time, the Job name in the notes, the archive names (`folder-<item name>`) and the sizes. It cannot see the names or the contents of the files.
 - The PBS web UI cannot browse encrypted snapshots. A PBS verify job works, but it can only check that the data did not change on the disk.
 - Unchanged data is still not sent again. The first backup after the import sends everything once.
-- Vault checks the signature of the snapshot before a restore, and restores nothing when somebody changed it or put another snapshot in its place.
+- Vault checks the signature of an encrypted snapshot before a restore. If somebody changed the snapshot or put another one in its place, Vault restores nothing.
+- Vault cannot check who made a snapshot without encryption. See [Importing backups](#importing-backups-from-proxmox-backup-server) before you import one.
 
 **Another keyfile:** you cannot remove or replace the keyfile while an encrypted Job uses the destination, or while a Restore Point needs it. To use another keyfile, add a second Proxmox Backup Server destination, and select it in the Job. Keep the first destination until you do not need its Restore Points. You can import the same key again, for example with another passphrase.
 
@@ -405,6 +407,10 @@ The **Retention** setting of the destination says who deletes old backups there.
 - A Restore Point is also marked **Unavailable**, and kept, if you changed the destination to another server or datastore that does not have its snapshot.
 - If PBS does not answer, Vault changes nothing.
 
+**If the connection is lost at the end of a run,** Vault does not know at first whether PBS has the snapshot, so it looks for up to one minute. If it still cannot tell, the run fails with a message. Then look in PBS: import the snapshot, or delete it there.
+
+**When you delete a Job with its backup files,** the Activity Log says how many snapshots Vault deleted, how many stay because they are protected or because another Job needs them, and how many it did not find.
+
 ### Importing backups from Proxmox Backup Server
 
 A Vault that does not have the Restore Points, such as one on a new server, can read them from PBS. For all steps after a server failure, see [Recovering from Proxmox Backup Server](disaster-recovery.md#recovering-from-proxmox-backup-server).
@@ -413,12 +419,17 @@ A Vault that does not have the Restore Points, such as one on a new server, can 
 2. Click **Import** on its card. Vault lists the backups of all Vault servers in that namespace that it does not have yet, and names the server and the Job of each. It ignores the backups of other programs.
 3. Select the backups and click **Import**.
 
-- **Jobs.** Each Job of the other server becomes a new, disabled Job. If a Job with that name exists here, the new one gets the name of the server too. Vault never adds the backups of another server to one of your own Jobs.
+- **Who made it.** Only a backup that is encrypted with your keyfile proves who made it. Everybody who can write to the datastore can make the others, with any server name and any content. If the destination has a keyfile, Vault marks a backup without encryption and does not select it. Import it only when you know it, for example from the time before the keyfile. It goes to a Job of its own.
+- **Jobs.** Each Job of the other server becomes a new, disabled Job without a schedule. If a Job with that name exists here, the new one gets the name of the server too. Vault never adds the backups of another server to one of your own Jobs. If you deleted a destination and add it again, its Job gets the destination and its Restore Points back.
+- **Settings.** The new Job gets the folders, the exclusions and the main options. Settings that Vault does not know, or that are unusually large, stay out.
+- **Folders on the flash drive.** Vault never restores a folder of an imported backup to `/boot`. Choose a folder under `/mnt`.
 - **New backups** of such a Job go to a new backup group. Vault never writes into the group of the other server.
-- **Retention.** Vault's retention never deletes an imported backup, also with **Managed by Vault**, because the other server may still use it. Delete it yourself in Vault or in PBS, or with a prune job in PBS. With **Managed by Vault**, deleting an imported Restore Point in Vault, or its Job with the backup files, deletes the snapshot too.
+- **Retention.** Vault's retention never deletes an imported backup, also with **Managed by Vault**, because another server may still use it. This includes backups of this server that you import again.
+- **Status.** An imported backup does not count as a run of your Job on the Dashboard.
+- **Deleting.** Delete an imported backup yourself in Vault or in PBS, or with a prune job in PBS. With **Managed by Vault**, deleting an imported Restore Point in Vault, or its Job with the backup files, deletes the snapshot too.
 - **Again.** You can scan and import as often as you like. Vault adds only what it does not have.
-- **Refused backups.** The list shows each backup that Vault cannot import, and why: the keyfile is missing or is another one, a newer Vault made it, or its manifest was changed. Items that are not in the snapshot are left out, and the list says how many.
-- **Many backups.** One scan reads at most 5000 backups and takes at most 90 seconds. If some are left, Vault says so. Import what it found, then scan again.
+- **Refused backups.** The list shows each backup that Vault cannot import, and why: the keyfile is missing or is another one, a newer Vault made it, its manifest was changed, or its time is more than a day in the future. Items that are not in the snapshot are left out, and the list says how many.
+- **Many backups.** One scan starts with the newest backups. It reads at most 1000 and takes at most 90 seconds. If some are left, Vault says how many. Click **Look for older backups** to go on.
 
 **If the scan finds nothing,** the login may not see the backups. PBS hides the backups of another token, and gives an empty list instead of an error. Do one of these, then click **Scan again**:
 

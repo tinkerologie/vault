@@ -42,7 +42,7 @@ docker rm -f zz-pbs
 ```
 
 `TestLiveBandwidth` in `internal/pbsdest` measures the network traffic of a backup
-and a restore at a limit, and deletes its snapshots. `internal/pbsdest` (`TestLive`) and `internal/api` (`TestLivePBSDestination`) test
+and a restore at a limit, and deletes its snapshots. `internal/pbsdest` (run it with `-run '^TestLive$'`, or `TestLiveBandwidth` runs too) and `internal/api` (`TestLivePBSDestination`) test
 the Destination itself with the same variables. They write nothing to PBS, so you
 can run them from any machine that reaches the server.
 
