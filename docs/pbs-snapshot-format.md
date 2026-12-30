@@ -172,6 +172,11 @@ This is the `manifest.json` that every other Destination has, with one more key,
 - `pbs.version` counts apart from `version`. Raise it only when an earlier Vault
   would restore the snapshot wrongly. Add keys without raising it.
 
+Each entry of `pbs.items` has a `checksum`: the `csum` that `index.json` lists for
+`<archive>.mpxar.didx` and `<archive>.ppxar.didx`, joined by `+`. The Restore Point
+keeps it, and Vault refuses to read an archive with another checksum. So nobody
+who can write to the datastore can replace a backup without Vault noticing.
+
 **Everything here is untrusted input**, because another server can have written it.
 `RestorePoint.PBSSnapshot` refuses a record that is not complete, names a newer
 version, or has a name that PBS does not accept.

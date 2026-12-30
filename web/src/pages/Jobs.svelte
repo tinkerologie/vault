@@ -1100,12 +1100,22 @@
 
   // Deleting the backup files too needs the typed word (#689).
   let deleteWord = $state('')
+  // Destinations that hold Restore Points of the Job, also former ones.
+  let deleteHeld = $state(/** @type {{ jobId: number, ids: number[] }} */ ({ jobId: 0, ids: [] }))
   async function deleteJob(id, name) {
     deleteWord = ''
+    deleteHeld = { jobId: id, ids: [] }
     confirmDelete = { show: true, id, name, deleteFiles: false }
+    try {
+      const data = await api.getJob(id)
+      if (deleteHeld.jobId === id) deleteHeld.ids = (data.restore_point_destinations || []).map((d) => d.storage_dest_id)
+    } catch { /* the dialog then knows only the current Destinations */ }
   }
 
-  let deleteDestinations = $derived(jobDestinations(jobs.find((j) => j.id === confirmDelete.id), storageList))
+  let deleteDestinations = $derived.by(() => {
+    const current = jobDestinations(jobs.find((j) => j.id === confirmDelete.id), storageList)
+    return [...current, ...storageList.filter((d) => deleteHeld.ids.includes(d.id) && !current.includes(d))]
+  })
   // Destinations where Proxmox Backup Server keeps the backups of a deleted Job.
   let serverManagedDeletes = $derived(deleteDestinations.filter(serverManagesRetention))
   let canDeleteJobFiles = $derived(

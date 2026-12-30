@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"slices"
 	"strings"
 	"time"
 
@@ -289,14 +290,16 @@ func (i *Intake) Delete(id int64, opts DeleteOptions) (DeleteOutcome, error) {
 	type destCleanup struct {
 		dest   db.StorageDestination
 		paths  []string
-		points []db.RestorePoint // for a PBS Destination, which has no paths
+		points []db.RestorePoint // for a PBS Destination, which has no paths; known after the delete
 	}
 	var (
 		cleanupJobName string
+		job            db.Job
 		cleanups       []destCleanup
 	)
 	if opts.DeleteFiles && i.runner != nil {
-		job, jErr := i.db.GetJob(id)
+		var jErr error
+		job, jErr = i.db.GetJob(id)
 		switch {
 		case jErr == nil:
 			if job.IsLegacyHistory() {
@@ -309,7 +312,6 @@ func (i *Intake) Delete(id int64, opts DeleteOptions) (DeleteOutcome, error) {
 				return DeleteOutcome{}, rErr
 			}
 			pathsByDest := make(map[int64][]string)
-			pointsByDest := make(map[int64][]db.RestorePoint)
 			destOrder := make([]int64, 0, 1+len(job.SecondaryDestinations))
 			addDest := func(destID int64) {
 				if destID <= 0 {
@@ -327,7 +329,6 @@ func (i *Intake) Delete(id int64, opts DeleteOptions) (DeleteOutcome, error) {
 			for _, rp := range rps {
 				effDest := db.EffectiveStorageDestID(rp, job)
 				addDest(effDest)
-				pointsByDest[effDest] = append(pointsByDest[effDest], rp)
 				if rp.StoragePath != "" && effDest > 0 {
 					pathsByDest[effDest] = append(pathsByDest[effDest], rp.StoragePath)
 				}
@@ -342,14 +343,10 @@ func (i *Intake) Delete(id int64, opts DeleteOptions) (DeleteOutcome, error) {
 					if err := dest.Check(destsupport.DeleteBackups); err != nil {
 						return DeleteOutcome{}, invalidCause("deleteFiles", err, "%s", err.Error())
 					}
-					c := destCleanup{dest: dest, paths: pathsByDest[destID]}
-					if dest.Type == pbsdest.Type {
-						c.points = pointsByDest[destID]
-						if !deststore.AppliesRetention(dest) || len(c.points) == 0 {
-							continue // PBS deletes the snapshots, or there are none
-						}
+					if dest.Type == pbsdest.Type && !deststore.AppliesRetention(dest) {
+						continue // PBS deletes the snapshots
 					}
-					cleanups = append(cleanups, c)
+					cleanups = append(cleanups, destCleanup{dest: dest, paths: pathsByDest[destID]})
 				case errors.Is(dErr, db.ErrNotFound):
 					// Orphaned job/destination (issue #113): no destination to clean.
 					log.Printf("job %d destination %d no longer exists; skipping storage cleanup for it", id, destID) // #nosec G706 //nolint:gosec // IDs are int64
@@ -365,14 +362,23 @@ func (i *Intake) Delete(id int64, opts DeleteOptions) (DeleteOutcome, error) {
 		}
 	}
 
-	if err := i.db.DeleteJob(id); err != nil {
+	pbsPoints, err := i.db.DeleteJobWithPBSPoints(id)
+	if err != nil {
 		if errors.Is(err, db.ErrApprovedRestoreRunning) {
 			return DeleteOutcome{}, ErrRestoreInProgress
 		}
 		return DeleteOutcome{}, err
 	}
+	for _, rp := range pbsPoints {
+		for n := range cleanups {
+			if cleanups[n].dest.Type == pbsdest.Type && cleanups[n].dest.ID == db.EffectiveStorageDestID(rp, job) {
+				cleanups[n].points = append(cleanups[n].points, rp)
+			}
+		}
+	}
+	cleanups = slices.DeleteFunc(cleanups, func(c destCleanup) bool { return c.dest.Type == pbsdest.Type && len(c.points) == 0 })
 	for _, c := range cleanups {
-		if c.points != nil {
+		if c.dest.Type == pbsdest.Type {
 			i.runner.ForgetJobSnapshotsAsync(id, cleanupJobName, c.dest, c.points)
 			continue
 		}

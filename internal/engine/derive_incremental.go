@@ -165,7 +165,7 @@ func (d *derivation) container(item BackupItem, full *BackupResult) error {
 		}
 		volumes[i] = VolumeManifestEntry{
 			Index: v.Index, Source: v.Source, Destination: v.Destination, ResolvedSource: v.ResolvedSource,
-			SkipReason: SkipReasonUnchanged,
+			SkipReason: SkipReasonUnchanged, RootModTime: v.RootModTime,
 		}
 	}
 	d.unchanged = !changed

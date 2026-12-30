@@ -142,7 +142,8 @@ type VolumeManifestEntry struct {
 	RootMode uint32 `json:"root_mode,omitempty"`
 	RootUID  int    `json:"root_uid,omitempty"`
 	RootGID  int    `json:"root_gid,omitempty"`
-	// RootModTime is zero in backups from before it was recorded.
+	// RootModTime is zero in backups from before it was recorded. A volume that
+	// was left out as unchanged has it too, because it can change alone.
 	RootModTime time.Time `json:"root_mod_time,omitzero"`
 }
 
@@ -1661,6 +1662,9 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				if !changed {
 					entry.BackedUp = false
 					entry.SkipReason = SkipReasonUnchanged
+					if srcInfo.IsDir() {
+						entry.RootModTime = srcInfo.ModTime().UTC()
+					}
 					manifest = append(manifest, entry)
 					volLinks.record(result, mount.Destination)
 					continue

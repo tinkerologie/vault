@@ -67,6 +67,9 @@ func (r *Runner) restorePointProvenanceLocal(rp db.RestorePoint) bool {
 // Verification is not required, so a server that runs with Verify backup off
 // restores its own privileged containers as before.
 func (r *Runner) restorePointVouched(rp db.RestorePoint, _ string) bool {
+	if snap, found, err := rp.PBSSnapshot(); found && (err != nil || !snap.ContentKnown()) {
+		return false // somebody could have replaced the snapshot
+	}
 	return r.restorePointProvenanceLocal(rp)
 }
 

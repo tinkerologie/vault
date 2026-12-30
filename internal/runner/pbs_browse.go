@@ -72,6 +72,10 @@ func openPBSItem(ctx context.Context, dest db.StorageDestination, rp db.RestoreP
 		it.close()
 		return nil, &missingPBSItem{fmt.Sprintf("the snapshot of restore point %d does not hold %q", rp.ID, name)}
 	}
+	if err := it.checkContent(); err != nil {
+		it.close()
+		return nil, err
+	}
 	return it, nil
 }
 
@@ -107,10 +111,10 @@ func (it *pbsItem) objects() ([]storage.FileInfo, error) {
 	return out, nil
 }
 
-// checkSize compares the archive with the size that the Restore Point recorded.
-// An encrypted or signed snapshot cannot differ. Any other can be replaced by
-// somebody who can write to the datastore, and could then fill the disk.
-func (it *pbsItem) checkSize() error {
+// checkContent compares the archive with what the Restore Point recorded. An
+// encrypted snapshot is signed. Any other can be replaced by somebody who can
+// write to the datastore, for example to get host access for a container.
+func (it *pbsItem) checkContent() error {
 	files, err := it.snapshot.ArchiveFiles(it.Archive)
 	if err != nil {
 		return it.explain("reading", err)
@@ -122,6 +126,12 @@ func (it *pbsItem) checkSize() error {
 	if stored != it.Size {
 		return fmt.Errorf("the snapshot is not the one that Vault recorded: its archive of %q has %s, and the Restore Point says %s. Nothing was restored",
 			it.Name, format.Bytes(float64(stored)), format.Bytes(float64(it.Size)))
+	}
+	if it.Checksum == "" {
+		return nil // restorePointVouched does not trust it
+	}
+	if sum, err := it.snapshot.ArchiveChecksum(it.Archive); err != nil || sum != it.Checksum {
+		return errors.Join(fmt.Errorf("the snapshot is not the one that Vault recorded: the content of its archive of %q is another. Nothing was restored", it.Name), err)
 	}
 	return nil
 }

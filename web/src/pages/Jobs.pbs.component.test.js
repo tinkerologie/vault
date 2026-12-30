@@ -194,4 +194,14 @@ describe('Jobs page with a PBS Destination (#1119)', () => {
     expect(files.disabled).toBe(disabled)
     expect(!!screen.queryByText(/Vault removes only its records and leaves the backups there/)).toBe(note)
   })
+
+  it('offers to delete the backups that a former Destination still holds (#1093)', async () => {
+    api.listJobs.mockResolvedValue([{ ...job, storage_dest_id: 11 }])
+    api.getJob.mockResolvedValueOnce({ job, items: job.items, restore_point_destinations: [{ storage_dest_id: 10, restore_point_count: 3 }] })
+    render(Jobs)
+    await fireEvent.click(await screen.findByRole('button', { name: 'Delete job: Documents' }))
+    const files = await screen.findByRole('radio', { name: /Delete backup files/ })
+    await waitFor(() => expect(files.disabled).toBe(false))
+    expect(screen.getByText(/Vault removes only its records and leaves the backups there/)).toBeTruthy()
+  })
 })

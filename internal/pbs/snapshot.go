@@ -308,6 +308,24 @@ func (s *Snapshot) ArchiveFiles(name string) ([]ArchiveFile, error) {
 	return files, nil
 }
 
+// joinChecksums names the content of an archive by the checksums of its indexes.
+// An index lists the digest of every chunk, and both are checked on reading.
+func joinChecksums(sums ...string) string { return strings.Join(sums, "+") }
+
+// ArchiveChecksum returns what [ArchiveStats].Checksum was when the archive was
+// stored. Only the same content has the same checksum.
+func (s *Snapshot) ArchiveChecksum(name string) (string, error) {
+	files, err := s.ArchiveFiles(name)
+	if err != nil {
+		return "", err
+	}
+	sums := make([]string, len(files))
+	for i, f := range files {
+		sums[i] = f.Checksum
+	}
+	return joinChecksums(sums...), nil
+}
+
 // contents opens the stream with the file contents of a v2 archive.
 func (a *Archive) contents(ctx context.Context) (*chunkReader, error) {
 	a.mu.Lock()

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"slices"
 	"strings"
@@ -150,7 +151,7 @@ func (r *Runner) deliverItemToPBS(ctx context.Context, job db.Job, runID int64, 
 	r.runLog(runID, runLogLevelInfo,
 		fmt.Sprintf("Uploaded %s, archive=%s, size=%s, sent=%s", name, archive, format.Bytes(float64(stats.Size)), format.Bytes(float64(stats.Sent))),
 		map[string]any{"item_name": name, "archive": archive, "size_bytes": stats.Size, "bytes_uploaded": stats.Sent})
-	p.snap.Items = append(p.snap.Items, db.PBSItem{Name: name, Type: itemType, Archive: archive, Size: stats.Size})
+	p.snap.Items = append(p.snap.Items, db.PBSItem{Name: name, Type: itemType, Archive: archive, Size: stats.Size, Checksum: stats.Checksum})
 	return stats.Size, nil
 }
 
@@ -244,6 +245,10 @@ func (r *Runner) nextPBSBackupTime(ctx context.Context, job db.Job, runID int64,
 	return max(now, newest+1), nil
 }
 
+// errJobDeleted ends the delivery of a run whose Job was deleted meanwhile. No
+// Restore Point could name its snapshot, so nobody would ever delete that.
+var errJobDeleted = errors.New("the Job was deleted during the run, so nothing of this run is stored")
+
 // commitPBSSnapshot makes the snapshot visible, with the record of what is in it.
 // It has its own time limit, so that a cancelled run keeps the items it
 // delivered.
@@ -251,6 +256,9 @@ func (r *Runner) commitPBSSnapshot(ctx context.Context, job db.Job, items []db.J
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finalizeManifestTimeout)
 	defer cancel()
 	p := t.pbs
+	if _, err := r.db.GetJob(job.ID); errors.Is(err, db.ErrNotFound) {
+		return errJobDeleted
+	}
 	manifest, err := record.Manifest(job, items, runID, timestamp)
 	if err == nil {
 		err = p.backup.AddBlob(ctx, pbsManifestBlob, manifest)
@@ -286,6 +294,21 @@ func (r *Runner) notePBSJobName(ctx context.Context, job db.Job, runID int64, p 
 	if err := p.dest.Client.SetNotes(ctx, p.ref, oneLine(job.Name)); err != nil {
 		r.runLog(runID, runLogLevelWarn, fmt.Sprintf("The Job name could not be written to the notes of %s: %s", p.ref, redactStorageError(p.dest.Explain(err).Error())), nil)
 	}
+}
+
+// dropUnrecordedSnapshot deletes the snapshot of a Job that was deleted between
+// the commit and the record. It reports whether the snapshot is gone.
+func (r *Runner) dropUnrecordedSnapshot(jobID int64, p *pbsDelivery, dest db.StorageDestination) bool {
+	if _, err := r.db.GetJob(jobID); !errors.Is(err, db.ErrNotFound) || !deststore.AppliesRetention(dest) {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), finalizeManifestTimeout)
+	defer cancel()
+	if err := p.dest.Client.Forget(ctx, p.ref); err != nil {
+		log.Printf("runner: deleting the snapshot %s of the deleted job %d: %s", p.ref, jobID, redactStorageError(p.dest.Explain(err).Error()))
+		return false
+	}
+	return true
 }
 
 func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }

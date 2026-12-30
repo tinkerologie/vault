@@ -345,23 +345,34 @@ var ErrApprovedRestoreRunning = errors.New("an approved Restore Run is in progre
 // DeleteJob deletes the Job and resolves its open Anomalies in one
 // transaction. A Job that is already gone is not an error.
 func (d *DB) DeleteJob(id int64) error {
-	err := d.deleteAndResolveAnomalies(func(tx *sql.Tx) error {
+	_, err := d.DeleteJobWithPBSPoints(id)
+	return err
+}
+
+// DeleteJobWithPBSPoints is DeleteJob. It returns the Restore Points without a
+// storage path that went with the Job, also one that a run recorded just before.
+// All points on Proxmox Backup Server are among them.
+func (d *DB) DeleteJobWithPBSPoints(id int64) (points []RestorePoint, err error) {
+	err = d.deleteAndResolveAnomalies(func(tx *sql.Tx) (err error) {
+		if points, err = queryPointsWithoutPath(context.Background(), tx, `rp.job_id = ?`, id); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(`DELETE FROM jobs WHERE id = ? AND NOT EXISTS (
 			SELECT 1 FROM job_runs r JOIN restore_request_approvals a ON a.run_id = r.id
 			WHERE r.job_id = jobs.id AND r.status = 'running')`, id); err != nil {
 			return err
 		}
 		var refused bool
-		err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM jobs WHERE id = ?)`, id).Scan(&refused)
+		err = tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM jobs WHERE id = ?)`, id).Scan(&refused)
 		if err == nil && refused {
 			err = ErrApprovedRestoreRunning
 		}
 		return err
 	})
 	if err != nil {
-		return fmt.Errorf("delete job %d: %w", id, err)
+		return nil, fmt.Errorf("delete job %d: %w", id, err)
 	}
-	return nil
+	return points, nil
 }
 
 // GetJobByName looks up a job by its unique name. Returns ErrNotFound if

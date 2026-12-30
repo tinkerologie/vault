@@ -59,9 +59,6 @@ func (r *Runner) stagePBSItem(ctx context.Context, dest db.StorageDestination, r
 			return errors.Join(ErrReviewedRestoreChanged, err)
 		}
 	}
-	if err := item.checkSize(); err != nil {
-		return err
-	}
 	archive, err := item.open(ctx)
 	if err != nil {
 		return err
@@ -132,6 +129,10 @@ func (r *Runner) checkPBSPoint(ctx context.Context, dest db.StorageDestination, 
 			present.Detail = fmt.Sprintf("the snapshot does not hold %q", name)
 			return []PreflightCheck{reach, present}, true
 		}
+		if err := (&pbsItem{item, server, snapshot}).checkContent(); err != nil {
+			present.Detail = redactStorageError(err.Error())
+			return []PreflightCheck{reach, present}, true
+		}
 	}
 	present.Status, present.Detail = "ok", fmt.Sprintf("snapshot with %d archive%s", len(stored), plural(len(stored)))
 	if record.KeyFingerprint != "" {
@@ -152,7 +153,11 @@ func openSavedPBSContainers(ctx context.Context, dest db.StorageDestination, rp 
 			if !found {
 				return engine.ContainerNetworkNeeds{}, fmt.Errorf("the snapshot does not hold %q", name)
 			}
-			archive, err := (&pbsItem{item, server, snapshot}).open(ctx)
+			it := &pbsItem{item, server, snapshot}
+			if err := it.checkContent(); err != nil {
+				return engine.ContainerNetworkNeeds{}, err
+			}
+			archive, err := it.open(ctx)
 			if err != nil {
 				return engine.ContainerNetworkNeeds{}, err
 			}

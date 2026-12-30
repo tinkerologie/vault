@@ -45,6 +45,9 @@ type PBSItem struct {
 	Type    string `json:"type"`
 	Archive string `json:"archive"` // without the .mpxar.didx and .ppxar.didx suffixes
 	Size    int64  `json:"size"`    // before deduplication and compression
+	// Checksum is what identifies the content of the archive, so that nobody can
+	// replace it. Empty is not known.
+	Checksum string `json:"checksum,omitempty"`
 }
 
 // ErrPBSSnapshotTooNew refuses the record of a snapshot that a newer Vault made.
@@ -52,6 +55,9 @@ var ErrPBSSnapshotTooNew = errors.New("a newer Vault made this record")
 
 // pbsName is what PBS accepts as a group or archive name.
 var pbsName = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]*$`)
+
+// archiveChecksum is one SHA-256, or two for an archive in two parts.
+var archiveChecksum = regexp.MustCompile(`^([0-9a-f]{64}(\+[0-9a-f]{64})?)?$`)
 
 func validPBSName(name string) bool { return len(name) <= 255 && pbsName.MatchString(name) }
 
@@ -106,12 +112,18 @@ func (s PBSSnapshot) check() error {
 	archives, names := map[string]bool{}, map[[2]string]bool{}
 	for _, it := range s.Items {
 		key := [2]string{it.Type, it.Name}
-		if it.Name == "" || it.Type == "" || it.Size < 0 || !validPBSName(it.Archive) || archives[it.Archive] || names[key] {
+		if it.Name == "" || it.Type == "" || it.Size < 0 || !validPBSName(it.Archive) || archives[it.Archive] || names[key] || !archiveChecksum.MatchString(it.Checksum) {
 			return fmt.Errorf("the entry of item %q is not valid", it.Name)
 		}
 		archives[it.Archive], names[key] = true, true
 	}
 	return nil
+}
+
+// ContentKnown reports whether a changed snapshot would be noticed: it is
+// encrypted and signed, or the record has the checksum of every archive.
+func (s PBSSnapshot) ContentKnown() bool {
+	return s.KeyFingerprint != "" || !slices.ContainsFunc(s.Items, func(it PBSItem) bool { return it.Checksum == "" })
 }
 
 // Item finds an item. An empty itemType matches every type, but only when one
@@ -182,6 +194,16 @@ const pbsFacts = `CASE WHEN json_valid(rp.metadata) AND json_type(rp.metadata, '
 	ELSE '' END`
 
 func queryPBSPoints(ctx context.Context, q jobSQL, where string, args ...any) ([]RestorePoint, error) {
+	points, err := queryPointsWithoutPath(ctx, q, where, args...)
+	return slices.DeleteFunc(points, func(rp RestorePoint) bool {
+		_, found, err := rp.PBSSnapshot()
+		return !found || err != nil
+	}), err
+}
+
+// queryPointsWithoutPath is queryPBSPoints, with the points whose record of the
+// snapshot is missing or cannot be read.
+func queryPointsWithoutPath(ctx context.Context, q jobSQL, where string, args ...any) ([]RestorePoint, error) {
 	rows, err := q.QueryContext(ctx, selectRestorePointID+pbsFacts+selectRestorePointRest+` WHERE rp.storage_path = '' AND `+where, args...)
 	if err != nil {
 		return nil, fmt.Errorf("listing the restore points on Proxmox Backup Server: %w", err)
@@ -193,9 +215,7 @@ func queryPBSPoints(ctx context.Context, q jobSQL, where string, args ...any) ([
 		if err != nil {
 			return nil, fmt.Errorf("listing the restore points on Proxmox Backup Server: %w", err)
 		}
-		if _, found, err := rp.PBSSnapshot(); found && err == nil {
-			points = append(points, rp)
-		}
+		points = append(points, rp)
 	}
 	return points, rows.Err()
 }

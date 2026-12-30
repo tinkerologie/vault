@@ -124,6 +124,8 @@ type ArchiveStats struct {
 	Size    int64    // before deduplication and compression
 	Sent    int64    // chunk bytes sent to PBS
 	Skipped []string // sockets, devices and pipes that the source left out
+	// Checksum identifies the content, see [Snapshot.ArchiveChecksum].
+	Checksum string
 }
 
 // begin reserves names and registers a running delivery.
@@ -200,11 +202,15 @@ func (b *Backup) AddArchive(ctx context.Context, name string, src Tree) (Archive
 		return ArchiveStats{}, fmt.Errorf("archive %s: %w", name, err)
 	}
 
+	metaInfo, payloadInfo := meta.info(), payload.info()
 	b.mu.Lock()
-	b.files = append(b.files, meta.info(), payload.info())
+	b.files = append(b.files, metaInfo, payloadInfo)
 	b.added++
 	b.mu.Unlock()
-	return ArchiveStats{Size: meta.size + payload.size, Sent: meta.sent + payload.sent, Skipped: w.skipped}, nil
+	return ArchiveStats{
+		Size: meta.size + payload.size, Sent: meta.sent + payload.sent, Skipped: w.skipped,
+		Checksum: joinChecksums(metaInfo.CSum, payloadInfo.CSum),
+	}, nil
 }
 
 // AddBlob stores one small file, up to 128 MiB, for [Snapshot.ReadBlob].
