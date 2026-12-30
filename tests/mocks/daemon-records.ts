@@ -158,18 +158,28 @@ const SUPPORT_ACTIONS = [
 
 /** What a Destination supports, as the table in internal/destsupport says it. */
 function daemonSupports(type: string, dedup: boolean): Record<string, boolean> {
+  if (type === 'pbs') return Object.fromEntries(SUPPORT_ACTIONS.map((a) => [a, false])); // #1093 adds them one by one
   const missing = dedup ? ['orphan_cleanup'] : ['deduplication', 'streaming', 'mount'];
   if (type !== 'local') missing.push('stage_beside');
   return Object.fromEntries(SUPPORT_ACTIONS.map((a) => [a, !missing.includes(a)]));
 }
 
 /** Backends that count as offsite by default (offsiteBackendTypes in internal/db/models.go). */
-const OFFSITE_TYPES = ['s3', 'sftp', 'webdav', 'smb', 'nfs', 'gdrive'];
+const OFFSITE_TYPES = ['s3', 'sftp', 'webdav', 'smb', 'nfs', 'gdrive', 'pbs'];
+
+/** Secrets that reads replace with a marker (maskedKeys in internal/credentials). */
+const MASKED_KEYS = ['password', 'secret_key', 'client_secret', 'refresh_token', 'token_secret'];
+
+function maskConfig(config: unknown): string {
+  const cfg = JSON.parse(String(config || '{}')) as Rec;
+  for (const key of MASKED_KEYS) if (cfg[key]) cfg[key] = '••••••••';
+  return JSON.stringify(cfg);
+}
 
 export function daemonStorage(dest: Rec): Rec {
   const offsite = dest.counts_as_offsite ?? OFFSITE_TYPES.includes(String(dest.type));
   const supports = daemonSupports(String(dest.type), !!dest.dedup_enabled);
-  return pick(STORAGE_DEFAULTS, { offsite, supports, ...dest });
+  return pick(STORAGE_DEFAULTS, { offsite, supports, ...dest, config: maskConfig(dest.config) });
 }
 
 /** Every field of a Backup Run (db.JobRun) as GET /history and GET /runs/{id} send it. */

@@ -179,6 +179,17 @@ func TestMergeStorageEdit(t *testing.T) {
 		{"s3 bucket", "s3", `{"bucket":"b","secret_key":"s"}`, `{"bucket":"evil","secret_key":"` + m + `"}`, true},
 		{"s3 region", "s3", `{"bucket":"b","region":"r","secret_key":"s"}`, `{"bucket":"b","region":"evil","secret_key":"` + m + `"}`, true},
 		{"s3 prefix", "s3", `{"bucket":"b","secret_key":"s"}`, `{"bucket":"b","base_path":"x","secret_key":"` + m + `"}`, false},
+		{"pbs same", "pbs", `{"host":"a","datastore":"d","fingerprint":"AB:CD","token_id":"t","token_secret":"s"}`, `{"host":"A","port":8007,"datastore":"d ","fingerprint":"abcd","namespace":"n","token_id":"u","token_secret":"` + m + `"}`, false},
+		{"pbs host", "pbs", `{"host":"a","token_secret":"s"}`, `{"host":"evil","token_secret":"` + m + `"}`, true},
+		{"pbs port", "pbs", `{"host":"a","token_secret":"s"}`, `{"host":"a","port":8008,"token_secret":"` + m + `"}`, true},
+		{"pbs datastore", "pbs", `{"host":"a","datastore":"d","token_secret":"s"}`, `{"host":"a","datastore":"D","token_secret":"` + m + `"}`, true},
+		// The fingerprint decides which server is trusted, so it counts like an
+		// SFTP host key: also when it is added or removed.
+		{"pbs fingerprint", "pbs", `{"host":"a","fingerprint":"abcd","token_secret":"s"}`, `{"host":"a","fingerprint":"abce","token_secret":"` + m + `"}`, true},
+		{"pbs fingerprint added", "pbs", `{"host":"a","token_secret":"s"}`, `{"host":"a","fingerprint":"abce","token_secret":"` + m + `"}`, true},
+		{"pbs fingerprint removed", "pbs", `{"host":"a","fingerprint":"abcd","token_secret":"s"}`, `{"host":"a","token_secret":"` + m + `"}`, true},
+		{"pbs retyped", "pbs", `{"host":"a","token_secret":"s"}`, `{"host":"b","token_secret":"typed"}`, false},
+		{"pbs locked secret", "pbs", `{"host":"a","token_secret":"` + testToken + `"}`, `{"host":"evil","token_secret":"` + m + `"}`, true},
 		{"nfs no secret", "nfs", `{"host":"a"}`, `{"host":"b"}`, false},
 		{"unknown type", "new", `{"server":"a","password":"p"}`, `{"server":"evil","password":"` + m + `"}`, true},
 		{"unknown same", "new", `{"server":"a","password":"p"}`, `{"server":"a","password":"` + m + `"}`, false},

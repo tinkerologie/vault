@@ -118,6 +118,11 @@ var table = map[string]entry{
 	"webdav": remoteFiles("WebDAV"),
 	"s3":     remoteFiles("S3"),
 	"gdrive": remoteFiles("Google Drive"),
+	// Proxmox Backup Server keeps snapshots, not files (ADR 0023).
+	"pbs": {
+		name:    "Proxmox Backup Server",
+		classic: set{}, // the tickets of #1093 add what works
+	},
 }
 
 // remoteFiles is a type that stores files by path on another machine.

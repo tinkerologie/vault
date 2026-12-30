@@ -332,8 +332,10 @@
     } catch {
       // The new destination is still selectable once the list reloads.
     }
-    if (dest?.id) form.storage_dest_id = dest.id
-    showToast('Storage destination added', 'success')
+    const refusal = dest ? targetRefusal(dest, 'primary', form) : ''
+    if (dest?.id && !refusal) form.storage_dest_id = dest.id
+    if (refusal) showToast(`Storage destination added, but this job cannot use it: it ${refusal}`, 'warning')
+    else showToast('Storage destination added', 'success')
   }
 
   // Form state

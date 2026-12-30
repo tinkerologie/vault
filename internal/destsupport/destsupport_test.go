@@ -64,6 +64,20 @@ func TestUnknownTypeSupportsNothing(t *testing.T) {
 	}
 }
 
+// Later tickets of #1093 switch the actions on, one line in the table each.
+func TestPBSSupportsNothingYet(t *testing.T) {
+	if !destsupport.Known("pbs") {
+		t.Fatal("pbs is not in the table")
+	}
+	for _, dedup := range []bool{false, true} {
+		for a, got := range destsupport.All("pbs", dedup) {
+			if got {
+				t.Errorf("pbs (dedup %v) supports %s", dedup, a)
+			}
+		}
+	}
+}
+
 func TestRefusalNamesTypeAndAction(t *testing.T) {
 	for _, tc := range []struct {
 		typ    string
@@ -74,6 +88,7 @@ func TestRefusalNamesTypeAndAction(t *testing.T) {
 		{"nothing", false, destsupport.RestoreDrills, `"nothing" Destinations do not support Restore Drills`},
 		{"sftp", false, destsupport.Mount, "SFTP Destinations support mounting a Restore Point only with deduplication"},
 		{"s3", false, destsupport.Deduplication, "This S3 Destination does not use deduplication"},
+		{"pbs", false, destsupport.Deduplication, "Proxmox Backup Server Destinations do not support deduplication"},
 		{"nothing", false, "typo", `"nothing" Destinations do not support typo`},
 		{"s3", true, destsupport.OrphanCleanup, "Deduplicated S3 Destinations do not support orphan cleanup"},
 	} {

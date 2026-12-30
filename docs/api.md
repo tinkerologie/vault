@@ -483,7 +483,7 @@ A Restore Request run uses the [exact-run stop action](#restore-requests).
 | GET    | `/storage/{id}/list`                     | List files under a storage path                                                                                                                                                                                                                                                                                                                                                        |
 | GET    | `/storage/{id}/files`                    | Download a file from storage                                                                                                                                                                                                                                                                                                                                                           |
 
-Storage responses include `counts_as_offsite` (`true`, `false`, or `null` for the backend default) and `offsite`, the effective classification: local paths are not offsite by default, and `s3`, `sftp`, `webdav`, `smb`, `nfs` and `gdrive` are. `POST /storage` accepts `counts_as_offsite` too. The [health summary](#core) counts only Restore Points on offsite Destinations towards an offsite copy (#785).
+Storage responses include `counts_as_offsite` (`true`, `false`, or `null` for the backend default) and `offsite`, the effective classification: local paths are not offsite by default, and `s3`, `sftp`, `webdav`, `smb`, `nfs`, `gdrive` and `pbs` are. `POST /storage` accepts `counts_as_offsite` too. The [health summary](#core) counts only Restore Points on offsite Destinations towards an offsite copy (#785).
 
 Storage responses also include `health_check_on_demand` (default `false`). `POST /storage` and `PUT /storage/{id}` accept it. When it is `true`, the daily background health check skips the Destination, so a NAS that is powered off between backup windows is not marked unhealthy. Turning it on clears the `last_health_check_*` failure and closes the circuit breaker that earlier background checks left. A failed health check on such a Destination does not make the Global Dead Man's Switch unhealthy; an open breaker still does. `POST /storage/{id}/health-check` still probes it (#961).
 
@@ -844,13 +844,14 @@ All other fields — including `verified`, `unchanged`, `database_dump.warnings`
 
 Vault masks secrets in storage responses. Send the masked value to keep the stored secret on update. If you change a connection field in this list, enter the secret again.
 
-| Storage type | Connection fields                                               |
-| ------------ | --------------------------------------------------------------- |
-| SFTP         | `host`, `port`, `host_key`, `known_hosts_file`                  |
-| SMB          | `host`, `port`                                                  |
-| WebDAV       | The scheme, host, and port of `url`, and `insecure_skip_verify` |
-| S3           | `endpoint`, `bucket`, `region`                                  |
-| Google Drive | `client_id`                                                     |
+| Storage type          | Connection fields                                               |
+| --------------------- | --------------------------------------------------------------- |
+| SFTP                  | `host`, `port`, `host_key`, `known_hosts_file`                  |
+| SMB                   | `host`, `port`                                                  |
+| WebDAV                | The scheme, host, and port of `url`, and `insecure_skip_verify` |
+| S3                    | `endpoint`, `bucket`, `region`                                  |
+| Google Drive          | `client_id`                                                     |
+| Proxmox Backup Server | `host`, `port`, `datastore`, `fingerprint`                      |
 
 `POST /storage/test` accepts an optional `id` to test an edit. It uses the same rule for stored secrets. Without `id`, Vault rejects a masked secret.
 
@@ -1017,7 +1018,13 @@ Restoring a database preserves the configured API Key and the current AI Agent K
 
 The response's `locked_credentials` counts restored storage destinations, replication sources and Notification Channels sealed with a different `vault.key`. See [Stored credentials and vault.key](guides/disaster-recovery.md#stored-credentials-and-vaultkey).
 
-`POST /storage` answers `400` when a remote destination has no host (SFTP, SMB, NFS), user (SFTP), share (SMB), export (NFS), URL (WebDAV), bucket or region (S3), or `refresh_token` (Google Drive).
+`POST /storage` answers `400` when a remote destination has no host (SFTP, SMB, NFS), user (SFTP), share (SMB), export (NFS), URL (WebDAV), bucket or region (S3), `refresh_token` (Google Drive), or host, datastore, `token_id` or `token_secret` (Proxmox Backup Server).
+
+### Proxmox Backup Server (`pbs`)
+
+`config` takes `host`, `port` (default `8007`), `datastore`, `namespace` (optional, must exist), `token_id` (`user@realm!token`), `token_secret`, `fingerprint` (SHA-256, optional for a certificate from a trusted authority) and `bandwidth_limit_mbps` (stored only for now). `dedup_enabled` and `backup_database_enabled` are refused.
+
+All values of `supports` are `false`: Vault can add, test, edit and delete the Destination, and check its health and space. A failed test names the cause. For a certificate that is not trusted, the message has the fingerprint that the server presented. `capacity.source` is `pbs-status`; with it, `total_bytes` `0` means that the server hides the space from the token.
 
 ### Google Drive sign-in (`/storage/gdrive/connect`)
 

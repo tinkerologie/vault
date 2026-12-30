@@ -39,7 +39,7 @@ describe('icon module (#698)', () => {
 
 describe('storage type icons (#710)', () => {
   it('gives every storage type a distinct icon and a colour', () => {
-    const types = ['local', 'sftp', 'smb', 'nfs', 'webdav', 's3', 'gdrive']
+    const types = ['local', 'sftp', 'smb', 'nfs', 'webdav', 's3', 'gdrive', 'pbs']
     expect(Object.keys(STORAGE_TYPE_ICONS).sort()).toEqual([...types].sort())
     expect(new Set(types.map((t) => STORAGE_TYPE_ICONS[t])).size).toBe(types.length)
     for (const t of types) expect(STORAGE_TYPE_COLORS[t]).toMatch(/^text-hue-/)

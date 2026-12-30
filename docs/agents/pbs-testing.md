@@ -41,6 +41,10 @@ docker exec zz-pbs bash -c '. /root/pbs-test.env; /pbs.test -test.v -test.run Te
 docker rm -f zz-pbs
 ```
 
+`internal/pbsdest` (`TestLive`) and `internal/api` (`TestLivePBSDestination`) test
+the Destination itself with the same variables. They write nothing to PBS, so you
+can run them from any machine that reaches the server.
+
 The run takes about half a minute and needs about 200 MB. PBS delays its answer
 to a wrong login, which takes half of that time. Set `VAULT_PBS_TEST_IDLE=10m` to
 also test a session that is idle for ten minutes before each use.

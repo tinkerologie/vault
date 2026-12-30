@@ -349,6 +349,7 @@ Linux the `vault` binary from the plugin package works the same way.
 - **Access to the backup storage.** A local disk, a mounted network share, or
   the connection details of an SFTP, SMB, WebDAV, S3 or Google Drive destination. NFS
   exports are not mounted for you: mount the export and point `--path` at it.
+  `vault recover` does not support Proxmox Backup Server.
 - **Deduplicated backups.** The original server key protects the deduplication master key. Copy `/boot/config/plugins/vault/vault.key` from the Unraid flash drive or its backup. Specify the file with `--key`. If the destination has a recovery copy of the key, you can use the Backup Passphrase instead. Use `--passphrase-file` or `VAULT_PASSPHRASE`.
 - **The Backup Passphrase, for classic backups with age encryption.** Put it in a file
   and pass `--passphrase-file`, or set `VAULT_PASSPHRASE`. Passphrases and

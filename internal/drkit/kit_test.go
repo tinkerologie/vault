@@ -53,6 +53,10 @@ func seedSecrets(t *testing.T, d *db.DB) []string {
 			"endpoint":          "https://" + s("s3-endpoint-user") + ":" + s("s3-endpoint-pass") + "@s3.example.com/?X-Amz-Signature=" + s("s3-endpoint-query"),
 			"secret_access_key": s("s3-secret-access-key"), "session_token": s("s3-session-token"),
 		})},
+		{Name: "Backup Server", Type: "pbs", Config: mustJSON(map[string]any{
+			"host": "pbs.example.com", "port": 8007, "datastore": "store", "namespace": "unraid", "fingerprint": "ab:cd",
+			"token_id": "vault@pbs!unraid", "token_secret": s("pbs-token-secret"),
+		})},
 		{Name: "Backup box", Type: "sftp", Config: mustJSON(map[string]any{
 			"host": "sftp.example.com", "port": 2222, "user": "vault", "base_path": "/backups",
 			"password": s("sftp-password"), "key_file": s("sftp-key-file"), "passphrase": s("sftp-passphrase"),
@@ -320,8 +324,8 @@ func TestManifestDescribesServerDestinationsAndJobs(t *testing.T) {
 	if m.Server.ServerKeyIncluded {
 		t.Error("server_key_included = true without opting in")
 	}
-	if len(m.Destinations) != 6 {
-		t.Fatalf("destinations = %d, want 6", len(m.Destinations))
+	if len(m.Destinations) != 7 {
+		t.Fatalf("destinations = %d, want 7", len(m.Destinations))
 	}
 	byName := map[string]Destination{}
 	for _, dest := range m.Destinations {

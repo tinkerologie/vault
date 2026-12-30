@@ -22,7 +22,8 @@ CLI (Cobra) -> API Server (Chi + WebSocket Hub) -> Handlers -> DB / Storage / En
 | Database           | `internal/db/`           | SQLite (WAL, pure-Go driver) with hybrid snapshot + USB shadow                                   |
 | Storage            | `internal/storage/`      | Local, SFTP, SMB, NFS, WebDAV, S3, and Google Drive adapters (factory-dispatched)                |
 | Support table      | `internal/destsupport/`  | The one place that says what each Destination type supports                                      |
-| Destination access | `internal/deststore/`    | Opens a Destination's file storage for a named action, after the support check                   |
+| Destination access | `internal/deststore/`    | Opens a Destination to test it, or its file storage for a named action, after the support check  |
+| PBS Destination    | `internal/pbsdest/`      | Turns the stored config of a PBS Destination into a PBS client, with messages for the operator   |
 | Engine             | `internal/engine/`       | Per-type backup/restore handlers (container, VM, ZFS, folder, plugin)                            |
 | Runner             | `internal/runner/`       | Job orchestration, retention, verification, compression                                          |
 | Retention          | `internal/retention/`    | Decides which Restore Points a Retention Policy keeps. The Runner deletes the rest               |
@@ -134,6 +135,7 @@ Do not delete `.vault` or `.vault-stage` while Vault is running. Pool discovery 
 │   ├── mcp/               # MCP tools over streamable HTTP
 │   ├── notify/            # Notification events, providers, dispatcher
 │   ├── outbound/          # Two-tier SSRF-safe HTTP transport
+│   ├── pbsdest/           # Config of a PBS Destination -> PBS client
 │   ├── recovery/          # Server-less, read-only backup recovery (vault recover)
 │   ├── replication/       # Pull-mode client + syncer
 │   ├── retention/         # Which Restore Points a Retention Policy keeps

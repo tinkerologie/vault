@@ -535,6 +535,7 @@ var offsiteBackendTypes = map[string]bool{
 	"smb":    true,
 	"nfs":    true,
 	"gdrive": true,
+	"pbs":    true,
 }
 
 // IsOffsite reports whether Restore Points on this destination count as an

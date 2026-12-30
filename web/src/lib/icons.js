@@ -71,7 +71,8 @@ export const ITEM_TYPE_ICONS = Object.freeze({
 /**
  * Storage type icons (#710), one distinct shape per type: a disk for a Local
  * Path, a terminal for SFTP, a server for an SMB share, a network share for an
- * NFS export, a cloud for WebDAV, a bucket for S3 and a triangle for Google Drive.
+ * NFS export, a cloud for WebDAV, a bucket for S3, a triangle for
+ * Google Drive and an archive box for Proxmox Backup Server.
  * @type {Readonly<Record<string, string>>}
  */
 export const STORAGE_TYPE_ICONS = Object.freeze({
@@ -82,6 +83,7 @@ export const STORAGE_TYPE_ICONS = Object.freeze({
   webdav: 'M3 15a4 4 0 004 4h9a5 5 0 10-.1-9.999 5.002 5.002 0 10-9.78 2.096A4.001 4.001 0 003 15z',
   s3: 'M4 7c0 1.657 3.582 3 8 3s8-1.343 8-3M4 7c0-1.657 3.582-3 8-3s8 1.343 8 3M4 7l1.6 11.2C5.8 19.8 8.6 21 12 21s6.2-1.2 6.4-2.8L20 7',
   gdrive: 'M8.5 3.5h7L22 15l-3.5 5.5h-13L2 15 8.5 3.5zm0 0L15 15h7M15.5 3.5L5.5 20.5M2 15h13',
+  pbs: 'M5 8h14M5 8a2 2 0 110-4h14a2 2 0 110 4M5 8v10a2 2 0 002 2h10a2 2 0 002-2V8m-9 4h4',
 })
 
 /** Categorical colour per storage type; the icon carries the shape. */
@@ -93,6 +95,7 @@ export const STORAGE_TYPE_COLORS = Object.freeze({
   webdav: 'text-hue-cyan',
   s3: 'text-hue-orange',
   gdrive: 'text-hue-blue',
+  pbs: 'text-hue-orange',
 })
 
 /**

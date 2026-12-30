@@ -1,13 +1,18 @@
-// Package deststore is the one way to open a Destination as file storage. The
+// Package deststore is the one way to open a Destination. Connect opens any type
+// to test it and to read its space. Open and OpenWith open it as file storage. The
 // caller names what it opens the Destination for, so that no action can reach
 // the storage of a Destination type that does not support it (ADR 0023).
 // TestEveryStorageOpeningIsChecked fails when other code opens storage itself.
 package deststore
 
 import (
+	"context"
+	"io"
+
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/flash"
+	"github.com/tinkerologie/vault/internal/pbsdest"
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
@@ -28,10 +33,60 @@ func OpenWith(dest db.StorageDestination, action destsupport.Action, opts storag
 	return storage.NewAdapterWithOptions(dest.Type, dest.Config, opts)
 }
 
+// Connection is what Vault can ask of a Destination of any type.
+type Connection interface {
+	// TestConnection reports why the Destination cannot be used, or nil.
+	TestConnection() error
+	GetCapacity(ctx context.Context) (storage.Capacity, error)
+}
+
+// Connect opens dest to test it or to read its space. Opening it does not send
+// anything. The caller closes the Connection with Close.
+func Connect(dest db.StorageDestination) (Connection, error) {
+	if dest.Type == pbsdest.Type {
+		d, err := pbsdest.Open(dest.Config)
+		if err != nil {
+			return nil, err // not a nil *Destination in a Connection
+		}
+		return d, nil
+	}
+	adapter, err := Open(dest, destsupport.FileStorage)
+	if err != nil {
+		return nil, err
+	}
+	return adapter, nil
+}
+
+// Close releases what a Connection holds. A storage.Adapter is one too.
+func Close(c Connection) {
+	if closer, ok := c.(io.Closer); ok {
+		_ = closer.Close()
+	}
+}
+
+// ValidateConfig checks the config of dest as Connect would, without
+// connecting. Secrets that this server's vault.key cannot open are accepted.
+func ValidateConfig(dest db.StorageDestination) error {
+	if dest.Type == pbsdest.Type {
+		return pbsdest.ValidateConfig(dest.Config)
+	}
+	return storage.ValidateConfig(dest.Type, dest.Config)
+}
+
 // CheckTarget returns a *destsupport.UnsupportedError when a Job cannot store
 // its backups on dest, in the role of a Secondary or the Primary Destination.
 // Job Intake asks it when a Job is saved, and the Runner before each run.
 func CheckTarget(dest db.StorageDestination, secondary bool, job db.Job, items []db.JobItem) error {
+	for _, action := range targetNeeds(secondary, job, items) {
+		if err := dest.Check(action); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// targetNeeds lists what a Job needs from each of its Destinations.
+func targetNeeds(secondary bool, job db.Job, items []db.JobItem) []destsupport.Action {
 	needs := []destsupport.Action{destsupport.Primary}
 	if secondary {
 		needs[0] = destsupport.Secondary
@@ -50,12 +105,7 @@ func CheckTarget(dest db.StorageDestination, secondary bool, job db.Job, items [
 			needs = append(needs, action)
 		}
 	}
-	for _, action := range needs {
-		if err := dest.Check(action); err != nil {
-			return err
-		}
-	}
-	return nil
+	return needs
 }
 
 // CheckOptions returns a *destsupport.UnsupportedError when a Job uses an option

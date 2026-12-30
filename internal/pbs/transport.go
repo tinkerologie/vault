@@ -46,7 +46,7 @@ func newTLSConfig(host, fingerprint string) (*tls.Config, error) {
 	cfg.VerifyConnection = func(cs tls.ConnectionState) error {
 		got := sha256.Sum256(cs.PeerCertificates[0].Raw)
 		if !bytes.Equal(got[:], want) {
-			return &CertificateError{Presented: formatFingerprint(got), reason: "it does not match the configured fingerprint"}
+			return &CertificateError{Presented: formatFingerprint(got), Pinned: true, reason: "it does not match the configured fingerprint"}
 		}
 		return nil
 	}

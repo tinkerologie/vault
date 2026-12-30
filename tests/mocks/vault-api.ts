@@ -275,6 +275,9 @@ export const mockRestorePointContents = (item: string) => ({
   ],
 });
 
+export const MOCK_PBS_FINGERPRINT = Array(32).fill('a1').join(':');
+const MOCK_PBS_UNTRUSTED = `The certificate of the server is not trusted, and no fingerprint is set. The server presented ${MOCK_PBS_FINGERPRINT}. Enter this fingerprint only if Proxmox Backup Server shows the same one under Dashboard, Show Fingerprint.`;
+
 /**
  * Factory creating initial test storage targets for isolated test sessions.
  */
@@ -1393,9 +1396,13 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
 
     // Storage CRUD & Operations
     // An unsaved destination's connection test: a local path that doesn't
-    // exist fails, as on the daemon.
+    // exist fails, as on the daemon. A Proxmox Backup Server without a
+    // fingerprint has a certificate that is not trusted.
     if (path.endsWith('/storage/test') && method === 'POST') {
       let config = '';
+      if (request.postDataJSON()?.type === 'pbs' && !JSON.parse(request.postDataJSON().config).fingerprint) {
+        return route.fulfill({ json: { success: false, error: MOCK_PBS_UNTRUSTED } });
+      }
       try { config = String(request.postDataJSON()?.config ?? ''); } catch { /* empty body */ }
       return route.fulfill({
         json: config.includes('/nonexistent') ? { success: false, error: 'storage path does not exist' } : { success: true },

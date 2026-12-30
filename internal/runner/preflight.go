@@ -8,8 +8,6 @@ import (
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/deststore"
-	"github.com/tinkerologie/vault/internal/destsupport"
-	"github.com/tinkerologie/vault/internal/storage"
 )
 
 // preflightTimeout caps how long TestConnection is allowed to take during
@@ -27,7 +25,7 @@ var ErrPreflightFailed = errors.New("preflight: destination unreachable")
 var ErrPreflightTimeout = errors.New("preflight: timed out")
 
 // Preflight verifies a destination is reachable before a backup run starts.
-// Constructs a transient adapter, runs TestConnection with a deadline,
+// Opens it for a moment, runs TestConnection with a deadline,
 // and returns an error wrapping either ErrPreflightFailed or
 // ErrPreflightTimeout. On success returns nil.
 func Preflight(ctx context.Context, dest db.StorageDestination) error {
@@ -38,37 +36,37 @@ func preflight(ctx context.Context, dest db.StorageDestination, launch func(func
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	adapter, err := deststore.Open(dest, destsupport.FileStorage)
+	conn, err := deststore.Connect(dest)
 	if err != nil {
-		return fmt.Errorf("%w: adapter construction: %v", ErrPreflightFailed, err)
+		return fmt.Errorf("%w: opening it: %v", ErrPreflightFailed, err)
 	}
-	return preflightAdapter(ctx, adapter, preflightTimeout, launch)
+	return preflightConnection(ctx, conn, preflightTimeout, launch)
 }
 
-func preflightAdapter(ctx context.Context, adapter storage.Adapter, timeout time.Duration, launch func(func())) error {
-	err, returned := probeConnection(ctx, adapter, timeout, launch)
+func preflightConnection(ctx context.Context, conn deststore.Connection, timeout time.Duration, launch func(func())) error {
+	err, returned := probeConnection(ctx, conn, timeout, launch)
 	if !returned {
 		return err
 	}
-	storage.CloseAdapter(adapter)
+	deststore.Close(conn)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrPreflightFailed, err)
 	}
 	return nil
 }
 
-// probeConnection owns the adapter until the caller receives the result.
-// If the wait expires first, the probe closes the adapter when it finishes.
-func probeConnection(ctx context.Context, adapter storage.Adapter, timeout time.Duration, launch func(func())) (err error, returned bool) {
+// probeConnection owns the connection until the caller receives the result.
+// If the wait expires first, the probe closes it when it finishes.
+func probeConnection(ctx context.Context, conn deststore.Connection, timeout time.Duration, launch func(func())) (err error, returned bool) {
 	result := make(chan error)
 	abandoned := make(chan struct{})
 	defer close(abandoned)
 	launch(func() {
-		err := adapter.TestConnection()
+		err := conn.TestConnection()
 		select {
 		case result <- err:
 		case <-abandoned:
-			storage.CloseAdapter(adapter)
+			deststore.Close(conn)
 		}
 	})
 	select {

@@ -83,8 +83,8 @@ test.describe('shared components (#698, #710)', () => {
     await page.locator('main').getByRole('button', { name: /add storage/i }).first().click();
     const group = page.getByRole('dialog').getByRole('group', { name: 'Storage type' });
     const paths = await group.locator('button svg path').evaluateAll((els) => els.map((e) => e.getAttribute('d')));
-    expect(paths).toHaveLength(7);
-    expect(new Set(paths).size).toBe(7);
+    expect(paths).toHaveLength(8);
+    expect(new Set(paths).size).toBe(8);
     const s3 = group.getByRole('button', { name: /^S3/ });
     await s3.click();
     await expect(s3).toHaveAttribute('aria-pressed', 'true');

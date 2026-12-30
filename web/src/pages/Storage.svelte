@@ -789,6 +789,10 @@
               {#if cfg.endpoint}<p class="truncate">Endpoint: {cfg.endpoint}</p>{/if}
             {:else if dest.type === 'gdrive'}
               <p class="truncate">Folder: My Drive/{cfg.base_path || 'Vault'}</p>
+            {:else if dest.type === 'pbs'}
+              <p class="truncate">Server: {cfg.host || '–'}:{cfg.port || 8007}</p>
+              <p class="truncate">Datastore: {cfg.datastore || '–'}</p>
+              {#if cfg.namespace}<p class="truncate">Namespace: {cfg.namespace}</p>{/if}
             {/if}
           </div>
 
@@ -820,11 +824,11 @@
               <div class="space-y-1.5">
                 <div class="flex justify-between">
                   <span class="text-text-muted">
-                    {usage.hasQuota ? 'Used' : 'Used (no quota)'}
+                    {usage.hasQuota ? 'Used' : dest.type === 'pbs' ? 'Space' : 'Used (no quota)'}
                   </span>
                   <span class="font-medium text-text">
                     {#if usage.usedBytes == null}
-                      <span class="font-normal italic text-text-muted">Used space unavailable</span>
+                      <span class="font-normal italic text-text-muted">{dest.type === 'pbs' ? 'Unavailable' : 'Used space unavailable'}</span>
                     {:else}
                       {usage.hasQuota
                         ? `${formatBytes(usage.usedBytes)} / ${formatBytes(usage.totalBytes)}`
@@ -862,7 +866,9 @@
                   <div class="text-text-muted italic">Capacity {formatBytes(usage.totalBytes)}</div>
                 {:else}
                   <div class="text-text-muted italic">
-                    {dest.type === 's3' ? 'Bucket has no protocol-level quota' : 'Quota not reported by server'}
+                    {dest.type === 's3' ? 'Bucket has no protocol-level quota'
+                      : dest.type === 'pbs' && !dest.capacity.error ? 'The server hides it from a token that is limited to a namespace'
+                      : 'Quota not reported by server'}
                   </div>
                 {/if}
                 <div class="flex items-center justify-between text-text-dim">

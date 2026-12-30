@@ -9,7 +9,6 @@ import (
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/deststore"
-	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
@@ -179,19 +178,19 @@ func (r *Runner) checkOneStorage(dest db.StorageDestination, periodic bool) (str
 		log.Printf("runner: health check FAILED for %q (id=%d): %s", dest.Name, dest.ID, logDetail)
 		return "failed", msg
 	}
-	adapter, err := deststore.Open(dest, destsupport.FileStorage)
+	conn, err := deststore.Connect(dest)
 	if err != nil {
 		msg := redactStorageError(err.Error())
-		return fail(msg, "adapter construction: "+msg)
+		return fail(msg, "opening it: "+msg)
 	}
 	// Bound the health check response while retaining ownership of any
 	// probe that is still running when the deadline expires.
-	checkErr, returned := probeConnection(context.Background(), adapter, healthCheckTimeout, r.backgroundWork.Go)
+	checkErr, returned := probeConnection(context.Background(), conn, healthCheckTimeout, r.backgroundWork.Go)
 	if !returned {
 		msg := "health check timed out after " + healthCheckTimeout.String()
 		return fail(msg, msg)
 	}
-	defer storage.CloseAdapter(adapter)
+	defer deststore.Close(conn)
 	if checkErr != nil {
 		msg := redactStorageError(checkErr.Error())
 		return fail(msg, msg)
@@ -207,7 +206,7 @@ func (r *Runner) checkOneStorage(dest db.StorageDestination, periodic bool) (str
 	// Capacity probe runs ONLY when TestConnection succeeded. Failures
 	// here NEVER flip the health verdict — capacity is informational.
 	// Uses its own 60s ceiling so a slow probe doesn't extend the sweep.
-	capacity, capErr := r.probeCapacity(context.Background(), dest, adapter)
+	capacity, capErr := r.probeCapacity(context.Background(), dest, conn)
 
 	// Sample free/total for capacity trajectory detection, reusing the
 	// capacity the probe above already fetched rather than re-probing the
