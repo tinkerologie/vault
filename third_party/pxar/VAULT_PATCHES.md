@@ -22,7 +22,10 @@ files. `.pre-commit-config.yaml`, `gosec` (Makefile) and CodeQL skip
 - From `datastore`: `blob.go`, `crypt.go`, `dynamic_index.go`, `format.go`,
   `index.go` and `manifest.go`, with their tests.
 
-`accessor` reads single entries of an archive. File browsing (#1120) needs it.
+`accessor` reads single entries of an archive. Only the upstream tests need it.
+Vault lists an archive with one pass of `decoder` (#1120), because `accessor`
+reads the metadata of a whole folder to find one entry in it: 56 chunk downloads
+for one of a million files, against 26 for the list of all of them.
 
 ## What is left out, and why
 
@@ -60,7 +63,17 @@ manifest`.
 A damaged or hostile server could send a small blob that expands to many
 gigabytes. The decoder now stops at the largest legal blob, 128 MiB.
 
-## Patch 3: signature of the downloaded manifest
+## Patch 3: a limit for the metadata of one entry
+
+- **Vault issue:** tinkerologie/vault#1120
+- **File:** `decoder/decoder.go`
+- **Test:** `decoder/vault_patches_test.go` (`TestEntryContentIsLimited`)
+
+An archive can give one entry attributes without end, or announce a prelude of
+any size, and the decoder keeps both in memory. It now stops at 64 MiB for one
+entry.
+
+## Patch 4: signature of the downloaded manifest
 
 - **Vault issue:** tinkerologie/vault#1126
 - **File:** `datastore/crypt.go`

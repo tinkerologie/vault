@@ -64,7 +64,7 @@ func TestDecodeBlobRefusesExpansionPastTheLimit(t *testing.T) {
 	}
 }
 
-// Patch 3: the signature covers the text as it was downloaded, and the result
+// Patch 4: the signature covers the text as it was downloaded, and the result
 // holds only what was signed.
 func TestVerifyManifest(t *testing.T) {
 	cc, err := NewCryptConfig([32]byte{1})

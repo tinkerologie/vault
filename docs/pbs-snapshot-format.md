@@ -37,6 +37,11 @@ run log has a warning when PBS holds a newer snapshot than the database knows.
 | `vault-manifest.json.blob` | What the snapshot holds. See below                    |
 | `index.json.blob`          | The own manifest of PBS                               |
 
+A snapshot of a run that was cancelled, or in which an item failed, can also hold
+index files of the interrupted item, because PBS refuses to finish a snapshot with
+an open index. Such an archive is not complete. Only the items that
+`vault-manifest.json.blob` lists can be restored.
+
 The archive name is `<item type>-<item name>`. Characters outside
 `A-Z a-z 0-9 . _ -` become `_`, and the name is cut to 64 characters. Eight
 hexadecimal digits of the SHA-256 of the item name follow when that changed the
@@ -75,6 +80,18 @@ A restore makes the staged files again, with each folder as an uncompressed tar.
 The engine then restores them as from any other Destination, with the same checks
 of paths and links. Staging refuses hard links, special files, links in the root,
 and two entries for one staged file.
+
+### Reading a part of an archive
+
+`<archive>.mpxar.didx` lists every file, with the place of its contents in
+`<archive>.ppxar.didx`. The file picker reads only the first. A restore of some
+files reads the first, and those chunks of the second that hold these files and
+the files in the root of the archive. An archive in the older PXAR v1 format
+(`<archive>.pxar.didx`), which Vault does not write, has both in one stream, so
+listing it reads everything.
+
+A Restore Request binds the checksums that the index of PBS has for both files. If
+the snapshot has other content later, the approval is not valid any more.
 
 ## `vault-manifest.json.blob`
 

@@ -30,7 +30,7 @@ func TestMCPRefusesAnEncryptedJobWithoutAKeyfile(t *testing.T) {
 		}
 	}
 	job := func(name, encryption string) map[string]any {
-		return map[string]any{"name": name, "storage_dest_id": id, "encryption": encryption, "items": []map[string]any{
+		return map[string]any{"name": name, "storage_dest_id": id, "schedule": "", "encryption": encryption, "items": []map[string]any{
 			{"item_type": "folder", "item_name": "docs", "item_id": "docs", "settings": `{"path":"/mnt/user/docs"}`},
 		}}
 	}

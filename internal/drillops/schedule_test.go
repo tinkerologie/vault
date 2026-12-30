@@ -493,3 +493,41 @@ func TestScheduledDrillDisabledAtStartIsQuiet(t *testing.T) {
 		t.Fatalf("activity = %+v", activity(t, d))
 	}
 }
+
+// A PBS Destination has no Restore Drills: the drill tests the copy on another
+// Destination, and says so (#1127).
+func TestScheduledDrillPassesOverPBS(t *testing.T) {
+	d := openDB(t)
+	job, _ := scheduledJob(t, d, "dbs", true)
+	pbsID, err := d.CreateStorageDestination(db.StorageDestination{Name: "Backup Server", Type: "pbs", Config: "{}"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID, err := d.CreateJobRun(db.JobRun{JobID: job.ID, Status: "completed", RunType: "backup"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	point := func(dest int64) int64 {
+		id, err := d.CreateRestorePoint(db.RestorePoint{JobRunID: runID, JobID: job.ID, StorageDestID: dest, BackupType: "full", StoragePath: "x"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	want := point(job.StorageDestID)
+	point(pbsID)
+	job.StorageDestID = pbsID // PBS is the Primary Destination, so its point leads
+	if err := d.UpdateJob(job); err != nil {
+		t.Fatal(err)
+	}
+	drills := &fakeDrills{}
+	s, _ := newTestSchedule(t, d, drills, Options{MaxJitter: time.Minute})
+	s.Trigger(job.ID)
+	s.Wait()
+	if reqs := drills.requests(); len(reqs) != 1 || reqs[0].RestorePoint.ID != want {
+		t.Fatalf("requests = %+v, want Restore Point %d", reqs, want)
+	}
+	if !hasActivity(t, d, "info", `"Backup Server" does not support Restore Drills`) {
+		t.Errorf("activity = %+v", activity(t, d))
+	}
+}

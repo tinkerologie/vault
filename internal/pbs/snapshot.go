@@ -29,6 +29,10 @@ import (
 // maxEncodedBlob is the largest blob with the largest header.
 const maxEncodedBlob = datastore.MaxBlobSize + datastore.EncryptedBlobHeaderSize
 
+// maxPath bounds a path in an archive. Linux programs open paths up to 4096 bytes.
+// Folders nested without end would make each path longer than the one before.
+const maxPath = 64 << 10
+
 // Snapshot is a session that reads one snapshot. It is safe for concurrent use.
 type Snapshot struct {
 	conn  *session
@@ -227,9 +231,13 @@ func (s *Snapshot) openIndex(ctx context.Context, file string) (*index, error) {
 // Archive is one folder tree in a snapshot.
 type Archive struct {
 	s *Snapshot
-	// main holds the entries. In PXAR v1 it also holds the file contents, and
-	// payload is nil. In v2 the contents are in payload.
-	main, payload *index
+	// main holds the entries. In PXAR v1 it also holds the file contents. In v2
+	// they are in payload, which is the name of another index.
+	main    *index
+	payload string
+
+	mu           sync.Mutex
+	payloadIndex *index // once it is needed
 }
 
 // OpenArchive finds a PXAR archive of version 2 or 1. A missing archive is
@@ -244,10 +252,51 @@ func (s *Snapshot) OpenArchive(ctx context.Context, name string) (*Archive, erro
 	if a.main, err = s.openIndex(ctx, name+metaSuffix); err != nil {
 		return nil, err
 	}
-	if a.payload, err = s.openIndex(ctx, name+payloadSuffix); err != nil {
+	a.payload = name + payloadSuffix
+	if _, _, err := s.lookup(a.payload); err != nil {
 		return nil, err
 	}
 	return a, nil
+}
+
+// ArchiveFile is one of the files in a snapshot that make up an archive.
+type ArchiveFile struct {
+	Name     string
+	Size     int64
+	Checksum string // SHA-256 that covers the content, in hexadecimal digits
+}
+
+// ArchiveFiles returns the files of an archive, as the PBS manifest lists them.
+// Two archives with equal files have the same content. It downloads nothing. A
+// missing archive is fs.ErrNotExist.
+func (s *Snapshot) ArchiveFiles(name string) ([]ArchiveFile, error) {
+	parts := []string{name + v1Suffix}
+	if _, v2 := s.files[name+metaSuffix]; v2 {
+		parts = []string{name + metaSuffix, name + payloadSuffix}
+	}
+	files := make([]ArchiveFile, len(parts))
+	for i, part := range parts {
+		info, _, err := s.lookup(part)
+		if err != nil {
+			return nil, err
+		}
+		files[i] = ArchiveFile{Name: part, Size: int64(min(info.Size, math.MaxInt64)), Checksum: info.CSum} // #nosec G115 -- bounded by min
+	}
+	return files, nil
+}
+
+// contents opens the stream with the file contents of a v2 archive.
+func (a *Archive) contents(ctx context.Context) (*chunkReader, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.payloadIndex == nil {
+		idx, err := a.s.openIndex(ctx, a.payload)
+		if err != nil {
+			return nil, err
+		}
+		a.payloadIndex = idx
+	}
+	return newChunkReader(ctx, a.s, a.payloadIndex), nil
 }
 
 // Walk calls fn for each entry: the root first, and each folder before its
@@ -257,14 +306,21 @@ func (s *Snapshot) OpenArchive(ctx context.Context, name string) (*Archive, erro
 // Paths and hard link targets are safe to join to a folder. Symbolic link
 // targets are not checked.
 func (a *Archive) Walk(ctx context.Context, fn func(e Entry, content io.Reader) error) error {
+	return a.walk(ctx, false, fn)
+}
+
+// WalkSome is Walk for a caller that reads few of the files or none. It does not
+// download contents beyond the end of a file that fn reads.
+func (a *Archive) WalkSome(ctx context.Context, fn func(e Entry, content io.Reader) error) error {
+	return a.walk(ctx, true, fn)
+}
+
+func (a *Archive) walk(ctx context.Context, some bool, fn func(e Entry, content io.Reader) error) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	main := newChunkReader(ctx, a.s, a.main)
 	dec := decoder.NewDecoder(bufio.NewReaderSize(io.NewSectionReader(main, 0, main.size()), 64<<10), nil)
-	var payload *chunkReader
-	if a.payload != nil {
-		payload = newChunkReader(ctx, a.s, a.payload)
-	}
+	payload := &payloadStream{open: func() (*chunkReader, error) { return a.contents(ctx) }, some: some}
 	for {
 		raw, err := dec.Next()
 		if errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
@@ -289,10 +345,10 @@ func (a *Archive) Walk(ctx context.Context, fn func(e Entry, content io.Reader) 
 			switch {
 			case inline != nil:
 				content = &exactReader{r: inline, left: e.Size}
-			case payload == nil:
+			case a.payload == "":
 				return fmt.Errorf("the archive has no content for %q", e.Path)
 			default:
-				content = &exactReader{r: &payloadFile{src: payload, at: raw.PayloadOffset, size: raw.FileSize}, left: e.Size}
+				content = &exactReader{r: &payloadFile{stream: payload, at: raw.PayloadOffset, size: raw.FileSize}, left: e.Size}
 			}
 		}
 		if err := fn(e, content); err != nil {
@@ -302,6 +358,9 @@ func (a *Archive) Walk(ctx context.Context, fn func(e Entry, content io.Reader) 
 }
 
 func entryFrom(raw *pxar.Entry) (Entry, error) {
+	if len(raw.Path) > maxPath {
+		return Entry{}, fmt.Errorf("the archive has a path of more than %d bytes", maxPath)
+	}
 	e := Entry{Path: strings.TrimPrefix(raw.Path, "/")}
 	if e.Path == "" {
 		e.Path = "."
@@ -363,28 +422,47 @@ func (x *exactReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// payloadStream is the v2 payload stream of one walk. Nothing of it is
+// downloaded before the first read.
+type payloadStream struct {
+	open func() (*chunkReader, error)
+	src  *chunkReader
+	some bool // see WalkSome
+}
+
 // payloadFile reads one file from a v2 payload stream, on the first Read.
 type payloadFile struct {
-	src      *chunkReader
+	stream   *payloadStream
 	at, size uint64
 	r        io.Reader
 }
 
 func (f *payloadFile) Read(p []byte) (int, error) {
 	if f.r == nil {
+		if f.stream.src == nil {
+			src, err := f.stream.open()
+			if err != nil {
+				return 0, err
+			}
+			f.stream.src = src
+		}
+		src := f.stream.src
 		var head [format.HeaderSize]byte
-		total := uint64(f.src.size())
+		total := uint64(src.size())
 		if f.at > total || total-f.at < format.HeaderSize || total-f.at-format.HeaderSize < f.size {
 			return 0, errors.New("the archive points past the end of its contents")
 		}
-		if _, err := f.src.ReadAt(head[:], int64(f.at)); err != nil {
+		if f.stream.some {
+			src.stopAfter(f.at + format.HeaderSize + f.size - 1)
+		}
+		if _, err := src.ReadAt(head[:], int64(f.at)); err != nil {
 			return 0, err
 		}
 		h := format.Header{Type: binary.LittleEndian.Uint64(head[:8]), Size: binary.LittleEndian.Uint64(head[8:])}
 		if h.Type != format.PXARPayload || h.ContentSize() != f.size {
 			return 0, errors.New("the archive contents do not match its entries")
 		}
-		f.r = io.NewSectionReader(f.src, int64(f.at)+format.HeaderSize, int64(f.size))
+		f.r = io.NewSectionReader(src, int64(f.at)+format.HeaderSize, int64(f.size))
 	}
 	return f.r.Read(p)
 }
@@ -402,6 +480,7 @@ type chunkReader struct {
 
 	mu     sync.Mutex
 	last   int
+	end    int             // no read ahead from this chunk on
 	recent []*fetchedChunk // most recently used last
 }
 
@@ -413,7 +492,17 @@ type fetchedChunk struct {
 }
 
 func newChunkReader(ctx context.Context, s *Snapshot, idx *index) *chunkReader {
-	return &chunkReader{ctx: ctx, s: s, idx: idx, last: -1}
+	return &chunkReader{ctx: ctx, s: s, idx: idx, last: -1, end: idx.Count()}
+}
+
+// stopAfter ends the read ahead with the chunk that holds the byte at off.
+func (r *chunkReader) stopAfter(off uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.end = r.idx.Count()
+	if i, ok := r.idx.ChunkFromOffset(off); ok {
+		r.end = i + 1
+	}
 }
 
 func (r *chunkReader) size() int64 { return int64(r.idx.IndexBytes()) }
@@ -440,7 +529,7 @@ func (r *chunkReader) chunk(i int) ([]byte, error) {
 	r.mu.Lock()
 	want := r.use(i)
 	if i == r.last+1 || i == r.last {
-		for next := i + 1; next <= i+readAhead && next < r.idx.Count(); next++ {
+		for next := i + 1; next <= i+readAhead && next < r.end; next++ {
 			r.use(next)
 		}
 	}

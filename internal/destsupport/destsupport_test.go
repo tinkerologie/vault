@@ -74,8 +74,10 @@ func TestPBSSupports(t *testing.T) {
 	}
 	supported := map[destsupport.Action]bool{
 		destsupport.Primary:           true,
+		destsupport.Secondary:         true,
 		destsupport.BackupFolders:     true,
 		destsupport.Restore:           true,
+		destsupport.Browse:            true,
 		destsupport.KeyfileEncryption: true,
 	}
 	for _, dedup := range []bool{false, true} {
