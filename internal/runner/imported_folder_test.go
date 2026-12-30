@@ -2,6 +2,7 @@ package runner
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -94,7 +95,7 @@ func TestFolderOfAnOwnBackupKeepsItsLocation(t *testing.T) {
 			t.Errorf("%s: %v", path, err)
 		}
 	}
-	if err := r.checkBootDriveRoot(db.RestorePoint{JobID: jobID, SourceID: 1}, "/boot/config/plugins/zz", "folder", ""); err == nil || !strings.Contains(err.Error(), flash.ErrBootOverwrite.Error()) {
+	if err := r.checkBootDriveRoot(db.RestorePoint{JobID: jobID, SourceID: 1}, "/boot/config/plugins/zz", "folder", ""); !errors.Is(err, flash.ErrBootOverwrite) || strings.Contains(err.Error(), "Flash Drive") {
 		t.Errorf("replica: %v", err)
 	}
 }
