@@ -27,11 +27,15 @@ const POINT = {
   metadata: JSON.stringify({ item_types: { docs: 'folder' }, item_sizes: { docs: 1024 }, item_manifests: { docs: 'ab'.repeat(32) } }),
 }
 
-async function mount() {
-  render(RestoreWizard, { jobs: [{ id: 1, name: 'Test Job', encryption: 'none', items: [DOCS], historical_items: [] }], initialJobId: 1 })
+async function choosePoint() {
+  render(RestoreWizard, { jobs: [{ id: 1, name: 'Test Job', storage_dest_id: 4, encryption: 'none', items: [DOCS], historical_items: [] }], initialJobId: 1 })
   await fireEvent.click(await screen.findByRole('button', { name: /^Next/ }))
   const points = await screen.findAllByRole('button', { pressed: false })
   await fireEvent.click(points.find((b) => b.getAttribute('aria-describedby')?.includes('-rp-7')))
+}
+
+async function mount() {
+  await choosePoint()
   await fireEvent.click(await screen.findByRole('button', { name: 'Mount as Filesystem' }))
 }
 
@@ -56,5 +60,17 @@ describe('RestoreWizard mount', () => {
     await mount()
     expect(await screen.findByText('Backup mounted read-only')).toBeTruthy()
     expect(screen.queryByTestId('mount-warning')).toBeNull()
+  })
+})
+
+// Vault cannot list the files of a backup on Proxmox Backup Server yet (#1119).
+describe('RestoreWizard with a Destination that cannot be browsed', () => {
+  it('offers the whole folder only', async () => {
+    api.getRestorePoints.mockResolvedValue([POINT])
+    api.listStorage.mockResolvedValueOnce([{ id: 4, name: 'Backup Server', type: 'pbs', supports: { restore: true, browse: false, mount: false } }])
+    await choosePoint()
+    expect(await screen.findByText('Restored in full')).toBeTruthy()
+    expect(screen.queryByText('Click to browse contents')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Mount as Filesystem' })).toBeNull()
   })
 })

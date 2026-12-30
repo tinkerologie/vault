@@ -95,7 +95,10 @@ func (r *Runner) pruneStaleDestination(ctx context.Context, jobID, runID, destID
 		skip(name, "the Destination is read-only")
 		return
 	case !probed.Supports(destsupport.DeleteBackups):
-		skip(name, probed.Check(destsupport.DeleteBackups).Error())
+		// Nothing to correct, so no warning after every run.
+		r.runLog(runID, runLogLevelInfo,
+			fmt.Sprintf("Vault does not delete backups on %s, which still holds Restore Points of this Job", name),
+			map[string]any{"storage_dest_id": destID})
 		return
 	case !probed.HealthCheckOnDemand && (r.breaker.IsOpen(probed) || probed.LastHealthCheckStatus == "failed"):
 		// An on-demand Destination's last check is from whenever it was

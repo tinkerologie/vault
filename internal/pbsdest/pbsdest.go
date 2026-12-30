@@ -133,6 +133,15 @@ type connectionError struct {
 func (e *connectionError) Error() string { return e.text }
 func (e *connectionError) Unwrap() error { return e.cause }
 
+// Explain is explain for a backup or a restore, where an error can also come from
+// the files themselves. What it has no text for, it returns as it is.
+func (d *Destination) Explain(err error) error {
+	if _, cert := errors.AsType[*pbs.CertificateError](err); cert || d.known(err) {
+		return d.explain(err)
+	}
+	return err
+}
+
 // explain adds the remedy to an error of the client. It returns nil for nil.
 func (d *Destination) explain(err error) error {
 	say := func(format string, args ...any) error {
@@ -158,6 +167,10 @@ func (d *Destination) explain(err error) error {
 		return say("The namespace %q does not exist in the datastore %q. Create it in Proxmox Backup Server, or correct the name. Vault does not create namespaces.", d.Namespace, d.datastore)
 	case errors.Is(err, pbs.ErrPermission):
 		return say("Proxmox Backup Server denied access to the %s. Either it does not exist, or the API token has no rights on it. Check the name, and give the token and its user the role DatastorePowerUser there.", d.place())
+	case errors.Is(err, pbs.ErrOwner):
+		return say("The Backup Group belongs to another login of Proxmox Backup Server, so this API token cannot use it. Change the owner of the group to this token in Proxmox Backup Server (Datastore, Content, Change Owner), or enter the token that made the earlier backups in the Destination.")
+	case errors.Is(err, pbs.ErrSnapshotMissing):
+		return say("The snapshot no longer exists on Proxmox Backup Server. It was pruned or deleted there, or the Destination now names another server, datastore or namespace.")
 	default:
 		return say("Could not connect to %s. Check the host and port, and that Proxmox Backup Server is running: %v", d.addr, err)
 	}
@@ -165,7 +178,7 @@ func (d *Destination) explain(err error) error {
 
 // known reports whether explain has a text for the refusal err.
 func (d *Destination) known(err error) bool {
-	for _, cause := range []error{pbs.ErrLogin, pbs.ErrDatastoreMissing, pbs.ErrNamespaceMissing, pbs.ErrPermission} {
+	for _, cause := range []error{pbs.ErrLogin, pbs.ErrDatastoreMissing, pbs.ErrNamespaceMissing, pbs.ErrPermission, pbs.ErrOwner, pbs.ErrSnapshotMissing} {
 		if errors.Is(err, cause) {
 			return true
 		}

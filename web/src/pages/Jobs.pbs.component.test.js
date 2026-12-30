@@ -1,0 +1,95 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { render, screen, fireEvent, waitFor } from '@testing-library/svelte'
+
+vi.mock('../lib/router.svelte.js', () => ({
+  getRawHash: () => '#/jobs',
+  navigate: vi.fn(),
+}))
+
+vi.mock('../lib/ws.svelte.js', () => ({
+  onWsMessage: () => () => {},
+}))
+
+vi.mock('../lib/anomalies.svelte.js', () => ({
+  onBaselineUpdated: () => () => {},
+  getAnomalyCounts: () => ({ critical: 0, warning: 0, info: 0 }),
+  formatAnomalyTooltip: () => '',
+}))
+
+vi.mock('../lib/settings.svelte.js', () => ({
+  getAnomalyEnabled: () => false,
+}))
+
+vi.mock('../lib/api.js', () => ({
+  api: {
+    listJobs: vi.fn(),
+    listStorage: vi.fn(),
+    getNextRuns: vi.fn(),
+    getRunnerStatus: vi.fn(),
+    getJob: vi.fn(),
+    createJob: vi.fn(),
+    updateJob: vi.fn(),
+    getStaleItems: vi.fn(async () => []),
+    listContainers: vi.fn(async () => ({ items: [{ name: 'plex', id: 'plex', settings: '{}' }], available: true })),
+    listVMs: vi.fn(async () => ({ items: [], available: true })),
+    listFolders: vi.fn(async () => ({ items: [], available: true })),
+    listPlugins: vi.fn(async () => ({ items: [], available: true })),
+    listZFSDatasets: vi.fn(async () => ({ items: [], available: true })),
+    listNotificationChannels: vi.fn(async () => []),
+    getJobDeadMansSwitch: vi.fn(async () => null),
+    previewSchedule: vi.fn(async () => ({ runs: [] })),
+    getAppdataPath: vi.fn(async () => ({ path: '/mnt/user/appdata', default: '/mnt/user/appdata', snapshot_filesystem: '' })),
+    getFlashPreset: vi.fn(async () => ({ logs_pattern: 'logs', safety_exclusions: [] })),
+  },
+  isReplicaMode: () => false,
+}))
+
+import { api } from '../lib/api.js'
+import Jobs from './Jobs.svelte'
+
+// Vault neither deletes nor verifies backups on a PBS Destination, and has no
+// Backup Chains there (#1119).
+const only = (...actions) => Object.fromEntries(
+  ['primary', 'backup_folder', 'restore', 'incremental', 'delete_backups', 'verification', 'encryption', 'restore_drills'].map((a) => [a, actions.includes(a)]))
+const local = { id: 10, name: 'Local', type: 'local', read_only: false, dedup_enabled: false }
+const pbs = { id: 11, name: 'Backup Server', type: 'pbs', read_only: false, dedup_enabled: false, supports: only('primary', 'backup_folder', 'restore') }
+const job = {
+  id: 1, name: 'Documents', job_kind: 'standard', enabled: true, schedule: '0 2 * * *',
+  storage_dest_id: 10, secondary_destinations: [], compression: 'zstd', backup_type_chain: 'incremental',
+  retention_count: 7, retention_days: 0, encryption: 'none', verify_backup: true,
+  items: [{ item_type: 'folder', item_name: 'docs', item_id: '/mnt/user/docs', settings: '{"path":"/mnt/user/docs"}' }],
+}
+
+function review(name) {
+  return screen.getAllByText(name, { selector: 'span' })[0].nextElementSibling.textContent.trim()
+}
+
+describe('Jobs page with a PBS Destination (#1119)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    localStorage.clear()
+    api.listStorage.mockResolvedValue([local, pbs])
+    api.listJobs.mockResolvedValue([job])
+    api.getNextRuns.mockResolvedValue({})
+    api.getRunnerStatus.mockResolvedValue({ active: false, queue: [] })
+    api.updateJob.mockResolvedValue({ id: 1 })
+  })
+
+  it('says who manages retention, and saves full backups', async () => {
+    api.getJob.mockResolvedValueOnce({ job, items: job.items })
+    render(Jobs)
+    await fireEvent.click(await screen.findByRole('button', { name: 'Edit job: Documents' }))
+    const storage = await screen.findByLabelText('Storage Destination')
+    expect(screen.queryByText(/Proxmox Backup Server manages the retention/)).toBeNull()
+    expect(review('Retention')).toBe('Last 7 · No age limit')
+
+    await fireEvent.change(storage, { target: { value: '11' } })
+    await waitFor(() => expect(screen.getAllByText(/Vault does not delete backups on Backup Server.*Proxmox Backup Server manages the retention/)).toHaveLength(2))
+    expect(review('Retention')).toBe('Managed by Backup Server')
+    expect(review('Verification')).toBe('Disabled')
+    expect(screen.getByText(/does not apply to Backup Server/)).toBeTruthy()
+    await fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    await waitFor(() => expect(api.updateJob).toHaveBeenCalled())
+    expect(api.updateJob.mock.calls[0][1]).toMatchObject({ storage_dest_id: 11, backup_type_chain: 'full' })
+  })
+})

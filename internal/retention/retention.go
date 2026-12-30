@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/destsupport"
 )
 
 // Policy is one Retention Policy. Long-term buckets, when any is set, apply
@@ -102,7 +103,7 @@ func New(ctx context.Context, dests Destinations, job db.Job, points []db.Restor
 		if err != nil && !errors.Is(err, db.ErrNotFound) {
 			return Evaluation{}, fmt.Errorf("read storage destination %d: %w", destID, err)
 		}
-		untouched[destID] = err != nil || dest.IsReadOnlyLegacy()
+		untouched[destID] = err != nil || dest.IsReadOnlyLegacy() || !dest.Supports(destsupport.DeleteBackups)
 	}
 	return newEvaluation(job, points, untouched, time.Now(), time.Local), nil
 }

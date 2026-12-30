@@ -3825,7 +3825,8 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 		}
 		return nil
 	}
-	if !chunked {
+	// A PBS snapshot is complete or it is gone. Opening it tells.
+	if _, onPBS, _ := restorePoint.PBSSnapshot(); !chunked && !onPBS {
 		found, err := r.checkStoredFiles(ctx, []db.RestorePoint{restorePoint}, itemName, itemType, passphrase, filePaths)
 		if err != nil {
 			return err
@@ -4871,6 +4872,9 @@ func (r *Runner) stageRestorePointItem(ctx context.Context, restorePoint db.Rest
 		return fmt.Errorf("getting storage destination: %w", err)
 	}
 
+	if isPBS(dest) {
+		return r.stagePBSItem(ctx, dest, restorePoint, itemName, tmpDir, phaseStart, phaseEnd, reporter)
+	}
 	return r.stageRestorePointItemFrom(ctx, job, dest, restorePoint, itemName, tmpDir, passphrase, phaseStart, phaseEnd, reporter, nil)
 }
 

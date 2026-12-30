@@ -347,7 +347,7 @@ test.describe('Proxmox Backup Server (#1118)', () => {
     await expect(page.getByRole('dialog').getByRole('radio', { name: /Delete Vault backup files/ })).toBeDisabled();
   });
 
-  test('a Job cannot select it, and the editor says why', async ({ page }) => {
+  test('a container Job cannot select it, and the editor says why', async ({ page }) => {
     await setupVaultMockApi(page, { storage: [...createInitialMockStorage(), server] });
     await page.goto('/#/jobs');
     await page.getByRole('button', { name: /(create|new|add) job/i }).first().click();
@@ -356,7 +356,22 @@ test.describe('Proxmox Backup Server (#1118)', () => {
     await page.getByRole('button', { name: 'Next', exact: true }).click();
     const option = page.locator('#storage option', { hasText: 'Backup Server' });
     await expect(option).toBeDisabled();
-    await expect(option).toContainText('does not support being a Primary Destination');
+    await expect(option).toContainText('does not support container backups');
+  });
+
+  test('a folder Job can use it, and the editor says who manages retention (#1119)', async ({ page }) => {
+    const job = {
+      id: 1, name: 'Documents', schedule: '0 2 * * *', storage_dest_id: 1, retention_count: 7,
+      items: [{ item_type: 'folder', item_name: 'docs', item_id: '/mnt/user/docs', settings: '{"path":"/mnt/user/docs"}' }],
+    };
+    await setupVaultMockApi(page, { storage: [...createInitialMockStorage(), server], jobs: [job] });
+    await page.goto('/#/jobs');
+    await page.getByRole('button', { name: 'Edit job: Documents' }).click();
+    await expect(page.locator('#storage option', { hasText: 'Backup Server' })).toBeEnabled();
+    await page.locator('#storage').selectOption('9');
+    await page.locator('summary', { hasText: 'Retention Policy' }).click();
+    await expect(page.getByText(/Vault does not delete backups on Backup Server/).first()).toBeVisible();
+    await expect(page.getByText('Managed by Backup Server')).toBeVisible();
   });
 
   test('adding it as the first destination of a new Job says that the Job cannot use it', async ({ page }) => {
@@ -375,7 +390,7 @@ test.describe('Proxmox Backup Server (#1118)', () => {
     await dialog.getByLabel('API token ID').fill('vault@pbs!unraid');
     await dialog.getByLabel('API token secret', { exact: true }).fill('mock');
     await dialog.locator('button[type="submit"]').click();
-    await expect(page.getByText(/this job cannot use it: it does not support being a Primary Destination/)).toBeVisible();
+    await expect(page.getByText(/this job cannot use it: it does not support container backups/)).toBeVisible();
     await expect(page.locator('#storage')).toHaveValue('0');
   });
 });

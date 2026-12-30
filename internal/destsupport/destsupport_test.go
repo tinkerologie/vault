@@ -64,15 +64,20 @@ func TestUnknownTypeSupportsNothing(t *testing.T) {
 	}
 }
 
-// Later tickets of #1093 switch the actions on, one line in the table each.
-func TestPBSSupportsNothingYet(t *testing.T) {
+// The tickets of #1093 switch the actions on, one line here and in the table each.
+func TestPBSSupports(t *testing.T) {
 	if !destsupport.Known("pbs") {
 		t.Fatal("pbs is not in the table")
 	}
+	supported := map[destsupport.Action]bool{
+		destsupport.Primary:       true,
+		destsupport.BackupFolders: true,
+		destsupport.Restore:       true,
+	}
 	for _, dedup := range []bool{false, true} {
 		for a, got := range destsupport.All("pbs", dedup) {
-			if got {
-				t.Errorf("pbs (dedup %v) supports %s", dedup, a)
+			if want := supported[a] && !dedup; got != want {
+				t.Errorf("pbs (dedup %v) supports %s = %v", dedup, a, got)
 			}
 		}
 	}

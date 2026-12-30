@@ -510,11 +510,22 @@ func (s *Syncer) syncJob(
 		return 0, 0, fmt.Errorf("list remote restore points: %w", err)
 	}
 	remoteRPs := make([]RemoteRestorePoint, 0, len(rawRemoteRPs))
+	onPBS := 0
 	for _, rrp := range rawRemoteRPs {
 		if rrp.LegacySource != "" || rrp.LegacySetID != 0 {
 			continue
 		}
+		// A snapshot on Proxmox Backup Server has no files that the peer could
+		// send. PBS has its own sync jobs for a second copy (ADR 0023).
+		if _, found, _ := (db.RestorePoint{Metadata: rrp.Metadata}).PBSSnapshot(); found {
+			onPBS++
+			continue
+		}
 		remoteRPs = append(remoteRPs, rrp)
+	}
+
+	if onPBS > 0 {
+		log.Printf("replication: %d restore point(s) of job %q from %q are on Proxmox Backup Server and are not copied", onPBS, rj.Name, src.Name)
 	}
 
 	// Get local restore points for comparison.

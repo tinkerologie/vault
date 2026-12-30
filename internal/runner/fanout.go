@@ -78,6 +78,8 @@ type fanoutTarget struct {
 	// delivery is what this Destination has received so far; nil until
 	// its first delivery (#956).
 	delivery *fanoutDelivery
+	// pbs is the run's snapshot on a PBS Destination; nil until its first item.
+	pbs *pbsDelivery
 }
 
 func (t *fanoutTarget) healthy() bool {
@@ -395,6 +397,10 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 
 	timestamp := time.Now().Format("2006-01-02_150405")
 	for _, t := range healthy {
+		if isPBS(t.dest) {
+			defer func() { t.pbs.close() }()
+			continue // a snapshot, not a folder of files
+		}
 		t.basePath = uniqueRunPath(t.dest, fmt.Sprintf("%s/%s", job.Name, timestamp), runID)
 	}
 
@@ -554,6 +560,7 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 	// deletion cannot race the writes; it is released before retention.
 	// item_backup_done is sent for each item as soon as every Destination
 	// has finished it.
+	verify := r.effectiveVerify(runID, job, healthy)
 	releaseDestHolds := func() {}
 	if hold, holdErr := r.holdFanoutDestinations(ctx, runID, healthy); holdErr != nil {
 		// Only a cancel ends the wait (HoldDestinationContext returns ctx's
@@ -564,7 +571,7 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 		releaseDestHolds = func() { once.Do(hold) }
 		defer releaseDestHolds()
 		r.failDeletedTargets(jobID, runID, healthy)
-		p.liveItems = r.newFanoutItemProgress(jobID, runID, itemsToBackUp, job.VerifyBackup, len(healthy), 0)
+		p.liveItems = r.newFanoutItemProgress(jobID, runID, itemsToBackUp, verify, len(healthy), 0)
 		for _, t := range healthy {
 			name := t.dest.Name
 			t.itemFinished = func(key fanoutItemKey, size int64, errMsg string) {
@@ -620,7 +627,7 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 			"status":     "ok",
 			"size_bytes": itemSize,
 		}
-		if job.VerifyBackup {
+		if verify {
 			resEntry["verified"] = true
 		}
 		if skipped := markSkippedFiles(resEntry, c.result); len(skipped) > 0 {
@@ -691,7 +698,7 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 	if ctx.Err() != nil {
 		baseItemResults = dropUndeliveredItems(baseItemResults, wasOK)
 	}
-	r.broadcastFanoutItemsDone(jobID, runID, itemsToBackUp, job.VerifyBackup, baseItemResults, liveItems.sentStatuses())
+	r.broadcastFanoutItemsDone(jobID, runID, itemsToBackUp, verify, baseItemResults, liveItems.sentStatuses())
 
 	// Compute overall run counters & status across all targets.
 	cancelled := ctx.Err() != nil
@@ -1939,7 +1946,12 @@ func (r *Runner) deliverItemsToDest(
 			unchanged bool
 		)
 
-		if t.dest.DedupEnabled && engine.SupportsStagedChunking(c.dbItem.ItemType) {
+		if isPBS(t.dest) {
+			itemSize, itemErr = r.deliverItemToPBS(ctx, job, runID, c, t)
+			if c.result != nil {
+				unchanged, _ = c.result.Meta[engine.MetaUnchanged].(bool)
+			}
+		} else if t.dest.DedupEnabled && engine.SupportsStagedChunking(c.dbItem.ItemType) {
 			var manifestID []byte
 			var verified bool
 			itemSize, manifestID, verified, unchanged, itemErr = r.deliverStagedItemDedup(ctx, runID, c, t, job.VerifyBackup)
@@ -2106,32 +2118,24 @@ func (p *fanoutRun) finishDelivery(ctx context.Context, t *fanoutTarget, timesta
 		} else if t.bt.ParentRP != nil {
 			record.ParentID, record.ParentStoragePath = t.bt.ParentRP.ID, t.bt.ParentRP.StoragePath
 		}
-		rp := record.RestorePoint(job.Name)
-		rp.JobRunID, rp.JobID, rp.StorageDestID, rp.StoragePath = runID, job.ID, t.dest.ID, t.basePath
-		rpID, rpErr := r.db.CreateRestorePoint(rp)
-		if rpErr != nil {
-			log.Printf("runner: failed to create restore point for run %d dest %d: %v", runID, t.dest.ID, rpErr)
-			t.status = "failed"
-			t.errMsg = redactStorageError(fmt.Sprintf("recording restore point: %v", rpErr))
-		} else {
-			t.restorePointID = rpID
-			if rp.ManifestID != nil {
-				if err := r.db.SetRestorePointManifestID(rpID, rp.ManifestID); err != nil {
-					log.Printf("runner: failed to persist manifest_id for rp %d: %v", rpID, err)
+		manifestItems := allItems
+		if ctx.Err() != nil {
+			// A cancelled run's Restore Point holds only the items that
+			// reached this Destination; standalone recovery lists the
+			// manifest's items, so it must not name the others.
+			manifestItems = deliveredJobItems(allItems, t.deliveredItems)
+		}
+		if t.pbs != nil {
+			record.PBS = &t.pbs.snap
+			if err := r.commitPBSSnapshot(ctx, job, manifestItems, runID, record, timestamp, t); err != nil {
+				t.undoDelivery(err)
+				if ctx.Err() == nil {
+					t.status = "failed"
 				}
 			}
-			localDest := t.dest
-			localBase := t.basePath
-			manifestItems := allItems
-			if ctx.Err() != nil {
-				// A cancelled run's Restore Point holds only the items that
-				// reached this Destination; standalone recovery lists the
-				// manifest's items, so it must not name the others.
-				manifestItems = deliveredJobItems(allItems, t.deliveredItems)
-			}
-			r.runFinalizationStep(fmt.Sprintf("manifest-dest-%d", localDest.ID), job.ID, runID, finalizeManifestTimeout, func(stepCtx context.Context) {
-				r.writeManifest(stepCtx, localDest, localBase, job, manifestItems, runID, record, timestamp, encryptPassphrase)
-			})
+		}
+		if t.itemsDone > 0 {
+			p.recordRestorePoint(t, record, manifestItems, timestamp)
 		}
 	}
 
@@ -2157,6 +2161,34 @@ func (p *fanoutRun) finishDelivery(ctx context.Context, t *fanoutTarget, timesta
 			"error":            t.errMsg,
 		})
 	r.removeUndeliveredRunFolder(job, runID, t)
+}
+
+// recordRestorePoint stores the Restore Point of what Destination t received,
+// and its manifest.json. A PBS snapshot has its manifest already.
+func (p *fanoutRun) recordRestorePoint(t *fanoutTarget, record db.RestorePointRecord, items []db.JobItem, timestamp string) {
+	r, job, runID := p.r, p.job, p.runID
+	rp := record.RestorePoint(job.Name)
+	rp.JobRunID, rp.JobID, rp.StorageDestID, rp.StoragePath = runID, job.ID, t.dest.ID, t.basePath
+	rpID, err := r.db.CreateRestorePoint(rp)
+	if err != nil {
+		log.Printf("runner: failed to create restore point for run %d dest %d: %v", runID, t.dest.ID, err)
+		t.status = "failed"
+		t.errMsg = redactStorageError(fmt.Sprintf("recording restore point: %v", err))
+		return
+	}
+	t.restorePointID = rpID
+	if rp.ManifestID != nil {
+		if err := r.db.SetRestorePointManifestID(rpID, rp.ManifestID); err != nil {
+			log.Printf("runner: failed to persist manifest_id for rp %d: %v", rpID, err)
+		}
+	}
+	if t.pbs != nil {
+		return
+	}
+	dest, base := t.dest, t.basePath
+	r.runFinalizationStep(fmt.Sprintf("manifest-dest-%d", dest.ID), job.ID, runID, finalizeManifestTimeout, func(stepCtx context.Context) {
+		r.writeManifest(stepCtx, dest, base, job, items, runID, record, timestamp, p.encryptPassphrase)
+	})
 }
 
 // deliveredJobItems returns the items of items that reached a Destination,

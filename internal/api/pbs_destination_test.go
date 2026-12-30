@@ -30,9 +30,14 @@ func TestPBSDestination(t *testing.T) {
 	pbsDestinationLifecycle(t, srv, "unraid")
 }
 
-// TestLivePBSDestination is the same with a real server. See
-// docs/agents/pbs-testing.md for the variables.
+// TestLivePBSDestination is the same with a real server.
 func TestLivePBSDestination(t *testing.T) {
+	pbsDestinationLifecycle(t, livePBS(t), "")
+}
+
+// livePBS is the server that the variables in docs/agents/pbs-testing.md name.
+func livePBS(t *testing.T) *pbstest.Server {
+	t.Helper()
 	addr := os.Getenv("VAULT_PBS_TEST_ADDR")
 	if addr == "" {
 		t.Skip("VAULT_PBS_TEST_ADDR is not set")
@@ -46,10 +51,10 @@ func TestLivePBSDestination(t *testing.T) {
 		t.Fatal(err)
 	}
 	env := func(name string) string { return os.Getenv("VAULT_PBS_TEST_" + name) }
-	pbsDestinationLifecycle(t, &pbstest.Server{
+	return &pbstest.Server{
 		Host: host, Port: number, Datastore: env("DATASTORE"), Fingerprint: env("FINGERPRINT"),
 		TokenID: env("TOKEN"), TokenSecret: env("SECRET"),
-	}, "")
+	}
 }
 
 func pbsDestinationLifecycle(t *testing.T, pbs *pbstest.Server, namespace string) {

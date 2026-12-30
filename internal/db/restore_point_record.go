@@ -62,6 +62,9 @@ type RestorePointRecord struct {
 	ItemImageDigests map[string]string
 	VMCheckpoints    map[string]string
 	ZFSSnapshots     map[string]string
+	// PBS is the snapshot that holds the backup, on a PBS Destination only. Such
+	// a Restore Point has no files: its storage path is empty.
+	PBS *PBSSnapshot
 }
 
 // RestorePoint returns the row to store. The caller adds the IDs of the run,
@@ -106,6 +109,9 @@ func (r RestorePointRecord) addItemFacts(m map[string]any) {
 	setMap(m, "item_image_digests", r.ItemImageDigests)
 	setMap(m, "vm_checkpoints", r.VMCheckpoints)
 	setMap(m, "zfs_snapshots", r.ZFSSnapshots)
+	if r.PBS != nil {
+		m[pbsKey] = r.PBS
+	}
 }
 
 func setMap[V any](m map[string]any, key string, values map[string]V) {
@@ -149,7 +155,7 @@ func (r RestorePointRecord) Manifest(job Job, items []JobItem, runID int64, time
 		"items_done":                  r.ItemsDone,
 		"items_failed":                r.ItemsFailed,
 		"size_bytes":                  r.SizeBytes,
-		"verified":                    job.VerifyBackup,
+		"verified":                    job.VerifyBackup && r.PBS == nil, // PBS checks its own data
 		"timestamp":                   timestamp,
 		"created_at":                  time.Now().UTC().Format(time.RFC3339),
 	}

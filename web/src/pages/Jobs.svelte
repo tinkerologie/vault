@@ -1279,6 +1279,10 @@
   })
   // What the selected Destinations do not support (#1123).
   let formDestinations = $derived(jobDestinations(form, storageList))
+  // Destinations of the form where Vault deletes or verifies nothing itself.
+  const namesWithout = (action) => formDestinations.filter((d) => !supports(d, action)).map((d) => d.name).join(', ')
+  let noRetentionNames = $derived(namesWithout('delete_backups'))
+  let unverifiedNames = $derived(namesWithout('verification'))
   let destinationProblem = $derived(jobRefusal(form, storageList))
   let numberProblems = $derived(numberErrors(form))
   let settingProblem = $derived(scheduleProblem || Object.values(numberProblems)[0] || '')
@@ -1465,9 +1469,10 @@
   )
 
   // Coerce away an unavailable backup type when the selection only supports full
-  // (e.g. a raw-disk VM was just added while incremental was selected).
+  // (e.g. a raw-disk VM or a Destination without Backup Chains was just chosen
+  // while incremental was selected).
   $effect(() => {
-    if (vmDiskFormatRestriction && form.backup_type_chain !== 'full') {
+    if ((vmDiskFormatRestriction || !anySupports(formDestinations, 'incremental')) && form.backup_type_chain !== 'full') {
       form.backup_type_chain = 'full'
     }
   })
@@ -2352,6 +2357,7 @@
             {@render summaryTip("Retention Policy", "'Keep Last N' retains only the most recent N backups. 'Keep For N Days' removes backups older than N days. Both limits apply – whichever triggers first will prune old backups. Leave a field empty or at 0 for no limit.")}
             <details class="group">
               {@render sectionSummary('retention', 'Retention Policy')}
+              {@render noRetentionNote()}
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 mt-3 pl-6">
                 <div>
                   <label for="retention_count" class="block text-xs font-medium text-text-muted mb-1">Keep Last</label>
@@ -2379,6 +2385,7 @@
             {@render summaryTip("Long-Term Retention (LTR)", "Keep N latest, plus the most recent backup per day/week/month/year. A single backup can fill multiple buckets. If any of these is > 0, the simple Retention Policy above is ignored for this job.")}
             <details class="group">
               {@render sectionSummary('ltr', 'Long-Term Retention (LTR)')}
+              {@render noRetentionNote()}
               <div class="grid grid-cols-2 sm:grid-cols-5 gap-3 mt-3 pl-6">
                 <div>
                   <label for="keep_latest" class="block text-xs font-medium text-text-muted mb-1">Latest</label>
@@ -2450,7 +2457,7 @@
                   />
                   <div>
                     <label for="job-verify-backup" id="verify-backup-label" class="block text-sm text-text">Verify backups after writing</label>
-                    <p id="verify-backup-help" class="text-xs text-text-dim mt-0.5">Reads each file back from storage and validates SHA-256 checksums. Adds a small amount of time but ensures backup integrity.</p>
+                    <p id="verify-backup-help" class="text-xs text-text-dim mt-0.5">Reads each file back from storage and validates SHA-256 checksums. Adds a small amount of time but ensures backup integrity.{#if unverifiedNames} This does not apply to {unverifiedNames}: run a verify job there instead.{/if}</p>
                   </div>
                 </div>
                 {#if verifyCost}
@@ -3125,7 +3132,9 @@
           {/if}
           <div class="flex justify-between">
             <span class="text-text-muted">Retention</span>
-            {#if (form.keep_latest || 0) + (form.keep_daily || 0) + (form.keep_weekly || 0) + (form.keep_monthly || 0) + (form.keep_yearly || 0) > 0}
+            {#if formDestinations.length > 0 && !anySupports(formDestinations, 'delete_backups')}
+              <span class="text-text">Managed by {noRetentionNames}</span>
+            {:else if (form.keep_latest || 0) + (form.keep_daily || 0) + (form.keep_weekly || 0) + (form.keep_monthly || 0) + (form.keep_yearly || 0) > 0}
               <span class="text-text">
                 LTR: {form.keep_latest || 0} latest / {form.keep_daily || 0} daily / {form.keep_weekly || 0} weekly / {form.keep_monthly || 0} monthly / {form.keep_yearly || 0} yearly
               </span>
@@ -3135,7 +3144,7 @@
           </div>
           <div class="flex justify-between">
             <span class="text-text-muted">Verification</span>
-            <span class="text-text">{form.verify_backup ? 'Enabled' : 'Disabled'}</span>
+            <span class="text-text">{form.verify_backup && anySupports(formDestinations, 'verification') ? 'Enabled' : 'Disabled'}</span>
           </div>
           {#if form.pre_script || form.post_script}
             <div class="flex justify-between">
@@ -3327,6 +3336,12 @@
   {@const problems = fields.map((f) => numberProblems[f]).filter(Boolean)}
   {#if problems.length > 0}
     <p id="{uid}-number-{id}" class="mt-2 pl-6 text-xs text-danger" role="alert">{problems.join('. ')}</p>
+  {/if}
+{/snippet}
+
+{#snippet noRetentionNote()}
+  {#if noRetentionNames}
+    <p class="mt-3 pl-6 text-xs text-text-muted">Vault does not delete backups on {noRetentionNames}, so this policy does not apply there. Proxmox Backup Server manages the retention: add a prune job there.</p>
   {/if}
 {/snippet}
 

@@ -158,7 +158,10 @@ const SUPPORT_ACTIONS = [
 
 /** What a Destination supports, as the table in internal/destsupport says it. */
 function daemonSupports(type: string, dedup: boolean): Record<string, boolean> {
-  if (type === 'pbs') return Object.fromEntries(SUPPORT_ACTIONS.map((a) => [a, false])); // #1093 adds them one by one
+  if (type === 'pbs') { // #1093 adds the rest one by one
+    const has = ['primary', 'backup_folder', 'restore'];
+    return Object.fromEntries(SUPPORT_ACTIONS.map((a) => [a, has.includes(a)]));
+  }
   const missing = dedup ? ['orphan_cleanup'] : ['deduplication', 'streaming', 'mount'];
   if (type !== 'local') missing.push('stage_beside');
   return Object.fromEntries(SUPPORT_ACTIONS.map((a) => [a, !missing.includes(a)]));
