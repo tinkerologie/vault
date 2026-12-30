@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"time"
 )
 
 // pbsKey is where the metadata of a Restore Point and vault-manifest.json.blob
@@ -46,6 +47,9 @@ type PBSItem struct {
 	Size    int64  `json:"size"`    // before deduplication and compression
 }
 
+// ErrPBSSnapshotTooNew refuses the record of a snapshot that a newer Vault made.
+var ErrPBSSnapshotTooNew = errors.New("a newer Vault made this record")
+
 // pbsName is what PBS accepts as a group or archive name.
 var pbsName = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]*$`)
 
@@ -83,7 +87,7 @@ func (s PBSSnapshot) SameSnapshot(other PBSSnapshot) bool {
 func (s PBSSnapshot) check() error {
 	switch {
 	case s.Version > PBSSnapshotVersion:
-		return fmt.Errorf("it has version %d, and this Vault reads up to version %d: update Vault", s.Version, PBSSnapshotVersion)
+		return fmt.Errorf("%w: it has version %d, and this Vault reads up to version %d: update Vault", ErrPBSSnapshotTooNew, s.Version, PBSSnapshotVersion)
 	case s.Version < 1:
 		return errors.New("it has no version")
 	case s.BackupType != "host":
@@ -95,12 +99,13 @@ func (s PBSSnapshot) check() error {
 	case s.KeyFingerprint != "" && !keyFingerprint.MatchString(s.KeyFingerprint):
 		return errors.New("the key fingerprint is not valid")
 	}
-	archives := map[string]bool{}
+	archives, names := map[string]bool{}, map[[2]string]bool{}
 	for _, it := range s.Items {
-		if it.Name == "" || it.Type == "" || it.Size < 0 || !pbsName.MatchString(it.Archive) || archives[it.Archive] {
+		key := [2]string{it.Type, it.Name}
+		if it.Name == "" || it.Type == "" || it.Size < 0 || !pbsName.MatchString(it.Archive) || archives[it.Archive] || names[key] {
 			return fmt.Errorf("the entry of item %q is not valid", it.Name)
 		}
-		archives[it.Archive] = true
+		archives[it.Archive], names[key] = true, true
 	}
 	return nil
 }
@@ -162,6 +167,57 @@ func (d *DB) ListPBSRestorePointsNaming(ctx context.Context, snap PBSSnapshot) (
 		}
 	}
 	return points, rows.Err()
+}
+
+// ListPBSRestorePoints returns the Restore Points of every Job whose record names
+// a PBS snapshot, on any Destination.
+func (d *DB) ListPBSRestorePoints(ctx context.Context) ([]RestorePoint, error) {
+	rows, err := d.QueryContext(ctx, selectRestorePoint+` WHERE rp.storage_path = '' AND instr(rp.metadata, '"pbs"') > 0`)
+	if err != nil {
+		return nil, fmt.Errorf("listing the restore points on Proxmox Backup Server: %w", err)
+	}
+	defer rows.Close()
+	var points []RestorePoint
+	for rows.Next() {
+		rp, err := scanRestorePoint(rows)
+		if err != nil {
+			return nil, fmt.Errorf("listing the restore points on Proxmox Backup Server: %w", err)
+		}
+		if _, found, err := rp.PBSSnapshot(); found && err == nil {
+			points = append(points, rp)
+		}
+	}
+	return points, rows.Err()
+}
+
+// ImportedFromPBS reports whether the Restore Point was imported from a PBS
+// Destination. Its snapshot can belong to another Vault server that still runs,
+// so retention never deletes it.
+func (rp RestorePoint) ImportedFromPBS() bool {
+	if rp.StoragePath != "" { // the usual case, without reading the metadata
+		return false
+	}
+	_, found, _ := rp.PBSSnapshot()
+	imported, _ := rp.Imported()
+	return found && imported
+}
+
+// CreateImportedPBSPoint records an imported Restore Point with the run that made
+// it, both at the time of the backup. seenOn is where the snapshot was found.
+func (d *DB) CreateImportedPBSPoint(run JobRun, rp RestorePoint, at time.Time, seenOn string) (int64, error) {
+	runID, err := d.CreateImportedJobRun(run, at)
+	if err != nil {
+		return 0, fmt.Errorf("recording the run of an imported backup: %w", err)
+	}
+	rp.JobRunID = runID
+	id, err := d.CreateRestorePoint(rp)
+	if err == nil {
+		_, err = d.Exec("UPDATE restore_points SET created_at = ?, pbs_seen_on = ? WHERE id = ?", at.UTC(), seenOn, id)
+	}
+	if err != nil {
+		return id, fmt.Errorf("recording an imported backup: %w", err)
+	}
+	return id, nil
 }
 
 // ListJobsWithRestorePointsOn returns the Jobs that have Restore Points on a

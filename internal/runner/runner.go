@@ -5,6 +5,7 @@ package runner
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -172,7 +173,8 @@ type anomalyEnqueuer interface {
 type Runner struct {
 	db            *db.DB
 	hub           *ws.Hub
-	serverKey     []byte // AES-256 key for unsealing secrets.
+	serverKey     []byte     // AES-256 key for unsealing secrets.
+	pbsImport     sync.Mutex // one import from Proxmox Backup Server at a time
 	vmRestoreHost func() (VMRestoreHost, error)
 	// escrowed remembers, per dedup destination, the backup passphrase whose
 	// escrow has been confirmed, so the scrypt check runs once per passphrase
@@ -6266,6 +6268,9 @@ func (r *Runner) ScanStorageManifestsContext(ctx context.Context, dest db.Storag
 	if len(passphrase) > 0 {
 		pass = passphrase[0]
 	}
+	if isPBS(dest) {
+		return r.scanPBS(ctx, dest)
+	}
 
 	adapter, err := deststore.Open(dest, destsupport.Import)
 	if err != nil {
@@ -6511,6 +6516,12 @@ func (r *Runner) CountAppdataBackupSets(dest db.StorageDestination, basePath str
 // The result has one outcome per submitted backup (#1014). An error means the
 // request was refused and nothing was imported.
 func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, passphrase ...string) (ImportResult, error) {
+	return r.ImportBackupsContext(context.Background(), storageDestID, backups, passphrase...)
+}
+
+// ImportBackupsContext is ImportBackups for a caller that can go away. Only an
+// import from Proxmox Backup Server stops then; what it has imported stays.
+func (r *Runner) ImportBackupsContext(ctx context.Context, storageDestID int64, backups []map[string]any, passphrase ...string) (ImportResult, error) {
 	// Refuse any AppData Backup archives up front (#765): they must go through
 	// the guided migration workflow (/api/v1/migrations/appdata) rather than
 	// the incompatible native-container importer.
@@ -6526,6 +6537,9 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 	if dest, err := r.db.GetStorageDestination(storageDestID); err == nil {
 		if err := dest.Check(destsupport.Import); err != nil {
 			return ImportResult{}, err
+		}
+		if isPBS(dest) {
+			return r.importFromPBS(ctx, dest.ID, backups)
 		}
 	}
 
@@ -6599,8 +6613,6 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		storagePath       string
 		backupType        string
 		sizeBytes         float64
-		compression       string
-		encryption        string
 		runTime           time.Time
 		parentStoragePath string
 	}
@@ -6648,8 +6660,6 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		storagePath := validPath
 		backupType, _ := b["backup_type"].(string)
 		sizeBytes, _ := b["size_bytes"].(float64)
-		compression, _ := b["compression"].(string)
-		encryption, _ := b["encryption"].(string)
 
 		if jobName == "" {
 			log.Printf("runner: import: skipping %q: the entry has no job name", storagePath)
@@ -6718,8 +6728,6 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			storagePath:       storagePath,
 			backupType:        backupType,
 			sizeBytes:         sizeBytes,
-			compression:       compression,
-			encryption:        encryption,
 			runTime:           runTime,
 			parentStoragePath: parentStoragePath,
 		})
@@ -6779,8 +6787,6 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		storagePath := cand.storagePath
 		backupType := cand.backupType
 		sizeBytes := cand.sizeBytes
-		compression := cand.compression
-		encryption := cand.encryption
 
 		// Find or create the job.
 		job, err := r.db.GetJobByName(jobName)
@@ -6794,48 +6800,7 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			// Job doesn't exist — populate from the manifest where
 			// possible so retention, container/VM modes, and verify
 			// settings survive across installations.
-			chain, _ := b["backup_type_chain"].(string)
-			if chain == "" {
-				chain = "full"
-			}
-			retentionCount := 7
-			if v, ok := b["retention_count"].(float64); ok && v > 0 {
-				retentionCount = int(v)
-			}
-			retentionDays := 30
-			if v, ok := b["retention_days"].(float64); ok && v >= 0 {
-				retentionDays = int(v)
-			}
-			containerMode, _ := b["container_mode"].(string)
-			if containerMode == "" {
-				containerMode = "one_by_one"
-			}
-			vmMode, _ := b["vm_mode"].(string)
-			notifyOn, _ := b["notify_on"].(string)
-			if notifyOn == "" {
-				notifyOn = "failure"
-			}
-			verifyBackup := true
-			if v, ok := b["verify_backup"].(bool); ok {
-				verifyBackup = v
-			}
-			containerImageDigestOnly, _ := b["container_image_digest_only"].(bool)
-
-			job = db.Job{
-				Name:                     jobName,
-				Enabled:                  false,
-				BackupTypeChain:          chain,
-				RetentionCount:           retentionCount,
-				RetentionDays:            retentionDays,
-				Compression:              compression,
-				Encryption:               encryption,
-				ContainerMode:            containerMode,
-				ContainerImageDigestOnly: containerImageDigestOnly,
-				VMMode:                   vmMode,
-				NotifyOn:                 notifyOn,
-				VerifyBackup:             verifyBackup,
-				StorageDestID:            storageDestID,
-			}
+			job = importedJob(b, jobName, storageDestID)
 			job.ID, err = r.db.CreateJob(job)
 			if err != nil {
 				log.Printf("runner: import: failed to create job %q: %v", jobName, err)
@@ -7041,6 +7006,40 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 	}
 
 	return result, nil
+}
+
+// importedJob returns the disabled Job that an import creates for a manifest, with
+// the settings that the manifest has.
+func importedJob(b map[string]any, name string, destID int64) db.Job {
+	text := func(key, fallback string) string {
+		v, _ := b[key].(string)
+		return cmp.Or(v, fallback)
+	}
+	job := db.Job{
+		Name:            name,
+		Enabled:         false,
+		BackupTypeChain: text("backup_type_chain", "full"),
+		RetentionCount:  7,
+		RetentionDays:   30,
+		Compression:     text("compression", ""),
+		Encryption:      text("encryption", ""),
+		ContainerMode:   text("container_mode", "one_by_one"),
+		VMMode:          text("vm_mode", ""),
+		NotifyOn:        text("notify_on", "failure"),
+		VerifyBackup:    true,
+		StorageDestID:   destID,
+	}
+	if v, ok := b["retention_count"].(float64); ok && v > 0 {
+		job.RetentionCount = int(v)
+	}
+	if v, ok := b["retention_days"].(float64); ok && v >= 0 {
+		job.RetentionDays = int(v)
+	}
+	if v, ok := b["verify_backup"].(bool); ok {
+		job.VerifyBackup = v
+	}
+	job.ContainerImageDigestOnly, _ = b["container_image_digest_only"].(bool)
+	return job
 }
 
 // buildImportJobItems extracts JobItem rows from an import manifest. It

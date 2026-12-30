@@ -240,6 +240,9 @@ type ImportedRun struct {
 	ParentStoragePath string
 	// CreatedJob is true when an import created the Job.
 	CreatedJob bool
+	// PBS is the snapshot as the import checked it, on a PBS Destination only. What
+	// the manifest says about the snapshot and its encryption is then left out.
+	PBS *PBSSnapshot
 }
 
 // ImportedRestorePoint returns the row for a run found on storage. It has every
@@ -293,6 +296,13 @@ func ImportedRestorePoint(manifest map[string]any, run ImportedRun) RestorePoint
 	if v := manifest["item_manifests"]; v != nil {
 		if _, ok := v.(map[string]any); !ok {
 			meta["item_manifests"] = v // refused by every reader
+		}
+	}
+	if run.PBS != nil {
+		meta[pbsKey] = run.PBS
+		meta["encryption"] = "none"
+		if run.PBS.KeyFingerprint != "" {
+			meta["encryption"] = EncryptionKeyfile
 		}
 	}
 	return RestorePoint{

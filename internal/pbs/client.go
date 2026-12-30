@@ -136,36 +136,11 @@ func (c *Client) Close() { c.rest.CloseIdleConnections() }
 // call makes one REST request below the datastore. in, when not nil, is sent
 // as JSON. out, when not nil, receives the "data" field of the answer.
 func (c *Client) call(ctx context.Context, method, path string, query url.Values, in, out any, missing error) error {
-	var body io.Reader
-	if in != nil {
-		raw, err := json.Marshal(in)
-		if err != nil {
-			return fmt.Errorf("encoding the request: %w", err)
-		}
-		body = bytes.NewReader(raw)
-	}
-	target := "https://" + c.addr + "/api2/json/admin/datastore/" + c.datastore + "/" + path
-	if len(query) > 0 {
-		target += "?" + query.Encode()
-	}
-	req, err := http.NewRequestWithContext(ctx, method, target, body)
+	resp, err := c.send(ctx, method, path, query, in, missing)
 	if err != nil {
-		return fmt.Errorf("building the request: %w", err)
-	}
-	if in != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if err := c.authorize(ctx, req.Header); err != nil {
 		return err
 	}
-	resp, err := c.rest.Do(req)
-	if err != nil {
-		return connectionError(err)
-	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return serverError(resp, missing)
-	}
 	if out == nil {
 		return nil
 	}
@@ -176,6 +151,42 @@ func (c *Client) call(ctx context.Context, method, path string, query url.Values
 		return fmt.Errorf("reading the answer of Proxmox Backup Server: %w", err)
 	}
 	return nil
+}
+
+// send makes one REST request below the datastore and returns the open answer
+// when PBS accepts it.
+func (c *Client) send(ctx context.Context, method, path string, query url.Values, in any, missing error) (*http.Response, error) {
+	var body io.Reader
+	if in != nil {
+		raw, err := json.Marshal(in)
+		if err != nil {
+			return nil, fmt.Errorf("encoding the request: %w", err)
+		}
+		body = bytes.NewReader(raw)
+	}
+	target := "https://" + c.addr + "/api2/json/admin/datastore/" + c.datastore + "/" + path
+	if len(query) > 0 {
+		target += "?" + query.Encode()
+	}
+	req, err := http.NewRequestWithContext(ctx, method, target, body)
+	if err != nil {
+		return nil, fmt.Errorf("building the request: %w", err)
+	}
+	if in != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if err := c.authorize(ctx, req.Header); err != nil {
+		return nil, err
+	}
+	resp, err := c.rest.Do(req)
+	if err != nil {
+		return nil, connectionError(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		defer resp.Body.Close()
+		return nil, serverError(resp, missing)
+	}
+	return resp, nil
 }
 
 // Status is the space of the datastore in bytes. All fields are zero when the

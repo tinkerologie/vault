@@ -207,8 +207,8 @@ func (s *Server) setupRoutes() *chi.Mux {
 			r.With(guardReplica(s.config.ReadOnly)).Post("/{id}/delete-orphans", storageH.DeleteOrphans)
 			r.Get("/{id}/dedup-stats", storageH.GetDedupStats)
 			r.With(guardReplica(s.config.ReadOnly)).Post("/{id}/gc", storageH.RunDedupGC)
-			r.Post("/{id}/scan", storageH.Scan)
-			r.With(guardReplica(s.config.ReadOnly)).Post("/{id}/import", storageH.Import)
+			r.With(ExtendWriteDeadline(handlers.StorageImportWriteTimeout)).Post("/{id}/scan", storageH.Scan)
+			r.With(guardReplica(s.config.ReadOnly), ExtendWriteDeadline(handlers.StorageImportWriteTimeout)).Post("/{id}/import", storageH.Import)
 			// Restoring the DB is a full-config overwrite — blocked on
 			// replicas like the other write endpoints (see path-remap).
 			if s.config.ReadOnly {

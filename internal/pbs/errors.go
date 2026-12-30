@@ -40,6 +40,9 @@ var (
 	// ErrTampered means that an encrypted or signed snapshot is not what the
 	// owner of the key stored: it is damaged, or somebody changed it.
 	ErrTampered = errors.New("the snapshot was changed or is damaged")
+	// ErrDamaged means that a small file of a snapshot is not what the PBS
+	// manifest says.
+	ErrDamaged = errors.New("a file of the snapshot was changed or is damaged")
 	// ErrKeyfile means the keyfile cannot be used.
 	ErrKeyfile = errors.New("the PBS keyfile is not valid")
 	// ErrKeyPassphrase means the passphrase does not fit the keyfile.

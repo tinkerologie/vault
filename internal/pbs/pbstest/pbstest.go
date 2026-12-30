@@ -43,6 +43,9 @@ const (
 	NoAccess  Role = iota // every call is refused with HTTP 403
 	Backup                // DatastoreBackup: back up and read its own groups
 	PowerUser             // DatastorePowerUser: also remove its own snapshots
+	// PowerReader is PowerUser with DatastoreReader: it also lists and reads the
+	// groups of other logins, but changes only its own.
+	PowerReader
 )
 
 // Server is a running fake with one datastore.
@@ -208,6 +211,41 @@ func (s *Server) Copy(id string, from, to int64) {
 	g.snapshots[to] = &snapshot{files: maps.Clone(g.snapshots[from].files)}
 }
 
+// Put stores a snapshot with the small files of blobs, as another client can,
+// and an empty index for each archive. The manifest of PBS matches them.
+func (s *Server) Put(login, ns, id string, at int64, archives []string, blobs map[string][]byte) {
+	files := map[string][]byte{}
+	var list []map[string]any
+	add := func(name string, raw []byte, size int, sum [32]byte) {
+		files[name] = raw
+		list = append(list, map[string]any{"filename": name, "crypt-mode": "none", "size": size, "csum": hex.EncodeToString(sum[:])})
+	}
+	for name, content := range blobs {
+		raw := plainBlob(content)
+		add(name+".blob", raw, len(raw), sha256.Sum256(raw))
+	}
+	for _, name := range archives {
+		for _, suffix := range []string{".mpxar.didx", ".ppxar.didx"} {
+			add(name+suffix, append(slices.Clone(indexMagic), make([]byte, indexHeaderSize-len(indexMagic))...), 0, sha256.Sum256(nil))
+		}
+	}
+	manifest, _ := json.Marshal(map[string]any{"backup-type": "host", "backup-id": id, "backup-time": at, "files": list, "unprotected": map[string]any{}})
+	files[manifestName] = plainBlob(manifest)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := groupKey{ns, "host", id}
+	if s.groups[key] == nil {
+		s.groups[key] = &group{owner: login, snapshots: map[int64]*snapshot{}}
+	}
+	s.groups[key].snapshots[at] = &snapshot{files: files}
+}
+
+func plainBlob(content []byte) []byte {
+	raw := append(slices.Clone(plainMagic), 0, 0, 0, 0)
+	binary.LittleEndian.PutUint32(raw[8:], crc32.ChecksumIEEE(content))
+	return append(raw, content...)
+}
+
 // DropSessions cuts every open session, as a network failure does.
 func (s *Server) DropSessions() {
 	s.mu.Lock()
@@ -312,15 +350,25 @@ func (s *Server) rest(r *http.Request, store, call, login string, role Role, q u
 		if !s.namespaces[ns] {
 			return nil, errNotFound
 		}
-		return s.list(ns, login, call, q), nil
+		return s.list(ns, login, role, call, q), nil
 	case "GET files":
-		_, snap, err := s.find(login, q)
+		_, snap, err := s.findToRead(login, role, q)
 		if err != nil {
 			return nil, err
 		}
 		return snap.listFiles(), nil
+	case "GET download":
+		_, snap, err := s.findToRead(login, role, q)
+		if err != nil {
+			return nil, err
+		}
+		raw := snap.files[q.Get("file-name")]
+		if raw == nil {
+			return nil, errNotFound
+		}
+		return raw, nil
 	case "DELETE snapshots":
-		if role != PowerUser {
+		if role != PowerUser && role != PowerReader {
 			return nil, denied("Datastore.Modify|Datastore.Prune", "/datastore/"+store)
 		}
 		for _, b := range s.conns {
@@ -378,6 +426,14 @@ func keyFrom(q url.Values) groupKey {
 	return groupKey{q.Get("ns"), q.Get("backup-type"), q.Get("backup-id")}
 }
 
+// findToRead is find for a call that only reads.
+func (s *Server) findToRead(login string, role Role, q url.Values) (*group, *snapshot, error) {
+	if g := s.groups[keyFrom(q)]; g != nil && role == PowerReader {
+		login = g.owner
+	}
+	return s.find(login, q)
+}
+
 // find returns a snapshot that login owns. The caller holds mu.
 func (s *Server) find(login string, q url.Values) (*group, *snapshot, error) {
 	g := s.groups[keyFrom(q)]
@@ -395,10 +451,10 @@ func (s *Server) find(login string, q url.Values) (*group, *snapshot, error) {
 }
 
 // list leaves out groups of other owners without a word, as PBS does.
-func (s *Server) list(ns, login, call string, q url.Values) []map[string]any {
+func (s *Server) list(ns, login string, role Role, call string, q url.Values) []map[string]any {
 	rows := []map[string]any{}
 	for key, g := range s.groups {
-		if key.ns != ns || g.owner != login ||
+		if key.ns != ns || g.owner != login && role != PowerReader ||
 			q.Has("backup-id") && key.id != q.Get("backup-id") ||
 			q.Has("backup-type") && key.kind != q.Get("backup-type") {
 			continue
@@ -425,7 +481,7 @@ func (s *Server) list(ns, login, call string, q url.Values) []map[string]any {
 		}
 	}
 	for _, b := range s.conns {
-		if call == "groups" || b == nil || b.key.ns != ns || b.login != login || s.committed(b) ||
+		if call == "groups" || b == nil || b.key.ns != ns || b.login != login && role != PowerReader || s.committed(b) ||
 			q.Has("backup-id") && b.key.id != q.Get("backup-id") ||
 			q.Has("backup-type") && b.key.kind != q.Get("backup-type") {
 			continue
@@ -538,7 +594,7 @@ func (s *Server) startSession(kind, login string, role Role, q url.Values) (func
 		if g == nil {
 			return nil, nil, bad(`unable to read "/store/x/owner" - No such file or directory (os error 2)`)
 		}
-		if g.owner != login {
+		if g.owner != login && role != PowerReader {
 			return nil, nil, bad("backup owner check failed!")
 		}
 		snap := g.snapshots[at]
