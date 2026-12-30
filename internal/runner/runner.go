@@ -7219,6 +7219,46 @@ type backupTypeResult struct {
 	BackupType string
 	// ParentRP is the reference restore point (nil for full backups).
 	ParentRP *db.RestorePoint
+	// parentStart is when the run that made ParentRP started. Zero when unknown.
+	parentStart time.Time
+}
+
+// withParentStart looks up when the parent's run started.
+func (r *Runner) withParentStart(bt backupTypeResult) backupTypeResult {
+	if run, err := r.db.GetJobRun(bt.ParentRP.JobRunID); err == nil {
+		bt.parentStart = run.StartedAt
+	}
+	return bt
+}
+
+// changedSince is the reference time of an incremental capture of an item: a
+// change after it may be missing in the parent (#1131). The time of the Restore
+// Point itself is that of the end of its run, which can be hours later. known is
+// false when that is all there is. volumes has an earlier time for some volumes.
+func (bt backupTypeResult) changedSince(itemName string) (since time.Time, volumes map[string]string, known bool) {
+	recorded := bt.ParentRP.CreatedAt
+	// An imported time that is later than the Restore Point cannot be right.
+	if t, volumes, ok := bt.ParentRP.ItemReadFrom(itemName); ok && t.Before(recorded.Add(time.Second)) {
+		return t, volumes, true
+	}
+	if !bt.parentStart.IsZero() && bt.parentStart.Before(recorded.Add(time.Second)) {
+		return bt.parentStart, nil, true
+	}
+	return recorded, nil, false
+}
+
+// setChangedSince gives an incremental capture its reference times. Without a
+// known one, every SQLite database is snapshotted.
+func (bt backupTypeResult) setChangedSince(settings map[string]any, itemType, itemName string) {
+	since, volumes, known := bt.changedSince(itemName)
+	text := since.UTC().Format(time.RFC3339Nano)
+	settings["changed_since"] = text
+	if itemType == "container" && len(volumes) > 0 {
+		settings[engine.SettingVolumesChangedSince] = volumes
+	}
+	if known && (itemType == "container" || itemType == "folder") {
+		settings[engine.SettingSQLiteChangedSince] = text
+	}
 }
 
 // resolveBackupTypeForDest resolves the backup type and parent Restore Point
@@ -7243,7 +7283,7 @@ func (r *Runner) resolveBackupTypeForDest(job db.Job, destID int64, opts runOpti
 			log.Printf("runner: no previous restore point for job %d on dest %d, creating full backup", job.ID, destID)
 			return backupTypeResult{BackupType: "full"}
 		}
-		return backupTypeResult{BackupType: "incremental", ParentRP: &lastRP}
+		return r.withParentStart(backupTypeResult{BackupType: "incremental", ParentRP: &lastRP})
 
 	case "differential":
 		lastFull, err := r.db.GetLastRestorePointByTypeForDest(job.ID, destID, "full")
@@ -7251,7 +7291,7 @@ func (r *Runner) resolveBackupTypeForDest(job db.Job, destID int64, opts runOpti
 			log.Printf("runner: no previous full restore point for job %d on dest %d, creating full backup", job.ID, destID)
 			return backupTypeResult{BackupType: "full"}
 		}
-		return backupTypeResult{BackupType: "differential", ParentRP: &lastFull}
+		return r.withParentStart(backupTypeResult{BackupType: "differential", ParentRP: &lastFull})
 
 	default:
 		// Unknown chain type — fall back to full.

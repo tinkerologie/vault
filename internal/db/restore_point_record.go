@@ -65,8 +65,14 @@ type RestorePointRecord struct {
 	ItemManifests    map[string]string
 	ItemImageFormats map[string]string
 	ItemImageDigests map[string]string
-	VMCheckpoints    map[string]string
-	ZFSSnapshots     map[string]string
+	// ItemReadFrom has, for each item that incremental backups filter by
+	// modification time, the time from which changes may be missing (RFC 3339).
+	ItemReadFrom map[string]string
+	// VolumesReadFrom has an earlier time for some volumes of a container, by item
+	// name and mount source.
+	VolumesReadFrom map[string]map[string]string
+	VMCheckpoints   map[string]string
+	ZFSSnapshots    map[string]string
 	// PBS is the snapshot that holds the backup, on a PBS Destination only. Such
 	// a Restore Point has no files: its storage path is empty.
 	PBS *PBSSnapshot
@@ -115,6 +121,8 @@ func (r RestorePointRecord) addItemFacts(m map[string]any) {
 	setMap(m, "item_manifests", r.ItemManifests)
 	setMap(m, "item_image_formats", r.ItemImageFormats)
 	setMap(m, "item_image_digests", r.ItemImageDigests)
+	setMap(m, "item_read_from", r.ItemReadFrom)
+	setMap(m, "volumes_read_from", r.VolumesReadFrom)
 	setMap(m, "vm_checkpoints", r.VMCheckpoints)
 	setMap(m, "zfs_snapshots", r.ZFSSnapshots)
 	if r.PBS != nil {
@@ -284,12 +292,16 @@ func ImportedRestorePoint(manifest map[string]any, run ImportedRun) RestorePoint
 	}
 	// An empty type says that two items share the name.
 	setMap(meta, "item_types", textEntries(manifest["item_types"], true))
-	for _, key := range []string{"item_image_formats", "item_image_digests", "vm_checkpoints", "zfs_snapshots"} {
+	for _, key := range []string{"item_image_formats", "item_image_digests", "item_read_from", "vm_checkpoints", "zfs_snapshots"} {
 		setMap(meta, key, textEntries(manifest[key], false))
 	}
 	var flash map[string]FlashItem
 	if raw, err := json.Marshal(manifest["flash_items"]); err == nil && json.Unmarshal(raw, &flash) == nil {
 		setMap(meta, "flash_items", flash)
+	}
+	var volumes map[string]map[string]string
+	if raw, err := json.Marshal(manifest["volumes_read_from"]); err == nil && json.Unmarshal(raw, &volumes) == nil {
+		setMap(meta, "volumes_read_from", volumes)
 	}
 	itemManifests := importedItemManifests(manifest)
 	setMap(meta, "item_manifests", itemManifests)

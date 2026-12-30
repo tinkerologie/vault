@@ -21,7 +21,7 @@ func TestSharedViewRequiredRefusesLiveRead(t *testing.T) {
 		ctx  func(f *snapFixture) context.Context
 	}{
 		{"view misses the volume", func(f *snapFixture) context.Context {
-			return WithSnapshotView(context.Background(), &fakeSession{f: &fakeSnapshotter{ev: f.ev}})
+			return WithSnapshotView(context.Background(), &fakeSession{f: &fakeSnapshotter{ev: f.ev}}, time.Now())
 		}},
 		{"no view at all", func(*snapFixture) context.Context { return context.Background() }},
 	} {
@@ -72,7 +72,7 @@ func TestSharedViewWritesNoReplayMarker(t *testing.T) {
 	}
 	dump := capturedDump790(t, staged)
 	dump.Report.ItemName = "plex"
-	ctx := WithSnapshotView(WithPreStopDatabaseDumps(context.Background(), map[string]*LiveDatabaseDump{"plex": dump}), &fakeSession{f: f.snaps})
+	ctx := WithSnapshotView(WithPreStopDatabaseDumps(context.Background(), map[string]*LiveDatabaseDump{"plex": dump}), &fakeSession{f: f.snaps}, time.Now())
 	dest := t.TempDir()
 	res, err := f.h.Backup(ctx, f.item, dest, f.progress())
 	if err != nil {
@@ -97,7 +97,7 @@ func TestSharedViewWritesNoReplayMarker(t *testing.T) {
 		t.Fatal(err)
 	}
 	dump2 := capturedDump790(t, staged2)
-	ctx2 := WithSnapshotView(WithPreStopDatabaseDumps(context.Background(), map[string]*LiveDatabaseDump{"plex": dump2}), &fakeSession{f: f2.snaps})
+	ctx2 := WithSnapshotView(WithPreStopDatabaseDumps(context.Background(), map[string]*LiveDatabaseDump{"plex": dump2}), &fakeSession{f: f2.snaps}, time.Now())
 	repo, _, cleanup := dedup.NewTestRepoForEngine(t)
 	defer cleanup()
 	id, err := f2.h.BackupChunked(ctx2, f2.item, repo, nil, f2.progress())

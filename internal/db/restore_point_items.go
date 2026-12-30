@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 )
 
 // Classic container image formats recorded in RestorePoint.Metadata under
@@ -530,4 +531,19 @@ func (rp RestorePoint) FromAppdataBackup() bool {
 	_ = rp.decodeMetadata(&meta)
 	source, _ := meta["source"].(string)
 	return strings.EqualFold(strings.TrimSpace(source), LegacySourceAppdataBackup)
+}
+
+// ItemReadFrom returns the time from which changes to an item may be missing in
+// this Restore Point (#1131), and the earlier times of some of its volumes, by mount
+// source. It is false for a Restore Point that does not say.
+func (rp RestorePoint) ItemReadFrom(name string) (from time.Time, volumes map[string]string, ok bool) {
+	var meta struct {
+		Items   map[string]string            `json:"item_read_from"`
+		Volumes map[string]map[string]string `json:"volumes_read_from"`
+	}
+	if json.Unmarshal([]byte(rp.Metadata), &meta) != nil {
+		return time.Time{}, nil, false
+	}
+	from, err := time.Parse(time.RFC3339, meta.Items[name])
+	return from, meta.Volumes[name], err == nil
 }

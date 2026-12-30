@@ -244,7 +244,7 @@ func (h *ContainerHandler) ProbeContainer(ctx context.Context, item BackupItem) 
 		p.ID = id
 	}
 	if since, ok := parseChangedSince(item.Settings); ok {
-		_, changed, err := anyVolumeChangedSince(ctx, inspect.Mounts, exclusions, includedMounts, appdataOnly, prefixes, since, nil, nil, nil)
+		_, changed, err := anyVolumeChangedSince(ctx, inspect.Mounts, exclusions, includedMounts, appdataOnly, prefixes, volumeSince(item.Settings, since), nil, nil, nil)
 		if err != nil {
 			return ContainerProbe{}, fmt.Errorf("checking %s for changes: %w", item.Name, err)
 		}

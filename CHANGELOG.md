@@ -110,6 +110,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- Include a file in the next incremental or differential backup when it changed after Vault read it and before that Backup Run ended. Before, a restore gave back the old content until the file changed again or the next full backup ran. The same applies to a container volume that changed just before Vault stopped the container. The first run after the update can store a few more files than usual, and can stop a container once more than needed ([#1131](https://github.com/tinkerologie/vault/issues/1131)).
 - Set `startArray="no"` in a restored or downloaded Flash Drive Backup also when `config/disk.cfg` is stored with capital letters, such as `CONFIG/DISK.CFG`. The flash drive ignores the case of names, but the Array Start Safeguard did not ([#1125](https://github.com/tinkerologie/vault/issues/1125)).
 - Give a new deduplicated repository its recovery copy when it replaces a removed one on the same Destination. It had none until a backup ran after a restart, so the Backup Passphrase could not open it without `vault.key` ([#1106](https://github.com/tinkerologie/vault/issues/1106)).
 - Restore much faster from a deduplicated Destination that answers slowly, such as Google Drive: Vault now reads neighbouring chunks of a pack together instead of one request for each chunk ([#1104](https://github.com/tinkerologie/vault/issues/1104)).

@@ -169,6 +169,10 @@ This is the `manifest.json` that every other Destination has, with one more key,
 - `size` is the size before the deduplication and compression of PBS.
 - `item_image_formats` and `item_image_digests` describe container images, as on
   other Destinations.
+- `item_read_from` has, for each item, the time from which a change may be missing
+  in the backup. The next incremental backup compares with it. `volumes_read_from`
+  has an earlier time for some volumes of a container, by path on the host. Both
+  are as on other Destinations.
 - `pbs.version` counts apart from `version`. Raise it only when an earlier Vault
   would restore the snapshot wrongly. Add keys without raising it.
 

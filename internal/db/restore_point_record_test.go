@@ -29,6 +29,8 @@ func fullRecord() RestorePointRecord {
 		ItemManifests:    map[string]string{"USB": strings.Repeat("ab", 32)},
 		ItemImageFormats: map[string]string{"web": ImageFormatDigest},
 		ItemImageDigests: map[string]string{"web": "r@sha256:1"},
+		ItemReadFrom:     map[string]string{"web": "2026-12-30T10:00:00.5Z"},
+		VolumesReadFrom:  map[string]map[string]string{"web": {"/a": "2026-12-30T09:00:00Z"}},
 		VMCheckpoints:    map[string]string{"vm": "vault-run-7"},
 		ZFSSnapshots:     map[string]string{"tank": "tank@s1"},
 	}
@@ -39,9 +41,9 @@ func TestRestorePointRecordMetadata(t *testing.T) {
 	t.Parallel()
 	rp := fullRecord().RestorePoint("J")
 	want := `{"backup_type":"incremental","checksums":{"web":{"data.tar.age":"c1"}},"encryption":"age","flash_items":{"USB":{"flash_scope":"config","include_logs":true}},` +
-		`"item_image_digests":{"web":"r@sha256:1"},"item_image_formats":{"web":"digest"},"item_manifests":{"USB":"` + strings.Repeat("ab", 32) + `"},` +
+		`"item_image_digests":{"web":"r@sha256:1"},"item_image_formats":{"web":"digest"},"item_manifests":{"USB":"` + strings.Repeat("ab", 32) + `"},"item_read_from":{"web":"2026-12-30T10:00:00.5Z"},` +
 		`"item_sizes":{"USB":1,"tank":9007199254740991,"vm":0,"web":10},"item_types":{"USB":"folder","tank":"zfs","twice":"","vm":"vm","web":"container"},` +
-		`"items":4,"items_failed":1,"job_name":"J","parent_restore_point_id":9,"verified":true,"vm_checkpoints":{"vm":"vault-run-7"},"zfs_snapshots":{"tank":"tank@s1"}}`
+		`"items":4,"items_failed":1,"job_name":"J","parent_restore_point_id":9,"verified":true,"vm_checkpoints":{"vm":"vault-run-7"},"volumes_read_from":{"web":{"/a":"2026-12-30T09:00:00Z"}},"zfs_snapshots":{"tank":"tank@s1"}}`
 	if rp.Metadata != want {
 		t.Errorf("metadata = %s\nwant       %s", rp.Metadata, want)
 	}

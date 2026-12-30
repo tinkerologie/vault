@@ -24,8 +24,8 @@ import (
 const SettingSQLiteOnlineBackup = "sqlite_online_backup"
 
 // SettingSQLiteChangedSince is the reference time (RFC 3339) a differential
-// or incremental compares databases against: when the parent run started,
-// so a database written while that run was still going counts as changed.
+// or incremental compares databases against: when the parent run began to read
+// the item, so a database written after that counts as changed.
 // The runner sets it; without it every database is snapshotted.
 const SettingSQLiteChangedSince = "sqlite_changed_since"
 
