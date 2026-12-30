@@ -2,6 +2,8 @@ package pbs_test
 
 import (
 	"context"
+	"crypto/tls"
+	"encoding/pem"
 	"net"
 	"os"
 	"os/exec"
@@ -39,6 +41,12 @@ func liveTarget(t *testing.T) *target {
 	tgt.other.TokenSecret = os.Getenv("VAULT_PBS_TEST_OTHER_SECRET")
 	tgt.none.TokenID = os.Getenv("VAULT_PBS_TEST_NONE_TOKEN")
 	tgt.none.TokenSecret = os.Getenv("VAULT_PBS_TEST_NONE_SECRET")
+	tgt.user = withPassword(cfg, os.Getenv("VAULT_PBS_TEST_USER"), os.Getenv("VAULT_PBS_TEST_PASSWORD"))
+	// The certificate of a new server signs itself.
+	conn, err := tls.Dial("tcp", addr, &tls.Config{InsecureSkipVerify: true}) // #nosec G402 -- a test server
+	must(t, err)
+	defer func() { _ = conn.Close() }()
+	tgt.caCert = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: conn.ConnectionState().PeerCertificates[0].Raw}))
 	return tgt
 }
 
@@ -165,4 +173,37 @@ func TestLiveVerify(t *testing.T) {
 	for line := range strings.Lines(string(out)) {
 		t.Log(strings.TrimSpace(line))
 	}
+}
+
+// TestLiveTickets needs a server whose clock can be moved: VAULT_PBS_TEST_CLOCK
+// names a file for libfaketime. The server is then three hours ahead, so its
+// tickets have ended while a backup and a restore are open.
+func TestLiveTickets(t *testing.T) {
+	tgt := liveTarget(t)
+	clock := os.Getenv("VAULT_PBS_TEST_CLOCK")
+	if clock == "" {
+		t.Skip("VAULT_PBS_TEST_CLOCK is not set")
+	}
+	jump := func(to string) {
+		t.Helper()
+		// libfaketime ends the server when it reads an empty file.
+		must(t, os.WriteFile(clock+".new", []byte(to), 0o644)) // #nosec G306 -- the server reads it as another user
+		must(t, os.Rename(clock+".new", clock))
+		time.Sleep(2 * time.Second)
+	}
+	c, old, ref := connect(t, tgt.user), connect(t, tgt.user), newRef(t)
+	b := begin(t, c, ref)
+	_, err := b.AddArchive(t.Context(), "before", small)
+	must(t, err)
+	jump("+3h")
+	_, err = b.AddArchive(t.Context(), "after", small)
+	must(t, err)
+	must(t, b.Commit(t.Context()))
+	must(t, c.SetNotes(t.Context(), ref, "with a new ticket"))
+	s := open(t, c, ref)
+	_, err = old.Status(t.Context())
+	must(t, err)
+	jump("+6h")
+	extract(t, s, "after")
+	open(t, c, ref)
 }

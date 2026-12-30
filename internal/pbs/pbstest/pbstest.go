@@ -16,6 +16,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -53,12 +54,17 @@ type Server struct {
 	Datastore   string
 	TokenID     string // a PowerUser token
 	TokenSecret string
+	CACert      string // PEM of the certificate, which signs itself
 
 	http *httptest.Server
 
 	mu         sync.Mutex
 	hook       func(http.ResponseWriter, *http.Request) bool
 	tokens     map[string]token
+	users      map[string]user
+	tickets    map[string]ticket
+	ticketLife time.Duration
+	logins     map[string]int // tickets given, by "password" or "ticket"
 	namespaces map[string]bool
 	groups     map[groupKey]*group
 	chunks     map[string][]byte // digest in hex to the stored blob
@@ -69,6 +75,19 @@ type Server struct {
 type token struct {
 	secret string
 	role   Role
+}
+
+// user is a login with a password.
+type user struct {
+	password  string
+	role      Role
+	twoFactor bool
+}
+
+type ticket struct {
+	user   string
+	csrf   string
+	issued time.Time
 }
 
 type groupKey struct{ ns, kind, id string }
@@ -92,6 +111,10 @@ func New(t testing.TB) *Server {
 		TokenID:     "vault@pbs!test",
 		TokenSecret: "fake-secret/with%signs",
 		tokens:      map[string]token{},
+		users:       map[string]user{},
+		tickets:     map[string]ticket{},
+		ticketLife:  2 * time.Hour,
+		logins:      map[string]int{},
 		namespaces:  map[string]bool{"": true},
 		groups:      map[groupKey]*group{},
 		chunks:      map[string][]byte{},
@@ -105,6 +128,7 @@ func New(t testing.TB) *Server {
 	s.Host, s.Port = addr.IP.String(), addr.Port
 	sum := sha256.Sum256(s.http.Certificate().Raw)
 	s.Fingerprint = strings.ReplaceAll(fmt.Sprintf("% x", sum[:]), " ", ":")
+	s.CACert = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.http.Certificate().Raw}))
 	t.Cleanup(func() {
 		s.DropSessions()
 		s.http.Close()
@@ -117,6 +141,40 @@ func (s *Server) AddToken(id, secret string, role Role) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.tokens[id] = token{secret, role}
+}
+
+// AddUser adds a user with a password, or changes it. A user with twoFactor gets
+// a ticket that only starts the second step.
+func (s *Server) AddUser(id, password string, role Role, twoFactor bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.users[id] = user{password, role, twoFactor}
+}
+
+// SetTicketLife changes how long a ticket is valid, also for the ones that
+// clients have. PBS gives them two hours.
+func (s *Server) SetTicketLife(d time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ticketLife = d
+}
+
+// DropTickets ends every ticket, as a server does that gets a new key.
+func (s *Server) DropTickets() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, t := range s.tickets {
+		t.issued = time.Time{}
+		s.tickets[id] = t
+	}
+}
+
+// Logins counts the tickets given for a password, and the ones given for an
+// older ticket.
+func (s *Server) Logins() (password, renewed int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.logins["password"], s.logins["ticket"]
 }
 
 // AddNamespace creates a namespace.
@@ -264,6 +322,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	if s.hooked(w, r) {
 		return
 	}
+	if r.Method+" "+r.URL.Path == "POST /api2/json/access/ticket" {
+		value, err := s.giveTicket(r)
+		reply(w, value, err)
+		return
+	}
 	login, role, err := s.login(r)
 	if err != nil {
 		reply(w, nil, err)
@@ -280,21 +343,69 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func refusedLogin(text string) error { return &refusal{http.StatusUnauthorized, text} }
+
+// giveTicket logs a user in with the password or with a ticket that is valid.
+func (s *Server) giveTicket(r *http.Request) (any, error) {
+	var in struct{ Username, Password string }
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		return nil, bad("invalid JSON")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	known, ok := s.users[in.Username]
+	kind := "password"
+	if old, renew := s.ticket(in.Password); renew && old.user == in.Username {
+		kind = "ticket"
+	} else if !ok || known.password != in.Password {
+		return nil, refusedLogin("permission check failed.")
+	}
+	if known.twoFactor {
+		return map[string]string{"username": in.Username, "CSRFPreventionToken": "invalid", "ticket": `PBS:!tfa!{"totp"%3Atrue}:6B346801::c2ln`}, nil
+	}
+	s.logins[kind]++
+	serial := len(s.tickets)
+	id := fmt.Sprintf("PBS:%s:%08X::c2ln+/%d==", in.Username, serial, serial)
+	csrf := fmt.Sprintf("%08X:csrf/%d", serial, serial)
+	s.tickets[id] = ticket{in.Username, csrf, time.Now()}
+	return map[string]string{"username": in.Username, "CSRFPreventionToken": csrf, "ticket": id}, nil
+}
+
+// ticket returns a ticket that is still valid. The caller holds mu.
+func (s *Server) ticket(id string) (ticket, bool) {
+	t, ok := s.tickets[id]
+	return t, ok && time.Since(t.issued) < s.ticketLife
+}
+
 func (s *Server) login(r *http.Request) (string, Role, error) {
-	failed := &refusal{http.StatusUnauthorized, "authentication failed"}
+	failed := refusedLogin("authentication failed")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cookie, err := r.Cookie("PBSAuthCookie"); err == nil {
+		id, err := url.PathUnescape(cookie.Value)
+		t, ok := s.ticket(id)
+		if err != nil || !ok || r.Method != http.MethodGet && r.Header.Get("CSRFPreventionToken") != t.csrf {
+			return "", 0, failed
+		}
+		return t.user, s.users[t.user].role, nil
+	}
 	auth, ok := strings.CutPrefix(r.Header.Get("Authorization"), "PBSAPIToken ")
 	if !ok {
 		return "", 0, failed
 	}
 	id, encoded, _ := strings.Cut(auth, ":")
 	secret, err := url.PathUnescape(encoded)
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	known, ok := s.tokens[id]
 	if err != nil || !ok || known.secret != secret {
 		return "", 0, failed
 	}
 	return id, known.role, nil
+}
+
+// owns reports whether login may use a group. A user may also use the groups of
+// its own tokens, but a token may not use the groups of its user.
+func owns(login, owner string) bool {
+	return login == owner || !strings.Contains(login, "!") && strings.HasPrefix(owner, login+"!")
 }
 
 func (s *Server) rest(r *http.Request, store, call, login string, role Role, q url.Values) (any, error) {
@@ -384,7 +495,7 @@ func (s *Server) find(login string, q url.Values) (*group, *snapshot, error) {
 	if g == nil {
 		return nil, nil, bad(`unable to read "/store/x/owner" - No such file or directory (os error 2)`)
 	}
-	if g.owner != login {
+	if !owns(login, g.owner) {
 		return nil, nil, bad("backup owner check failed (%s != %s)", login, g.owner)
 	}
 	snap := g.snapshots[number(q, "backup-time")]
@@ -398,7 +509,7 @@ func (s *Server) find(login string, q url.Values) (*group, *snapshot, error) {
 func (s *Server) list(ns, login, call string, q url.Values) []map[string]any {
 	rows := []map[string]any{}
 	for key, g := range s.groups {
-		if key.ns != ns || g.owner != login ||
+		if key.ns != ns || !owns(login, g.owner) ||
 			q.Has("backup-id") && key.id != q.Get("backup-id") ||
 			q.Has("backup-type") && key.kind != q.Get("backup-type") {
 			continue
@@ -538,7 +649,7 @@ func (s *Server) startSession(kind, login string, role Role, q url.Values) (func
 		if g == nil {
 			return nil, nil, bad(`unable to read "/store/x/owner" - No such file or directory (os error 2)`)
 		}
-		if g.owner != login {
+		if !owns(login, g.owner) {
 			return nil, nil, bad("backup owner check failed!")
 		}
 		snap := g.snapshots[at]
@@ -558,7 +669,7 @@ func (s *Server) startSession(kind, login string, role Role, q url.Values) (func
 		files: map[string][]byte{}, known: map[string]int64{}, open: map[int64]*index{},
 	}
 	if g != nil {
-		if g.owner != login {
+		if !owns(login, g.owner) {
 			return nil, nil, bad("backup owner check failed (%s != %s)", login, g.owner)
 		}
 		if len(g.snapshots) > 0 {

@@ -7,7 +7,7 @@
 // reads one.
 //
 // Refused requests return errors that match the causes in errors.go. No error
-// or printed value contains the token secret.
+// or printed value contains the token secret or the password.
 package pbs
 
 import (
@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -44,23 +45,43 @@ type Config struct {
 	// Datastore is the PBS datastore. A namespace is part of a Group instead,
 	// because one Destination can read snapshots from several namespaces.
 	Datastore string
-	// TokenID is an API token name, such as "vault@pbs!unraid".
+	// The login is an API token, such as "vault@pbs!unraid", or a user with its
+	// realm, such as "vault@pbs".
 	TokenID     string
 	TokenSecret string `json:"-"`
-	// Fingerprint is the SHA-256 fingerprint of the server certificate. When it
-	// is set, only that certificate is accepted. When it is empty, the system's
-	// certificate authorities decide.
+	Username    string
+	Password    string `json:"-"`
+	// At most one of the next three replaces the check of the server
+	// certificate by the system's certificate authorities.
+	//
+	// Fingerprint is the SHA-256 fingerprint of the only accepted certificate.
 	Fingerprint string
+	// CACert is the PEM of the only accepted authorities. The certificate must
+	// also be for Host.
+	CACert string
+	// SkipVerify accepts every certificate. Whoever controls the network can
+	// then read the login and the backups.
+	SkipVerify bool
 	// Keyfile is the content of a PBS keyfile. With it, every new snapshot is
 	// encrypted and signed, and encrypted ones can be read. Empty means none.
 	Keyfile string `json:"-"`
 	// KeyPassphrase opens a keyfile that is protected by one.
 	KeyPassphrase string `json:"-"`
+	// Limiter, when not nil, paces the data of all sessions of the client.
+	Limiter Limiter
+}
+
+// Limiter paces transfers. It is shared by requests that run at the same time.
+type Limiter interface {
+	// Rate is the fixed limit in bytes per second, or 0 without one.
+	Rate() float64
+	// WaitN returns when n more bytes may move, or with the error of ctx.
+	WaitN(ctx context.Context, n int, upload bool) error
 }
 
 // String leaves out the secret.
 func (c Config) String() string {
-	return fmt.Sprintf("%s on %s:%d as %s", c.Datastore, c.Host, cmp.Or(c.Port, DefaultPort), c.TokenID)
+	return fmt.Sprintf("%s on %s:%d as %s", c.Datastore, c.Host, cmp.Or(c.Port, DefaultPort), cmp.Or(c.TokenID, c.Username))
 }
 
 // GoString leaves out the secret.
@@ -72,16 +93,19 @@ type Client struct {
 	datastore string
 	tls       *tls.Config
 	rest      *http.Client
-	// authorize adds the login to a request. It is the only place that knows
-	// the kind of login, and a function so that printing a Client cannot show
-	// the secret.
-	authorize func(context.Context, http.Header) error
+	// login is the only place that knows the kind of login. It is a function so
+	// that printing a Client cannot show the secret.
+	login    func() login
+	limiter  Limiter
+	customCA bool
 	// key opens the keyfile. It returns nil when there is none.
 	key func() (*key, error)
 }
 
 var (
-	safeID    = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]*$`)
+	safeID = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]*$`)
+	// A name from a directory service can hold an @ itself.
+	userName  = regexp.MustCompile(`^[^\s:/![:cntrl:]]+@[A-Za-z0-9_][A-Za-z0-9._-]*$`)
 	tokenName = regexp.MustCompile(`^[^\s:/!@[:cntrl:]]+@[A-Za-z0-9_][A-Za-z0-9._-]*![A-Za-z0-9_][A-Za-z0-9._-]*$`)
 	hostName  = regexp.MustCompile(`^[A-Za-z0-9._:%-]+$`)
 )
@@ -98,12 +122,18 @@ func New(cfg Config) (*Client, error) {
 		return nil, fmt.Errorf("port %d is out of range", port)
 	case !safeID.MatchString(cfg.Datastore):
 		return nil, errors.New("the datastore name is not valid")
-	case !tokenName.MatchString(cfg.TokenID):
+	case cfg.TokenID != "" && cfg.Username != "":
+		return nil, errors.New("use an API token or a user with a password, not both")
+	case cfg.Username != "" && !userName.MatchString(cfg.Username):
+		return nil, errors.New("the user name must have its realm, such as user@pbs")
+	case cfg.Username != "" && cfg.Password == "":
+		return nil, errors.New("the password is required")
+	case cfg.Username == "" && !tokenName.MatchString(cfg.TokenID):
 		return nil, errors.New("the API token name must look like user@realm!token")
-	case cfg.TokenSecret == "":
+	case cfg.Username == "" && cfg.TokenSecret == "":
 		return nil, errors.New("the API token secret is required")
 	}
-	tlsConfig, err := newTLSConfig(host, cfg.Fingerprint)
+	tlsConfig, err := newTLSConfig(host, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -111,8 +141,7 @@ func New(cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	login := "PBSAPIToken " + cfg.TokenID + ":" + url.PathEscape(cfg.TokenSecret)
-	return &Client{
+	c := &Client{
 		addr:      net.JoinHostPort(host, strconv.Itoa(port)),
 		datastore: cfg.Datastore,
 		tls:       tlsConfig,
@@ -122,12 +151,16 @@ func New(cfg Config) (*Client, error) {
 			// A redirect could carry the login to another server.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
-		authorize: func(_ context.Context, h http.Header) error {
-			h.Set("Authorization", login)
-			return nil
-		},
-		key: openKey,
-	}, nil
+		limiter:  cfg.Limiter,
+		customCA: cfg.CACert != "",
+		key:      openKey,
+	}
+	var l login = tokenLogin("PBSAPIToken " + cfg.TokenID + ":" + url.PathEscape(cfg.TokenSecret))
+	if cfg.Username != "" {
+		l = newTicketLogin(cfg.Username, cfg.Password, c.requestTicket)
+	}
+	c.login = func() login { return l }
+	return c, nil
 }
 
 // Close drops idle connections. Open sessions are not affected.
@@ -136,6 +169,17 @@ func (c *Client) Close() { c.rest.CloseIdleConnections() }
 // call makes one REST request below the datastore. in, when not nil, is sent
 // as JSON. out, when not nil, receives the "data" field of the answer.
 func (c *Client) call(ctx context.Context, method, path string, query url.Values, in, out any, missing error) error {
+	target := "admin/datastore/" + c.datastore + "/" + path
+	if len(query) > 0 {
+		target += "?" + query.Encode()
+	}
+	return c.authorized(ctx, func(auth http.Header) error {
+		return c.send(ctx, method, target, auth, in, out, missing)
+	})
+}
+
+// send makes one REST request with the headers of a login.
+func (c *Client) send(ctx context.Context, method, target string, auth http.Header, in, out any, missing error) error {
 	var body io.Reader
 	if in != nil {
 		raw, err := json.Marshal(in)
@@ -144,23 +188,17 @@ func (c *Client) call(ctx context.Context, method, path string, query url.Values
 		}
 		body = bytes.NewReader(raw)
 	}
-	target := "https://" + c.addr + "/api2/json/admin/datastore/" + c.datastore + "/" + path
-	if len(query) > 0 {
-		target += "?" + query.Encode()
-	}
-	req, err := http.NewRequestWithContext(ctx, method, target, body)
+	req, err := http.NewRequestWithContext(ctx, method, "https://"+c.addr+"/api2/json/"+target, body)
 	if err != nil {
 		return fmt.Errorf("building the request: %w", err)
 	}
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if err := c.authorize(ctx, req.Header); err != nil {
-		return err
-	}
+	maps.Copy(req.Header, auth)
 	resp, err := c.rest.Do(req)
 	if err != nil {
-		return connectionError(err)
+		return c.connectionError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
