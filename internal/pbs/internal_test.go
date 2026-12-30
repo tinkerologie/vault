@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -62,6 +63,58 @@ func TestCancelWithHangingServer(t *testing.T) {
 	}
 	if err := b.Commit(t.Context()); err == nil {
 		t.Error("the session was committed")
+	}
+}
+
+// A server that answers pings but not a request must not hold a backup for ever.
+// Only the archive that waits is lost, when the server works again after it.
+func TestRequestWithoutAnAnswer(t *testing.T) {
+	defer func(d time.Duration) { IdleTimeout = d }(IdleTimeout)
+	IdleTimeout = 300 * time.Millisecond
+	srv := pbstest.New(t)
+	c := newTestClient(t, srv)
+	ref := Ref{Group: Group{ID: "x"}, Time: 1_700_000_000}
+	b, err := c.StartBackup(t.Context(), ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	source := func(_ context.Context, w *TreeWriter) error {
+		return errors.Join(w.Add(Entry{Path: ".", Mode: fs.ModeDir}, nil), w.Add(Entry{Path: "f", Mode: 0o600}, strings.NewReader("content")))
+	}
+	hang := func(path string, started bool) { // once
+		var seen atomic.Bool
+		srv.SetHook(func(w http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Path != path || seen.Swap(true) {
+				return false
+			}
+			if started {
+				w.Header().Set("Content-Length", "1000")
+				_, _ = w.Write([]byte("x"))
+				w.(http.Flusher).Flush()
+			}
+			<-r.Context().Done()
+			return true
+		})
+	}
+	hang("/dynamic_chunk", false)
+	start := time.Now()
+	if _, err := b.AddArchive(t.Context(), "stuck", source); err == nil || !strings.Contains(err.Error(), "did not respond for 300ms") {
+		t.Errorf("error = %v", err)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("it took %v", took)
+	}
+	if _, err := b.AddArchive(t.Context(), "good", source); err != nil {
+		t.Errorf("the next archive: %v", err)
+	}
+	if err := b.Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	hang("/download", true)
+	if _, err := c.OpenSnapshot(t.Context(), ref); err == nil || !strings.Contains(err.Error(), "did not respond for") {
+		t.Errorf("a download that stops: %v", err)
 	}
 }
 

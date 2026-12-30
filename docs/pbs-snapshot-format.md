@@ -37,6 +37,11 @@ run log has a warning when PBS holds a newer snapshot than the database knows.
 | `vault-manifest.json.blob` | What the snapshot holds. See below                    |
 | `index.json.blob`          | The own manifest of PBS                               |
 
+A snapshot of a run that was cancelled, or in which an item failed, can also hold
+index files of the interrupted item, because PBS refuses to finish a snapshot with
+an open index. Such an archive is not complete. Only the items that
+`vault-manifest.json.blob` lists can be restored.
+
 The archive name is `<item type>-<item name>`. Characters outside
 `A-Z a-z 0-9 . _ -` become `_`, and the name is cut to 64 characters. Eight
 hexadecimal digits of the SHA-256 of the item name follow when that changed the

@@ -124,6 +124,7 @@ var table = map[string]entry{
 		// The tickets of #1093 add the rest.
 		classic: set{
 			Primary:       true,
+			Secondary:     true,
 			BackupFolders: true,
 			Restore:       true,
 		},

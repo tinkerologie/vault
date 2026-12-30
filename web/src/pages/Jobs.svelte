@@ -1283,6 +1283,8 @@
   const namesWithout = (action) => formDestinations.filter((d) => !supports(d, action)).map((d) => d.name).join(', ')
   let noRetentionNames = $derived(namesWithout('delete_backups'))
   let unverifiedNames = $derived(namesWithout('verification'))
+  let alwaysFullNames = $derived(namesWithout('incremental'))
+  let undrilledNames = $derived(namesWithout('restore_drills'))
   let destinationProblem = $derived(jobRefusal(form, storageList))
   let numberProblems = $derived(numberErrors(form))
   let settingProblem = $derived(scheduleProblem || Object.values(numberProblems)[0] || '')
@@ -2287,6 +2289,9 @@
                form.backup_type_chain === 'incremental' ? 'Only backs up changes since last backup. Fastest and smallest. The first run is automatically a full backup.' :
                form.backup_type_chain === 'differential' ? 'Backs up changes since last full backup. Balance of speed and safety. The first run is automatically a full backup.' : ''}
             </p>
+            {#if alwaysFullNames && form.backup_type_chain !== 'full'}
+              <p class="text-xs text-text-dim mt-1">{alwaysFullNames} always gets a full backup, so every item is staged in full. The other Destinations store only the changes.</p>
+            {/if}
             {#if vmDiskFormatRestriction}
               <p class="text-xs text-warning mt-1">Incremental and differential backups require qcow2 disks. {incrementalBlockedSummary} don't, so only Full is available.</p>
             {/if}
@@ -2480,6 +2485,8 @@
                 </label>
                 {#if !anySupports(formDestinations, 'verification')}
                   <p class="text-xs text-text-dim">This Destination does not support Verification by Vault.</p>
+                {:else if unverifiedNames}
+                  <p class="text-xs text-text-dim">Vault skips {unverifiedNames}: run a verify job there instead.</p>
                 {/if}
                 {#if verifyEnabled}
                   <div class="bg-surface-3/50 border border-border rounded-lg p-3">
@@ -2506,6 +2513,8 @@
               <div class="mt-3 pl-6">
                 {#if !anySupports(formDestinations, 'restore_drills')}
                   <p class="text-xs text-text-dim mb-2">This Destination does not support Restore Drills.</p>
+                {:else if undrilledNames}
+                  <p class="text-xs text-text-dim mb-2">Restore Drills skip {undrilledNames} and test the backup on another Destination.</p>
                 {/if}
                 <DrillScheduleOptions bind:value={form.drill_schedule}
                   disabled={!form.drill_schedule && !anySupports(formDestinations, 'restore_drills')} onerror={(msg) => (scheduleErrors.drill = msg)} />

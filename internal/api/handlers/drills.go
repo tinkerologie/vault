@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"strconv"
@@ -63,11 +64,12 @@ func (h *DrillHandler) StartJobDrill(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if _, err := h.db.GetJob(jobID); err != nil {
+	job, err := h.db.GetJob(jobID)
+	if err != nil {
 		respondLookupError(w, err, "job not found")
 		return
 	}
-	rp, err := h.db.GetLastRestorePoint(jobID)
+	rp, skipped, err := drill.LatestRestorePoint(r.Context(), h.db, job)
 	if errors.Is(err, db.ErrNotFound) || errors.Is(err, sql.ErrNoRows) {
 		respondError(w, http.StatusNotFound, "this Job has no Restore Points yet")
 		return
@@ -75,6 +77,10 @@ func (h *DrillHandler) StartJobDrill(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		respondInternalError(w, err)
 		return
+	}
+	if skipped != "" {
+		h.db.LogActivity("info", "restore", fmt.Sprintf("Restore Drill for %q tests the backup on another Destination: %q does not support Restore Drills", job.Name, skipped),
+			fmt.Sprintf(`{"job_id":%d}`, jobID))
 	}
 	h.start(w, r, jobID, rp)
 }
