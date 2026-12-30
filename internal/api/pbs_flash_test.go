@@ -38,11 +38,13 @@ const (
 // was backed up (#1125).
 func flashDriveOnPBS(t *testing.T, pbsServer *pbstest.Server) {
 	for _, scope := range []string{"full", "config"} {
-		t.Run(scope, func(t *testing.T) { flashScopeOnPBS(t, pbsServer, scope) })
+		t.Run(scope, func(t *testing.T) { flashScopeOnPBS(t, pbsServer, scope, "") })
 	}
+	keyfile, _ := pbstest.Keyfile(t, "none", "")
+	t.Run("full with a keyfile", func(t *testing.T) { flashScopeOnPBS(t, pbsServer, "full", keyfile) })
 }
 
-func flashScopeOnPBS(t *testing.T, pbsServer *pbstest.Server, scope string) {
+func flashScopeOnPBS(t *testing.T, pbsServer *pbstest.Server, scope, keyfile string) {
 	d := testDB(t)
 	key := [32]byte{17}
 	srv := NewServer(d, ServerConfig{Addr: ":0", OperatorProof: operatorproof.New(key, nil)})
@@ -109,13 +111,14 @@ func flashScopeOnPBS(t *testing.T, pbsServer *pbstest.Server, scope string) {
 	config, _ := json.Marshal(pbsdest.PBSConfig{
 		Host: pbsServer.Host, Port: pbsServer.Port, Datastore: pbsServer.Datastore,
 		TokenID: pbsServer.TokenID, TokenSecret: pbsServer.TokenSecret, Fingerprint: pbsServer.Fingerprint,
+		EncryptionKey: keyfile,
 	})
 	dest, _ := created("/storage", map[string]any{"name": "Backup Server", "type": "pbs", "config": string(config)})
 	jobID, answer := created("/jobs", map[string]any{"name": "Boot", "storage_dest_id": dest, "items": []any{
 		map[string]any{"item_type": "folder", "item_name": "Flash Drive", "item_id": "flash", "settings": fmt.Sprintf(`{"path":"/boot","preset":"flash","flash_scope":%q}`, scope)},
 	}})
-	if !strings.Contains(answer, "flash_unencrypted_destination") {
-		t.Errorf("no warning about secrets on a Destination without encryption: %s", answer)
+	if warned := strings.Contains(answer, "flash_unencrypted_destination"); warned != (keyfile == "") {
+		t.Errorf("warning about secrets without encryption = %v: %s", warned, answer)
 	}
 	source := drive
 	if scope == "config" {

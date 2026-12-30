@@ -48,6 +48,25 @@ hexadecimal digits of the SHA-256 of the item name follow when that changed the
 name. The name is the same in every run, because PBS finds the unchanged data of
 an item through it.
 
+### Encryption
+
+With a keyfile in the Destination, the snapshot has the format of the official
+client with `--keyfile`:
+
+- Every chunk and blob is encrypted with AES-256-GCM, each with a new random IV.
+  Only `index.json.blob` is not. It has the crypt mode `encrypt` for each file, the
+  fingerprint of the key, and an HMAC signature.
+- The digest of a chunk is the SHA-256 of the data **and a secret that comes from the
+  key**. PBS can still find equal chunks of one key, but cannot guess the content.
+- PBS can read the notes, the backup ID and the archive names, which have the item
+  names in them.
+
+On a read, `internal/pbs` checks the signature first, then that the signed type, ID
+and time are those of the snapshot, then the tag and the digest of each chunk. A file
+that the manifest calls encrypted is refused when it is not. `pbsdest.OpenSnapshot`
+compares the snapshot with `pbs.key_fingerprint` of the Restore Point, so that an
+unencrypted snapshot cannot take the place of an encrypted one.
+
 ### Inside an archive
 
 The root of an archive holds the staged files of the item, for every item type:
@@ -113,6 +132,7 @@ This is the `manifest.json` that every other Destination has, with one more key,
     "backup_type": "host",
     "backup_id": "tower-1a2b3c4d-job-7",
     "backup_time": 1798675200,
+    "key_fingerprint": "f7:68:…:a6",
     "items": [
       {
         "name": "docs",
@@ -127,6 +147,10 @@ This is the `manifest.json` that every other Destination has, with one more key,
 
 - `items` at the top lists every item of the Job. `pbs.items` lists only those
   that the snapshot holds. An item that failed is in the first list only.
+- `pbs.key_fingerprint` names the key that encrypted the snapshot. It is missing for
+  an unencrypted one. `encryption` at the top is the setting of the Job, and says
+  nothing about the snapshot: a keyfile encrypts what every Job stores. In the
+  metadata of the Restore Point, `encryption` is `keyfile` or `none`.
 - An item is identified by its name **and** type.
 - `size` is the size before the deduplication and compression of PBS.
 - `item_image_formats` and `item_image_digests` describe container images, as on

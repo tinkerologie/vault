@@ -2,11 +2,12 @@
   // The Proxmox Backup Server part of StorageForm (#1118).
   import InlineNotice from './InlineNotice.svelte'
   import PasswordInput from './PasswordInput.svelte'
+  import PBSKeyfile from './PBSKeyfile.svelte'
   import Tooltip from './Tooltip.svelte'
 
   let {
     config = $bindable(),
-    secretSaved = false, // the server holds a token secret
+    savedSecrets, // the SvelteSet of secret fields that hold a stored value
     // The host, port, datastore or fingerprint differs from the saved one, so
     // Vault does not send the saved secret there.
     serverChanged = false,
@@ -16,6 +17,7 @@
   const uid = $props.id()
   const inputClass = 'w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text placeholder-text-muted'
   const labelClass = 'block text-sm font-medium text-text-muted mb-1.5'
+  const secretSaved = $derived(savedSecrets.has('token_secret'))
   const enterAgain = $derived(secretSaved && serverChanged && !config.token_secret)
 </script>
 
@@ -73,3 +75,4 @@
   <input id="pbs_fingerprint" type="text" bind:value={config.fingerprint} autocomplete="off" spellcheck="false" aria-describedby="{uid}-fingerprint" placeholder="e.g. 0a:1b:2c:…" class="{inputClass} font-mono" />
   <p id="{uid}-fingerprint" class="text-xs text-text-dim mt-1">Copy it from the Dashboard of Proxmox Backup Server, under <strong>Show Fingerprint</strong>.</p>
 </div>
+<PBSKeyfile bind:config {savedSecrets} />

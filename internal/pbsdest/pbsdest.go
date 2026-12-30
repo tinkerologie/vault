@@ -37,6 +37,10 @@ type PBSConfig struct {
 	TokenSecret        string `json:"token_secret"`
 	Fingerprint        string `json:"fingerprint"`
 	BandwidthLimitMbps int    `json:"bandwidth_limit_mbps"`
+	// See keyfile.go.
+	EncryptionKey            string `json:"encryption_key"`
+	EncryptionKeyPassphrase  string `json:"encryption_key_passphrase"`
+	EncryptionKeyFingerprint string `json:"encryption_key_fingerprint"`
 }
 
 // Destination is an open PBS Destination. Opening it does not connect.
@@ -58,6 +62,10 @@ func Open(config string) (*Destination, error) {
 	if err := json.Unmarshal([]byte(config), &cfg); err != nil {
 		return nil, fmt.Errorf("parse pbs config: %w", err)
 	}
+	return openConfig(cfg)
+}
+
+func openConfig(cfg PBSConfig) (*Destination, error) {
 	host := strings.TrimSpace(cfg.Host)
 	d := &Destination{
 		Namespace: strings.Trim(strings.TrimSpace(cfg.Namespace), "/"),
@@ -75,21 +83,14 @@ func Open(config string) (*Destination, error) {
 		TokenID:     strings.TrimSpace(cfg.TokenID),
 		TokenSecret: strings.TrimSpace(cfg.TokenSecret),
 		Fingerprint: cfg.Fingerprint,
+
+		Keyfile:       cfg.EncryptionKey,
+		KeyPassphrase: cfg.EncryptionKeyPassphrase,
 	})
 	if err != nil {
-		return nil, err
+		return nil, d.Explain(err)
 	}
 	return d, nil
-}
-
-// ValidateConfig checks a config as Open would. Secrets that this server's
-// vault.key cannot open are accepted, so that the other fields can be edited.
-func ValidateConfig(config string) error {
-	d, err := Open(credentials.LockedForValidation(config))
-	if err != nil {
-		return err
-	}
-	return d.Close()
 }
 
 // Close drops idle connections.
@@ -98,9 +99,12 @@ func (d *Destination) Close() error {
 	return nil
 }
 
-// TestConnection checks the certificate, the login, the datastore and the
-// namespace. It writes nothing. Its error names the cause and the remedy.
+// TestConnection checks the keyfile, the certificate, the login, the datastore
+// and the namespace. It writes nothing. Its error names the cause and the remedy.
 func (d *Destination) TestConnection() error {
+	if _, err := d.Client.KeyFingerprint(); err != nil {
+		return d.explain(err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
 	defer cancel()
 	if _, err := d.Client.Status(ctx); err != nil {
@@ -169,6 +173,8 @@ func (d *Destination) explain(err error) error {
 		return say("Proxmox Backup Server denied access to the %s. Either it does not exist, or the API token has no rights on it. Check the name, and give the token and its user the role DatastorePowerUser there.", d.place())
 	case errors.Is(err, pbs.ErrOwner):
 		return say("The Backup Group belongs to another login of Proxmox Backup Server, so this API token cannot use it. Change the owner of the group to this token in Proxmox Backup Server (Datastore, Content, Change Owner), or enter the token that made the earlier backups in the Destination.")
+	case d.keyProblem(err) != "":
+		return say("%s", d.keyProblem(err))
 	case errors.Is(err, pbs.ErrSnapshotMissing):
 		return say("The snapshot no longer exists on Proxmox Backup Server. It was pruned or deleted there, or the Destination now names another server, datastore or namespace.")
 	default:
@@ -183,7 +189,7 @@ func (d *Destination) known(err error) bool {
 			return true
 		}
 	}
-	return false
+	return d.keyProblem(err) != ""
 }
 
 func (d *Destination) place() string {

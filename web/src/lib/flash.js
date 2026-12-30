@@ -2,6 +2,8 @@
 // item whose settings carry preset "flash"; the server-side rules live in
 // internal/flash and these mirror them for display.
 
+import { hasKeyfile } from './keyfile.js'
+
 export const FLASH_SCOPE_FULL = 'full'
 export const FLASH_SCOPE_CONFIG = 'config'
 
@@ -44,10 +46,10 @@ export function withFlashOptions(item, { scope, includeLogs } = {}) {
 }
 
 /** Mirrors flash.UnencryptedDestination: a Flash Drive item on a Job without
- *  age encryption, going to a Destination that is not deduplicated. An unknown
+ *  age encryption, going to a Destination without deduplication or a keyfile. An unknown
  *  Destination never warns. */
 export function flashUnencrypted(job, dest) {
-  if (!dest || job?.encryption === 'age' || dest.dedup_enabled) return false
+  if (!dest || job?.encryption === 'age' || dest.dedup_enabled || hasKeyfile(dest)) return false
   return (job?.items || []).some(isFlashItem)
 }
 

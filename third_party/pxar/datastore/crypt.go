@@ -1,6 +1,7 @@
 package datastore
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hmac"
@@ -489,13 +490,54 @@ func VerifyManifestSignature(manifest *Manifest, cc *CryptConfig) error {
 	if err != nil {
 		return err
 	}
-	expectedSig := hex.EncodeToString(tag[:])
 
-	if manifest.Signature != expectedSig {
-		return fmt.Errorf("signature mismatch: expected %s, got %s", expectedSig, manifest.Signature)
+	// Vault patch: compare in constant time, and leave the correct signature of
+	// a changed manifest out of the error.
+	if given, err := hex.DecodeString(manifest.Signature); err != nil || !hmac.Equal(given, tag[:]) {
+		return fmt.Errorf("wrong signature in manifest")
 	}
 
 	return nil
+}
+
+// Vault patch: VerifyManifest is new. VerifyManifestSignature signs only the
+// fields that this package knows, so a field of a later PBS would make it fail.
+
+// VerifyManifest checks the signature of a manifest as it was downloaded, and
+// returns what was signed. Its Unprotected field is not signed.
+func VerifyManifest(raw []byte, cc *CryptConfig) (*Manifest, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var value map[string]any
+	if err := dec.Decode(&value); err != nil {
+		return nil, fmt.Errorf("unmarshal manifest: %w", err)
+	}
+	signature, _ := value["signature"].(string)
+	given, err := hex.DecodeString(signature)
+	if err != nil || len(given) != sha256.Size {
+		return nil, fmt.Errorf("manifest has no valid signature")
+	}
+	unprotected := value["unprotected"]
+	delete(value, "signature")
+	delete(value, "unprotected")
+	var sb strings.Builder
+	if err := writeCanonicalJSON(&sb, value); err != nil {
+		return nil, fmt.Errorf("canonical json: %w", err)
+	}
+	if want := cc.AuthTag([]byte(sb.String())); !hmac.Equal(given, want[:]) {
+		return nil, fmt.Errorf("wrong signature in manifest")
+	}
+	// Parse the signed text, not raw: two parsers can read a repeated or
+	// oddly spelled key in different ways.
+	m, err := UnmarshalManifest([]byte(sb.String()))
+	if err != nil {
+		return nil, err
+	}
+	m.Signature = signature
+	if unprotected != nil {
+		m.Unprotected, err = json.Marshal(unprotected)
+	}
+	return m, err
 }
 
 // UnprotectedInfo holds the unprotected key info in a manifest.

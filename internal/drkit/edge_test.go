@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -29,6 +30,20 @@ func TestPBSDestination(t *testing.T) {
 	}
 	if d.RecoverCommand != "Proxmox Backup Server Destinations do not support vault recover." {
 		t.Errorf("recover command = %q", d.RecoverCommand)
+	}
+}
+
+// The kit says which keyfile the new server needs, but does not contain it.
+func TestPBSDestinationWithAKeyfile(t *testing.T) {
+	d := describeDestination(db.StorageDestination{ID: 7, Type: "pbs", Config: `{"host":"pbs.example.com","token_secret":"hidden","encryption_key":"{\"data\":\"hidden\"}","encryption_key_passphrase":"hidden","encryption_key_fingerprint":"ab:cd"}`}, true)
+	if d.Details["encryption_key_fingerprint"] != "ab:cd" || strings.Contains(fmt.Sprintf("%+v", d), "hidden") {
+		t.Errorf("destination = %+v", d)
+	}
+	if steps := strings.Join(recoverySteps(Kit{Destinations: []Destination{d}}), "\n"); !strings.Contains(steps, "Import the PBS keyfile with the fingerprint ab:cd") {
+		t.Errorf("steps = %s", steps)
+	}
+	if want := []string{"token_secret", "encryption_key", "encryption_key_passphrase"}; !slices.Equal(slices.Sorted(slices.Values(d.SecretsNeeded)), slices.Sorted(slices.Values(want))) {
+		t.Errorf("secrets = %v, want %v", d.SecretsNeeded, want)
 	}
 }
 

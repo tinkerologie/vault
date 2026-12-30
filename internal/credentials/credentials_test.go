@@ -188,6 +188,9 @@ func TestMergeStorageEdit(t *testing.T) {
 		{"pbs fingerprint", "pbs", `{"host":"a","fingerprint":"abcd","token_secret":"s"}`, `{"host":"a","fingerprint":"abce","token_secret":"` + m + `"}`, true},
 		{"pbs fingerprint added", "pbs", `{"host":"a","token_secret":"s"}`, `{"host":"a","fingerprint":"abce","token_secret":"` + m + `"}`, true},
 		{"pbs fingerprint removed", "pbs", `{"host":"a","fingerprint":"abcd","token_secret":"s"}`, `{"host":"a","token_secret":"` + m + `"}`, true},
+		// The keyfile never leaves this server, so it can stay with a new one.
+		{"pbs keyfile", "pbs", `{"host":"a","token_secret":"s","encryption_key":"k","encryption_key_passphrase":"p"}`, `{"host":"b","token_secret":"typed","encryption_key":"` + m + `","encryption_key_passphrase":"` + m + `"}`, false},
+		{"pbs keyfile and secret", "pbs", `{"host":"a","token_secret":"s","encryption_key":"k"}`, `{"host":"b","token_secret":"` + m + `","encryption_key":"` + m + `"}`, true},
 		{"pbs retyped", "pbs", `{"host":"a","token_secret":"s"}`, `{"host":"b","token_secret":"typed"}`, false},
 		{"pbs locked secret", "pbs", `{"host":"a","token_secret":"` + testToken + `"}`, `{"host":"evil","token_secret":"` + m + `"}`, true},
 		{"nfs no secret", "nfs", `{"host":"a"}`, `{"host":"b"}`, false},

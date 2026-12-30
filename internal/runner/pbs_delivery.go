@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/deststore"
 	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/format"
@@ -32,6 +34,12 @@ var hostname = os.Hostname
 
 // pbsNow is the clock that names snapshots. It is a variable for the tests.
 var pbsNow = time.Now
+
+// usesPassphrase reports whether a Destination of an encrypted Job encrypts with
+// the Backup Passphrase. The others have a keyfile of their own.
+func usesPassphrase(targets []*fanoutTarget) bool {
+	return slices.ContainsFunc(targets, func(t *fanoutTarget) bool { return t.dest.Supports(destsupport.Encryption) })
+}
 
 func isPBS(dest db.StorageDestination) bool { return dest.Type == pbsdest.Type }
 
@@ -135,8 +143,22 @@ func (r *Runner) startPBSSnapshot(ctx context.Context, job db.Job, runID int64, 
 	if err != nil {
 		return err
 	}
-	if p.dest, err = openPBS(t.dest, destsupport.Primary); err != nil {
+	// The keyfile can have changed after the run loaded its Destinations. Now it
+	// cannot any more: the run holds the Destination until its Restore Point is
+	// recorded.
+	dest, err := r.db.GetStorageDestination(t.dest.ID)
+	if err != nil {
+		return fmt.Errorf("reading the Destination again: %w", err)
+	}
+	if err := deststore.CheckEncryption(dest, job); err != nil {
 		return err
+	}
+	if p.dest, err = openPBS(dest, destsupport.Primary); err != nil {
+		return err
+	}
+	keyFingerprint, err := p.dest.Client.KeyFingerprint()
+	if err != nil {
+		return p.dest.Explain(err)
 	}
 	group := pbs.Group{Namespace: p.dest.Namespace, Type: "host", ID: fmt.Sprintf("%s-job-%d", serverID, job.ID)}
 	at, err := r.nextPBSBackupTime(ctx, job, runID, p.dest, group)
@@ -147,12 +169,17 @@ func (r *Runner) startPBSSnapshot(ctx context.Context, job db.Job, runID int64, 
 	p.snap = db.PBSSnapshot{
 		Version: db.PBSSnapshotVersion, ServerID: serverID, ServerName: name,
 		Namespace: group.Namespace, BackupType: group.Type, BackupID: group.ID, BackupTime: at,
+		KeyFingerprint: keyFingerprint,
 	}
 	if p.backup, err = p.dest.Client.StartBackup(ctx, p.ref); err != nil {
 		return fmt.Errorf("starting the snapshot %s: %w", p.ref, p.dest.Explain(err))
 	}
-	r.runLog(runID, runLogLevelInfo, fmt.Sprintf("Proxmox Backup Server snapshot started: %s", p.ref),
-		map[string]any{"destination": t.dest.Name, "snapshot": p.ref.String()})
+	protection := "not encrypted"
+	if keyFingerprint != "" {
+		protection = "encrypted with the PBS keyfile " + keyFingerprint
+	}
+	r.runLog(runID, runLogLevelInfo, fmt.Sprintf("Proxmox Backup Server snapshot started: %s, %s", p.ref, protection),
+		map[string]any{"destination": t.dest.Name, "snapshot": p.ref.String(), "key_fingerprint": keyFingerprint})
 	return nil
 }
 

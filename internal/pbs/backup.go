@@ -45,6 +45,7 @@ const (
 type Backup struct {
 	conn  *session
 	ref   Ref
+	key   *key // nil without encryption
 	slots chan struct{}
 
 	mu     sync.Mutex
@@ -84,6 +85,10 @@ func (c *Client) StartBackup(ctx context.Context, ref Ref) (*Backup, error) {
 	if err := ref.check(); err != nil {
 		return nil, err
 	}
+	key, err := c.key()
+	if err != nil {
+		return nil, err
+	}
 	conn, err := c.openSession(ctx, "backup", "proxmox-backup-protocol-v1", ref, ErrNamespaceMissing)
 	if err != nil {
 		return nil, err
@@ -91,6 +96,7 @@ func (c *Client) StartBackup(ctx context.Context, ref Ref) (*Backup, error) {
 	return &Backup{
 		conn:   conn,
 		ref:    ref,
+		key:    key,
 		slots:  make(chan struct{}, maxChunksInFlight),
 		chunks: map[digest]*chunkState{},
 		names:  map[string]bool{manifestName: true},
@@ -191,7 +197,7 @@ func (b *Backup) AddBlob(ctx context.Context, name string, data []byte) error {
 		return err
 	}
 	defer b.end()
-	info, err := b.putBlob(ctx, name+blobSuffix, data)
+	info, err := b.putBlob(ctx, name+blobSuffix, data, b.key)
 	if err != nil {
 		return fmt.Errorf("file %s: %w", name, err)
 	}
@@ -201,8 +207,8 @@ func (b *Backup) AddBlob(ctx context.Context, name string, data []byte) error {
 	return nil
 }
 
-func (b *Backup) putBlob(ctx context.Context, file string, data []byte) (datastore.BackupFileInfo, error) {
-	raw, err := datastore.EncodeCompressedBlob(nil, data)
+func (b *Backup) putBlob(ctx context.Context, file string, data []byte, k *key) (datastore.BackupFileInfo, error) {
+	raw, err := k.encode(nil, data)
 	if err != nil {
 		return datastore.BackupFileInfo{}, err
 	}
@@ -210,13 +216,13 @@ func (b *Backup) putBlob(ctx context.Context, file string, data []byte) (datasto
 	if err := b.conn.post(ctx, http.MethodPost, "blob", q, raw, "application/octet-stream", nil); err != nil {
 		return datastore.BackupFileInfo{}, err
 	}
-	return fileInfo(file, int64(len(raw)), sha256.Sum256(raw)), nil
+	return b.fileInfo(file, int64(len(raw)), sha256.Sum256(raw)), nil
 }
 
-func fileInfo(name string, size int64, sum digest) datastore.BackupFileInfo {
+func (b *Backup) fileInfo(name string, size int64, sum digest) datastore.BackupFileInfo {
 	return datastore.BackupFileInfo{
 		Filename:  name,
-		CryptMode: string(datastore.CryptModeNone),
+		CryptMode: string(b.key.mode()),
 		CSum:      hex.EncodeToString(sum[:]),
 		Size:      uint64(size),
 	}
@@ -251,11 +257,17 @@ func (b *Backup) Commit(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if b.key != nil {
+		if err := datastore.SignManifest(&manifest, b.key.crypt); err != nil {
+			return fmt.Errorf("signing the PBS manifest: %w", err)
+		}
+	}
 	raw, err := manifest.Marshal()
 	if err != nil {
 		return fmt.Errorf("encoding the PBS manifest: %w", err)
 	}
-	if _, err := b.putBlob(ctx, manifestName, raw); err != nil {
+	// PBS reads the manifest, so it is signed but never encrypted.
+	if _, err := b.putBlob(ctx, manifestName, raw, nil); err != nil {
 		return fmt.Errorf("storing the PBS manifest: %w", err)
 	}
 	if err := b.conn.post(ctx, http.MethodPost, "finish", nil, nil, "", nil); err != nil {
@@ -446,7 +458,7 @@ func (w *indexWriter) emit() error {
 
 // deliver makes sure that PBS has the chunk.
 func (w *indexWriter) deliver(job *chunkJob, raw []byte) error {
-	job.digest = sha256.Sum256(raw)
+	job.digest = w.b.key.digest(raw)
 	for {
 		w.b.mu.Lock()
 		state := w.b.chunks[job.digest]
@@ -483,7 +495,7 @@ func (w *indexWriter) deliver(job *chunkJob, raw []byte) error {
 func (w *indexWriter) send(job *chunkJob, raw []byte) error {
 	buf := newChunkBuffer()
 	defer chunkBuffers.Put(buf)
-	blob, err := datastore.EncodeCompressedBlob(*buf, raw)
+	blob, err := w.b.key.encode(*buf, raw)
 	if err != nil {
 		return err
 	}
@@ -589,5 +601,5 @@ func (w *indexWriter) close(complete bool) error {
 }
 
 func (w *indexWriter) info() datastore.BackupFileInfo {
-	return fileInfo(w.name, w.size, digest(w.csum.Sum(nil)))
+	return w.b.fileInfo(w.name, w.size, digest(w.csum.Sum(nil)))
 }

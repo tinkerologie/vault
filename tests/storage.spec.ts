@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { createInitialMockStorage, MOCK_PBS_FINGERPRINT, mockCapacity, setupVaultMockApi } from './mocks/vault-api';
+import { createInitialMockStorage, MOCK_KEY_FINGERPRINT, MOCK_KEYFILE, MOCK_PBS_FINGERPRINT, mockCapacity, setupVaultMockApi } from './mocks/vault-api';
 
 test.describe('Storage Management & Target Setup Wizard', () => {
   test.beforeEach(async ({ page }) => {
@@ -335,6 +335,34 @@ test.describe('Proxmox Backup Server (#1118)', () => {
       await expect(dialog).toHaveCount(0);
       await expect(page.getByText('Server: pbs.example.com:8007')).toBeVisible();
       await expect(page.getByText('Datastore: store')).toBeVisible();
+    });
+  }
+
+  for (const width of [375, 1280]) {
+    test(`a keyfile is imported, and stays while an encrypted Job needs it, at ${width}px (#1126)`, async ({ page }) => {
+      const job = {
+        id: 1, name: 'Documents', schedule: '0 2 * * *', storage_dest_id: 9, encryption: 'age',
+        items: [{ item_type: 'folder', item_name: 'docs', item_id: '/mnt/user/docs', settings: '{"path":"/mnt/user/docs"}' }],
+      };
+      await page.setViewportSize({ width, height: 900 });
+      await setupVaultMockApi(page, { storage: [...createInitialMockStorage(), { ...server }], jobs: [job] });
+      await page.goto('/#/storage');
+      await expect(page.getByText('Encryption: none')).toBeVisible();
+      const edit = page.getByRole('button', { name: 'Edit storage: Backup Server' });
+      await edit.click();
+      const dialog = page.getByRole('dialog');
+      await dialog.getByLabel('Import keyfile').setInputFiles({ name: 'encryption-key.json', mimeType: 'application/json', buffer: Buffer.from(MOCK_KEYFILE) });
+      await expect(dialog.getByTestId('keyfile-fingerprint')).toHaveText(MOCK_KEY_FINGERPRINT);
+      await expect(dialog.getByText('Keep a copy of the keyfile')).toBeVisible();
+      expect(await dialog.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
+      await dialog.locator('button[type="submit"]').click();
+      await expect(dialog).toHaveCount(0);
+      await expect(page.getByText(`Encryption: PBS keyfile ${MOCK_KEY_FINGERPRINT.slice(0, 23)}`)).toBeVisible();
+
+      await edit.click();
+      await dialog.getByRole('button', { name: 'Remove keyfile' }).click();
+      await dialog.locator('button[type="submit"]').click();
+      await expect(page.getByText(/cannot be removed or replaced.*"Documents".*add a second/)).toBeVisible();
     });
   }
 
