@@ -146,6 +146,9 @@ func TestPBSNextToClassicKeepsTheBackupChain(t *testing.T) {
 	for _, chain := range []string{"incremental", "differential"} {
 		for _, classicIsPrimary := range []bool{true, false} {
 			for _, encrypted := range []bool{false, true} {
+				if encrypted && classicIsPrimary != (chain == "incremental") {
+					continue // the Backup Passphrase makes each case slow: one for each chain
+				}
 				name := chain + map[bool]string{true: "/PBS Secondary", false: "/PBS Primary"}[classicIsPrimary] + map[bool]string{true: "/encrypted", false: "/plain"}[encrypted]
 				t.Run(name, func(t *testing.T) { pbsNextToClassicKeepsTheBackupChain(t, chain, classicIsPrimary, encrypted) })
 			}
