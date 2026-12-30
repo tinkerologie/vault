@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/pbs"
 	"github.com/tinkerologie/vault/internal/pbs/pbstest"
 	"github.com/tinkerologie/vault/internal/pbsdest"
@@ -46,6 +47,8 @@ func newPBSFixture(t *testing.T, srv *pbstest.Server, items ...string) *pbsFixtu
 	t.Helper()
 	r, d, _ := setupTestRunner(t)
 	f := &pbsFixture{t: t, r: r, d: d, srv: srv, base: t.TempDir(), stage: t.TempDir()}
+	// A Docker on the test machine does not have the containers of the test.
+	r.containerLister = func() ([]engine.BackupItem, error) { return nil, errors.New("no Docker in this test") }
 	if err := d.SetSetting("staging_dir_override", f.stage); err != nil {
 		t.Fatal(err)
 	}
