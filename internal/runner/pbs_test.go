@@ -67,9 +67,11 @@ func newPBSFixture(t *testing.T, srv *pbstest.Server, items ...string) *pbsFixtu
 	f.client = server.Client
 	t.Cleanup(func() { // a real server keeps them
 		id, _ := d.GetSetting(db.PBSServerIDSetting, "")
-		list, _ := f.client.ListSnapshots(context.Background(), pbs.Group{ID: fmt.Sprintf("%s-job-%d", id, f.jobID)})
+		list, _ := f.client.ListSnapshots(context.Background(), pbs.Group{})
 		for _, s := range list {
-			_ = f.client.Forget(context.Background(), s.Ref)
+			if id != "" && strings.HasPrefix(s.Ref.ID, id+"-job-") {
+				_ = f.client.Forget(context.Background(), s.Ref)
+			}
 		}
 	})
 	return f

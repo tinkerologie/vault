@@ -136,6 +136,7 @@ func TestLiveLostCommit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			cfg, ref := tgt.cfg, newRef(t)
+			t.Cleanup(func() { _ = direct.Forget(context.Background(), ref) })
 			proxy := newCutter(t, &cfg, tc.drop, tc.linger)
 			limiter := &commitLimiter{proxy: proxy, finish: tc.finish}
 			cfg.Limiter = limiter

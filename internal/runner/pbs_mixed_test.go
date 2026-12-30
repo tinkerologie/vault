@@ -263,6 +263,7 @@ type link struct {
 	do     func() // once
 	frozen bool
 	down   bool
+	answer func() (lose bool) // sees each part of an answer first, and can lose it
 }
 
 // through puts a link in front of the PBS Destination of f.
@@ -322,8 +323,11 @@ func (l *link) serve(c net.Conn) {
 					do, l.do = l.do, nil
 				}
 			}
-			frozen := l.frozen
+			frozen, answer := l.frozen, l.answer
 			l.mu.Unlock()
+			if !counts && err == nil && answer != nil && answer() {
+				return // it closes the connection
+			}
 			if do != nil {
 				do()
 			}
