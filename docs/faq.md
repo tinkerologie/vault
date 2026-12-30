@@ -29,7 +29,7 @@ You can exclude subpaths for each container. See [Backup Jobs](guides/backup-job
 
 ## Can I skip saving Docker image archives (`image.tar`) to save space?
 
-Yes. On Classic Destinations, enable **Digest-only container images** (`container_image_digest_only`) in the Job Editor under Container options (Deduplicated Destinations and Proxmox Backup Server already store image digests). Vault verifies an immutable `sha256:` repository digest for each running container and writes a small `image_ref.json` descriptor instead of `image.tar`.
+Yes. On Classic Destinations, enable **Digest-only container images** (`container_image_digest_only`) in the Job Editor under Container options (Deduplicated Destinations and Proxmox Backup Server already store image digests, and the image itself only when it has none). Vault verifies an immutable `sha256:` repository digest for each running container and writes a small `image_ref.json` descriptor instead of `image.tar`.
 
 Keep these trade-offs in mind:
 

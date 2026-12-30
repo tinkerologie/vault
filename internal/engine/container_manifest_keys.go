@@ -19,12 +19,13 @@ import (
 const (
 	ContainerInspectKey   = containerInspectKey
 	ContainerImageMetaKey = containerImageMetaKey
+	ContainerImageKey     = containerImageKey
 	ContainerTemplateKey  = containerTemplateKey
 )
 
 // IsSyntheticContainerKey reports whether a container manifest key holds engine
 // metadata rather than restorable file content: __inspect, __image_meta,
-// __template, and the database-dump keys a database_dump-enabled item adds.
+// __image, __template, and the database-dump keys a database_dump-enabled item adds.
 //
 // Such entries must never surface in a file picker. __inspect, __image_meta,
 // and __template are internal metadata blobs whose sizes describe the blob
@@ -35,7 +36,7 @@ const (
 // metadata record (#790).
 func IsSyntheticContainerKey(key string) bool {
 	switch key {
-	case containerInspectKey, containerImageMetaKey, containerTemplateKey, ContainerDBDumpKey, ContainerDBDumpMetaKey, ContainerDBReplayKey:
+	case containerInspectKey, containerImageMetaKey, containerImageKey, containerTemplateKey, ContainerDBDumpKey, ContainerDBDumpMetaKey, ContainerDBReplayKey:
 		return true
 	}
 	return false

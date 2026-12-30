@@ -2514,7 +2514,8 @@ type restoreInspect struct {
 	// pinnedImage is the backup-time digest the tag was pointed at, or "". It is
 	// decided during the restore and never read from the backup.
 	pinnedImage string
-	// digestOnly marks a classic Digest-Only Container Backup restore whose
+	// digestOnly marks a restore whose image was already loaded from a chunked
+	// backup, or a classic Digest-Only Container Backup restore whose
 	// image was already resolved by resolveChunkedImage (pinned digest or
 	// approved unpinned pull), so recreateAndStartContainerID skips
 	// populateRepoDigestsViaPull and image_meta.json seeding.
@@ -3140,11 +3141,10 @@ func ContainerTemplatePath(containerName string) string {
 // folder backup type), and the container's inspect JSON + image metadata
 // are stored as single-chunk entries on the top-level manifest.
 //
-// Image bytes are intentionally NOT preserved — docker layer streams are
-// already compressed and dedup poorly, while volumes (Unraid appdata) are
-// where real dedup value lives. RestoreChunked runs `docker pull` for the
-// recorded image tag, mirroring how the classic restore uses ImageLoad +
-// post-pull RepoDigests refresh.
+// Image bytes are NOT preserved when a registry digest is known — docker layer
+// streams are already compressed and dedup poorly, while volumes (Unraid
+// appdata) are where real dedup value lives. RestoreChunked then pulls the
+// digest. An image without one is stored, see containerImageKey.
 //
 // Like FolderHandler.BackupChunked, repo.Flush is NOT called here — the
 // runner flushes once per backup run after all items complete.
@@ -3222,6 +3222,9 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 				Size:   int64(len(metaBody)),
 				Chunks: []dedup.ID{metaChunkID},
 			}
+		}
+		if err := h.chunkLocalImage(ctx, item.Name, inspect, meta.RepoDigests, repo, parent, &m, progress); err != nil {
+			return dedup.ID{}, err
 		}
 	}
 
@@ -3564,8 +3567,8 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 }
 
 // RestoreChunked is the dedup-repo equivalent of Restore. It decodes the
-// stored inspect blob, runs `docker pull` for the recorded image tag (the
-// chunked backup did NOT save image.tar — see BackupChunked's docstring),
+// stored inspect blob, pulls the recorded image digest or loads the stored
+// image (see BackupChunked's docstring),
 // seeds Unraid's update-status cache from the captured image_meta blob,
 // restores each volume tree via FolderHandler.RestoreChunked, and finally
 // recreates + starts the container via the shared
@@ -3652,7 +3655,18 @@ func (h *ContainerHandler) RestorePreparedChunked(ctx context.Context, item Back
 			}
 		}
 		var rollbackTag func(error)
-		inspect.pinnedImage, rollbackTag, err = h.pinAndSettleDigestImage(ctx, item, inspect.Config.Image, meta.RepoDigests, progress, "chunked restore")
+		if hasChunkedImage(m) {
+			rollbackTag, err = h.loadChunkedImage(ctx, item, repo, m, inspect, progress)
+			// A pull could move the tag to an image of the same name in a registry.
+			inspect.digestOnly = true
+			if _, reviewed := reviewedContainerFrom(ctx); reviewed && err == nil {
+				if err = h.checkReviewedClassicImage(ctx, inspect); err != nil {
+					rollbackTag(err)
+				}
+			}
+		} else {
+			inspect.pinnedImage, rollbackTag, err = h.pinAndSettleDigestImage(ctx, item, inspect.Config.Image, meta.RepoDigests, progress, "chunked restore")
+		}
 		if err != nil {
 			return err
 		}

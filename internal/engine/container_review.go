@@ -195,7 +195,10 @@ func (h *ContainerHandler) ReviewChunkedRestore(ctx context.Context, item Backup
 	}
 	// A non-nil slice selects chunked image handling, including backups
 	// that did not record a registry digest.
-	digests := append([]string{}, meta.RepoDigests...)
+	digests, format := append([]string{}, meta.RepoDigests...), ImageFormatDigest
+	if hasChunkedImage(m) {
+		digests, format = nil, ImageFormatArchive
+	}
 	dump, hasDump := m.Files[ContainerDBDumpKey]
 	hasDump = hasDump && len(dump.Chunks) > 0
 	_, replay := m.Files[ContainerDBReplayKey]
@@ -209,7 +212,7 @@ func (h *ContainerHandler) ReviewChunkedRestore(ctx context.Context, item Backup
 			}
 			return "configuration_only", nil
 		})
-	result.Effects.ImageFormat = ImageFormatDigest
+	result.Effects.ImageFormat = format
 	return result, err
 }
 

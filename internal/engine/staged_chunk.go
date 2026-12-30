@@ -206,11 +206,13 @@ func chunkStagedContainer(
 	// attached to the same Job still receive the pinned digest (ADR 0014 +
 	// ADR 0018). Otherwise fall back to parent carry-forward on incremental
 	// captures when classic backup skipped saving the unchanged image.
+	var imageMetaBody []byte
 	if metaBody, rErr := readRootBounded(root, "image_meta.json", bounded.ManifestBytes); rErr == nil {
 		metaChunkID, pErr := repo.Put(metaBody)
 		if pErr != nil {
 			return dedup.ID{}, fmt.Errorf("staged container %q: put image_meta: %w", item.Name, pErr)
 		}
+		imageMetaBody = metaBody
 		m.Files[containerImageMetaKey] = dedup.ManifestEntry{
 			Size:   int64(len(metaBody)),
 			Chunks: []dedup.ID{metaChunkID},
@@ -233,6 +235,7 @@ func chunkStagedContainer(
 		if putErr != nil {
 			return dedup.ID{}, fmt.Errorf("staged container %q: put synthesized image_meta: %w", item.Name, putErr)
 		}
+		imageMetaBody = synth
 		m.Files[containerImageMetaKey] = dedup.ManifestEntry{
 			Size:   int64(len(synth)),
 			Chunks: []dedup.ID{metaChunkID},
@@ -242,7 +245,14 @@ func chunkStagedContainer(
 	} else if parent != nil {
 		if prevMeta, hasPrev := parent.Files[containerImageMetaKey]; hasPrev && len(prevMeta.Chunks) > 0 {
 			m.Files[containerImageMetaKey] = prevMeta
+			if imageMetaBody, err = repo.Get(prevMeta.Chunks[0]); err != nil {
+				return dedup.ID{}, fmt.Errorf("staged container %q: read image_meta of the previous backup: %w", item.Name, err)
+			}
 		}
+	}
+
+	if err := chunkStagedImage(ctx, root, item.Name, inspectBody, imageMetaBody, repo, parent, &m); err != nil {
+		return dedup.ID{}, err
 	}
 
 	// 3. Optional Unraid template XML (template.xml -> __template), falling back

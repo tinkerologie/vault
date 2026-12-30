@@ -46,6 +46,7 @@ func TestContainerChunkedDatabaseRoundTrip458(t *testing.T) {
 		containertypes.MountPoint{Type: mounttypes.TypeVolume, Name: strings.Repeat("cd", 32), Source: anon, Destination: "/anon"},
 	)
 	f := backupFake458(c)
+	f.imageSaveErr = errFake458 // no image in the backup, so the restore pulls it
 	// The stored ID is stale; BackupChunked re-resolves by name.
 	f.containerInspect = func(_ context.Context, id string) (client.ContainerInspectResult, error) {
 		if id == "stale" {
