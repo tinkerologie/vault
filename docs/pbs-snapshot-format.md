@@ -164,8 +164,24 @@ This is the `manifest.json` that every other Destination has, with one more key,
 
 **Everything here is untrusted input**, because another server can have written it.
 `RestorePoint.PBSSnapshot` refuses a record that is not complete, names a newer
-version, or has a name that PBS does not accept. An import must take the
-namespace, backup ID and backup time from the PBS listing, not from the manifest.
+version, or has a name that PBS does not accept.
+
+## Import
+
+`internal/runner/pbs_import.go` reads the manifests with `Client.Look`, which
+uses plain downloads: a reader session would leave a task log on the server for
+each snapshot.
+
+- The namespace, backup ID and time come from the PBS listing. A manifest that
+  names another ID or time, or another key than the snapshot has, is refused.
+- An item counts only when its archive is in the snapshot, and its name must stay
+  inside a folder.
+- The Job is found by the backup group, never by the Job number or name alone. The
+  Restore Points of a group go to the Job that has some of that group, to the Job
+  that made it (same server ID, number and name), or to a new Job.
+- `imported` in the metadata marks the point. `RestorePoint.ImportedFromPBS` keeps
+  a retention policy from deleting it, and the points of the Job's own group keep
+  their slots.
 
 ## When Vault deletes or loses a snapshot
 

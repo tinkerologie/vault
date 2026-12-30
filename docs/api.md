@@ -1048,9 +1048,17 @@ Vault answers `502` when Google refuses the request or cannot be reached.
 
 `vault_db` is the newest copy of the Vault database under `_vault/`, or `null`. Send its `path` to `/storage/{id}/restore-db` as `storage_path`, with the `passphrase` when `encrypted` is true.
 
+`already_imported` counts the backups on a `pbs` Destination that Vault has already, which `backups` leaves out. `notice` is text for people: it explains a scan of a `pbs` Destination that found nothing new, such as missing rights, or one that did not read everything. Other Destinations have `0` and an empty `notice`.
+
+An entry from a `pbs` Destination has `storage_path` (the name of the snapshot, such as `host/<group>/2026-12-01T02:00:00Z`), `job_name`, `job_id`, `server_id`, `server_name`, `this_server`, `created_at`, `size_bytes`, `encryption` (`none` or `keyfile`), the first 20 `items`, `items_total`, and `items_missing`, the number of items that are not in the snapshot. The request body has no effect.
+
+A scan of a `pbs` Destination stops after 90 seconds. The answer is `503` with the reason when Proxmox Backup Server cannot be reached or refuses the login.
+
 ### Import results (`/storage/{id}/import`)
 
 Send the entries from `/storage/{id}/scan` as `backups`, with an optional `passphrase`. The status is `200` when Vault processed the request, also when it imported nothing. `imported`, `already_imported` and the length of `not_imported` add up to `total`, the number of backups you sent.
+
+For a `pbs` Destination, Vault uses only the `storage_path` of an entry and reads the rest from Proxmox Backup Server again. `passphrase` has no effect. The answer is `503` as for a scan, and `409` when another import from Proxmox Backup Server is running.
 
 ```json
 {
@@ -1078,6 +1086,8 @@ Send the entries from `/storage/{id}/scan` as `backups`, with an optional `passp
 | `job_conflict`       | A Job with that name already exists and uses another Destination                                                   |
 | `storage_unreadable` | Vault could not read the Destination, or could not open its deduplicated repository                                |
 | `internal_error`     | Vault could not save the records. The Vault log has the details                                                    |
+| `changed`            | `pbs` only. The manifest is damaged or was changed: it does not match the snapshot it is in                        |
+| `not_reached`        | `pbs` only. The 90 seconds of one import were over before this backup. Import it again                             |
 
 If the list contains an AppData Backup archive, Vault refuses the whole request with `400`. Use the [guided migration](#appdata-backup-guided-migration).
 
