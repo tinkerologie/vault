@@ -66,10 +66,11 @@ func TestNextRunHasWhatChangedAroundTheStop(t *testing.T) {
 		}
 		return mock.stopCalled, archived
 	}
-	wait := func() { time.Sleep(20 * time.Millisecond) } // the clock of file times has steps
+	wait := func() { time.Sleep(20 * time.Millisecond) } // the clock of file times has steps, which the runner allows for
 
 	write(config, "app.conf", "b")
 	atStop = func() {
+		wait()
 		write(config, "last-words", "written while it stops")
 		write(media, "film", "b")
 		wait()
