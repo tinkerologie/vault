@@ -637,3 +637,24 @@ func TestPBSImportOfTheFlashDriveAndAPlugin(t *testing.T) {
 		t.Errorf("items = %+v, %v", items, err)
 	}
 }
+
+// Only the namespace of the Destination is read, and the Restore Point names it,
+// whatever the manifest says.
+func TestPBSImportFromANamespace(t *testing.T) {
+	remote := pbstest.New(t)
+	remote.AddNamespace("unraid/tower")
+	f := newPBSFixture(t, remote)
+	f.configure(func(c *pbsdest.PBSConfig) { c.Namespace = "unraid/tower" })
+	blobs := map[string][]byte{pbsManifestBlob: hostileManifest(func(_, _ map[string]any) {})}
+	remote.Put(remote.TokenID, "", "srv-job-7", 1000, []string{"folder-docs"}, blobs)
+	if scan := f.scan(); len(scan.Manifests)+len(scan.Skipped) != 0 {
+		t.Errorf("a backup in the root was found: %+v", scan)
+	}
+	remote.Put(remote.TokenID, "unraid/tower", "srv-job-7", 1000, []string{"folder-docs"}, blobs)
+	if got := f.importAll(f.scan()); got.Count(ImportStatusImported) != 1 {
+		t.Fatalf("import = %+v", got)
+	}
+	if snap, _, err := f.imported()[0].PBSSnapshot(); err != nil || snap.Namespace != "unraid/tower" {
+		t.Errorf("snapshot = %+v, %v", snap, err)
+	}
+}
