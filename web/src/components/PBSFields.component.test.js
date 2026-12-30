@@ -2,7 +2,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte'
 
-const api = vi.hoisted(() => ({ createStorage: vi.fn(), updateStorage: vi.fn(), testStorageConfig: vi.fn() }))
+const api = vi.hoisted(() => ({ createStorage: vi.fn(), updateStorage: vi.fn(), testStorageConfig: vi.fn(), getDependentJobs: vi.fn() }))
 vi.mock('../lib/api.js', () => ({ api: new Proxy(api, { get: (t, k) => t[k] ?? (async () => []) }) }))
 
 import StorageForm from './StorageForm.svelte'
@@ -21,6 +21,7 @@ beforeEach(() => {
   api.createStorage.mockReset().mockResolvedValue({ id: 1 })
   api.updateStorage.mockReset().mockResolvedValue({ id: 7 })
   api.testStorageConfig.mockReset().mockResolvedValue({ success: true })
+  api.getDependentJobs.mockReset().mockResolvedValue({ restore_point_count: 0 })
 })
 
 describe('Proxmox Backup Server destination', () => {
@@ -80,6 +81,23 @@ describe('Proxmox Backup Server destination', () => {
       await click('Save')
       await waitFor(() => expect(api.updateStorage).toHaveBeenCalled())
       expect(sent(api.updateStorage, 1).token_secret).toBe('typed')
+    })
+
+  it.each([[3, /^3 Restore Points were made with the token vault@pbs!unraid\./], [1, /^1 Restore Point was made/], [-1, /^Restore Points can exist/], [0, null]])(
+    'warns about another token when the Destination has %i Restore Points', async (count, text) => {
+      if (count < 0) api.getDependentJobs.mockRejectedValue(new Error('offline'))
+      else api.getDependentJobs.mockResolvedValue({ restore_point_count: count })
+      render(StorageForm, { props: { initial: saved, submitLabel: 'Save' } })
+      await type('API token secret', 'typed')
+      expect(api.getDependentJobs).not.toHaveBeenCalled()
+      await type('API token ID', 'vault@pbs!other')
+      await waitFor(() => expect(api.getDependentJobs).toHaveBeenCalledWith(7))
+      if (!text) return expect(screen.queryByTestId('token-changed')).toBeNull()
+      const notice = await screen.findByTestId('token-changed')
+      expect(notice.textContent.trim()).toMatch(text)
+      expect(notice.textContent).toContain('Change Owner')
+      await type('API token ID', 'vault@pbs!unraid')
+      expect(screen.queryByTestId('token-changed')).toBeNull()
     })
 
   it('is not offered when connecting to existing backups', () => {

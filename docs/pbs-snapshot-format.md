@@ -1,0 +1,119 @@
+# Format of a Proxmox Backup Server snapshot
+
+This page describes what Vault stores on a PBS Destination, and what it records
+about it in its database. Read it before you change `internal/runner/pbs_*.go` or
+`internal/db/restore_point_pbs.go`. The decisions behind it are in
+[ADR 0023](adr/0023-proxmox-backup-server-destination.md).
+
+## Snapshot
+
+One Backup Run makes one snapshot. The snapshot is complete in itself: it needs no
+earlier one.
+
+| Part        | Value                                                                              |
+| ----------- | ---------------------------------------------------------------------------------- |
+| Backup type | `host`                                                                             |
+| Backup ID   | `<server ID>-job-<Job ID>`, for example `tower-1a2b3c4d-job-7`                     |
+| Backup time | Unix seconds. Always later than the newest snapshot of the group                   |
+| Namespace   | The one of the Destination                                                         |
+| Notes       | The Job name at the time of the backup. For people only: Vault never reads it back |
+
+The **server ID** is the sanitized hostname and eight random hexadecimal digits.
+Vault makes it once, before the first backup to PBS, and keeps it in the setting
+`pbs_server_id`. The settings API neither shows nor changes it. It is part of the
+database, so a restored Database Backup continues the same groups.
+
+A database that is copied to a second server takes the ID with it, and both
+servers then write to the same groups. Vault cannot tell a copy from a replaced
+server. No data is lost, because each Restore Point names its own snapshot. The
+run log has a warning when PBS holds a newer snapshot than the database knows.
+
+## Files
+
+| File                       | Content                                               |
+| -------------------------- | ----------------------------------------------------- |
+| `<archive>.mpxar.didx`     | Names and metadata of the files of one item (PXAR v2) |
+| `<archive>.ppxar.didx`     | Contents of the files of the same item                |
+| `vault-manifest.json.blob` | What the snapshot holds. See below                    |
+| `index.json.blob`          | The own manifest of PBS                               |
+
+The archive name is `<item type>-<item name>`. Characters outside
+`A-Z a-z 0-9 . _ -` become `_`, and the name is cut to 64 characters. Eight
+hexadecimal digits of the SHA-256 of the item name follow when that changed the
+name. The name is the same in every run, because PBS finds the unchanged data of
+an item through it.
+
+### Inside an archive
+
+The root of an archive holds the staged files of the item, for every item type:
+
+- A staged tar of a folder tree, such as `data.tar.zst`, becomes the folder `data`
+  with the files themselves. Its index and listing files are left out.
+- A container image (`image.tar`) stays one file.
+- Every other file is stored as it is, for example `folder_meta.json`.
+
+A restore makes the staged files again, with each folder as an uncompressed tar.
+The engine then restores them as from any other Destination, with the same checks
+of paths and links. Staging refuses hard links, special files, links in the root,
+and two entries for one staged file.
+
+## `vault-manifest.json.blob`
+
+This is the `manifest.json` that every other Destination has, with one more key,
+`pbs`. The metadata of the Restore Point in the database has the same key:
+
+```json
+{
+  "version": 2,
+  "job_name": "Documents",
+  "job_id": 7,
+  "backup_type": "full",
+  "items": [
+    {
+      "name": "docs",
+      "type": "folder",
+      "id": "",
+      "settings": { "path": "/mnt/user/docs" }
+    }
+  ],
+  "item_sizes": { "docs": 1048576 },
+  "item_types": { "docs": "folder" },
+  "pbs": {
+    "version": 1,
+    "server_id": "tower-1a2b3c4d",
+    "server_name": "Tower",
+    "namespace": "unraid",
+    "backup_type": "host",
+    "backup_id": "tower-1a2b3c4d-job-7",
+    "backup_time": 1798675200,
+    "items": [
+      {
+        "name": "docs",
+        "type": "folder",
+        "archive": "folder-docs",
+        "size": 1048576
+      }
+    ]
+  }
+}
+```
+
+- `items` at the top lists every item of the Job. `pbs.items` lists only those
+  that the snapshot holds. An item that failed is in the first list only.
+- An item is identified by its name **and** type.
+- `size` is the size before the deduplication and compression of PBS.
+- `item_image_formats` and `item_image_digests` describe container images, as on
+  other Destinations.
+- `pbs.version` counts apart from `version`. Raise it only when an earlier Vault
+  would restore the snapshot wrongly. Add keys without raising it.
+
+**Everything here is untrusted input**, because another server can have written it.
+`RestorePoint.PBSSnapshot` refuses a record that is not complete, names a newer
+version, or has a name that PBS does not accept. An import must take the
+namespace, backup ID and backup time from the PBS listing, not from the manifest.
+
+## Restore Point
+
+The Restore Point has an empty `storage_path`, backup type `full`, no parent and
+no checksums. Code that reads files by path must ask the
+[support table](architecture.md) first, or treat an empty path as "no files".

@@ -416,17 +416,19 @@ func TestSweepKeepsAncestorsThatFormerDestinationsWillNeed(t *testing.T) {
 // New asks which Destinations no sweep deletes from.
 func TestNewExemptsReadOnlyAndMissingDestinations(t *testing.T) {
 	t.Parallel()
+	const onPBS = 90 // the server does the retention there
 	points := []db.RestorePoint{
+		point(7, "2020-04-01 03:00", onPBS, 0), point(8, "2020-04-02 03:00", onPBS, 0),
 		point(1, "2020-05-01 03:00", primary, 0), point(2, "2020-05-02 03:00", primary, 0),
 		point(3, "2020-05-01 03:00", former, 0), point(4, "2020-05-02 03:00", former, 0),
 		point(5, "2020-05-01 03:00", former2, 0), point(6, "2020-05-02 03:00", former2, 0),
 	}
-	dests := lookup{primary: {ID: primary}, former: {ID: former, ReadOnly: true, MigrationSource: "appdata.backup"}}
+	dests := lookup{primary: {ID: primary, Type: "local"}, onPBS: {ID: onPBS, Type: "pbs"}, former: {ID: former, ReadOnly: true, MigrationSource: "appdata.backup"}}
 	e, err := New(t.Context(), dests, jobWith(Policy{Count: 1}), points)
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertOutcomes(t, e.Preview(), points, map[Outcome][]int64{KeptDirectly: {2, 4, 6}, Exempt: {3, 5}, Expired: {1}})
+	assertOutcomes(t, e.Preview(), points, map[Outcome][]int64{KeptDirectly: {2, 4, 6, 8}, Exempt: {3, 5, 7}, Expired: {1}})
 
 	cancelled, cancel := context.WithCancel(t.Context())
 	cancel()

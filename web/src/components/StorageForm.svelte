@@ -165,9 +165,14 @@
   // svelte-ignore state_referenced_locally
   const openedLocation = locationOf(form.config)
   let moved = $derived(!recovery && !!init?.id && locationOf(form.config) !== openedLocation)
+  // PBS gives each Backup Group to the token that made it, so another token
+  // cannot add to it.
+  // svelte-ignore state_referenced_locally
+  const openedToken = form.config.token_id
+  let tokenChanged = $derived(form.type === 'pbs' && !recovery && !!init?.id && (form.config.token_id ?? '').trim() !== openedToken)
   let restorePoints = $state(null)
   $effect(() => {
-    if (!moved || restorePoints !== null) return
+    if (!(moved || tokenChanged) || restorePoints !== null) return
     api.getDependentJobs(init.id).then(
       (r) => { restorePoints = r?.restore_point_count ?? 0 },
       () => { restorePoints = -1 }, // unknown, so warn
@@ -792,7 +797,13 @@
   {#if moved && restorePoints}
     <InlineNotice role="status">
       {#if restorePoints > 0}{restorePoints} Restore Point{restorePoints === 1 ? ' is' : 's are'} stored at the old location.{:else}Restore Points can be stored at the old location.{/if}
-      Vault does not move them, and cannot restore them until you copy the files to the new one.
+      Vault does not move them, and cannot restore them until you copy the {form.type === 'pbs' ? 'snapshots' : 'files'} to the new one.
+    </InlineNotice>
+  {/if}
+  {#if tokenChanged && restorePoints}
+    <InlineNotice data-testid="token-changed">
+      {#if restorePoints > 0}{restorePoints} Restore Point{restorePoints === 1 ? ' was' : 's were'} made with the token <code>{openedToken}</code>.{:else}Restore Points can exist that were made with the token <code>{openedToken}</code>.{/if}
+      Proxmox Backup Server keeps that token as the owner of the backup groups, so the next backup fails with another one. After you save, select <strong>Change Owner</strong> for these groups in Proxmox Backup Server.
     </InlineNotice>
   {/if}
 

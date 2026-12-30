@@ -2413,7 +2413,7 @@
             {@const sel = entry?.selectedCount || 0}
             {@const total = entry?.totalFiles || 0}
             {@const emptyContents = !!entry?.contents && total === 0}
-            {#if !supportsFilePicker(item.type)}
+            {#if !supportsFilePicker(item.type) || !pointSupports(unit.point, 'browse', storageList, jobs)}
               <div class="bg-surface border border-border rounded-xl p-3 text-sm flex items-center justify-between gap-3">
                 <span class="flex items-center gap-2 min-w-0">
                   <span class="font-medium text-text truncate" title={itemDisplayLabel(item)}>{itemDisplayLabel(item)}</span>

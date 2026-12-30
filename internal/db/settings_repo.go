@@ -82,22 +82,38 @@ func EscrowConfirmation(passphraseHash string) string {
 	return hex.EncodeToString(sum[:])[:16]
 }
 
+// PBSServerIDSetting holds the name that the PBS Backup Groups of this server
+// start with. It is made once and never changes, because the groups would
+// change with it (ADR 0023). A Database Backup carries it.
+const PBSServerIDSetting = "pbs_server_id"
+
+// SetSettingOnce stores value unless key is already set, and returns the stored
+// value. created is true for the one caller that stored it, also when several
+// callers run at the same time.
+func (d *DB) SetSettingOnce(key, value string) (stored string, created bool, err error) {
+	res, err := d.Exec("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING", key, value)
+	if err != nil {
+		return "", false, err
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 1 {
+		return value, true, nil
+	}
+	stored, err = d.GetSetting(key, "")
+	return stored, false, err
+}
+
 // PinSFTPHostKey records fingerprint as the host key for address unless one
 // is already on record, and returns the fingerprint on record. The conditional
 // insert is atomic and a pin is never updated here, so concurrent first
 // connections agree on one pin.
 func (d *DB) PinSFTPHostKey(address, fingerprint string) (string, error) {
 	key := SFTPHostKeyPinPrefix + address
-	res, err := d.Exec("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING", key, fingerprint)
-	if err != nil {
-		return "", err
-	}
-	if n, err := res.RowsAffected(); err == nil && n == 1 {
+	stored, created, err := d.SetSettingOnce(key, fingerprint)
+	if created {
 		log.Printf("SFTP: trusting host key %s for %s on first connection; later connections must present the same key", fingerprint, address) // #nosec G706 -- admin-configured address; fingerprint is base64
 		d.LogActivity("info", "storage", fmt.Sprintf("SFTP host key pinned on first connection: %s is now trusted for %s; a different key will be refused", fingerprint, address), "")
-		return fingerprint, nil
 	}
-	return d.GetSetting(key, "")
+	return stored, err
 }
 
 // UnpinSFTPHostKey forgets the pin for address.

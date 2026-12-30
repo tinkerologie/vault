@@ -1030,7 +1030,10 @@ func (h *JobHandler) DeleteRestorePoint(w http.ResponseWriter, r *http.Request) 
 		cleanupDest db.StorageDestination
 		doCleanup   bool
 	)
-	if rp.StoragePath != "" {
+	// A point on a PBS Destination has no storage path, but it is a backup too:
+	// without its record, nobody could find the snapshot from here.
+	_, onPBS, _ := rp.PBSSnapshot()
+	if rp.StoragePath != "" || onPBS {
 		job, jErr := h.db.GetJob(jobID)
 		switch {
 		case jErr == nil:

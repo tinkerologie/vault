@@ -10,9 +10,9 @@ import (
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
-// The refusals of the role come first in CheckTarget, and a PBS Destination has
-// no role yet. So the needs of a Job are checked one by one here: each of them is
-// refused by itself, whatever later tickets of #1093 switch on before it.
+// CheckTarget names only the first refusal, so the needs of a Job are checked
+// one by one here: each of them is refused by itself, whatever the tickets of
+// #1093 switch on before it.
 func TestPBSRefusesEachNeedOfAJob(t *testing.T) {
 	flashItem := db.JobItem{ItemType: "folder", ItemID: "flash", ItemName: "Flash Drive", Settings: `{"path":"/boot","preset":"flash"}`}
 	job := db.Job{Encryption: "age", AutoIncludeContainers: true}
@@ -34,9 +34,17 @@ func TestPBSRefusesEachNeedOfAJob(t *testing.T) {
 	}
 	pbs := db.StorageDestination{Type: "pbs"}
 	for _, action := range append(want, destsupport.Streaming, destsupport.FileStorage) {
+		if action == destsupport.Primary || action == destsupport.BackupFolders {
+			continue
+		}
 		refused(t, pbs.Check(action), action)
 	}
-	refused(t, CheckTarget(pbs, false, job, items), destsupport.Primary)
+	if err := CheckTarget(pbs, false, db.Job{}, []db.JobItem{{ItemType: "folder"}}); err != nil {
+		t.Errorf("a Job with a folder: %v", err)
+	}
+	refused(t, CheckTarget(pbs, false, job, items), destsupport.Encryption)
+	refused(t, CheckTarget(pbs, false, db.Job{}, items), destsupport.BackupContainers)
+	refused(t, CheckTarget(pbs, false, db.Job{}, []db.JobItem{{ItemType: "folder"}, flashItem}), destsupport.BackupFlash)
 	refused(t, CheckTarget(pbs, true, job, items), destsupport.Secondary)
 	for action, job := range map[destsupport.Action]db.Job{
 		destsupport.IncrementalBackups: {BackupTypeChain: "incremental"},

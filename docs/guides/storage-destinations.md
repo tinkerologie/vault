@@ -8,22 +8,22 @@ Vault writes compressed (and optionally encrypted) backup archives to a storage 
 
 ![Storage type picker](../screenshots/13-add-storage-picker.png)
 
-| Type                      | When to use                                                                                 |
-| ------------------------- | ------------------------------------------------------------------------------------------- |
-| **Local**                 | Unraid array share, directly attached USB/SSD, or any locally mounted path                  |
-| **SFTP**                  | Any Linux/BSD server reachable by SSH — another NAS, a VPS, a cloud VM                      |
-| **SMB**                   | Windows shares and Samba servers, including Synology and TrueNAS SCALE                      |
-| **NFS**                   | NFS exports from Linux/BSD servers and most NAS devices                                     |
-| **WebDAV**                | Stateless HTTP backup target — Nextcloud, ownCloud, Synology WebDAV, generic WebDAV servers |
-| **S3**                    | AWS S3 and S3-compatible object storage — Backblaze B2, MinIO, Cloudflare R2, Wasabi        |
-| **Google Drive**          | An offsite copy in a Google account you already have                                        |
-| **Proxmox Backup Server** | In progress: you can add and test it, but Jobs cannot use it yet                            |
+| Type                      | When to use                                                                                  |
+| ------------------------- | -------------------------------------------------------------------------------------------- |
+| **Local**                 | Unraid array share, directly attached USB/SSD, or any locally mounted path                   |
+| **SFTP**                  | Any Linux/BSD server reachable by SSH — another NAS, a VPS, a cloud VM                       |
+| **SMB**                   | Windows shares and Samba servers, including Synology and TrueNAS SCALE                       |
+| **NFS**                   | NFS exports from Linux/BSD servers and most NAS devices                                      |
+| **WebDAV**                | Stateless HTTP backup target — Nextcloud, ownCloud, Synology WebDAV, generic WebDAV servers  |
+| **S3**                    | AWS S3 and S3-compatible object storage — Backblaze B2, MinIO, Cloudflare R2, Wasabi         |
+| **Google Drive**          | An offsite copy in a Google account you already have                                         |
+| **Proxmox Backup Server** | Folder backups with deduplication and verification by the server, next to Proxmox VE backups |
 
 ---
 
 ### What a destination supports
 
-Every type except [Proxmox Backup Server](#proxmox-backup-server) can hold the backups of all Backup Item types. Some features depend on deduplication:
+Every type except [Proxmox Backup Server](#proxmox-backup-server), which holds folders only, can hold the backups of all Backup Item types. Some features depend on deduplication:
 
 | Feature                         | Classic | Deduplicated                    |
 | ------------------------------- | ------- | ------------------------------- |
@@ -269,7 +269,9 @@ Keep the client. Without it, Vault cannot see the backups that were made with it
 
 ## Proxmox Backup Server
 
-You can add, test, edit and delete a Proxmox Backup Server (PBS) destination, and Vault checks its health and its space. **Jobs cannot use it yet.** The Job editor shows it as not available. Vault is tested with PBS 4.2.
+Vault can back up folders to a Proxmox Backup Server (PBS) and restore them. Vault is tested with PBS 4.2.
+
+**What works now:** a Job with folder items only, with PBS as its only destination. Vault refuses a Job with containers, VMs, plugins, ZFS datasets or a Flash Drive Backup, a Job with several destinations, and an encrypted Job. The Job editor says why.
 
 **In Proxmox Backup Server:**
 
@@ -290,8 +292,24 @@ You can add, test, edit and delete a Proxmox Backup Server (PBS) destination, an
 | **API token secret**        | Vault stores it encrypted and never shows it again.                                                                                                                                    |
 | **Certificate fingerprint** | The SHA-256 fingerprint of the server certificate. PBS makes its own certificate by default, so you usually need it. Leave it blank if the certificate comes from a trusted authority. |
 
+**How Vault stores the backups:**
+
+- Each Backup Run makes one snapshot with one archive for each folder. The files are not packed, so you can browse and download them in PBS.
+- Each snapshot is a full backup, but Vault sends only the data that PBS does not have. A second run without changes sends almost nothing.
+- Vault first copies a folder to the [staging folder](backup-jobs.md), so that folder needs enough free space.
+- All snapshots of a Job are in one backup group, `host/<server>-<random ID>-job-<number>`. The group stays the same when you rename the Job or the server. The Job name is in the notes of each snapshot.
+- If one folder fails, the snapshot has the others and the run is **partial**. If all fail, there is no snapshot.
+- Vault restores a whole folder. To get a single file, use the PBS web UI.
+
+**What PBS does instead of Vault:**
+
+- **Retention.** Vault does not delete snapshots on PBS, and the retention policy of the Job does not apply. Add a prune job and a garbage collection job in PBS. If PBS removed a snapshot, Vault still lists the Restore Point, and a restore says that the snapshot no longer exists.
+- **Verification.** Add a verify job in PBS. **Verify backups after writing** has no effect.
+
 **Notes:**
 
+- **Another API token.** PBS makes the token that created a backup group its owner, and refuses backups from another token. When you change the token, select **Change Owner** for each group of Vault in PBS (**Datastore** → **Content**).
+- **A second server with a copy of the Vault database** writes into the same backup groups. Set up a second server without the copy.
 - **If the certificate is not trusted,** the test shows the fingerprint that the server presented. Compare it with the one on the PBS dashboard before you enter it. If they are different, another server can be answering.
 - **When you change the host, port, datastore or fingerprint,** enter the token secret again. Vault does not send a saved secret to a different server.
 - **PBS gives the same answer for a datastore that does not exist and for a token without rights.** The message of the test names both causes.

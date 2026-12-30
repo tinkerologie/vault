@@ -41,6 +41,12 @@ CLI (Cobra) -> API Server (Chi + WebSocket Hub) -> Handlers -> DB / Storage / En
 
 ## Key Interfaces
 
+### Proxmox Backup Server
+
+A PBS Destination has no `storage.Adapter`. The Runner delivers to it and restores
+from it in `internal/runner/pbs_*.go`. [Format of a Proxmox Backup Server
+snapshot](pbs-snapshot-format.md) describes what it stores.
+
 ### storage.Adapter
 
 The [storage contract](../internal/storage/adapter.go) owns the current interface.

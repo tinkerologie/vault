@@ -26,6 +26,10 @@ describe('verifyCostWarning', () => {
     expect(verifyCostWarning(storage, 1, true)).toBeNull()
   })
 
+  it('does not warn for a destination that Vault does not verify (#1119)', () => {
+    expect(verifyCostWarning([{ id: 5, type: 'pbs', supports: { verification: false } }], 5, true)).toBeNull()
+  })
+
   it('does not warn when no destination is selected or it is unknown', () => {
     expect(verifyCostWarning(storage, null, true)).toBeNull()
     expect(verifyCostWarning(storage, 99, true)).toBeNull()

@@ -536,6 +536,7 @@ func (h *SettingsHandler) List(w http.ResponseWriter, r *http.Request) {
 	}
 	delete(settings, db.DiscordBackupMuteMigrationKey)
 	delete(settings, db.NotificationChannelsMigrationKey)
+	delete(settings, db.PBSServerIDSetting)
 	for key := range retiredSettingKeys {
 		delete(settings, key)
 	}
@@ -585,6 +586,8 @@ var protectedSettingKeys = map[string]bool{
 	// only by the download, the acknowledge endpoint and daemon start-up (#714).
 	health.ServerKeySavedSetting:   true,
 	db.ServerKeyFingerprintSetting: true,
+	// The PBS Backup Groups of this server start with it (#1119).
+	db.PBSServerIDSetting: true,
 	// Written only by a Disaster Recovery Kit export (#784).
 	drkit.ExportedAtSetting: true,
 	// Written only by the health summary when every checklist step is met (#789).

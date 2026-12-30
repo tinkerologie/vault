@@ -45,6 +45,11 @@ docker rm -f zz-pbs
 the Destination itself with the same variables. They write nothing to PBS, so you
 can run them from any machine that reaches the server.
 
+`TestLivePBSBackupThroughTheAPI` in `internal/api` and some of the `TestPBS…` tests in
+`internal/runner` back up and restore a small folder. The runner tests use the live
+server when `ADDR` is set, and the fake one without it. They delete their
+snapshots at the end.
+
 The run takes about half a minute and needs about 200 MB. PBS delays its answer
 to a wrong login, which takes half of that time. Set `VAULT_PBS_TEST_IDLE=10m` to
 also test a session that is idle for ten minutes before each use.
