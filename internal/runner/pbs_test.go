@@ -42,11 +42,8 @@ func newPBSFixture(t *testing.T, srv *pbstest.Server, items ...string) *pbsFixtu
 	t.Helper()
 	r, d, _ := setupTestRunner(t)
 	f := &pbsFixture{t: t, r: r, d: d, srv: srv, base: t.TempDir()}
-	cfg, _ := json.Marshal(pbsdest.PBSConfig{
-		Host: srv.Host, Port: srv.Port, Datastore: srv.Datastore,
-		TokenID: srv.TokenID, TokenSecret: srv.TokenSecret, Fingerprint: srv.Fingerprint,
-	})
-	id := f.id(d.CreateStorageDestination(db.StorageDestination{Name: "Backup Server", Type: "pbs", Config: string(cfg)}))
+	record := pbsRecord(srv)
+	id := f.id(d.CreateStorageDestination(record))
 	f.jobID = f.id(d.CreateJob(db.Job{Name: "My documents", Enabled: true, StorageDestID: id, BackupTypeChain: "incremental", VerifyBackup: true, Compression: "zstd"}))
 	for _, name := range items {
 		f.addItem(name)
@@ -55,7 +52,7 @@ func newPBSFixture(t *testing.T, srv *pbstest.Server, items ...string) *pbsFixtu
 	if f.dest, err = d.GetStorageDestination(id); err != nil {
 		t.Fatal(err)
 	}
-	server, err := pbsdest.Open(string(cfg))
+	server, err := pbsdest.Open(record.Config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,6 +66,14 @@ func newPBSFixture(t *testing.T, srv *pbstest.Server, items ...string) *pbsFixtu
 		}
 	})
 	return f
+}
+
+func pbsRecord(srv *pbstest.Server) db.StorageDestination {
+	cfg, _ := json.Marshal(pbsdest.PBSConfig{
+		Host: srv.Host, Port: srv.Port, Datastore: srv.Datastore,
+		TokenID: srv.TokenID, TokenSecret: srv.TokenSecret, Fingerprint: srv.Fingerprint,
+	})
+	return db.StorageDestination{Name: "Backup Server", Type: "pbs", Config: string(cfg)}
 }
 
 func (f *pbsFixture) id(id int64, err error) int64 {

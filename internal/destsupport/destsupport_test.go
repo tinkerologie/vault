@@ -70,9 +70,10 @@ func TestPBSSupports(t *testing.T) {
 		t.Fatal("pbs is not in the table")
 	}
 	supported := map[destsupport.Action]bool{
-		destsupport.Primary:       true,
-		destsupport.BackupFolders: true,
-		destsupport.Restore:       true,
+		destsupport.Primary:          true,
+		destsupport.BackupFolders:    true,
+		destsupport.BackupContainers: true,
+		destsupport.Restore:          true,
 	}
 	for _, dedup := range []bool{false, true} {
 		for a, got := range destsupport.All("pbs", dedup) {

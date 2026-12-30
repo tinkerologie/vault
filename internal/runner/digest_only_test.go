@@ -2,6 +2,7 @@ package runner
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -36,6 +37,9 @@ type fakeDockerDigestServer struct {
 	createdImages  []string
 	createdIDs     int
 	containerImg   map[string]string // container ID -> image ID
+	mounts         []map[string]any  // instead of volSource at /config
+	networkMode    string
+	loaded         []byte // the body of the last image load
 }
 
 func newFakeDockerDigestServer(name, volSource, imageTag, runningID string, repoDigests []string) *fakeDockerDigestServer {
@@ -93,15 +97,20 @@ func (s *fakeDockerDigestServer) handler() http.Handler {
 				})
 				return
 			}
+			mounts := s.mounts
+			if mounts == nil {
+				mounts = []map[string]any{{"Type": "bind", "Source": s.volSource, "Destination": "/config", "RW": true}}
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"Id":     s.name + "-id",
 				"Name":   "/" + s.name,
 				"Image":  s.runningImageID,
 				"Config": map[string]any{"Image": s.imageTag, "Labels": map[string]string{}},
 				"HostConfig": map[string]any{
-					"Binds": []string{s.volSource + ":/config"},
+					"Binds":       []string{s.volSource + ":/config"},
+					"NetworkMode": s.networkMode,
 				},
-				"Mounts": []map[string]any{{"Type": "bind", "Source": s.volSource, "Destination": "/config", "RW": true}},
+				"Mounts": mounts,
 				"State":  map[string]any{"Running": true, "Status": "running"},
 			})
 		case r.Method == http.MethodPost && strings.Contains(p, "/containers/create"):
@@ -124,6 +133,10 @@ func (s *fakeDockerDigestServer) handler() http.Handler {
 			s.imageSaveCalls++
 			w.Header().Set("Content-Type", "application/x-tar")
 			_, _ = w.Write(make([]byte, 1024))
+		case r.Method == http.MethodPost && strings.HasSuffix(p, "/images/load"):
+			s.loaded, _ = io.ReadAll(r.Body)
+			s.tags[s.imageTag] = s.runningImageID
+			_, _ = w.Write([]byte(`{"stream":"Loaded image: ` + s.imageTag + `\n"}` + "\n"))
 		case r.Method == http.MethodPost && strings.HasSuffix(p, "/images/create"):
 			ref := r.URL.Query().Get("fromImage")
 			if tag := r.URL.Query().Get("tag"); tag != "" {

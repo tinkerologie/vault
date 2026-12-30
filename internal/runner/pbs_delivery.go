@@ -43,6 +43,21 @@ func openPBS(dest db.StorageDestination, action destsupport.Action) (*pbsdest.De
 	return pbsdest.Open(dest.Config)
 }
 
+// digestOnlyForPBS reports whether a container is captured without its image
+// when a registry has it, although the Job does not ask for that. That is so for
+// PBS, as it is for a Deduplicated Destination. A Classic Destination in the same
+// run needs the image, and then PBS stores it too.
+func digestOnlyForPBS(targets []*fanoutTarget) bool {
+	found := false
+	for _, t := range targets {
+		if !isPBS(t.dest) && !t.dest.DedupEnabled {
+			return false
+		}
+		found = found || isPBS(t.dest)
+	}
+	return found
+}
+
 // pbsDelivery is the snapshot that a run makes on one PBS Destination.
 type pbsDelivery struct {
 	dest   *pbsdest.Destination

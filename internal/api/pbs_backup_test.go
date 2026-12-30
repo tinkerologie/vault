@@ -81,6 +81,10 @@ func pbsBackupThroughTheAPI(t *testing.T, pbsServer *pbstest.Server) {
 			t.Errorf("a Job with %s: %s", change, out)
 		}
 	}
+	for itemType, status := range map[string]int{"container": 201, "vm": 400} { // #1124
+		call("POST", "/jobs", map[string]any{"name": "A " + itemType, "storage_dest_id": dest,
+			"items": []any{map[string]any{"item_type": itemType, "item_name": "web", "settings": "{}"}}}, status)
+	}
 	jobID := int64(object(call("POST", "/jobs", job, 201))["id"].(float64))
 	jobURL := fmt.Sprintf("/jobs/%d", jobID)
 	// The API takes only paths of an Unraid server.

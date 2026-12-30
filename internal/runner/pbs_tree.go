@@ -81,21 +81,74 @@ func addStagedFile(ctx context.Context, w *pbs.TreeWriter, root *os.Root, name s
 	}
 	content := &countingReader{reader: f, onRead: onBytes}
 	folder, tree := treeTarFolder(name)
+	if plain, compressed := engine.PlainStagedName(name); compressed {
+		return addUnpacked(ctx, w, plain, f, info.ModTime(), onBytes)
+	}
 	if !tree {
 		return w.Add(pbs.Entry{Path: name, Mode: 0o600, ModTime: info.ModTime(), Size: info.Size()}, content)
 	}
 	top := treeRoot(root, folder)
-	top.ModTime = info.ModTime()
+	if top.ModTime.IsZero() {
+		top.ModTime = info.ModTime()
+	}
 	if err := w.Add(top, nil); err != nil {
 		return err
 	}
 	return addTar(ctx, w, folder, content)
 }
 
+// addUnpacked adds a compressed file without the compression, because PBS finds
+// no unchanged data in a compressed file. An archive names the size of a file
+// before its content, so the file is read twice.
+func addUnpacked(ctx context.Context, w *pbs.TreeWriter, name string, f *os.File, modTime time.Time, onBytes func(int64)) error {
+	read := func(onBytes func(int64), use func(io.Reader) error) error {
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return fmt.Errorf("reading %s: %w", name, err)
+		}
+		plain, closeReader, err := engine.DecompressingReader(&countingReader{reader: f, onRead: onBytes})
+		if err != nil {
+			return fmt.Errorf("unpacking %s: %w", name, err)
+		}
+		defer func() { _ = closeReader() }()
+		return use(plain)
+	}
+	var size int64
+	// The first pass only shows that the item is still being worked on.
+	err := read(func(int64) { onBytes(0) }, func(r io.Reader) (err error) {
+		size, err = io.Copy(io.Discard, ctxReader{ctx, r})
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("unpacking %s: %w", name, err)
+	}
+	return read(onBytes, func(r io.Reader) error {
+		return w.Add(pbs.Entry{Path: name, Mode: 0o600, ModTime: modTime, Size: size}, r)
+	})
+}
+
 // treeRoot is the entry of an unpacked folder itself. The tar does not have it,
-// but the metadata of a folder item does.
+// but the metadata of a folder item and of a container does. ModTime is zero
+// when it is not known.
 func treeRoot(staged *os.Root, folder string) pbs.Entry {
 	e := pbs.Entry{Path: folder, Mode: fs.ModeDir | 0o755}
+	if raw, err := staged.ReadFile("volumes.json"); err == nil {
+		var volumes []engine.VolumeManifestEntry
+		if json.Unmarshal(raw, &volumes) != nil {
+			return e
+		}
+		for _, v := range volumes {
+			if name, ok := treeTarFolder(v.Archive); !ok || name != folder {
+				continue
+			}
+			e.ModTime = v.RootModTime
+			if v.RootMode != 0 {
+				e.Mode = unixDirMode(v.RootMode)
+				e.UID, e.GID = pbsOwner(v.RootUID), pbsOwner(v.RootGID)
+			}
+			break
+		}
+		return e
+	}
 	raw, err := staged.ReadFile("folder_meta.json")
 	var meta struct {
 		Root *dedup.ManifestEntry `json:"root"`
@@ -103,12 +156,34 @@ func treeRoot(staged *os.Root, folder string) pbs.Entry {
 	if err != nil || folder != "data" || json.Unmarshal(raw, &meta) != nil || meta.Root == nil {
 		return e
 	}
-	e.Mode = fs.ModeDir | fs.FileMode(meta.Root.Mode)
+	e.Mode = unixDirMode(meta.Root.Mode)
 	if uid, gid := meta.Root.Owner(); uid >= 0 && gid >= 0 {
-		e.UID, e.GID = uint32(uid), uint32(gid) // #nosec G115 -- numeric owners of the local system
+		e.UID, e.GID = pbsOwner(uid), pbsOwner(gid)
 	}
 	return e
 }
+
+// unixDirMode converts a recorded mode, which has setgid and sticky as Unix
+// numbers them.
+func unixDirMode(mode uint32) fs.FileMode {
+	return (&tar.Header{Typeflag: tar.TypeDir, Mode: int64(mode)}).FileInfo().Mode()
+}
+
+// ctxReader ends a long read when ctx is cancelled.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := context.Cause(c.ctx); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
+// pbsOwner converts a numeric owner of the local system.
+func pbsOwner(id int) uint32 { return uint32(max(id, 0)) } // #nosec G115 -- it came from one
 
 func addTar(ctx context.Context, w *pbs.TreeWriter, folder string, r io.Reader) error {
 	plain, closeReader, err := engine.DecompressingReader(r)
@@ -134,8 +209,8 @@ func addTar(ctx context.Context, w *pbs.TreeWriter, folder string, r io.Reader) 
 		e := pbs.Entry{
 			Path:    folder + "/" + strings.TrimSuffix(hdr.Name, "/"),
 			Mode:    hdr.FileInfo().Mode(),
-			UID:     uint32(max(hdr.Uid, 0)), // #nosec G115 -- numeric owners of the local system
-			GID:     uint32(max(hdr.Gid, 0)), // #nosec G115 -- numeric owners of the local system
+			UID:     pbsOwner(hdr.Uid),
+			GID:     pbsOwner(hdr.Gid),
 			ModTime: hdr.ModTime,
 			Size:    hdr.Size,
 		}

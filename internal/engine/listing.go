@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -370,4 +371,27 @@ func recordSkippedFiles(result *BackupResult, skipped []string) {
 	}
 	existing, _ := result.Meta[MetaSkippedFiles].([]string)
 	result.Meta[MetaSkippedFiles] = append(existing, skipped...)
+}
+
+// MetaSpecialFiles is the BackupResult.Meta key of the sockets, pipes and
+// devices that were left out, as a []string of host paths. No Destination can
+// hold them, and programs make them again, so they do not make a run partial.
+const MetaSpecialFiles = "special_files"
+
+// recordSpecialFiles moves what the last archive walk left out to result. source
+// is the folder it walked.
+func recordSpecialFiles(ctx context.Context, result *BackupResult, source string) {
+	p := itemProgressFrom(ctx)
+	if p == nil || len(p.specials) == 0 {
+		return
+	}
+	if result.Meta == nil {
+		result.Meta = map[string]any{}
+	}
+	all, _ := result.Meta[MetaSpecialFiles].([]string)
+	for _, rel := range p.specials {
+		all = append(all, filepath.Join(source, rel))
+	}
+	result.Meta[MetaSpecialFiles] = all
+	p.specials = nil
 }

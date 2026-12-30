@@ -184,7 +184,12 @@ func TestSavedNetworkNeedsGivesUpOnSlowStorage(t *testing.T) {
 	rp := classicPoint(t, fx, networkConfig("media", "media"))
 	release, closed := make(chan struct{}), make(chan struct{})
 	adapter := &closeSpy{Adapter: &cancelOnListAdapter{Adapter: b458LocalAdapter(t, fx.root), onList: func(string) { <-release }}, closed: closed}
-	needs, unread := fx.r.savedNetworkNeeds(t.Context(), adapter, fx.dest, rp, []string{"app"}, "")
+	needs, unread := savedNetworkNeeds(t.Context(), savedContainers{
+		needs: func(ctx context.Context, name string) (engine.ContainerNetworkNeeds, error) {
+			return fx.r.savedContainerNeeds(ctx, adapter, nil, rp, name, "")
+		},
+		close: func() { storage.CloseAdapter(adapter) },
+	}, []string{"app"})
 	if len(needs) != 0 || len(unread) != 1 || unread[0] != "app" {
 		t.Fatalf("needs = %v, unread = %v", needs, unread)
 	}

@@ -8,22 +8,22 @@ Vault writes compressed (and optionally encrypted) backup archives to a storage 
 
 ![Storage type picker](../screenshots/13-add-storage-picker.png)
 
-| Type                      | When to use                                                                                  |
-| ------------------------- | -------------------------------------------------------------------------------------------- |
-| **Local**                 | Unraid array share, directly attached USB/SSD, or any locally mounted path                   |
-| **SFTP**                  | Any Linux/BSD server reachable by SSH — another NAS, a VPS, a cloud VM                       |
-| **SMB**                   | Windows shares and Samba servers, including Synology and TrueNAS SCALE                       |
-| **NFS**                   | NFS exports from Linux/BSD servers and most NAS devices                                      |
-| **WebDAV**                | Stateless HTTP backup target — Nextcloud, ownCloud, Synology WebDAV, generic WebDAV servers  |
-| **S3**                    | AWS S3 and S3-compatible object storage — Backblaze B2, MinIO, Cloudflare R2, Wasabi         |
-| **Google Drive**          | An offsite copy in a Google account you already have                                         |
-| **Proxmox Backup Server** | Folder backups with deduplication and verification by the server, next to Proxmox VE backups |
+| Type                      | When to use                                                                                 |
+| ------------------------- | ------------------------------------------------------------------------------------------- |
+| **Local**                 | Unraid array share, directly attached USB/SSD, or any locally mounted path                  |
+| **SFTP**                  | Any Linux/BSD server reachable by SSH — another NAS, a VPS, a cloud VM                      |
+| **SMB**                   | Windows shares and Samba servers, including Synology and TrueNAS SCALE                      |
+| **NFS**                   | NFS exports from Linux/BSD servers and most NAS devices                                     |
+| **WebDAV**                | Stateless HTTP backup target — Nextcloud, ownCloud, Synology WebDAV, generic WebDAV servers |
+| **S3**                    | AWS S3 and S3-compatible object storage — Backblaze B2, MinIO, Cloudflare R2, Wasabi        |
+| **Google Drive**          | An offsite copy in a Google account you already have                                        |
+| **Proxmox Backup Server** | Folders and containers, with deduplication by the server, next to Proxmox VE backups        |
 
 ---
 
 ### What a destination supports
 
-Every type except [Proxmox Backup Server](#proxmox-backup-server), which holds folders only, can hold the backups of all Backup Item types. Some features depend on deduplication:
+Every type except [Proxmox Backup Server](#proxmox-backup-server), which holds folders and containers only, can hold the backups of all Backup Item types. Some features depend on deduplication:
 
 | Feature                         | Classic | Deduplicated                    |
 | ------------------------------- | ------- | ------------------------------- |
@@ -269,9 +269,9 @@ Keep the client. Without it, Vault cannot see the backups that were made with it
 
 ## Proxmox Backup Server
 
-Vault can back up folders to a Proxmox Backup Server (PBS) and restore them. Vault is tested with PBS 4.2.
+Vault can back up folders and containers to a Proxmox Backup Server (PBS) and restore them. Vault is tested with PBS 4.2.
 
-**What works now:** a Job with folder items only, with PBS as its only destination. Vault refuses a Job with containers, VMs, plugins, ZFS datasets or a Flash Drive Backup, a Job with several destinations, and an encrypted Job. The Job editor says why.
+**What works now:** a Job with folder and container items, with PBS as its only destination. Vault refuses a Job with VMs, plugins, ZFS datasets or a Flash Drive Backup, a Job with several destinations, and an encrypted Job. The Job editor says why.
 
 **In Proxmox Backup Server:**
 
@@ -294,12 +294,20 @@ Vault can back up folders to a Proxmox Backup Server (PBS) and restore them. Vau
 
 **How Vault stores the backups:**
 
-- Each Backup Run makes one snapshot with one archive for each folder. The files are not packed, so you can browse and download them in PBS.
+- Each Backup Run makes one snapshot with one archive for each folder or container. The files are not packed, so you can browse and download them in PBS.
 - Each snapshot is a full backup, but Vault sends only the data that PBS does not have. A second run without changes sends almost nothing.
-- Vault first copies a folder to the [staging folder](backup-jobs.md), so that folder needs enough free space.
+- Vault first copies a folder or a container to the [staging folder](backup-jobs.md), so that folder needs enough free space. A container starts again before Vault sends its data to PBS.
 - All snapshots of a Job are in one backup group, `host/<server>-<random ID>-job-<number>`. The group stays the same when you rename the Job or the server. The Job name is in the notes of each snapshot.
-- If one folder fails, the snapshot has the others and the run is **partial**. If all fail, there is no snapshot.
-- Vault restores a whole folder. To get a single file, use the PBS web UI.
+- If one item fails, the snapshot has the others and the run is **partial**. If all fail, there is no snapshot.
+- Vault restores a whole folder or container. To get a single file, use the PBS web UI.
+
+**Containers:**
+
+- The archive of a container has its settings, its template, its [Database Dump](backup-jobs.md) and one folder for each volume, `volume_<number>`. The file `volumes.json` names the volume of each folder.
+- Vault stores the digest of the image, not the image. A restore downloads that image from its registry, or uses it when it is still on the server. If it is not available, the restore stops before it changes anything, and you can select **Use the image's current tag**.
+- An image that you built has no digest. Vault then stores the image too, with a warning in the run log, and the restore needs no registry.
+- Stop and start, Container Groups, Snapshot-and-Resume, Database Dumps and automatic updates work as with other destinations.
+- Sockets, pipes and devices are not stored. The run log names them, and programs make them again. Each hard link becomes a separate file, and a sparse file is restored with its full size on disk.
 
 **What PBS does instead of Vault:**
 

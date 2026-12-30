@@ -1617,6 +1617,25 @@ func markSkippedFiles(resEntry map[string]any, result *engine.BackupResult) []st
 	return skipped
 }
 
+// noteSpecialFiles names the sockets, pipes and devices that a backup left out.
+// The run stays completed: a program makes them again when it starts.
+func (r *Runner) noteSpecialFiles(runID int64, item db.JobItem, result *engine.BackupResult) {
+	if result == nil {
+		return
+	}
+	paths := skippedFilePaths(result.Meta[engine.MetaSpecialFiles])
+	if len(paths) == 0 {
+		return
+	}
+	shown := strings.Join(paths[:min(len(paths), 5)], ", ")
+	if len(paths) > 5 {
+		shown += fmt.Sprintf(" and %d more", len(paths)-5)
+	}
+	r.runLog(runID, runLogLevelInfo,
+		fmt.Sprintf("%s: not stored, because a backup cannot hold sockets, pipes and devices: %s", item.ItemName, shown),
+		map[string]any{"item_name": item.ItemName, "item_type": item.ItemType, "special_files": len(paths)})
+}
+
 // skippedFilePaths reads the MetaSkippedFiles value in both the form the
 // engine sets in-process ([]string) and the form it takes after a JSON round
 // trip ([]any), so the warning survives whichever path the result travelled.

@@ -48,9 +48,22 @@ an item through it.
 The root of an archive holds the staged files of the item, for every item type:
 
 - A staged tar of a folder tree, such as `data.tar.zst`, becomes the folder `data`
-  with the files themselves. Its index and listing files are left out.
-- A container image (`image.tar`) stays one file.
+  with the files themselves. Its index and listing files are left out. The folder
+  has the mode, owner and time from `folder_meta.json` or `volumes.json`.
+- A container image (`image.tar`) and a Database Dump (`database.sql`,
+  `database.archive`, `database.rdb`) stay one file, without the compression of
+  the Job, because PBS finds no unchanged data in a compressed file.
 - Every other file is stored as it is, for example `folder_meta.json`.
+
+The archive of a container also has:
+
+| Path                          | Content                                                                                         |
+| ----------------------------- | ----------------------------------------------------------------------------------------------- |
+| `config.json`, `template.xml` | The settings of the container, and its Unraid template                                          |
+| `image_ref.json`              | The digest of the image. Missing when the image has none                                        |
+| `image.tar`                   | The image, only when it has no digest or a Classic Destination in the same run needs it         |
+| `volumes.json`                | Each mount: source, target, `archive` (name of its folder plus `.tar`), and why it was left out |
+| `volume_<16 hex digits>/`     | The files of one mount. A mounted single file is one file in that folder                        |
 
 A restore makes the staged files again, with each folder as an uncompressed tar.
 The engine then restores them as from any other Destination, with the same checks

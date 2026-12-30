@@ -123,9 +123,10 @@ var table = map[string]entry{
 		name: "Proxmox Backup Server",
 		// The tickets of #1093 add the rest.
 		classic: set{
-			Primary:       true,
-			BackupFolders: true,
-			Restore:       true,
+			Primary:          true,
+			BackupFolders:    true,
+			BackupContainers: true,
+			Restore:          true,
 		},
 	},
 }

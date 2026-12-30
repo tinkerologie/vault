@@ -1,0 +1,375 @@
+package runner
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"errors"
+	"io"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/engine"
+	"github.com/tinkerologie/vault/internal/pbs"
+	"github.com/tinkerologie/vault/internal/pbs/pbstest"
+)
+
+// containerOnPBS is a Job with the container of docker on a PBS Destination.
+func containerOnPBS(t *testing.T, docker *fakeDockerDigestServer) *pbsFixture {
+	t.Helper()
+	srv := httptest.NewServer(docker.handler())
+	t.Cleanup(srv.Close)
+	bindFakeDocker(t, srv)
+	f := newPBSFixture(t, pbsServer(t))
+	f.id(f.d.AddJobItem(db.JobItem{JobID: f.jobID, ItemType: "container", ItemName: docker.name, ItemID: docker.name + "-id", Settings: `{"appdata_only":false,"exclude_paths":["/a b/skip","*.tmp"]}`}))
+	return f
+}
+
+// archiveFiles returns the entries of the first archive in the newest snapshot.
+func (f *pbsFixture) archiveFiles() map[string]pbs.Entry {
+	f.t.Helper()
+	list, _ := f.group()
+	if len(list) == 0 {
+		f.t.Fatal("no snapshot")
+	}
+	snapshot, err := f.client.OpenSnapshot(f.t.Context(), list[0].Ref)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer snapshot.Close()
+	archive, err := snapshot.OpenArchive(f.t.Context(), snapshot.Archives()[0])
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	files := map[string]pbs.Entry{}
+	if err := archive.Walk(f.t.Context(), func(e pbs.Entry, _ io.Reader) error {
+		files[e.Path] = e
+		return nil
+	}); err != nil {
+		f.t.Fatal(err)
+	}
+	return files
+}
+
+func (f *pbsFixture) restore(target RestoreTarget, destination string) db.JobRun {
+	f.t.Helper()
+	f.r.RunRestore(f.points()[0], []RestoreTarget{target}, destination, "")
+	runs, err := f.d.GetJobRuns(f.jobID, 1)
+	if err != nil || len(runs) != 1 || runs[0].RunType != "restore" {
+		f.t.Fatalf("runs = %+v, %v", runs, err)
+	}
+	return runs[0]
+}
+
+// A container with a registry image is stored without the image, although the
+// Job does not ask for that. The restore needs the approval of ADR 0018 when the
+// digest is gone.
+func TestPBSContainerWithARegistryImage(t *testing.T) {
+	volume := filepath.Join(t.TempDir(), "web")
+	if err := os.Mkdir(volume, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(volume, "state.txt"), []byte("v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Date(2024, 3, 4, 5, 6, 7, 0, time.UTC)
+	if err := os.Chtimes(volume, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(volume, os.ModeSetgid|0o770); err != nil { // #nosec G302 -- a mode that a restore must bring back
+		t.Fatal(err)
+	}
+	digest := "docker.io/library/nginx@" + runnerTestDigestA
+	docker := newFakeDockerDigestServer("web", volume, "nginx:1.27", "sha256:img-v1", []string{"nginx@" + runnerTestDigestA})
+	docker.networkMode = "zz-gone"
+	f := containerOnPBS(t, docker)
+
+	if run := f.run(); run.Status != "completed" {
+		t.Fatalf("run = %+v\n%s", run, f.runLog(run.ID))
+	}
+	rp := f.points()[0]
+	if docker.imageSaveCalls != 0 || rp.ItemImageFormats()["web"] != db.ImageFormatDigest || rp.ItemImageDigests()["web"] != digest {
+		t.Errorf("%d image saves, metadata %s", docker.imageSaveCalls, rp.Metadata)
+	}
+	files := f.archiveFiles()
+	if _, ok := files["image_ref.json"]; !ok {
+		t.Errorf("no image_ref.json in %v", files)
+	}
+	for name, e := range files {
+		if strings.HasPrefix(name, "volume_") && !strings.Contains(name, "/") {
+			if e.Mode.Perm() != 0o770 || e.Mode&os.ModeSetgid == 0 || !e.ModTime.Equal(old) || int(e.UID) != os.Getuid() {
+				t.Errorf("root of the volume in the archive = %+v", e)
+			}
+		}
+	}
+
+	original := readDockerNetworks
+	t.Cleanup(func() { readDockerNetworks = original })
+	readDockerNetworks = func(context.Context) (engine.DockerNetworks, error) { return engine.DockerNetworks{}, nil }
+	job, err := f.d.GetJob(f.jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	networks := checkByID(f.r.PreflightRestore(t.Context(), job, rp, PreflightRestoreOptions{Items: []string{"web"}}), "networks")
+	if networks.Status != "warn" || !strings.Contains(networks.Detail, "zz-gone") {
+		t.Errorf("networks = %+v", networks)
+	}
+
+	docker.mu.Lock()
+	docker.tags["nginx:1.27"] = "sha256:img-v2"
+	docker.repoDigests = map[string][]string{"sha256:img-v2": {"nginx@" + runnerTestDigestB}}
+	docker.remote[digest] = "sha256:img-v1"
+	docker.remoteDigests[digest] = []string{"nginx@" + runnerTestDigestA}
+	docker.mu.Unlock()
+	target := t.TempDir()
+	if run := f.restore(RestoreTarget{Name: "web", Type: "container"}, target); run.Status != "completed" {
+		t.Fatalf("restore = %+v\n%s", run, f.runLog(run.ID))
+	}
+	if len(docker.createdImages) != 1 || docker.createdImages[0] != "sha256:img-v1" {
+		t.Errorf("created with %v", docker.createdImages)
+	}
+	info, err := os.Stat(filepath.Join(target, "web"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o770 || info.Mode()&os.ModeSetgid == 0 || !info.ModTime().Equal(old) {
+		t.Errorf("restored volume = %v %v", info.Mode(), info.ModTime())
+	}
+
+	docker.mu.Lock()
+	delete(docker.tags, digest)
+	delete(docker.remote, digest)
+	docker.tags["nginx:1.27"], docker.remote["nginx:1.27"] = "sha256:img-v2", "sha256:img-v2"
+	docker.mu.Unlock()
+	refused := t.TempDir()
+	if run := f.restore(RestoreTarget{Name: "web", Type: "container"}, refused); run.Status != "failed" || !strings.Contains(run.Log, "allow_unpinned_image") {
+		t.Errorf("restore without the digest = %+v", run)
+	}
+	if left, _ := os.ReadDir(refused); len(left) != 0 || len(docker.createdImages) != 1 {
+		t.Errorf("the refused restore wrote %v and created %v", left, docker.createdImages)
+	}
+	if run := f.restore(RestoreTarget{Name: "web", Type: "container", AllowUnpinnedImage: true}, refused); run.Status != "completed" {
+		t.Errorf("approved restore = %+v", run)
+	}
+}
+
+// An image that no registry has is stored in the archive, not compressed, so
+// that PBS stores each unchanged part of it once.
+func TestPBSContainerWithALocalImage(t *testing.T) {
+	volume := t.TempDir()
+	docker := newFakeDockerDigestServer("own-app", volume, "own:dev", "sha256:own", nil)
+	f := containerOnPBS(t, docker)
+	run := f.run()
+	if log := f.runLog(run.ID); run.Status != "completed" || !strings.Contains(log, "fell back to saving image archive") {
+		t.Fatalf("run = %+v\n%s", run, log)
+	}
+	if got := f.points()[0].ItemImageFormats()["own-app"]; got != db.ImageFormatArchive {
+		t.Errorf("image format = %q", got)
+	}
+	if e, ok := f.archiveFiles()["image.tar"]; !ok || e.Size != 1024 {
+		t.Errorf("image.tar = %+v, %v", e, ok)
+	}
+	docker.mu.Lock()
+	docker.tags, docker.repoDigests = map[string]string{}, map[string][]string{}
+	docker.mu.Unlock()
+	if run := f.restore(RestoreTarget{Name: "own-app", Type: "container"}, t.TempDir()); run.Status != "completed" {
+		t.Fatalf("restore = %+v\n%s", run, f.runLog(run.ID))
+	}
+	if len(docker.loaded) != 1024 {
+		t.Errorf("loaded %d bytes", len(docker.loaded))
+	}
+}
+
+// Mounts with similar names stay apart, a mounted file comes back as a file, and
+// what the backup leaves out is left out, or named in the run log.
+func TestPBSContainerMounts(t *testing.T) {
+	base := t.TempDir()
+	write := func(name, content string) {
+		t.Helper()
+		p := filepath.Join(base, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o640); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("one/data/file", "first")
+	write("two/data/file", "second")
+	write("a b/keep", "kept")
+	write("a b/skip/file", "excluded")
+	write("a b/x.tmp", "excluded")
+	write("a_b/keep", "other")
+	write("app.conf", "configuration")
+	if err := os.Link(filepath.Join(base, "a b/keep"), filepath.Join(base, "a b/link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("keep", filepath.Join(base, "a b/symlink")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(filepath.Join(base, "a_b/keep"), 1<<20); err != nil { // a sparse file
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(base, "a_b/pipe"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	docker := newFakeDockerDigestServer("web", base, "nginx:1.27", "sha256:img-v1", []string{"nginx@" + runnerTestDigestA})
+	docker.remote["docker.io/library/nginx@"+runnerTestDigestA] = "sha256:img-v1"
+	docker.remoteDigests["docker.io/library/nginx@"+runnerTestDigestA] = []string{"nginx@" + runnerTestDigestA}
+	for mount, source := range map[string]string{"/one": "one/data", "/two": "two/data", "/a b": "a b", "/a_b": "a_b", "/app.conf": "app.conf"} {
+		docker.mounts = append(docker.mounts, map[string]any{"Type": "bind", "Source": filepath.Join(base, source), "Destination": mount, "RW": true})
+	}
+	f := containerOnPBS(t, docker)
+	run := f.run()
+	log := f.runLog(run.ID)
+	if run.Status != "completed" || !strings.Contains(log, filepath.Join(base, "a_b/pipe")) {
+		t.Fatalf("run = %+v\n%s", run, log)
+	}
+	restarted, sent := strings.Index(log, "restarting container"), strings.Index(log, "snapshot started")
+	if restarted < 0 || sent < restarted {
+		t.Errorf("the container waits for the upload:\n%s", log)
+	}
+	for _, gone := range []string{"a b/skip", "a b/x.tmp", "a_b/pipe"} {
+		if err := os.RemoveAll(filepath.Join(base, gone)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := tree(t, base)
+	for _, source := range []string{"one/data", "two/data", "a b", "a_b", "app.conf"} {
+		if err := os.RemoveAll(filepath.Join(base, source)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if run := f.restore(RestoreTarget{Name: "web", Type: "container"}, ""); run.Status != "completed" {
+		t.Fatalf("restore = %+v\n%s", run, f.runLog(run.ID))
+	}
+	if got := tree(t, base); got != want {
+		t.Errorf("restored:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// stagedFiles is a container backup with the given staged files.
+type stagedFiles struct{ files map[string][]byte }
+
+func (h stagedFiles) Backup(_ context.Context, item engine.BackupItem, dest string, _ engine.ProgressFunc) (*engine.BackupResult, error) {
+	for name, content := range h.files {
+		if err := os.WriteFile(filepath.Join(dest, name), content, 0o600); err != nil {
+			return nil, err
+		}
+	}
+	return &engine.BackupResult{ItemName: item.Name, Success: true}, nil
+}
+func (stagedFiles) Restore(context.Context, engine.BackupItem, string, engine.ProgressFunc) error {
+	return errors.New("not used")
+}
+func (stagedFiles) ListItems() ([]engine.BackupItem, error) { return nil, nil }
+
+func gzipped(t *testing.T, content string) []byte {
+	t.Helper()
+	var out bytes.Buffer
+	w := gzip.NewWriter(&out)
+	if _, err := w.Write([]byte(content)); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return out.Bytes()
+}
+
+// Database Dumps and images lose the compression of the Job, so that PBS can
+// find the data that did not change. Other files stay as they are.
+func TestPBSUnpacksDumpsAndImages(t *testing.T) {
+	f := newPBSFixture(t, pbsServer(t))
+	f.id(f.d.AddJobItem(db.JobItem{JobID: f.jobID, ItemType: "container", ItemName: "db", Settings: `{}`}))
+	handler := stagedFiles{map[string][]byte{
+		"config.json":                   []byte(`{}`),
+		engine.DatabaseDumpFile + ".gz": gzipped(t, "CREATE TABLE a;"),
+		"image.tar.gz":                  gzipped(t, "an image"),
+		"notes.txt.gz":                  gzipped(t, "compressed by somebody else"),
+		"database.meta.json":            []byte(`{}`),
+	}}
+	f.r.containerBackupHandler = func() (engine.Handler, error) { return handler, nil }
+	f.r.containerHealth = func(_, name string, _ time.Duration) (*engine.HealthCheckResult, error) {
+		return &engine.HealthCheckResult{ContainerName: name, Status: "running"}, nil
+	}
+	if run := f.run(); run.Status != "completed" {
+		t.Fatalf("run = %+v\n%s", run, f.runLog(run.ID))
+	}
+	dir := t.TempDir()
+	if err := f.r.stagePBSItem(t.Context(), f.dest, f.points()[0], "db", dir, 0, 100, restoreProgressReporter{ItemType: "container"}); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{
+		engine.DatabaseDumpFile: "CREATE TABLE a;", "image.tar": "an image", "config.json": "{}",
+		"notes.txt.gz": string(handler.files["notes.txt.gz"]),
+	} {
+		if got, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(got) != want {
+			t.Errorf("%s = %q, %v", name, got, err)
+		}
+	}
+
+	// A damaged dump fails the item, and never becomes a short file.
+	damaged := gzipped(t, strings.Repeat("row ", 1000))
+	handler.files[engine.DatabaseDumpFile+".gz"] = damaged[:len(damaged)-6]
+	if run := f.run(); run.Status != "failed" || len(f.points()) != 1 {
+		t.Errorf("run with a damaged dump = %+v", run)
+	}
+
+	// A record that names a digest needs the file with that digest.
+	rp := f.points()[0]
+	rp.Metadata = strings.Replace(rp.Metadata, "{", `{"item_image_formats":{"db":"digest"},`, 1)
+	err := f.r.stagePBSItem(t.Context(), f.dest, rp, "db", t.TempDir(), 0, 100, restoreProgressReporter{ItemType: "container"})
+	if err == nil || !strings.Contains(err.Error(), engine.ContainerImageRefFile) {
+		t.Errorf("restore without the digest = %v", err)
+	}
+}
+
+// Container Groups, auto-update and Snapshot-and-Resume do not depend on the
+// Destination.
+func TestPBSKeepsContainerOrchestration(t *testing.T) {
+	toPBS := func(t *testing.T, d *db.DB, jobID int64) {
+		t.Helper()
+		id, err := d.CreateStorageDestination(pbsRecord(pbstest.New(t)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		job, err := d.GetJob(jobID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		job.StorageDestID = id
+		if err := d.UpdateJob(job); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("groups and auto-update", func(t *testing.T) {
+		f := newUpdateFixture(t, "one_by_one", "0=\"db\"\n1=\"app\"\n", "", true, [][2]string{{"app", `{"group":"web"}`}, {"db", `{"group":"web"}`}})
+		toPBS(t, f.d, f.jobID)
+		run := f.run(t)
+		if run.Status != "completed" || run.ItemsDone != 2 {
+			t.Fatalf("run = %+v\n%s", run, f.logText(t, run.ID))
+		}
+		want := "archive:db archive:app pull:db pull:app upd-stop:app upd-stop:db replace:db replace:app"
+		if got := f.ev.only("archive:", "pull:", "upd-stop:", "replace:"); got != want {
+			t.Errorf("sequence = %s", got)
+		}
+	})
+	t.Run("snapshot and resume", func(t *testing.T) {
+		f, backups, _ := newSnapshotFixture(t, "one_by_one", nil)
+		toPBS(t, f.d, f.jobID)
+		run := f.run(t)
+		if run.Status != "completed" || backups.settings["app"]["snapshot_resume"] != true {
+			t.Errorf("run = %+v, settings = %v", run, backups.settings)
+		}
+		if log := f.logText(t, run.ID); !strings.Contains(log, "Snapshot-and-Resume (ZFS) for app") {
+			t.Error(log)
+		}
+	})
+}
