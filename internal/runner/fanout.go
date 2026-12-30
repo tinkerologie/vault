@@ -78,6 +78,9 @@ type fanoutTarget struct {
 	// delivery is what this Destination has received so far; nil until
 	// its first delivery (#956).
 	delivery *fanoutDelivery
+	// chainStage is where this Classic Destination's part of a full capture
+	// is staged, nil when it takes the capture as it is (reduceToChanges).
+	chainStage *db.StorageDestination
 	// pbs is the run's snapshot on a PBS Destination; nil until its first item.
 	pbs *pbsDelivery
 }
@@ -503,6 +506,7 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 	}
 	r.markMissingDedupParents(ctx, runID, healthy, items)
 	r.markMixedParents(healthy, items)
+	keepChains(healthy, stageDest)
 
 	globalExcludes := r.globalExcludePaths()
 	labelExclusions, _ := r.db.GetSettingBool("label_exclusions_enabled", docsmeta.DefaultBool("label_exclusions_enabled"))
@@ -662,8 +666,12 @@ func (r *Runner) runBackupPipeline(job db.Job, items []db.JobItem, opts runOptio
 		captureFailedNames = append(captureFailedNames, name)
 	}
 
-	// Settle each Destination once its last Stop Unit is delivered.
-	for _, t := range healthy {
+	// Settle each Destination once its last Stop Unit is delivered. A PBS
+	// Destination comes last: its commit can wait for a server that hangs, and
+	// must not keep the others from recording their Restore Points.
+	settle := slices.Clone(healthy)
+	slices.SortStableFunc(settle, func(a, b *fanoutTarget) int { return settleOrder(a) - settleOrder(b) })
+	for _, t := range settle {
 		switch {
 		case t.status != "running":
 			// Already failed (lock wait, deleted Destination, delivery panic).
@@ -1901,7 +1909,7 @@ func (r *Runner) beginFanoutDelivery(job db.Job, runID int64, t *fanoutTarget, a
 		vmCheckpoints:    make(map[string]string),
 		zfsSnapshots:     make(map[string]string),
 		allDeliveredFull: true,
-		allCapturedFull:  allCapturedFull,
+		allCapturedFull:  allCapturedFull && t.chainStage == nil,
 	}
 	r.broadcast(map[string]any{
 		"type":              "destination_backup_start",
@@ -1969,6 +1977,8 @@ func (r *Runner) deliverItemsToDest(
 				}
 			}
 		} else {
+			var release func()
+			c, release = r.reduceToChanges(ctx, runID, c, t, encryptPassphrase)
 			if c.dbItem.ItemType == "container" && !d.allCapturedFull {
 				itemErr = r.checkCapturedContainerFormatAgainstParent(c.dbItem.ItemName, t.bt.BackupType, t.dest.DedupEnabled, t.bt.ParentRP, c.result)
 			}
@@ -1986,6 +1996,7 @@ func (r *Runner) deliverItemsToDest(
 					unchanged, _ = c.result.Meta[engine.MetaUnchanged].(bool)
 				}
 			}
+			release()
 		}
 
 		itemKey := fanoutItemKey{itemType: c.dbItem.ItemType, itemName: c.dbItem.ItemName}
@@ -2143,6 +2154,7 @@ func (p *fanoutRun) finishDelivery(ctx context.Context, t *fanoutTarget, timesta
 			p.recordRestorePoint(t, record, manifestItems, timestamp)
 		}
 	}
+	t.pbs.close() // without a commit, PBS drops the snapshot now
 
 	r.persistFanoutDest(runID, t)
 	r.broadcastFanoutDestDone(job.ID, runID, t)
@@ -2166,6 +2178,13 @@ func (p *fanoutRun) finishDelivery(ctx context.Context, t *fanoutTarget, timesta
 			"error":            t.errMsg,
 		})
 	r.removeUndeliveredRunFolder(job, runID, t)
+}
+
+func settleOrder(t *fanoutTarget) int {
+	if isPBS(t.dest) {
+		return 1
+	}
+	return 0
 }
 
 // recordRestorePoint stores the Restore Point of what Destination t received,

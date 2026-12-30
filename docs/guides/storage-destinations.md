@@ -271,7 +271,7 @@ Keep the client. Without it, Vault cannot see the backups that were made with it
 
 Vault can back up folders to a Proxmox Backup Server (PBS) and restore them. Vault is tested with PBS 4.2.
 
-**What works now:** a Job with folder items only, with PBS as its only destination. Vault refuses a Job with containers, VMs, plugins, ZFS datasets or a Flash Drive Backup, a Job with several destinations, and an encrypted Job. The Job editor says why.
+**What works now:** a Job with folder items only. PBS can be its only destination, or the Primary or an [additional destination](backup-jobs.md#multiple-storage-destinations-primary--secondary) next to others. Vault refuses a Job with containers, VMs, plugins, ZFS datasets or a Flash Drive Backup, and an encrypted Job. The Job editor says why.
 
 **In Proxmox Backup Server:**
 
@@ -299,13 +299,22 @@ Vault can back up folders to a Proxmox Backup Server (PBS) and restore them. Vau
 - Vault first copies a folder to the [staging folder](backup-jobs.md), so that folder needs enough free space.
 - All snapshots of a Job are in one backup group, `host/<server>-<random ID>-job-<number>`. The group stays the same when you rename the Job or the server. The Job name is in the notes of each snapshot.
 - If one folder fails, the snapshot has the others and the run is **partial**. If all fail, there is no snapshot.
+- If you cancel a run, the snapshot has the folders that had fully reached PBS. If none had, there is no snapshot.
+- PBS keeps a snapshot only when the run completes it. If the connection to PBS is lost before that, the run has no snapshot on PBS, also not of the folders that were already sent. The other destinations of the Job are not affected. A server that does not respond for 5 minutes counts as lost.
 - You can restore a whole folder, or select single files and folders. Vault shows the file list without downloading the backup, and downloads only the data that it needs for the files you select.
 - You cannot mount a Restore Point from PBS.
+
+**Next to other destinations:**
+
+- PBS always gets the complete folders, so each run with PBS stages every folder in full, also for an incremental or differential Job. Each folder is still read from the source once.
+- Classic destinations keep their Backup Chains: from the same copy, each stores only what changed since its own last Restore Point. This needs extra staging space for the changes.
+- If PBS is offline when a run starts, the run continues without it and reads only the changes, as in a Job without PBS.
 
 **What PBS does instead of Vault:**
 
 - **Retention.** Vault does not delete snapshots on PBS, and the retention policy of the Job does not apply. Add a prune job and a garbage collection job in PBS. If PBS removed a snapshot, Vault still lists the Restore Point, and the file list and a restore say that the snapshot no longer exists.
-- **Verification.** Add a verify job in PBS. **Verify backups after writing** has no effect.
+- **Verification.** Add a verify job in PBS. **Verify backups after writing** has no effect there. Scheduled Verification checks the other destinations of the Job, and the Activity Log says that it skips PBS.
+- **Restore Drills.** A drill tests the newest backup on another destination of the Job, and the Activity Log says so. If PBS is the only destination, there are no drills.
 
 **Notes:**
 

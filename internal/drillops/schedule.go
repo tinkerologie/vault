@@ -153,10 +153,13 @@ func (s *Schedule) run(ctx context.Context, jobID int64) {
 	if !s.waitForDestination(ctx, job) {
 		return
 	}
-	rp, err := s.db.GetLastRestorePoint(job.ID)
+	rp, skipped, err := drill.LatestRestorePoint(ctx, s.db, job)
 	if err != nil {
 		s.activity("info", job, "skipped: the Job has no Restore Point yet")
 		return
+	}
+	if skipped != "" {
+		s.activity("info", job, fmt.Sprintf("tests the backup on another Destination: %q does not support Restore Drills", skipped))
 	}
 	_, err = s.drills.Run(ctx, drill.Request{JobID: job.ID, RestorePoint: rp, Trigger: db.DrillTriggerScheduled})
 	switch {
@@ -189,7 +192,7 @@ func (s *Schedule) waitForDestination(ctx context.Context, job db.Job) bool {
 	var deferred time.Duration
 	for {
 		destID := job.StorageDestID
-		if rp, rpErr := s.db.GetLastRestorePoint(job.ID); rpErr == nil {
+		if rp, _, rpErr := drill.LatestRestorePoint(ctx, s.db, job); rpErr == nil {
 			destID = db.EffectiveStorageDestID(rp, job)
 		}
 		active, err := s.db.CountActiveRunsOnDestination(ctx, destID)

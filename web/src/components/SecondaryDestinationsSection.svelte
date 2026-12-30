@@ -1,6 +1,6 @@
 <script>
   import { ICONS } from '../lib/icons.js'
-  import { targetRefusal } from '../lib/supports.js'
+  import { supports, targetRefusal } from '../lib/supports.js'
   import {
     availableSecondaryDestinations,
     emptySecondaryDestination,
@@ -120,17 +120,21 @@
             </button>
           </div>
 
-          <label class="inline-flex items-center gap-2 text-xs text-text-muted cursor-pointer">
-            <input
-              type="checkbox"
-              checked={entry.inherit_retention}
-              onchange={(e) => setInherit(idx, e.currentTarget.checked)}
-              class="size-4 accent-vault rounded"
-            />
-            <span>Inherit Job retention</span>
-          </label>
+          {#if supports(info, 'delete_backups')}
+            <label class="inline-flex items-center gap-2 text-xs text-text-muted cursor-pointer">
+              <input
+                type="checkbox"
+                checked={entry.inherit_retention}
+                onchange={(e) => setInherit(idx, e.currentTarget.checked)}
+                class="size-4 accent-vault rounded"
+              />
+              <span>Inherit Job retention</span>
+            </label>
+          {:else}
+            <p class="text-xs text-text-dim">Retention is managed there, not by Vault.</p>
+          {/if}
 
-          {#if !entry.inherit_retention}
+          {#if !entry.inherit_retention && supports(info, 'delete_backups')}
             <div class="space-y-3 pt-2 border-t border-border/70">
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
