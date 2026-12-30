@@ -5,6 +5,9 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+
+	containertypes "github.com/moby/moby/api/types/container"
+	mounttypes "github.com/moby/moby/api/types/mount"
 )
 
 // A full-path glob selects files of the volume that it names, at the depth that it
@@ -20,13 +23,21 @@ func TestFullPathGlobExcludes(t *testing.T) {
 		{"/data/*.log", "/data", []string{"a.log"}, []string{"sub/a.log", "a.txt"}},
 		{"/data/*/tmp", "/data", []string{"a/tmp", "a/tmp/x"}, []string{"tmp", "a/b/tmp"}},
 		{"/data/cache/*/", "/data", []string{"cache/a"}, []string{"cache"}},
-		{"/data/cache/*", "/config", nil, []string{"cache/a", "data/cache/a", "a"}},
+		{"/data/cache/*", "/config", nil, []string{"cache/a", "a"}},
 		{"/data/cache/*", "/data2", nil, []string{"cache/a"}},
 		{"/data/cache/*", "/data/cache", []string{"a"}, nil},
 		{"/data/cache/x*", "/data/cache/deep", nil, []string{"xa", "a"}},
 		{"/data/cache/*", "/", []string{"data/cache/a"}, []string{"data/a"}},
 		{"/da*/cache", "/data", []string{"cache", "cache/a"}, []string{"a"}},
 		{"/data[1]/c*", "/data[1]", []string{"cache"}, []string{"a"}},
+		// The [ is part of the name.
+		{"/data/Backup [1]", "/data", []string{"Backup [1]", "Backup [1]/a"}, []string{"Backup 1", "a"}},
+		{"/data/[x]/*.log", "/data", []string{"[x]/a.log"}, []string{"x/a.log"}},
+		{`/data/\[x]/*`, "/data", []string{"[x]/a"}, []string{"x/a"}},
+		// These worked as patterns for every volume before.
+		{"/*.log", "/data", []string{"a.log", "sub/a.log"}, []string{"a.txt"}},
+		{"/cache/*", "/config", []string{"cache/a"}, []string{"cache", "a"}},
+		{"/**/*.log", "/config", []string{"sub/a.log"}, []string{"a.txt"}},
 		{"*.log", "/data", []string{"a.log", "sub/a.log"}, []string{"a.txt"}},
 		{"cache/*", "/data", []string{"cache/a"}, []string{"sub/cache/a"}},
 	} {
@@ -49,6 +60,20 @@ func TestFullPathGlobExcludes(t *testing.T) {
 			if excluded(rel) {
 				t.Errorf("%s leaves out %s of %s (%q)", tc.glob, rel, tc.mount, mapped)
 			}
+		}
+	}
+}
+
+// A pattern that leaves out everything in every volume must not give an empty backup
+// that looks complete.
+func TestGlobForAWholeVolumeCountsAsExcluded(t *testing.T) {
+	mounts := []containertypes.MountPoint{
+		{Type: mounttypes.TypeBind, Source: "/mnt/user/a", Destination: "/data"},
+		{Type: mounttypes.TypeBind, Source: "/mnt/user/b", Destination: "/config"},
+	}
+	for glob, want := range map[string]int{"/data/*": 1, "/*/*": 2, "/data/**": 1, "/data/*.log": 0, "/data/a/*": 0, "*.log": 0, "/config": 1} {
+		if _, excluded := countExcludedMounts(mounts, []string{glob}); excluded != want {
+			t.Errorf("%s: %d volumes excluded, want %d", glob, excluded, want)
 		}
 	}
 }

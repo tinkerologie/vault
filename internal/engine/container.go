@@ -709,8 +709,8 @@ func shouldExcludeMount(exclusions []string, mountDestination string) bool {
 }
 
 // mapExclusionsToVolume converts container-side exclusion paths into paths
-// relative to a specific volume's mount destination. A glob that is not a full
-// path passes through unchanged, since it applies to all volumes.
+// relative to a specific volume's mount destination. Glob patterns also pass
+// through unchanged, since they apply to all volumes.
 func mapExclusionsToVolume(exclusions []string, mountDestination string) []string {
 	if len(exclusions) == 0 {
 		return nil
@@ -725,9 +725,10 @@ func mapExclusionsToVolume(exclusions []string, mountDestination string) []strin
 
 	for _, excl := range exclusions {
 		if isGlobPattern(excl) {
-			if !strings.HasPrefix(excl, "/") {
-				mapped = append(mapped, excl)
-			} else if rel, ok := globInMount(excl, mountDest); ok {
+			// A full path is also passed on as it is: /*.log and /cache/* already
+			// worked as patterns for every volume.
+			mapped = append(mapped, excl)
+			if rel, ok := globInMount(excl, mountDest); ok {
 				if isGlobPattern(rel) {
 					rel = anchoredGlob + rel
 				}
@@ -759,8 +760,15 @@ func mapExclusionsToVolume(exclusions []string, mountDestination string) []strin
 const anchoredGlob = "./"
 
 // globInMount returns what a full-path glob selects below a mount. ok is false
-// when it selects nothing there (#1132).
+// when it selects nothing there (#1132). A [ is part of the name: in a full path it
+// is much more often a folder such as "Backup [1]" than a set of characters.
 func globInMount(glob, mountDest string) (rel string, ok bool) {
+	if !strings.HasPrefix(glob, "/") {
+		return "", false
+	}
+	if !strings.Contains(glob, `\`) {
+		glob = strings.ReplaceAll(glob, "[", "[[]")
+	}
 	split := func(p string) []string {
 		return strings.FieldsFunc(p, func(r rune) bool { return r == '/' })
 	}
@@ -769,7 +777,7 @@ func globInMount(glob, mountDest string) (rel string, ok bool) {
 		return "", false
 	}
 	for i, name := range mount {
-		if matched, _ := filepath.Match(pattern[i], name); !matched && pattern[i] != name {
+		if matched, _ := filepath.Match(pattern[i], name); !matched {
 			return "", false
 		}
 	}
@@ -1107,7 +1115,11 @@ func countExcludedMounts(mounts []container.MountPoint, exclusions []string) (el
 			continue
 		}
 		eligible++
-		if shouldExcludeMount(exclusions, filepath.Clean(m.Destination)) {
+		dest := filepath.Clean(m.Destination)
+		if shouldExcludeMount(exclusions, dest) || slices.ContainsFunc(exclusions, func(excl string) bool {
+			rel, ok := globInMount(excl, dest)
+			return ok && strings.Trim(rel, "*") == "" // everything in the volume
+		}) {
 			excluded++
 		}
 	}
