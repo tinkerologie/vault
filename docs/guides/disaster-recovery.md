@@ -59,9 +59,9 @@ The `logs/` folder is left out unless the item includes it. The Job Editor
 shows this list as **Always excluded for safety**.
 
 `/boot/config` holds server secrets. Vault warns, without blocking, when a
-Flash Drive Backup goes to a Destination without encryption. Turn on age
-encryption or use a Deduplicated Destination, unless the Destination is
-already encrypted or kept offline.
+Flash Drive Backup goes to a Destination without encryption. Encrypt the Job,
+or use a Destination that encrypts what it stores, such as a Deduplicated
+Destination, unless the Destination is already encrypted or kept offline.
 
 ### Restoring a Flash Drive Backup
 

@@ -171,6 +171,42 @@ func TestWritesDiskCfg(t *testing.T) {
 	}
 }
 
+// The boot drive is FAT, where Unraid reads config/disk.cfg under any case. A
+// restore writes the names as they were stored, often to a file system that
+// tells them apart (#1125).
+func TestArrayStartSafeguardIgnoresTheCaseOfNames(t *testing.T) {
+	for _, names := range [][]string{
+		{"config/DISK.CFG"}, {"Config/disk.cfg"}, {"CONFIG/Disk.cfg"},
+		{"config/disk.cfg", "CONFIG/other.cfg"}, // on FAT they are one folder
+		{"Config/disk.cfg", "config/disk.cfg"},
+	} {
+		dir := t.TempDir()
+		for _, name := range names {
+			p := filepath.Join(dir, name)
+			if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte("startArray=\"yes\"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if res, err := DisableArrayAutostartIn(dir); err != nil || !res.Changed || res.Before != "yes" {
+			t.Errorf("%v: %+v, %v", names, res, err)
+		}
+		for _, name := range names {
+			if raw, err := os.ReadFile(filepath.Join(dir, name)); strings.EqualFold(name, DiskCfg) && string(raw) != "startArray=\"no\"\n" {
+				t.Errorf("%v: %s = %q, %v", names, name, raw, err)
+			}
+		}
+		if !(Options{}).WritesDiskCfg([]string{names[0]}) || !(Options{}).WritesDiskCfg([]string{filepath.Dir(names[0])}) {
+			t.Errorf("a selection of %s does not count as disk.cfg", names[0])
+		}
+	}
+	if (Options{Scope: ScopeConfig}).WritesDiskCfg([]string{"DISK.CFG.bak"}) || !(Options{Scope: ScopeConfig}).WritesDiskCfg([]string{"DISK.CFG"}) {
+		t.Error("wrong answer for a config backup")
+	}
+}
+
 func TestDisableArrayAutostartRewritesOnlyStartArray(t *testing.T) {
 	cases := map[string]struct{ in, out string }{
 		"yes":        {"startArray=\"yes\"\nspindownDelay=\"0\"\n", "startArray=\"no\"\nspindownDelay=\"0\"\n"},

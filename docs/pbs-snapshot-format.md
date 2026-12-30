@@ -90,6 +90,16 @@ The archive of a container also has:
 | `volumes.json`                | Each mount: source, target, `archive` (name of its folder plus `.tar`), and why it was left out |
 | `volume_<16 hex digits>/`     | The files of one mount. A mounted single file is one file in that folder                        |
 
+A plugin has `<name>.plg`, `plugin_meta.json`, and the folder `config` when it had
+a configuration. `has_config` in `plugin_meta.json` says whether it had one, so a
+lost folder is an error and not a plugin without settings.
+
+A Flash Drive Backup is a `folder` item. `flash_items` in the manifest names it,
+with its scope: `data` holds `/boot`, or only `/boot/config`. A reader must know
+such an item before it restores it, because Vault never writes it to the running
+flash drive, and sets `startArray="no"` in what it restores. The snapshot holds
+`disk.cfg` as it was.
+
 A restore makes the staged files again, with each folder as an uncompressed tar.
 The engine then restores them as from any other Destination, with the same checks
 of paths and links. Staging refuses hard links, special files, links in the root,

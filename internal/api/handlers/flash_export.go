@@ -258,7 +258,7 @@ func (h *FlashExportHandler) stage(w http.ResponseWriter, r *http.Request, rp db
 		respondError(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, engine.ErrEntriesMissing):
 		respondError(w, http.StatusNotFound, "one or more of the chosen files are not in this Restore Point")
-	case respondDedupLocked(w, err):
+	case respondDedupLocked(w, err), respondContentsError(w, rp.ID, err):
 	case errors.Is(err, context.Canceled):
 		log.Printf("api: flash export of restore point %d cancelled by the client", rp.ID)
 	default:
@@ -266,6 +266,23 @@ func (h *FlashExportHandler) stage(w http.ResponseWriter, r *http.Request, rp db
 		respondError(w, http.StatusInternalServerError, "the Flash Drive Backup could not be prepared for download; check the Vault log and that the Backup Passphrase is set if the Job is encrypted")
 	}
 	return runner.FlashExport{}, false
+}
+
+// respondContentsError answers a backup on Proxmox Backup Server that cannot be
+// read: 410 when it is gone, 503 for another problem. It is false for any other
+// error.
+func respondContentsError(w http.ResponseWriter, pointID int64, err error) bool {
+	problem, ok := errors.AsType[*runner.ContentsError](err)
+	if !ok {
+		return false
+	}
+	log.Printf("api: restore point %d: reading its contents: %v", pointID, problem) // #nosec G706 //nolint:gosec // IDs are validated int64s, the text is redacted
+	status := http.StatusServiceUnavailable
+	if problem.Gone {
+		status = http.StatusGone
+	}
+	respondError(w, status, problem.Error())
+	return true
 }
 
 // cleanFlashPaths validates archive-relative entry paths from the client.

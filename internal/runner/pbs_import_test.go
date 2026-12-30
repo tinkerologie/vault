@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
-	"github.com/tinkerologie/vault/internal/pbs"
 	"github.com/tinkerologie/vault/internal/pbs/pbstest"
 	"github.com/tinkerologie/vault/internal/pbsdest"
 )
@@ -571,18 +570,6 @@ func TestPBSImportReadProblems(t *testing.T) {
 	}
 }
 
-func TestParsePBSName(t *testing.T) {
-	ref := pbs.Ref{Group: pbs.Group{Namespace: "a/b", Type: "host", ID: "srv-job-7"}, Time: 1000}
-	if got, err := pbs.ParseName("a/b", ref.Name()); err != nil || got != ref {
-		t.Errorf("ParseName(%q) = %+v, %v", ref.Name(), got, err)
-	}
-	for _, name := range []string{"", "host/x", "host/x/y", "host/../1970-01-01T00:16:40Z", "tape/x/1970-01-01T00:16:40Z", "host/x/1970-01-01T01:16:40+01:00", "host/x/1960-01-01T00:16:40Z", "a:host/x/1970-01-01T00:16:40Z"} {
-		if got, err := pbs.ParseName("", name); err == nil {
-			t.Errorf("ParseName(%q) = %+v", name, got)
-		}
-	}
-}
-
 // An imported container keeps its image digest and gets no more trust than one
 // imported from another Destination.
 func TestPBSImportOfAContainer(t *testing.T) {
@@ -617,5 +604,36 @@ func TestPBSImportOfAContainer(t *testing.T) {
 	}
 	if raw, err := os.ReadFile(filepath.Join(target, "web", "state.txt")); err != nil || string(raw) != "v1" {
 		t.Errorf("restored %q, %v", raw, err)
+	}
+}
+
+// The restores of a Flash Drive Backup depend on flash_items, so an import keeps
+// it. It drops what the manifest says about items that are not in the snapshot.
+func TestPBSImportOfTheFlashDriveAndAPlugin(t *testing.T) {
+	remote := pbstest.New(t)
+	f := newPBSFixture(t, remote)
+	raw := hostileManifest(func(m, record map[string]any) {
+		record["items"] = []any{
+			map[string]any{"name": "Flash Drive", "type": "folder", "archive": "folder-Flash", "size": 5},
+			map[string]any{"name": "tool", "type": "plugin", "archive": "plugin-tool", "size": 6},
+		}
+		m["items"] = []any{map[string]any{"name": "Flash Drive", "type": "folder", "id": "flash", "settings": map[string]any{"path": "/boot", "preset": "flash", "flash_scope": "config"}}}
+		m["flash_items"] = map[string]any{"Flash Drive": map[string]any{"flash_scope": "config", "include_logs": true}, "other": map[string]any{}}
+	})
+	remote.Put(remote.TokenID, "", "srv-job-7", 1000, []string{"folder-Flash", "plugin-tool"}, map[string][]byte{pbsManifestBlob: raw})
+	if got := f.importAll(f.scan()); got.Count(ImportStatusImported) != 1 {
+		t.Fatalf("import = %+v", got)
+	}
+	rp := f.imported()[0]
+	flashItem, found, err := rp.FlashItem("Flash Drive")
+	if want := (db.FlashItem{Scope: "config", IncludeLogs: true}); err != nil || !found || flashItem != want {
+		t.Errorf("flash item = %+v, %t, %v", flashItem, found, err)
+	}
+	if _, found, _ := rp.FlashItem("other"); found {
+		t.Error("an item that is not in the snapshot was imported")
+	}
+	items, err := f.d.GetJobItems(rp.JobID)
+	if err != nil || len(items) != 2 || items[1].ItemType != "plugin" || !strings.Contains(items[0].Settings, `"preset":"flash"`) {
+		t.Errorf("items = %+v, %v", items, err)
 	}
 }

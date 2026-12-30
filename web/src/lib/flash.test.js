@@ -41,6 +41,7 @@ describe('flashUnencrypted', () => {
     expect(flashUnencrypted({ encryption: 'none', items: [flash] }, plain)).toBe(true)
     expect(flashUnencrypted({ encryption: 'none', items: [flash] }, { supports: { keyfile_encryption: true }, config: { encryption_key: 'x' } })).toBe(false)
     expect(flashUnencrypted({ encryption: '', items: [flash] }, plain)).toBe(true)
+    expect(flashUnencrypted({ encryption: 'none', items: [flash] }, { id: 3, type: 'pbs', dedup_enabled: false, config: '{}' })).toBe(true)
   })
   it('stays quiet when encrypted, deduplicated, unknown or not flash', () => {
     expect(flashUnencrypted({ encryption: 'age', items: [flash] }, plain)).toBe(false)
