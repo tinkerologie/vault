@@ -29,6 +29,8 @@ vi.mock('../lib/api.js', () => ({
     getJob: vi.fn(),
     createJob: vi.fn(),
     updateJob: vi.fn(),
+    deleteJob: vi.fn(async () => null),
+    getRetentionPreview: vi.fn(),
     getStaleItems: vi.fn(async () => []),
     listContainers: vi.fn(async () => ({ items: [{ name: 'plex', id: 'plex', settings: '{}' }], available: true })),
     listVMs: vi.fn(async () => ({ items: [], available: true })),
@@ -52,7 +54,8 @@ import Jobs from './Jobs.svelte'
 const only = (...actions) => Object.fromEntries(
   ['primary', 'backup_folder', 'backup_container', 'restore', 'incremental', 'delete_backups', 'verification', 'encryption', 'restore_drills'].map((a) => [a, actions.includes(a)]))
 const local = { id: 10, name: 'Local', type: 'local', read_only: false, dedup_enabled: false }
-const pbs = { id: 11, name: 'Backup Server', type: 'pbs', read_only: false, dedup_enabled: false, supports: only('primary', 'secondary', 'backup_folder', 'backup_container', 'restore') }
+const pbs = { id: 11, name: 'Backup Server', type: 'pbs', read_only: false, dedup_enabled: false, supports: only('primary', 'secondary', 'backup_folder', 'backup_container', 'restore', 'delete_backups') }
+const managed = { ...pbs, config: '{"retention_mode":"vault"}' }
 const job = {
   id: 1, name: 'Documents', job_kind: 'standard', enabled: true, schedule: '0 2 * * *',
   storage_dest_id: 10, secondary_destinations: [], compression: 'zstd', backup_type_chain: 'incremental',
@@ -147,5 +150,38 @@ describe('Jobs page with a PBS Destination (#1119)', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
     await waitFor(() => expect(api.updateJob).toHaveBeenCalled())
     expect(api.updateJob.mock.calls[0][1]).toMatchObject({ storage_dest_id: 10, backup_type_chain: 'incremental' })
+  })
+
+  it('applies the policy where Vault manages the retention (#1128)', async () => {
+    api.listStorage.mockResolvedValue([local, managed])
+    api.getJob.mockResolvedValueOnce({ job: { ...job, storage_dest_id: 11, backup_type_chain: 'full' }, items: job.items })
+    render(Jobs)
+    await fireEvent.click(await screen.findByRole('button', { name: 'Edit job: Documents' }))
+    await screen.findByLabelText('Storage Destination')
+    expect(screen.queryByText(/Proxmox Backup Server manages the retention/)).toBeNull()
+    expect(review('Retention')).toBe('Last 7 · No age limit')
+  })
+
+  it('names the kept points whose retention PBS manages in the preview (#1128)', async () => {
+    const both = { ...job, keep_latest: 1, secondary_destinations: [{ storage_dest_id: 11, inherit_retention: true }] }
+    api.getJob.mockResolvedValueOnce({ job: both, items: job.items })
+    api.getRetentionPreview.mockResolvedValue({ policy_active: true, total_restore_points: 4, kept_directly: [4, 3, 1], kept_with_ancestors: [4, 3, 1], would_delete: [2], server_managed: [3, 1] })
+    render(Jobs)
+    await fireEvent.click(await screen.findByRole('button', { name: 'Edit job: Documents' }))
+    expect(await screen.findByText(/2 of the kept ones are on Proxmox Backup Server, which manages the retention there/)).toBeTruthy()
+  })
+
+  it.each([
+    ['only PBS, which manages the retention', [local, pbs], { storage_dest_id: 11 }, true, true],
+    ['only PBS, where Vault manages it', [local, managed], { storage_dest_id: 11 }, false, false],
+    ['PBS next to another Destination', [local, pbs], { secondary_destinations: [{ storage_dest_id: 11, inherit_retention: true }] }, true, false],
+  ])('says before a Job is deleted what happens to its backups: %s', async (_, storage, change, note, disabled) => {
+    api.listStorage.mockResolvedValue(storage)
+    api.listJobs.mockResolvedValue([{ ...job, ...change }])
+    render(Jobs)
+    await fireEvent.click(await screen.findByRole('button', { name: 'Delete job: Documents' }))
+    const files = await screen.findByRole('radio', { name: /Delete backup files/ })
+    expect(files.disabled).toBe(disabled)
+    expect(!!screen.queryByText(/Vault removes only its records and leaves the backups there/)).toBe(note)
   })
 })

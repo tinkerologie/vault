@@ -25,6 +25,7 @@
   import Spinner from './Spinner.svelte'
   import RestorePointTimeline from './RestorePointTimeline.svelte'
   import Tooltip from './Tooltip.svelte'
+  import InlineNotice from './InlineNotice.svelte'
   import ConfirmDialog from './ConfirmDialog.svelte'
   import { restoreAnywaySummary } from '../lib/risky-actions.js'
   import { restoreTargetFor, clearingRestoreSummary, PASSPHRASE_FOR_PATHS } from '../lib/restore-confirm.js'
@@ -1260,7 +1261,7 @@
     !allUnitsPreflightPassing
   )
 
-  let recommendedRpId = $derived(filteredRestorePoints[0]?.id ?? null)
+  let recommendedRpId = $derived(filteredRestorePoints.find((rp) => !rp.unavailable_reason)?.id ?? null)
 
   function chainDependencies(rp) {
     return Math.max(0, (rp?.chain_depth || 1) - 1)
@@ -2118,6 +2119,10 @@
             </div>
             <span class="text-xs font-medium {chainHealthTone(unit.point)}">{chainHealthLabel(unit.point)}</span>
           </div>
+        {/if}
+
+        {#if unit.point?.unavailable_reason}
+          <InlineNotice>This backup was not found the last time Vault looked. {unit.point.unavailable_reason}</InlineNotice>
         {/if}
 
         <!-- Broken chain alert -->

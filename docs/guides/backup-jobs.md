@@ -369,6 +369,8 @@ If you leave all LTR counters at 0, classic simple retention applies. If any LTR
 
 Retention also covers Restore Points a job left on a Destination it no longer backs up to: a former Primary, or a Secondary you removed from the job. After each **completed** run (never a failed, cancelled or partial one), Vault applies the job's retention policy to each such Destination, counting only the points on that Destination. It always keeps the job's newest restore point, any point the policy keeps across all of the job's Destinations, the parents those points need, and points a Restore Drill or another operation is using (they are pruned after a later run). A Destination that has been deleted, is read-only, is unhealthy or cannot be reached is skipped, with a line in the run log; it never fails the run. A Destination set to **Check health only when a backup starts** that is asleep gets an information line instead of a warning, and retention prunes it after a later run. Vault checks again, under the Destination's maintenance lock and before each point it deletes, that the Destination still exists, is unchanged and has not been added back to the job, and stops if it has.
 
+On a [Proxmox Backup Server destination](storage-destinations.md#retention-on-proxmox-backup-server), this policy applies only when you select **Managed by Vault** there. By default, the prune jobs of the server delete old backups, and the retention preview says which kept restore points that concerns.
+
 Set retention based on storage budget and how far back you want to be able to restore:
 
 - 7 daily backups → simple count = 7

@@ -546,6 +546,11 @@ var alterMigrations = []string{
 	"ALTER TABLE jobs ADD COLUMN container_order TEXT NOT NULL DEFAULT 'custom'",
 	"ALTER TABLE jobs ADD COLUMN respect_autostart_delays INTEGER NOT NULL DEFAULT 0",
 	"ALTER TABLE jobs ADD COLUMN default_stop_timeout_seconds INTEGER NOT NULL DEFAULT 0",
+	// Restore Points on a PBS Destination (#1128). Why the snapshot cannot be
+	// found on the server now, or empty; and the server and datastore where it
+	// was last seen. An earlier Vault ignores both.
+	"ALTER TABLE restore_points ADD COLUMN unavailable_reason TEXT NOT NULL DEFAULT ''",
+	"ALTER TABLE restore_points ADD COLUMN pbs_seen_on TEXT NOT NULL DEFAULT ''",
 	// Database Dump size history per (job_id, item_name) for the
 	// db_dump_size_drop Anomaly (#790). run_id deliberately has no foreign key:
 	// history must outlive Backup Run log retention. Bounded per item by

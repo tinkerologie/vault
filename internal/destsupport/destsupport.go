@@ -129,14 +129,17 @@ var table = map[string]entry{
 		name: "Proxmox Backup Server",
 		// The tickets of #1093 add the rest.
 		classic: set{
-			Primary:           true,
-			Secondary:         true,
-			BackupFolders:     true,
-			BackupPlugins:     true,
-			BackupFlash:       true,
-			BackupContainers:  true,
-			Restore:           true,
-			Browse:            true,
+			Primary:          true,
+			Secondary:        true,
+			BackupFolders:    true,
+			BackupContainers: true,
+			BackupPlugins:    true,
+			BackupFlash:      true,
+			Restore:          true,
+			Browse:           true,
+			// Whether Vault also applies Retention Policies is a setting of the
+			// Destination: see deststore.AppliesRetention.
+			DeleteBackups:     true,
 			KeyfileEncryption: true,
 		},
 	},

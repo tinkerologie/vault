@@ -150,6 +150,22 @@ func TestJobAdvisoriesFormerDestinationFallbacks(t *testing.T) {
 			t.Errorf("%s: advisories = %+v", name, adv)
 		}
 	}
+	// Where Proxmox Backup Server manages the retention, Vault deletes nothing.
+	pbsID, err := d.CreateStorageDestination(db.StorageDestination{Name: "pbs", Type: "pbs", Config: `{}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE restore_points SET storage_dest_id = ?`, pbsID); err != nil {
+		t.Fatal(err)
+	}
+	onPBS := job
+	onPBS.RetentionCount = 1
+	if adv := JobAdvisories(d, onPBS, nil); len(adv) != 1 || !strings.HasSuffix(adv[0].Message, "manages the retention there, so Vault deletes none of them.") {
+		t.Errorf("on PBS: advisories = %+v", adv)
+	}
+	if _, err := d.Exec(`UPDATE restore_points SET storage_dest_id = 9999`); err != nil {
+		t.Fatal(err)
+	}
 	if got := restorePointDestinations(d, job); len(got) != 1 || got[0].StorageDestName != "" {
 		t.Fatalf("restorePointDestinations = %+v", got)
 	}

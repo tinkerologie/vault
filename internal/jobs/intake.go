@@ -17,6 +17,7 @@ import (
 	"github.com/tinkerologie/vault/internal/deststore"
 	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/flash"
+	"github.com/tinkerologie/vault/internal/pbsdest"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/safepath"
 	"github.com/tinkerologie/vault/internal/storage"
@@ -45,6 +46,7 @@ type Runner interface {
 	Status() runner.RunStatus
 	CancelJob(jobID int64) error
 	CleanupJobStorageAsync(jobID int64, jobName string, dest db.StorageDestination, storagePaths []string)
+	ForgetJobSnapshotsAsync(jobID int64, jobName string, dest db.StorageDestination, points []db.RestorePoint)
 	Broadcast(data map[string]any)
 }
 
@@ -262,6 +264,9 @@ type DeleteOutcome struct {
 // queued) is cancelled first, best-effort — before this guard existed, delete
 // removed the rows while the backup goroutine kept going, which is what made
 // "delete" look like the only way to stop a job (issue #235).
+//
+// Where Proxmox Backup Server manages the retention, the backups stay on the
+// server whatever opts says: only Vault's records go.
 func (i *Intake) Delete(id int64, opts DeleteOptions) (DeleteOutcome, error) {
 	// Refuse deleting any Legacy History Job regardless of deleteFiles so
 	// imported legacy Restore Points are never cascade-deleted (ADR 0011).
@@ -282,8 +287,9 @@ func (i *Intake) Delete(id int64, opts DeleteOptions) (DeleteOutcome, error) {
 	// BEFORE removing the job row — the job and its restore points
 	// cascade-delete, so they're gone once DeleteJob runs.
 	type destCleanup struct {
-		dest  db.StorageDestination
-		paths []string
+		dest   db.StorageDestination
+		paths  []string
+		points []db.RestorePoint // for a PBS Destination, which has no paths
 	}
 	var (
 		cleanupJobName string
@@ -303,6 +309,7 @@ func (i *Intake) Delete(id int64, opts DeleteOptions) (DeleteOutcome, error) {
 				return DeleteOutcome{}, rErr
 			}
 			pathsByDest := make(map[int64][]string)
+			pointsByDest := make(map[int64][]db.RestorePoint)
 			destOrder := make([]int64, 0, 1+len(job.SecondaryDestinations))
 			addDest := func(destID int64) {
 				if destID <= 0 {
@@ -320,6 +327,7 @@ func (i *Intake) Delete(id int64, opts DeleteOptions) (DeleteOutcome, error) {
 			for _, rp := range rps {
 				effDest := db.EffectiveStorageDestID(rp, job)
 				addDest(effDest)
+				pointsByDest[effDest] = append(pointsByDest[effDest], rp)
 				if rp.StoragePath != "" && effDest > 0 {
 					pathsByDest[effDest] = append(pathsByDest[effDest], rp.StoragePath)
 				}
@@ -334,7 +342,14 @@ func (i *Intake) Delete(id int64, opts DeleteOptions) (DeleteOutcome, error) {
 					if err := dest.Check(destsupport.DeleteBackups); err != nil {
 						return DeleteOutcome{}, invalidCause("deleteFiles", err, "%s", err.Error())
 					}
-					cleanups = append(cleanups, destCleanup{dest: dest, paths: pathsByDest[destID]})
+					c := destCleanup{dest: dest, paths: pathsByDest[destID]}
+					if dest.Type == pbsdest.Type {
+						c.points = pointsByDest[destID]
+						if !deststore.AppliesRetention(dest) || len(c.points) == 0 {
+							continue // PBS deletes the snapshots, or there are none
+						}
+					}
+					cleanups = append(cleanups, c)
 				case errors.Is(dErr, db.ErrNotFound):
 					// Orphaned job/destination (issue #113): no destination to clean.
 					log.Printf("job %d destination %d no longer exists; skipping storage cleanup for it", id, destID) // #nosec G706 //nolint:gosec // IDs are int64
@@ -357,6 +372,10 @@ func (i *Intake) Delete(id int64, opts DeleteOptions) (DeleteOutcome, error) {
 		return DeleteOutcome{}, err
 	}
 	for _, c := range cleanups {
+		if c.points != nil {
+			i.runner.ForgetJobSnapshotsAsync(id, cleanupJobName, c.dest, c.points)
+			continue
+		}
 		i.runner.CleanupJobStorageAsync(id, cleanupJobName, c.dest, c.paths)
 	}
 	i.applyEffects()

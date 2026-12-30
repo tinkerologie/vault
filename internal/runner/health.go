@@ -203,6 +203,10 @@ func (r *Runner) checkOneStorage(dest db.StorageDestination, periodic bool) (str
 	lv, ms, dt := healthCheckActivity(dest, "ok", "", time.Since(started))
 	r.logActivity(lv, "health", ms, dt)
 
+	if isPBS(dest) {
+		r.checkPBSPointsOn(context.Background(), dest.ID)
+	}
+
 	// Capacity probe runs ONLY when TestConnection succeeded. Failures
 	// here NEVER flip the health verdict — capacity is informational.
 	// Uses its own 60s ceiling so a slow probe doesn't extend the sweep.

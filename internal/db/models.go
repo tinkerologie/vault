@@ -444,6 +444,12 @@ type RestorePoint struct {
 	LegacySetID          int64     `json:"legacy_set_id,omitempty"`
 	LegacyAvailable      bool      `json:"legacy_available"`
 	CreatedAt            time.Time `json:"created_at"`
+	// UnavailableReason says why the snapshot of a point on a PBS Destination
+	// was not found the last time Vault looked. Empty means nothing is known to
+	// be wrong. The record stays, because the snapshot can come back (#1128).
+	UnavailableReason string `json:"unavailable_reason,omitempty"`
+	// PBSSeenOn is the server and datastore that last listed the snapshot.
+	PBSSeenOn string `json:"-"`
 }
 
 // EffectiveStorageDestID returns the Storage Destination ID that holds rp,

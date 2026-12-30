@@ -133,9 +133,11 @@ export function clearingRestoreSummary(units) {
  *
  * @param {{ jobName?: string, jobId?: number, job_id?: number, backup_type?: string, retention_preserved_for?: number }} point
  * @param {string} pointDate the point's formatted date
+ * @param {string} [keptOn] the PBS Destination that keeps the backup, because it
+ *   manages the retention itself (#1128)
  * @returns {{ source: { label: string, value: string }[], consequences: string[] }}
  */
-export function deleteRestorePointSummary(point, pointDate) {
+export function deleteRestorePointSummary(point, pointDate, keptOn = '') {
   const dependents = point.retention_preserved_for || 0
   return {
     source: [
@@ -144,7 +146,12 @@ export function deleteRestorePointSummary(point, pointDate) {
     ],
     consequences: [
       ...(dependents > 0 ? [`${plural(dependents, 'newer restore point')} depend${dependents === 1 ? 's' : ''} on it and can no longer be restored.`] : []),
-      'Its backup files are deleted from storage.',
+      ...(keptOn
+        ? [
+            'Vault removes only its record, and can then no longer restore or browse this backup.',
+            `The snapshot stays on ${keptOn}, because Proxmox Backup Server manages the retention there. Delete it in Proxmox Backup Server.`,
+          ]
+        : ['Its backup files are deleted from storage.']),
       'This cannot be undone.',
     ],
   }

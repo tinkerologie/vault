@@ -329,7 +329,7 @@
       webdav: { url: '', username: '', password: '', base_path: '', insecure_skip_verify: false, timeout_seconds: 0, stall_timeout_seconds: 300, chunk_size_mb: 0, bandwidth_limit_mbps: 0 },
       s3: { bucket: '', region: '', access_key: '', secret_key: '', endpoint: '', base_path: '', force_path_style: false, upload_timeout_minutes: 0, part_size_mb: 0, bandwidth_limit_mbps: 0 },
       gdrive: { client_id: '', client_secret: '', refresh_token: '', base_path: 'Vault', bandwidth_limit_mbps: 0 },
-      pbs: { host: '', port: 8007, datastore: '', namespace: '', token_id: '', token_secret: '', fingerprint: '', encryption_key: '', encryption_key_passphrase: '', bandwidth_limit_mbps: 0 },
+      pbs: { host: '', port: 8007, datastore: '', namespace: '', token_id: '', token_secret: '', fingerprint: '', encryption_key: '', encryption_key_passphrase: '', retention_mode: 'pbs', bandwidth_limit_mbps: 0 },
     }
     // Reassign the full form object so Svelte always re-renders the keyed
     // config block when switching destination type.

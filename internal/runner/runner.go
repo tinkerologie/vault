@@ -306,6 +306,7 @@ const (
 	finalizeDBBackupTimeout  = 5 * time.Minute
 	finalizeSnapshotTimeout  = 5 * time.Minute
 	finalizeRetentionTimeout = 10 * time.Minute
+	finalizePBSCheckTimeout  = 5 * time.Minute
 	finalizeNotifyTimeout    = 2 * time.Minute
 
 	// defaultAutoPruneGracePeriod is the duration a deleted container must remain absent
@@ -5588,14 +5589,18 @@ func (r *Runner) writeManifest(ctx context.Context, dest db.StorageDestination, 
 
 // enforceRetention deletes the Restore Points on dest that the Retention Policy
 // for that Destination expires, with their storage files. job is the Job as the
-// Backup Run started with it.
-func (r *Runner) enforceRetention(ctx context.Context, dest db.StorageDestination, job db.Job) {
+// Backup Run started with it. runID is where a sweep of a PBS Destination reports.
+func (r *Runner) enforceRetention(ctx context.Context, dest db.StorageDestination, job db.Job, runID int64) {
 	if dest.IsReadOnlyLegacy() {
 		log.Printf("runner: skipping retention for read-only legacy destination %d (%q)", dest.ID, dest.Name)
 		return
 	}
 	if err := dest.Check(destsupport.DeleteBackups); err != nil {
 		log.Printf("runner: skipping retention on destination %d (%q): %v", dest.ID, dest.Name, err)
+		return
+	}
+	if !deststore.AppliesRetention(dest) {
+		log.Printf("runner: skipping retention on destination %d (%q): the server manages it", dest.ID, dest.Name)
 		return
 	}
 	if stored, err := r.db.GetJob(job.ID); err == nil && stored.IsLegacyHistory() {
@@ -5623,7 +5628,10 @@ func (r *Runner) enforceRetention(ctx context.Context, dest db.StorageDestinatio
 	if len(expired) == 0 {
 		return
 	}
-	r.deleteRestorePointsHeld(ctx, dest, job.ID, "retention", expired, heldDeleteOptions{})
+	res := r.deleteRestorePointsHeld(ctx, dest, job.ID, "retention", expired, heldDeleteOptions{})
+	if isPBS(dest) {
+		r.reportPBSSweep(runID, dest, res)
+	}
 }
 
 // heldDeleteOptions tunes deleteRestorePointsHeld. The zero value is the
@@ -5643,12 +5651,19 @@ type heldDeleteResult struct {
 	deleted int  // records deleted
 	kept    int  // records kept because their files could not be deleted
 	stopped bool // proceed stopped the sweep
+
+	// Only for a PBS Destination.
+	protected int   // records kept because the snapshot is protected there
+	err       error // the last reason for kept
 }
 
 // deleteRestorePointsHeld deletes expired points, files first, while the
 // caller holds dest's exclusive maintenance lock. It reads each point in full
 // just before it deletes it, so expired needs only IDs.
 func (r *Runner) deleteRestorePointsHeld(ctx context.Context, dest db.StorageDestination, jobID int64, label string, expired []db.RestorePoint, opts heldDeleteOptions) (res heldDeleteResult) {
+	if isPBS(dest) {
+		return r.forgetExpiredHeld(ctx, dest, label, expired, opts)
+	}
 	adapter, err := deststore.Open(dest, destsupport.DeleteBackups)
 	if err != nil {
 		log.Printf("runner: failed to create adapter for %s cleanup: %v", label, err)
@@ -5858,6 +5873,28 @@ func (r *Runner) CleanupJobStorage(jobID int64) error {
 	return nil
 }
 
+// trackCleanup shows a background deletion in the queue until done is called.
+func (r *Runner) trackCleanup(jobID int64, jobName string) (done func()) {
+	entry := QueueEntry{
+		ID:       newQueueID(),
+		JobID:    jobID,
+		JobName:  jobName,
+		Kind:     QueueKindDelete,
+		Status:   QueueStatusRunning,
+		QueuedAt: time.Now().Format(time.RFC3339),
+	}
+	r.queueMu.Lock()
+	r.queue = append(r.queue, entry)
+	r.queueMu.Unlock()
+	r.broadcastQueueUpdate()
+	return func() {
+		r.queueMu.Lock()
+		r.queue = slices.DeleteFunc(r.queue, func(e QueueEntry) bool { return e.ID == entry.ID })
+		r.queueMu.Unlock()
+		r.broadcastQueueUpdate()
+	}
+}
+
 // CleanupJobStorageAsync deletes a job's backup files on remote storage in a
 // background goroutine, then broadcasts a job_cleanup_complete (or
 // job_cleanup_failed) WebSocket event. Cleanup of a large backup on a slow
@@ -5871,31 +5908,9 @@ func (r *Runner) CleanupJobStorageAsync(jobID int64, jobName string, dest db.Sto
 		log.Printf("runner: refusing async job cleanup for read-only legacy destination %d (%q)", dest.ID, dest.Name)
 		return
 	}
-	entry := QueueEntry{
-		ID:       newQueueID(),
-		JobID:    jobID,
-		JobName:  jobName,
-		Kind:     QueueKindDelete,
-		Status:   QueueStatusRunning,
-		QueuedAt: time.Now().Format(time.RFC3339),
-	}
-	r.queueMu.Lock()
-	r.queue = append(r.queue, entry)
-	r.queueMu.Unlock()
-	r.broadcastQueueUpdate()
-
+	done := r.trackCleanup(jobID, jobName)
 	r.backgroundWork.Go(func() {
-		defer func() {
-			r.queueMu.Lock()
-			for i, e := range r.queue {
-				if e.ID == entry.ID {
-					r.queue = append(r.queue[:i], r.queue[i+1:]...)
-					break
-				}
-			}
-			r.queueMu.Unlock()
-			r.broadcastQueueUpdate()
-		}()
+		defer done()
 
 		// A cleanup panic must stay observable: the job row is already gone,
 		// so a silent partial sweep would orphan remote data with no record.
@@ -6071,31 +6086,9 @@ func (r *Runner) CleanupRestorePointStorageAsync(jobID, rpID int64, dest db.Stor
 			jobName = job.Name
 		}
 	}
-	entry := QueueEntry{
-		ID:       newQueueID(),
-		JobID:    jobID,
-		JobName:  jobName,
-		Kind:     QueueKindDelete,
-		Status:   QueueStatusRunning,
-		QueuedAt: time.Now().Format(time.RFC3339),
-	}
-	r.queueMu.Lock()
-	r.queue = append(r.queue, entry)
-	r.queueMu.Unlock()
-	r.broadcastQueueUpdate()
-
+	done := r.trackCleanup(jobID, jobName)
 	r.backgroundWork.Go(func() {
-		defer func() {
-			r.queueMu.Lock()
-			for i, e := range r.queue {
-				if e.ID == entry.ID {
-					r.queue = append(r.queue[:i], r.queue[i+1:]...)
-					break
-				}
-			}
-			r.queueMu.Unlock()
-			r.broadcastQueueUpdate()
-		}()
+		defer done()
 
 		defer func() {
 			if rec := recover(); rec != nil {

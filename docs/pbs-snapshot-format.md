@@ -26,7 +26,8 @@ database, so a restored Database Backup continues the same groups.
 A database that is copied to a second server takes the ID with it, and both
 servers then write to the same groups. Vault cannot tell a copy from a replaced
 server. No data is lost, because each Restore Point names its own snapshot. The
-run log has a warning when PBS holds a newer snapshot than the database knows.
+run log has a warning when PBS holds a newer snapshot than the database knows. That
+also happens after a Restore Point was deleted in Vault only.
 
 ## Files
 
@@ -175,6 +176,22 @@ This is the `manifest.json` that every other Destination has, with one more key,
 `RestorePoint.PBSSnapshot` refuses a record that is not complete, names a newer
 version, or has a name that PBS does not accept. An import must take the
 namespace, backup ID and backup time from the PBS listing, not from the manifest.
+
+## When Vault deletes or loses a snapshot
+
+`internal/runner/pbs_retention.go` has the rules. `judgePBSPoint` is the only code
+that lets a record go because of what PBS lists.
+
+- Vault deletes a snapshot only by the namespace, type, ID and time that a Restore
+  Point records, never a whole group, and never one that another Restore Point on
+  the same datastore names too.
+- `restore_points.pbs_seen_on` is the server and datastore that last listed the
+  snapshot. A record goes only if the snapshot was seen there before, and PBS now
+  lists another finished snapshot of the group but not this one.
+- In every other case where the snapshot is not listed, the record stays, and
+  `unavailable_reason` says why. The next look that finds the snapshot clears it.
+- PBS lists a snapshot while its backup runs. It has no `index.json.blob` until it
+  is finished, so it does not count as another snapshot.
 
 ## Restore Point
 

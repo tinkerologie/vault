@@ -291,6 +291,7 @@ Vault can back up folders, containers, plugins and the flash drive to a Proxmox 
 | **API token ID**            | The token with its user, such as `vault@pbs!unraid`.                                                                                                                                   |
 | **API token secret**        | Vault stores it encrypted and never shows it again.                                                                                                                                    |
 | **Certificate fingerprint** | The SHA-256 fingerprint of the server certificate. PBS makes its own certificate by default, so you usually need it. Leave it blank if the certificate comes from a trusted authority. |
+| **Retention**               | Who deletes old backups: Proxmox Backup Server (the default) or Vault. See [Retention on Proxmox Backup Server](#retention-on-proxmox-backup-server).                                  |
 
 **How Vault stores the backups:**
 
@@ -327,7 +328,7 @@ Vault can back up folders, containers, plugins and the flash drive to a Proxmox 
 
 **What PBS does instead of Vault:**
 
-- **Retention.** Vault does not delete snapshots on PBS, and the retention policy of the Job does not apply. Add a prune job and a garbage collection job in PBS. If PBS removed a snapshot, Vault still lists the Restore Point, and the file list and a restore say that the snapshot no longer exists.
+- **Retention,** unless you change it. See [below](#retention-on-proxmox-backup-server).
 - **Verification.** Add a verify job in PBS. **Verify backups after writing** has no effect there. Scheduled Verification checks the other destinations of the Job, and the Activity Log says that it skips PBS.
 - **Restore Drills.** A drill tests the newest backup on another destination of the Job, and the Activity Log says so. If PBS is the only destination, there are no drills.
 
@@ -362,6 +363,27 @@ What it does:
 - Vault checks the signature of the snapshot before a restore, and restores nothing when somebody changed it or put another snapshot in its place.
 
 **Another keyfile:** you cannot remove or replace the keyfile while an encrypted Job uses the destination, or while a Restore Point needs it. To use another keyfile, add a second Proxmox Backup Server destination, and select it in the Job. Keep the first destination until you do not need its Restore Points. You can import the same key again, for example with another passphrase.
+
+### Retention on Proxmox Backup Server
+
+The **Retention** setting of the destination says who deletes old backups there.
+
+| Setting                                        | Who deletes old backups                                                                                                       | When you delete a Restore Point, or a Job with its backup files |
+| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| **Managed by Proxmox Backup Server** (default) | A prune job that you add in PBS. The retention policy of a Job does not apply                                                 | Vault removes only its record. The snapshot stays on PBS        |
+| **Managed by Vault**                           | Vault, after each run, by the [retention policy](backup-jobs.md#retention) of each Job. Do not add a prune job in PBS as well | Vault deletes the snapshot, and then its record                 |
+
+- In both modes, add a garbage collection job in PBS. It frees the space of deleted snapshots.
+- Vault deletes only a snapshot that one of its Restore Points names. It never deletes other snapshots, or a whole backup group.
+- A snapshot that is **protected** in PBS stays, and the Activity Log says so. To delete it, remove the protection in PBS first.
+- When you change the setting to **Managed by Vault**, the next run deletes every snapshot that the policy of the Job does not keep. With Long-Term Retention, the preview in the Job editor shows how many these are after you save the destination.
+
+**Snapshots that were deleted on PBS.** After each run and with each health check, Vault looks which snapshots still exist:
+
+- If PBS still shows other backups of the Job but not this one, Vault removes the Restore Point from its list.
+- If PBS shows no backup of the Job at all, Vault keeps the Restore Points and marks them **Unavailable**. PBS gives the same answer when all backups were deleted and when the API token lost its rights. Check the token and the destination. When the backups are visible again, the mark goes away at the next check.
+- A Restore Point is also marked **Unavailable**, and kept, if you changed the destination to another server or datastore that does not have its snapshot.
+- If PBS does not answer, Vault changes nothing.
 
 ---
 

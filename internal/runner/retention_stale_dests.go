@@ -7,7 +7,7 @@ import (
 	"slices"
 
 	"github.com/tinkerologie/vault/internal/db"
-	"github.com/tinkerologie/vault/internal/destsupport"
+	"github.com/tinkerologie/vault/internal/deststore"
 	"github.com/tinkerologie/vault/internal/maintlock"
 	"github.com/tinkerologie/vault/internal/retention"
 )
@@ -94,7 +94,7 @@ func (r *Runner) pruneStaleDestination(ctx context.Context, jobID, runID, destID
 	case probed.IsReadOnlyLegacy():
 		skip(name, "the Destination is read-only")
 		return
-	case !probed.Supports(destsupport.DeleteBackups):
+	case !deststore.AppliesRetention(probed):
 		// Nothing to correct, so no warning after every run.
 		r.runLog(runID, runLogLevelInfo,
 			fmt.Sprintf("Vault does not delete backups on %s, which still holds Restore Points of this Job", name),
@@ -180,6 +180,7 @@ func (r *Runner) pruneStaleDestination(ctx context.Context, jobID, runID, destID
 	if res.stopped {
 		skip(name, reason)
 	}
+	r.reportProtected(runID, probed, res)
 	if res.kept > 0 {
 		r.runLog(runID, runLogLevelWarn,
 			fmt.Sprintf("Retention kept %d Restore Point(s) on %s because their files could not be deleted; a later run tries again", res.kept, name),

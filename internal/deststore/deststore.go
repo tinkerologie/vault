@@ -75,6 +75,13 @@ func CheckConfig(dest db.StorageDestination, saved string) (string, error) {
 	return dest.Config, storage.ValidateConfig(dest.Type, dest.Config)
 }
 
+// AppliesRetention reports whether Vault deletes backups on dest by the
+// Retention Policy of each Job. Where it is false but dest supports
+// destsupport.DeleteBackups, an operator can still delete one.
+func AppliesRetention(dest db.StorageDestination) bool {
+	return dest.Supports(destsupport.DeleteBackups) && (dest.Type != pbsdest.Type || pbsdest.VaultManaged(dest.Config))
+}
+
 // HasKeyfile reports whether dest encrypts everything it gets with its own
 // keyfile, whatever the Job says.
 func HasKeyfile(dest db.StorageDestination) bool {
