@@ -41,6 +41,8 @@ type Step struct {
 	// from it. Files that only this step holds are not listed, and are a gap when
 	// a later step says that the item had them.
 	Unused bool
+	// Item is what the step stores, when the caller opened it. Dir is not used.
+	Item *Item
 	// Manifest is set when the step holds the item deduplicated.
 	Manifest *dedup.ID
 	// Err says why it is not known how the step holds the item.
@@ -366,7 +368,10 @@ func (c *chain) open(st Step, newest bool) *step {
 	case st.Manifest != nil:
 		return c.openDeduplicated(*st.Manifest)
 	}
-	it, err := c.Open(st.Dir)
+	it, err := st.Item, error(nil)
+	if it == nil {
+		it, err = c.Open(st.Dir)
+	}
 	if err != nil {
 		if c.q.Archive != "" {
 			err = fmt.Errorf("%w: %w", ErrUnopened, err)
@@ -524,6 +529,12 @@ func (c *chain) readArchive(it *Item, kind string, newest bool) (engine.TarIndex
 	}
 	var failed error
 	for _, name := range names {
+		if idx, ok := it.lists[name]; ok {
+			if len(names) > 1 {
+				return idx, fmt.Errorf("%w (%d)", ErrAmbiguous, len(names))
+			}
+			return idx, nil
+		}
 		rc, stored, err := it.open(name)
 		if errors.Is(err, ErrNoPassphrase) || errors.Is(err, ErrMissing) {
 			return engine.TarIndex{}, err

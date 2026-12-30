@@ -48,6 +48,8 @@ type Item struct {
 	// and copied out as a file.
 	volumesJSON []byte
 	volumes     *volumesResult
+	// lists holds the lists of an UnpackedItem by the name of the sidecar.
+	lists map[string]engine.TarIndex
 }
 
 type volumesResult struct {
@@ -76,6 +78,32 @@ func OpenItem(adapter storage.Adapter, dir, passphrase string) (*Item, error) {
 	return it, nil
 }
 
+// UnpackedItem is an item on storage that keeps its trees unpacked, so that the
+// storage itself lists them. files are the names of its other files. trees maps
+// the name of each archive, without ".tar", to what it holds. volumesJSON is the
+// content of a container's volumes.json, or nil. Other files cannot be opened.
+func UnpackedItem(files []string, volumesJSON []byte, trees map[string]engine.TarIndex) *Item {
+	it := &Item{byName: map[string]string{}, volumesJSON: volumesJSON, lists: make(map[string]engine.TarIndex, len(trees))}
+	add := func(name string) {
+		it.files = append(it.files, storage.FileInfo{Path: name})
+		it.byName[name] = name
+	}
+	for _, name := range files {
+		add(name)
+	}
+	if volumesJSON != nil {
+		add(volumesFile)
+	}
+	for name, idx := range trees {
+		archive := name + ".tar"
+		add(archive)
+		add(archive + engine.IndexSuffix)
+		idx.Archive = archive
+		it.lists[archive+engine.IndexSuffix] = idx
+	}
+	return it
+}
+
 // Files returns the item's stored files in the adapter's order.
 func (it *Item) Files() []storage.FileInfo { return it.files }
 
@@ -92,6 +120,9 @@ func (it *Item) Open(name string) (io.ReadCloser, error) {
 
 // OpenStored opens one of Files as it is stored, without decrypting it.
 func (it *Item) OpenStored(f storage.FileInfo) (io.ReadCloser, error) {
+	if it.adapter == nil && (it.volumesJSON == nil || f.Path != volumesFile) {
+		return nil, ErrMissing
+	}
 	if strings.TrimSuffix(path.Base(f.Path), encryptedSuffix) != volumesFile {
 		return it.adapter.Read(f.Path)
 	}
@@ -230,6 +261,9 @@ func (it *Item) Sidecars(kind string) []string {
 // Index reads one sidecar, named as for Open. Its paths are relative to the
 // root of the archive.
 func (it *Item) Index(name string) (engine.TarIndex, error) {
+	if idx, ok := it.lists[name]; ok {
+		return idx, nil
+	}
 	var idx engine.TarIndex
 	err := it.read(name, func(r io.Reader) (err error) {
 		idx, err = engine.ReadTarIndex(r)

@@ -334,6 +334,15 @@ func probeRecoveryArtifacts(ctx context.Context, database *db.DB, jobID int64, p
 		if err != nil {
 			return
 		}
+		if isPBS(dest) {
+			for i, step := range steps {
+				if step.Artifacts == Unknown && step.Membership == Confirmed {
+					status, objects := pbsEvidence(ctx, dest, points[i], item)
+					updates <- stepProbeResult{index: i, status: status, objects: objects}
+				}
+			}
+			return
+		}
 		adapter, err := deststore.OpenWith(dest, destsupport.Restore, storage.Options{
 			MetadataProbeContext: ctx, MetadataProbeLimit: maxEvidenceObjects,
 		})

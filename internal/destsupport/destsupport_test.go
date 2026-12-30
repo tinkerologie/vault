@@ -73,6 +73,7 @@ func TestPBSSupports(t *testing.T) {
 		destsupport.Primary:       true,
 		destsupport.BackupFolders: true,
 		destsupport.Restore:       true,
+		destsupport.Browse:        true,
 	}
 	for _, dedup := range []bool{false, true} {
 		for a, got := range destsupport.All("pbs", dedup) {
