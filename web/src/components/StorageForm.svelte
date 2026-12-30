@@ -6,6 +6,7 @@
   import Tooltip from './Tooltip.svelte'
   import PasswordInput from './PasswordInput.svelte'
   import GDriveFields from './GDriveFields.svelte'
+  import PBSFields from './PBSFields.svelte'
   import { tick } from 'svelte'
   import { SvelteSet } from 'svelte/reactivity'
   import { nameFieldError } from '../lib/jobForm.js'
@@ -19,7 +20,7 @@
   // The value the API returns in place of a stored secret
   // (internal/credentials RedactionMarker). Sending it back keeps the secret.
   const REDACTED = '••••••••'
-  const SECRET_KEYS = ['password', 'secret_key', 'client_secret', 'refresh_token']
+  const SECRET_KEYS = ['password', 'secret_key', 'client_secret', 'refresh_token', 'token_secret']
 
   let {
     initial = null, // existing destination object when editing, null when adding
@@ -67,7 +68,7 @@
 
   // "Counts as offsite copy" (#785): auto follows the backend (local no,
   // remote yes); yes or no is an explicit override for the No Offsite Copy check.
-  const REMOTE_TYPES = new Set(['s3', 'sftp', 'webdav', 'smb', 'nfs', 'gdrive'])
+  const REMOTE_TYPES = new Set(['s3', 'sftp', 'webdav', 'smb', 'nfs', 'gdrive', 'pbs'])
   const offsiteChoice = (v) => (v === true ? 'yes' : v === false ? 'no' : 'auto')
   const offsiteValue = (choice) => (choice === 'yes' ? true : choice === 'no' ? false : null)
 
@@ -128,7 +129,17 @@
     return cfg
   }
 
-  const keepsSecret = (key) => savedSecrets.has(key) && !(form.config[key] ?? '')
+  const keepsSecret = (key) => savedSecrets.has(key) && !(form.config[key] ?? '') && !pbsServerChanged
+
+  // What decides where a PBS token secret goes. internal/credentials refuses to
+  // send a saved secret to another server; the form asks for it before that.
+  const pbsServer = (c) => JSON.stringify([
+    (c.host ?? '').trim().toLowerCase(), Number(c.port) || 8007, (c.datastore ?? '').trim(),
+    (c.fingerprint ?? '').trim().replaceAll(':', '').toLowerCase(),
+  ])
+  // svelte-ignore state_referenced_locally
+  const openedPbsServer = pbsServer(form.config)
+  let pbsServerChanged = $derived(form.type === 'pbs' && !!init && pbsServer(form.config) !== openedPbsServer)
 
   // What the server refuses to be without, by type: [config key, input id, name].
   const REQUIRED = {
@@ -138,6 +149,7 @@
     webdav: [['url', 'dav_url', 'server URL']],
     s3: [['bucket', 's3_bucket', 'bucket'], ['region', 's3_region', 'region']],
     gdrive: [['refresh_token', 'gd_connect', 'Google sign-in']],
+    pbs: [['host', 'pbs_host', 'host'], ['datastore', 'pbs_datastore', 'datastore'], ['token_id', 'pbs_token', 'API token ID'], ['token_secret', 'pbs_secret', 'API token secret']],
   }
   let requiredTried = $state(false)
   let missing = $derived((REQUIRED[form.type] || []).filter(([key]) => !String(form.config[key] ?? '').trim() && !keepsSecret(key)))
@@ -148,7 +160,7 @@
 
   // Vault looks for the Restore Points of a destination where it points now, so
   // moving it leaves them behind (#1051).
-  const LOCATION_KEYS = ['path', 'host', 'share', 'export', 'url', 'bucket', 'endpoint', 'client_id', 'base_path']
+  const LOCATION_KEYS = ['path', 'host', 'share', 'export', 'url', 'bucket', 'endpoint', 'client_id', 'base_path', 'datastore', 'namespace']
   const locationOf = (config) => JSON.stringify(LOCATION_KEYS.map((key) => config[key] ?? ''))
   // svelte-ignore state_referenced_locally
   const openedLocation = locationOf(form.config)
@@ -312,6 +324,7 @@
       webdav: { url: '', username: '', password: '', base_path: '', insecure_skip_verify: false, timeout_seconds: 0, stall_timeout_seconds: 300, chunk_size_mb: 0, bandwidth_limit_mbps: 0 },
       s3: { bucket: '', region: '', access_key: '', secret_key: '', endpoint: '', base_path: '', force_path_style: false, upload_timeout_minutes: 0, part_size_mb: 0, bandwidth_limit_mbps: 0 },
       gdrive: { client_id: '', client_secret: '', refresh_token: '', base_path: 'Vault', bandwidth_limit_mbps: 0 },
+      pbs: { host: '', port: 8007, datastore: '', namespace: '', token_id: '', token_secret: '', fingerprint: '', bandwidth_limit_mbps: 0 },
     }
     // Reassign the full form object so Svelte always re-renders the keyed
     // config block when switching destination type.
@@ -321,11 +334,13 @@
       type: nextType,
       config: defaults[nextType] || {},
       stage_beside_destination: nextType === 'local' ? form.stage_beside_destination : false,
+      dedup_enabled: nextType !== 'pbs' && form.dedup_enabled,
     }
     formTestResult = null
   }
 
   // Backend types offered in the add/edit picker (issue #206 / E8).
+  // svelte-ignore state_referenced_locally
   const storageTypes = [
     { value: 'local', label: 'Local Path' },
     { value: 'sftp', label: 'SFTP' },
@@ -334,6 +349,8 @@
     { value: 'webdav', label: 'WebDAV' },
     { value: 's3', label: 'S3', srLabel: ' / S3-Compatible' },
     { value: 'gdrive', label: 'Google Drive' },
+    // Vault cannot import from it yet, so recovery does not offer it (#1129).
+    ...(recovery ? [] : [{ value: 'pbs', label: 'Proxmox Backup Server' }]),
   ]
 
   // Quick-select S3 providers — prefill endpoint/region hints. Placeholders with
@@ -430,7 +447,7 @@
           class="flex items-center gap-2 px-3 py-2.5 rounded-lg border text-sm text-left transition-colors disabled:opacity-50 disabled:cursor-not-allowed
             {cardClass(form.type === t.value)} {form.type === t.value ? 'text-text' : 'text-text-muted hover:text-text'}">
           <svg aria-hidden="true" class="w-5 h-5 shrink-0 {storageColors[t.value] || 'text-text-muted'}" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d={storageIcons[t.value]}/></svg>
-          <span class="font-medium truncate">{t.label}{#if t.srLabel}<span class="sr-only">{t.srLabel}</span>{/if}</span>
+          <span class="font-medium min-w-0 leading-tight [overflow-wrap:anywhere]">{t.label}{#if t.srLabel}<span class="sr-only">{t.srLabel}</span>{/if}</span>
         </button>
       {/each}
     </div>
@@ -765,6 +782,8 @@
   {:else if form.type === 'gdrive'}
     <GDriveFields bind:config={form.config} {savedSecrets} destinationId={init?.id} {configForServer}
       invalid={requiredTried && missing.length > 0} describedby="{uid}-missing" />
+  {:else if form.type === 'pbs'}
+    <PBSFields bind:config={form.config} secretSaved={savedSecrets.has('token_secret')} serverChanged={pbsServerChanged} {requiredProps} />
   {/if}
   {/key}
   {#if requiredTried && missing.length > 0}
@@ -824,7 +843,9 @@
 
   <!-- Universal: deduplication. Top-level column on storage_destinations.
        Immutable after creation – backend ignores any update attempt and
-       the UI disables the toggle when editing. -->
+       the UI disables the toggle when editing. Proxmox Backup Server
+       deduplicates by itself. -->
+  {#if form.type !== 'pbs'}
   <div class="border-t border-border pt-4">
     <label class="flex items-start gap-2 text-sm">
       <input
@@ -848,6 +869,7 @@
       </span>
     </label>
   </div>
+  {/if}
   {/if}
 
   {#if !actionsInFooter}

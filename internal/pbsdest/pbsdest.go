@@ -1,0 +1,181 @@
+// Package pbsdest turns the stored config of a PBS Destination into a client
+// for its server. The Runner, the REST and MCP handlers and the health check
+// all go through Open, so a new connection field is added here only (ADR 0023).
+package pbsdest
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"time"
+
+	"github.com/tinkerologie/vault/internal/credentials"
+	"github.com/tinkerologie/vault/internal/pbs"
+	"github.com/tinkerologie/vault/internal/storage"
+)
+
+// Type is the Destination type.
+const Type = "pbs"
+
+// testTimeout bounds a connection test. It is shorter than the time limit of
+// the health check, so that a server that does not answer gets a clear message.
+// PBS waits 3 seconds before it refuses a wrong login.
+const testTimeout = 20 * time.Second
+
+// PBSConfig is the stored config of a PBS Destination. internal/credentials
+// says which fields are secret and which ones name the server.
+type PBSConfig struct {
+	Host               string `json:"host"`
+	Port               int    `json:"port"`
+	Datastore          string `json:"datastore"`
+	Namespace          string `json:"namespace"`
+	TokenID            string `json:"token_id"`
+	TokenSecret        string `json:"token_secret"`
+	Fingerprint        string `json:"fingerprint"`
+	BandwidthLimitMbps int    `json:"bandwidth_limit_mbps"`
+}
+
+// Destination is an open PBS Destination. Opening it does not connect.
+type Destination struct {
+	Client *pbs.Client
+	// Namespace is the PBS namespace that holds the backups. Empty is the root.
+	Namespace string
+
+	datastore, addr string // for messages
+}
+
+// Open checks a stored config and returns its Destination. The caller closes it.
+func Open(config string) (*Destination, error) {
+	// A sealed value must never be sent to a server as if it were the secret.
+	if credentials.IsLocked(config) {
+		return nil, fmt.Errorf("storage destination: %w", credentials.ErrLocked)
+	}
+	var cfg PBSConfig
+	if err := json.Unmarshal([]byte(config), &cfg); err != nil {
+		return nil, fmt.Errorf("parse pbs config: %w", err)
+	}
+	host := strings.TrimSpace(cfg.Host)
+	d := &Destination{
+		Namespace: strings.Trim(strings.TrimSpace(cfg.Namespace), "/"),
+		datastore: strings.TrimSpace(cfg.Datastore),
+		addr:      fmt.Sprintf("%s:%d", host, cmp.Or(cfg.Port, pbs.DefaultPort)),
+	}
+	if err := pbs.CheckNamespaceName(d.Namespace); err != nil {
+		return nil, err
+	}
+	var err error
+	d.Client, err = pbs.New(pbs.Config{
+		Host:        host,
+		Port:        cfg.Port,
+		Datastore:   d.datastore,
+		TokenID:     strings.TrimSpace(cfg.TokenID),
+		TokenSecret: strings.TrimSpace(cfg.TokenSecret),
+		Fingerprint: cfg.Fingerprint,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return d, nil
+}
+
+// ValidateConfig checks a config as Open would. Secrets that this server's
+// vault.key cannot open are accepted, so that the other fields can be edited.
+func ValidateConfig(config string) error {
+	d, err := Open(credentials.LockedForValidation(config))
+	if err != nil {
+		return err
+	}
+	return d.Close()
+}
+
+// Close drops idle connections.
+func (d *Destination) Close() error {
+	d.Client.Close()
+	return nil
+}
+
+// TestConnection checks the certificate, the login, the datastore and the
+// namespace. It writes nothing. Its error names the cause and the remedy.
+func (d *Destination) TestConnection() error {
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+	if _, err := d.Client.Status(ctx); err != nil {
+		return d.explain(err)
+	}
+	return d.explain(d.Client.CheckNamespace(ctx, d.Namespace))
+}
+
+// GetCapacity reports the space of the datastore. All sizes are zero when PBS
+// does not show them, which it does to a token that is limited to a namespace.
+func (d *Destination) GetCapacity(ctx context.Context) (storage.Capacity, error) {
+	s, err := d.Client.Status(ctx)
+	if err != nil {
+		return storage.Capacity{}, d.explain(err)
+	}
+	size := func(n uint64) int64 { return int64(min(n, math.MaxInt64)) } // #nosec G115 -- bounded by min
+	return storage.Capacity{
+		TotalBytes: size(s.Total), UsedBytes: size(s.Used), FreeBytes: size(s.Avail),
+		ProbedAt: time.Now().UTC(), Source: storage.CapacitySourcePBS,
+	}, nil
+}
+
+// connectionError is a cause in the words of the operator. Its text is safe to
+// show: it has no secret.
+type connectionError struct {
+	text  string
+	cause error
+}
+
+func (e *connectionError) Error() string { return e.text }
+func (e *connectionError) Unwrap() error { return e.cause }
+
+// explain adds the remedy to an error of the client. It returns nil for nil.
+func (d *Destination) explain(err error) error {
+	say := func(format string, args ...any) error {
+		return &connectionError{text: fmt.Sprintf(format, args...), cause: err}
+	}
+	if cert, ok := errors.AsType[*pbs.CertificateError](err); ok {
+		problem := "The certificate of the server is not trusted, and no fingerprint is set."
+		if cert.Pinned {
+			problem = "The certificate of the server does not match the fingerprint of this Destination."
+		}
+		return say("%s The server presented %s. Enter this fingerprint only if Proxmox Backup Server shows the same one under Dashboard, Show Fingerprint.",
+			problem, cert.Presented)
+	}
+	if _, answered := errors.AsType[*pbs.ServerError](err); err == nil || answered && !d.known(err) {
+		return err
+	}
+	switch {
+	case errors.Is(err, pbs.ErrLogin):
+		return say("Proxmox Backup Server refused the login. Check the API token ID and the secret, and that the token is enabled and has not expired.")
+	case errors.Is(err, pbs.ErrDatastoreMissing):
+		return say("The datastore %q does not exist on this server. Check the name. Upper and lower case are different.", d.datastore)
+	case errors.Is(err, pbs.ErrNamespaceMissing):
+		return say("The namespace %q does not exist in the datastore %q. Create it in Proxmox Backup Server, or correct the name. Vault does not create namespaces.", d.Namespace, d.datastore)
+	case errors.Is(err, pbs.ErrPermission):
+		return say("Proxmox Backup Server denied access to the %s. Either it does not exist, or the API token has no rights on it. Check the name, and give the token and its user the role DatastorePowerUser there.", d.place())
+	default:
+		return say("Could not connect to %s. Check the host and port, and that Proxmox Backup Server is running: %v", d.addr, err)
+	}
+}
+
+// known reports whether explain has a text for the refusal err.
+func (d *Destination) known(err error) bool {
+	for _, cause := range []error{pbs.ErrLogin, pbs.ErrDatastoreMissing, pbs.ErrNamespaceMissing, pbs.ErrPermission} {
+		if errors.Is(err, cause) {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *Destination) place() string {
+	if d.Namespace == "" {
+		return fmt.Sprintf("datastore %q", d.datastore)
+	}
+	return fmt.Sprintf("datastore %q or its namespace %q", d.datastore, d.Namespace)
+}

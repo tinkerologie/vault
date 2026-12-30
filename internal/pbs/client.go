@@ -201,11 +201,15 @@ type Group struct {
 
 var errGroup = errors.New("the backup group name is not valid")
 
-func (g Group) checkNamespace() error {
-	if g.Namespace == "" {
+func (g Group) checkNamespace() error { return CheckNamespaceName(g.Namespace) }
+
+// CheckNamespaceName reports whether namespace could be the name of one. It
+// does not ask the server. The empty namespace is the root.
+func CheckNamespaceName(namespace string) error {
+	if namespace == "" {
 		return nil
 	}
-	parts := strings.Split(g.Namespace, "/")
+	parts := strings.Split(namespace, "/")
 	if len(parts) > 7 {
 		return errors.New("a namespace can have at most 7 levels")
 	}

@@ -484,13 +484,13 @@ func (s *MCPServer) addTestStorageTool() {
 		if err != nil {
 			return nil, nil, fmt.Errorf("getting storage %d: %w", input.ID, err)
 		}
-		adapter, err := newStorageAdapter(dest, destsupport.FileStorage)
+		conn, err := connectStorage(dest)
 		if err != nil {
 			r, _ := textResult(map[string]any{"success": false, "error": err.Error()})
 			return r, nil, nil
 		}
-		defer storage.CloseAdapter(adapter)
-		if err := adapter.TestConnection(); err != nil {
+		defer deststore.Close(conn)
+		if err := conn.TestConnection(); err != nil {
 			r, _ := textResult(map[string]any{"success": false, "error": err.Error()})
 			return r, nil, nil
 		}
@@ -807,8 +807,11 @@ func (s *MCPServer) addGetJobHistoryTool() {
 
 // --- Storage CRUD Tools ---
 
-// newStorageAdapter is a variable so tests can observe an adapter's lifecycle.
-var newStorageAdapter = deststore.Open
+// These are variables so tests can observe when a Destination is closed.
+var (
+	newStorageAdapter = deststore.Open
+	connectStorage    = deststore.Connect
+)
 
 type createStorageInput struct {
 	Name            string `json:"name"`
@@ -822,7 +825,7 @@ type createStorageInput struct {
 func (s *MCPServer) addCreateStorageTool() {
 	mcp.AddTool(s.server, &mcp.Tool{
 		Name:        "create_storage",
-		Description: "Create a new storage destination. Type is one of: local, smb, nfs, sftp, webdav, s3. Google Drive needs a sign-in, so add it in the Vault UI. Config is a JSON string with the backend-specific configuration.",
+		Description: "Create a new storage destination. Type is one of: local, smb, nfs, sftp, webdav, s3, pbs. Google Drive needs a sign-in, so add it in the Vault UI. Config is a JSON string with the backend-specific configuration. For pbs (Proxmox Backup Server) it has host, port (default 8007), datastore, namespace (optional, must exist), token_id (user@realm!token), token_secret and fingerprint (SHA-256 of the certificate; leave it out if the certificate is from a trusted authority). Jobs cannot use a pbs destination yet.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, input createStorageInput) (*mcp.CallToolResult, any, error) {
 		dest := db.StorageDestination{
 			Name:                input.Name,

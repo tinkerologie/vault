@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -15,6 +16,14 @@ import (
 // Destination type that supports nothing (#1123). The answer names what the
 // type does not support, and the Restore Point, Job and Destination are kept.
 func TestUnsupportedDestinationIsRefusedByEveryEndpoint(t *testing.T) {
+	// A PBS Destination is refused the same (#1118). The tickets of #1093 that
+	// switch an action on take its row out for pbs.
+	for _, typ := range []string{"nothing", "pbs"} {
+		t.Run(typ, func(t *testing.T) { refusedByEveryEndpoint(t, typ) })
+	}
+}
+
+func refusedByEveryEndpoint(t *testing.T, typ string) {
 	d := testDB(t)
 	srv := NewServer(d, ServerConfig{Addr: ":0"})
 	must := func(id int64, err error) int64 {
@@ -25,7 +34,7 @@ func TestUnsupportedDestinationIsRefusedByEveryEndpoint(t *testing.T) {
 		return id
 	}
 	local := must(d.CreateStorageDestination(db.StorageDestination{Name: "local", Type: "local", Config: `{"path":"` + t.TempDir() + `"}`}))
-	bare := must(d.CreateStorageDestination(db.StorageDestination{Name: "bare", Type: "nothing", Config: `{}`}))
+	bare := must(d.CreateStorageDestination(db.StorageDestination{Name: "bare", Type: typ, Config: `{}`}))
 	job := must(d.CreateJob(db.Job{Name: "stored", StorageDestID: bare}))
 	must(d.AddJobItem(db.JobItem{JobID: job, ItemType: "folder", ItemName: "docs", Settings: `{"path":"/mnt/user/docs"}`}))
 	run := must(d.CreateJobRun(db.JobRun{JobID: job, Status: "completed", BackupType: "full"}))
@@ -46,7 +55,7 @@ func TestUnsupportedDestinationIsRefusedByEveryEndpoint(t *testing.T) {
 	}{
 		{"connection test", "POST", storage + "/test", "", 422, destsupport.FileStorage},
 		{"unsaved connection test", "POST", "/api/v1/storage/test", `{"type":"nothing","config":"{}"}`, 200, destsupport.FileStorage},
-		{"dedup detection", "POST", "/api/v1/storage/detect-dedup", `{"type":"nothing","config":"{}"}`, 400, destsupport.FileStorage},
+		{"dedup detection", "POST", "/api/v1/storage/detect-dedup", `{"type":"` + typ + `","config":"{}"}`, 400, destsupport.FileStorage},
 		{"new Destination", "POST", "/api/v1/storage", `{"name":"n","type":"nothing","config":"{}"}`, 0, destsupport.FileStorage},
 		{"file list", "GET", storage + "/list", "", 422, destsupport.FileStorage},
 		{"file download", "GET", storage + "/files?path=a.txt", "", 422, destsupport.FileStorage},
@@ -71,11 +80,14 @@ func TestUnsupportedDestinationIsRefusedByEveryEndpoint(t *testing.T) {
 		{"Secondary", "POST", "/api/v1/jobs", jobBody(local, fmt.Sprintf(`,"secondary_destinations":[{"storage_dest_id":%d}]`, bare)), 0, destsupport.Secondary},
 		{"Replication Source", "POST", "/api/v1/replication", fmt.Sprintf(`{"name":"r","url":"http://192.0.2.1:24085","storage_dest_id":%d}`, bare), 422, destsupport.Replication},
 	} {
+		if typ == "pbs" && slices.Contains([]string{"connection test", "unsaved connection test", "new Destination", "capacity"}, tc.name) {
+			continue // it has its own client for these
+		}
 		t.Run(tc.name, func(t *testing.T) {
 			req := asLocal(httptest.NewRequest(tc.method, tc.url, strings.NewReader(tc.body)))
 			req.Header.Set("Content-Type", "application/json")
 			w := serve(srv, req)
-			want := (&destsupport.UnsupportedError{Type: "nothing", Action: tc.action}).Error()
+			want := (&destsupport.UnsupportedError{Type: typ, Action: tc.action}).Error()
 			body := strings.ReplaceAll(w.Body.String(), `\"`, `"`)
 			if !strings.Contains(body, want) {
 				t.Errorf("answer %d %s does not say %q", w.Code, body, want)

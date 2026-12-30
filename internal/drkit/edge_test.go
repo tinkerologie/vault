@@ -5,12 +5,32 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/tinkerologie/vault/internal/db"
 )
+
+// The kit lists how to reach a PBS Destination, and that vault recover cannot
+// read it (#1118).
+func TestPBSDestination(t *testing.T) {
+	d := describeDestination(db.StorageDestination{ID: 7, Type: "pbs", Config: `{"host":"pbs.example.com","port":8007,"datastore":"store","namespace":"unraid","fingerprint":"ab:cd","token_id":"vault@pbs!unraid","token_secret":"hidden","bandwidth_limit_mbps":5}`}, true)
+	want := map[string]any{
+		"host": "pbs.example.com", "port": int64(8007), "datastore": "store", "namespace": "unraid",
+		"fingerprint": "ab:cd", "token_id": "vault@pbs!unraid",
+	}
+	if !reflect.DeepEqual(d.Details, want) {
+		t.Errorf("details = %v, want %v", d.Details, want)
+	}
+	if !slices.Equal(d.SecretsNeeded, []string{"token_secret"}) || d.RecoverTemplate != nil || d.TemplateFile != "" {
+		t.Errorf("secrets %v, template %v %q", d.SecretsNeeded, d.RecoverTemplate, d.TemplateFile)
+	}
+	if d.RecoverCommand != "Proxmox Backup Server Destinations do not support vault recover." {
+		t.Errorf("recover command = %q", d.RecoverCommand)
+	}
+}
 
 // Odd or hostile settings values are dropped rather than exported as-is.
 func TestDestinationEdgeValues(t *testing.T) {
@@ -61,7 +81,7 @@ func TestDestinationEdgeValues(t *testing.T) {
 			}
 		}},
 		{"unknown backend", "rclone", `{"remote":"x","password":"p"}`, func(t *testing.T, d Destination) {
-			if len(d.Details) != 0 || d.RecoverTemplate != nil || !strings.Contains(d.RecoverCommand, "cannot be read") {
+			if len(d.Details) != 0 || d.RecoverTemplate != nil || !strings.Contains(d.RecoverCommand, "do not support vault recover") {
 				t.Errorf("unknown backend = %+v", d)
 			}
 		}},

@@ -301,7 +301,7 @@ func (h *StorageHandler) TestConnection(w http.ResponseWriter, r *http.Request) 
 		respondError(w, http.StatusNotFound, "not found")
 		return
 	}
-	adapter, err := deststore.Open(dest, destsupport.FileStorage)
+	conn, err := deststore.Connect(dest)
 	if respondUnsupported(w, err) {
 		return
 	}
@@ -309,8 +309,8 @@ func (h *StorageHandler) TestConnection(w http.ResponseWriter, r *http.Request) 
 		respondError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	defer storage.CloseAdapter(adapter)
-	if err := adapter.TestConnection(); err != nil {
+	defer deststore.Close(conn)
+	if err := conn.TestConnection(); err != nil {
 		respondJSON(w, http.StatusOK, map[string]any{"success": false, "error": err.Error()})
 		return
 	}
@@ -319,7 +319,7 @@ func (h *StorageHandler) TestConnection(w http.ResponseWriter, r *http.Request) 
 
 // TestConfig handles POST /api/v1/storage/test — tests an unsaved config blob so
 // the add/edit modal can validate a destination before persisting it (issue
-// #206 / E8). Mirrors TestConnection but builds an ephemeral adapter from the
+// #206 / E8). Mirrors TestConnection but opens it from the
 // posted {type, config} instead of loading a saved row.
 func (h *StorageHandler) TestConfig(w http.ResponseWriter, r *http.Request) {
 	dest, ok := h.decodeUnsavedDestination(w, r, func(msg string) {
@@ -328,13 +328,13 @@ func (h *StorageHandler) TestConfig(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	adapter, err := deststore.Open(dest, destsupport.FileStorage)
+	conn, err := deststore.Connect(dest)
 	if err != nil {
 		respondJSON(w, http.StatusOK, map[string]any{"success": false, "error": err.Error()})
 		return
 	}
-	defer storage.CloseAdapter(adapter)
-	if err := adapter.TestConnection(); err != nil {
+	defer deststore.Close(conn)
+	if err := conn.TestConnection(); err != nil {
 		respondJSON(w, http.StatusOK, map[string]any{"success": false, "error": err.Error()})
 		return
 	}
@@ -1505,7 +1505,7 @@ func (h *StorageHandler) RefreshCapacity(w http.ResponseWriter, r *http.Request)
 		respondError(w, http.StatusNotFound, "not found")
 		return
 	}
-	adapter, err := deststore.Open(dest, destsupport.FileStorage)
+	conn, err := deststore.Connect(dest)
 	if respondUnsupported(w, err) {
 		return
 	}
@@ -1513,14 +1513,14 @@ func (h *StorageHandler) RefreshCapacity(w http.ResponseWriter, r *http.Request)
 		respondError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	defer storage.CloseAdapter(adapter)
+	defer deststore.Close(conn)
 
 	// Must finish before the server's WriteTimeout or the 504/502 below can
 	// never be flushed and the caller sees an empty reply (see
 	// probeTimeoutHeadroom).
 	ctx, cancel := context.WithTimeout(r.Context(), probeTimeout())
 	defer cancel()
-	cap, capErr := adapter.GetCapacity(ctx)
+	cap, capErr := conn.GetCapacity(ctx)
 	if capErr != nil {
 		_ = h.db.UpdateStorageDestinationCapacity(id, db.CapacityRecord{}, capErr.Error())
 		if errors.Is(capErr, context.DeadlineExceeded) {

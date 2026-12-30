@@ -54,6 +54,11 @@ describe('capacityUsage', () => {
     expect(capacityUsage(cap({ total_bytes: -5 }))).toMatchObject({ hasQuota: false, totalBytes: null, percent: null })
   })
 
+  it('treats the zeros of Proxmox Backup Server as hidden, not as empty (#1118)', () => {
+    expect(capacityUsage(cap({ total_bytes: 0, used_bytes: 0, free_bytes: 0, source: 'pbs-status' }))).toMatchObject({ hasQuota: false, usedBytes: null })
+    expect(capacityUsage(cap({ source: 'pbs-status' }))).toMatchObject({ hasQuota: true, usedBytes: 3 * TB })
+  })
+
   it('has no quota or percentage when total is 0 or not finite', () => {
     for (const total of [0, NaN, undefined]) {
       expect(capacityUsage(cap({ total_bytes: total, free_bytes: 0, used_bytes: 250e9 }))).toMatchObject({ hasQuota: false, usedBytes: 250e9, percent: null })

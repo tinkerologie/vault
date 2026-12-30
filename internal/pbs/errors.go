@@ -42,7 +42,10 @@ type CertificateError struct {
 	// Presented is the SHA-256 fingerprint of the server's certificate, in the
 	// form PBS shows it.
 	Presented string
-	reason    string
+	// Pinned is true when a configured fingerprint did not match. It is false
+	// when the certificate authorities do not know the certificate.
+	Pinned bool
+	reason string
 }
 
 func (e *CertificateError) Error() string {

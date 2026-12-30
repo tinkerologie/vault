@@ -37,8 +37,9 @@ export function capacityUsage(capacity) {
     if (used === 0 && free === 0) used = free = null
     if (free !== null && (used === null || (used === 0 && free < total))) used = Math.max(0, total - free)
     if (free === null && used !== null) free = Math.max(0, total - used)
-  } else if (used === 0 && capacity?.error) {
+  } else if (used === 0 && (capacity?.error || capacity?.source === 'pbs-status')) {
     // A quota-less probe that failed reports 0 used; that is unknown, not empty.
+    // So are the zeros of Proxmox Backup Server for a token that may not see the space.
     used = null
   }
 

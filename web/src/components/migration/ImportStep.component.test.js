@@ -232,6 +232,24 @@ describe('ImportStep', () => {
     })
   })
 
+  // Vault Jobs cannot use the type yet, so it is not in the list to select (#1118).
+  it('does not select a created Proxmox Backup Server', async () => {
+    api.createStorage.mockResolvedValue({ id: 43, name: 'Backup Server', type: 'pbs', config: '{}', supports: { primary: false } })
+    render(ImportStep, { props: { session: configSession, onImport: vi.fn(), onReconstruct: vi.fn() } })
+    const destSelect = screen.getByLabelText(/Storage Destination/i)
+    const before = destSelect.value
+    await fireEvent.click(screen.getByRole('button', { name: /Create new destination/i }))
+    const dialog = await screen.findByRole('dialog', { name: /Create Storage Destination/i })
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Proxmox Backup Server' }))
+    for (const [label, value] of [['Name', 'Backup Server'], ['Host', 'pbs.example.com'], ['Datastore', 'store'], ['API token ID', 'vault@pbs!unraid'], ['API token secret', 'typed']]) {
+      await fireEvent.input(within(dialog).getByLabelText(label), { target: { value } })
+    }
+    await fireEvent.click(within(dialog).getByRole('button', { name: /Create Destination/i }))
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: /Create Storage Destination/i })).toBeNull())
+    expect(api.createStorage).toHaveBeenCalled()
+    expect(destSelect.value).toBe(before)
+  })
+
   it('opens full StorageForm modal for Create new destination, rejects legacy-overlapping local path, auto-selects created destination, and skips history when zero sets selected', async () => {
     const onImport = vi.fn()
     const onReconstruct = vi.fn().mockResolvedValue({

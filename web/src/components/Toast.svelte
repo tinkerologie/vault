@@ -130,7 +130,7 @@
         <div class="rounded-lg bg-surface-2 shadow-lg">
           <div class="px-4 py-3 rounded-lg border {colors[item.type] || colors.info} flex items-center gap-3 min-w-[280px] max-w-md">
             <svg aria-hidden="true" data-toast-icon={icons[item.type] ? item.type : 'info'} class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={icons[item.type] || icons.info}/></svg>
-            <span class="text-sm font-medium">{item.message}</span>
+            <span class="min-w-0 text-sm font-medium [overflow-wrap:anywhere]">{item.message}</span>
             <button type="button" onclick={() => dismiss(item.id)} class="hit-target hit-target-touch ml-auto shrink-0 hover:opacity-70 transition-opacity" aria-label="Dismiss">
               <svg aria-hidden="true" class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={ICONS.close}/></svg>
             </button>

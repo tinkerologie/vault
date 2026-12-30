@@ -138,7 +138,8 @@
       loadedDestinations = exists
         ? loadedDestinations.map((d) => (d.id === created.id ? created : d))
         : [...loadedDestinations, created]
-      if (createDestScheduleKey) {
+      // A Destination that cannot hold this Job is not in the list (#1118).
+      if (createDestScheduleKey && writableDestinations.some((d) => d.id === created.id)) {
         updateConfig(createDestScheduleKey, { destinationChoice: String(created.id) })
       }
     }

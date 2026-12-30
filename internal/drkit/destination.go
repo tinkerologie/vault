@@ -48,6 +48,7 @@ var publicFields = map[string][]string{
 	"nfs":    {"host", "export", "base_path", "version", "options"},
 	"webdav": {"url", "username", "base_path", "insecure_skip_verify"},
 	"gdrive": {"client_id", "base_path"},
+	"pbs":    {"host", "port", "datastore", "namespace", "token_id", "fingerprint"},
 }
 
 // secretFields lists, per backend, the secret fields the recover CLI reads.
@@ -59,6 +60,7 @@ var secretFields = map[string][]string{
 	"smb":    {"password"},
 	"webdav": {"password"},
 	"gdrive": {"client_secret"},
+	"pbs":    {"token_secret"},
 }
 
 // ignoredFields lists, per backend, adapter config fields that are deliberately
@@ -74,6 +76,7 @@ var ignoredFields = map[string][]string{
 	"webdav": {"timeout_seconds", "stall_timeout_seconds", "chunk_size_mb"},
 	// A secret nobody can write down: vault recover signs in to Google instead.
 	"gdrive": {"refresh_token"},
+	"pbs":    {"bandwidth_limit_mbps"},
 }
 
 var alwaysSecret = map[string]bool{"s3/access_key": true, "s3/secret_key": true}
@@ -146,8 +149,8 @@ func describeDestination(d db.StorageDestination, passphrase bool) Destination {
 	if passphrase {
 		flags += " --passphrase-file passphrase.txt"
 	}
-	if !d.Supports(destsupport.Recover) {
-		out.RecoverCommand = "This Destination type cannot be read by vault recover."
+	if err := d.Check(destsupport.Recover); err != nil {
+		out.RecoverCommand = err.Error() + "."
 		return out
 	}
 	switch typ {

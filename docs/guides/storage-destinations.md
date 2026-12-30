@@ -8,21 +8,22 @@ Vault writes compressed (and optionally encrypted) backup archives to a storage 
 
 ![Storage type picker](../screenshots/13-add-storage-picker.png)
 
-| Type             | When to use                                                                                 |
-| ---------------- | ------------------------------------------------------------------------------------------- |
-| **Local**        | Unraid array share, directly attached USB/SSD, or any locally mounted path                  |
-| **SFTP**         | Any Linux/BSD server reachable by SSH — another NAS, a VPS, a cloud VM                      |
-| **SMB**          | Windows shares and Samba servers, including Synology and TrueNAS SCALE                      |
-| **NFS**          | NFS exports from Linux/BSD servers and most NAS devices                                     |
-| **WebDAV**       | Stateless HTTP backup target — Nextcloud, ownCloud, Synology WebDAV, generic WebDAV servers |
-| **S3**           | AWS S3 and S3-compatible object storage — Backblaze B2, MinIO, Cloudflare R2, Wasabi        |
-| **Google Drive** | An offsite copy in a Google account you already have                                        |
+| Type                      | When to use                                                                                 |
+| ------------------------- | ------------------------------------------------------------------------------------------- |
+| **Local**                 | Unraid array share, directly attached USB/SSD, or any locally mounted path                  |
+| **SFTP**                  | Any Linux/BSD server reachable by SSH — another NAS, a VPS, a cloud VM                      |
+| **SMB**                   | Windows shares and Samba servers, including Synology and TrueNAS SCALE                      |
+| **NFS**                   | NFS exports from Linux/BSD servers and most NAS devices                                     |
+| **WebDAV**                | Stateless HTTP backup target — Nextcloud, ownCloud, Synology WebDAV, generic WebDAV servers |
+| **S3**                    | AWS S3 and S3-compatible object storage — Backblaze B2, MinIO, Cloudflare R2, Wasabi        |
+| **Google Drive**          | An offsite copy in a Google account you already have                                        |
+| **Proxmox Backup Server** | In progress: you can add and test it, but Jobs cannot use it yet                            |
 
 ---
 
 ### What a destination supports
 
-Every type can hold the backups of all Backup Item types. Some features depend on deduplication:
+Every type except [Proxmox Backup Server](#proxmox-backup-server) can hold the backups of all Backup Item types. Some features depend on deduplication:
 
 | Feature                         | Classic | Deduplicated                    |
 | ------------------------------- | ------- | ------------------------------- |
@@ -266,6 +267,41 @@ Keep the client. Without it, Vault cannot see the backups that were made with it
 
 ---
 
+## Proxmox Backup Server
+
+You can add, test, edit and delete a Proxmox Backup Server (PBS) destination, and Vault checks its health and its space. **Jobs cannot use it yet.** The Job editor shows it as not available. Vault is tested with PBS 4.2.
+
+**In Proxmox Backup Server:**
+
+1. Create a datastore, or choose an existing one. If you want a namespace for Vault, create that too. Vault does not create namespaces.
+2. Under **Configuration** → **Access Control**, create a user and an API token for Vault. Copy the token secret: PBS shows it only once.
+3. Give the role `DatastorePowerUser` on the datastore or the namespace to the user **and** to the token. A token never has more rights than its user.
+4. On the **Dashboard**, click **Show Fingerprint** and copy the fingerprint.
+
+**In Vault:** select **Proxmox Backup Server**, complete the fields, click **Test connection**, then save.
+
+| Field                       | Description                                                                                                                                                                            |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Host**                    | Host name or IP address of the server, without `https://`.                                                                                                                             |
+| **Port**                    | The default is `8007`.                                                                                                                                                                 |
+| **Datastore**               | Name of the datastore.                                                                                                                                                                 |
+| **Namespace**               | Optional. An existing namespace, such as `unraid/tower`. Blank uses the root of the datastore.                                                                                         |
+| **API token ID**            | The token with its user, such as `vault@pbs!unraid`.                                                                                                                                   |
+| **API token secret**        | Vault stores it encrypted and never shows it again.                                                                                                                                    |
+| **Certificate fingerprint** | The SHA-256 fingerprint of the server certificate. PBS makes its own certificate by default, so you usually need it. Leave it blank if the certificate comes from a trusted authority. |
+
+**Notes:**
+
+- **If the certificate is not trusted,** the test shows the fingerprint that the server presented. Compare it with the one on the PBS dashboard before you enter it. If they are different, another server can be answering.
+- **When you change the host, port, datastore or fingerprint,** enter the token secret again. Vault does not send a saved secret to a different server.
+- **PBS gives the same answer for a datastore that does not exist and for a token without rights.** The message of the test names both causes.
+- **Space.** PBS hides the size of the datastore from a token that has rights on a namespace only. The storage card then shows the space as unavailable.
+- **Deduplication.** PBS deduplicates by itself, so the destination has no deduplication option.
+- Deleting the destination removes it from Vault only. Vault cannot delete files on PBS, so **Delete Vault backup files** is not available.
+- `vault recover` does not support PBS. The Disaster Recovery Kit lists the connection details without the secret.
+
+---
+
 ## Testing a Connection
 
 After filling in the fields, always click **Test connection** before saving. What the test checks depends on the destination type:
@@ -275,6 +311,7 @@ After filling in the fields, always click **Test connection** before saving. Wha
 - **Google Drive** — Vault writes, reads and deletes a small test file.
 - **S3** — Vault only checks that the bucket exists and is accessible (no data is written).
 - **SMB** — Vault only lists the configured directory (no data is written).
+- **Proxmox Backup Server** — Vault checks the certificate, the login, the datastore and the namespace (no data is written).
 
 If the test fails, correct the problem before you save. An S3 or SMB test can pass on a read-only bucket or share because the test does not write data.
 

@@ -49,6 +49,7 @@ var maskedKeys = map[string]bool{
 	"api_key":           true,
 	"private_key":       true,
 	"token":             true,
+	"token_secret":      true, // API token of a PBS Destination
 	// Notification Channel secrets (ADR 0015). A Discord or Slack webhook URL
 	// is itself the credential, so the whole URL is sealed and masked.
 	"webhook_url": true,
@@ -376,10 +377,11 @@ var destinationFields = map[string][]string{
 	"smb":    {"host", "port"},
 	"webdav": {"url", "insecure_skip_verify"},
 	"s3":     {"endpoint", "bucket", "region"},
+	"pbs":    {"host", "port", "datastore", "fingerprint"},
 	"gdrive": {"client_id"}, // the server is always Google; the secrets belong to this client
 }
 
-var defaultPorts = map[string]string{"sftp": "22", "smb": "445"}
+var defaultPorts = map[string]string{"sftp": "22", "smb": "445", "pbs": "8007"}
 
 // destinationValue normalizes one field so a cosmetic difference, such as host
 // case or an omitted default port, does not count as a new destination.
@@ -395,6 +397,8 @@ func destinationValue(storageType, field string, v any) string {
 		if s == "" || s == "0" {
 			return defaultPorts[storageType]
 		}
+	case "fingerprint":
+		return strings.ToLower(strings.ReplaceAll(s, ":", ""))
 	case "insecure_skip_verify":
 		if s == "false" {
 			return ""

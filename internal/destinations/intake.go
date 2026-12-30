@@ -17,7 +17,6 @@ import (
 	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/safepath"
-	"github.com/tinkerologie/vault/internal/storage"
 )
 
 // ScheduleReloader reloads the scheduler, which never reloads on its own.
@@ -97,13 +96,13 @@ func (i *Intake) Create(dest db.StorageDestination) (db.StorageDestination, erro
 	if err := checkFeatures(dest); err != nil {
 		return db.StorageDestination{}, err
 	}
-	// Building the adapter catches an unknown type, a malformed config and an
-	// unsafe local root (#514) before the Destination is saved.
-	adapter, err := deststore.Open(dest, destsupport.FileStorage)
+	// Opening it catches an unknown type, a malformed config and an unsafe local
+	// root (#514) before the Destination is saved.
+	conn, err := deststore.Connect(dest)
 	if err != nil {
 		return db.StorageDestination{}, invalidCause("config", err)
 	}
-	storage.CloseAdapter(adapter)
+	deststore.Close(conn)
 	var id int64
 	err = i.locked(func(p *probes) error {
 		if err := i.checkLocation(p, dest); err != nil {
@@ -228,12 +227,12 @@ func (p *probes) location(dest db.StorageDestination) string {
 // waiting reports whether an answer is missing.
 func (p *probes) waiting() bool { return len(p.pending) > 0 }
 
-// validate is storage.ValidateConfig, or errProbe.
+// validate is deststore.ValidateConfig, or errProbe.
 func (p *probes) validate(dest db.StorageDestination) error {
 	key := settingsKey(dest)
 	fault, known := p.faults[key]
 	if !known {
-		p.pending = append(p.pending, func() { p.faults[key] = storage.ValidateConfig(dest.Type, dest.Config) })
+		p.pending = append(p.pending, func() { p.faults[key] = deststore.ValidateConfig(dest) })
 		return errProbe
 	}
 	return fault
