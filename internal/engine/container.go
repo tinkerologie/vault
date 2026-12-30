@@ -1214,6 +1214,7 @@ func containerExclusions(settings map[string]any) []string {
 //     derived from the mount source so the name survives a mount reorder.
 //  5. Restarts the container if it was stopped.
 func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir string, progress ProgressFunc) (*BackupResult, error) {
+	began := time.Now()
 	result := &BackupResult{ItemName: item.Name}
 
 	// Tracks whether this run captured anything that could actually differ
@@ -1312,7 +1313,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 		// via pathChangedSince.
 		var anyChanged bool
 		var err error
-		volChanges, anyChanged, err = anyVolumeChangedSince(ctx, inspect.Mounts, exclusions, includedMounts, appdataOnly, effectivePrefixes, changedSince, prevBySource, prevResolvedBySource, volLinks)
+		volChanges, anyChanged, err = anyVolumeChangedSince(ctx, inspect.Mounts, exclusions, includedMounts, appdataOnly, effectivePrefixes, volumeSince(item.Settings, changedSince), prevBySource, prevResolvedBySource, volLinks)
 		if err != nil {
 			return nil, err
 		}
@@ -1375,6 +1376,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 		return nil, err
 	}
 	defer q.cleanup()
+	q.reportReadStart(began, volChanges)
 
 	// SQLite Online Backup (#791): on by default for live (no_stop)
 	// containers. Snapshots stage in destDir, the run's staging directory.
@@ -1634,7 +1636,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				}
 				var volCS time.Time
 				if filterVolume {
-					volCS = sqliteReference(item.Settings)
+					volCS = volumeSince(item.Settings, sqliteReference(item.Settings))(mount.Source)
 				}
 				volCtx, releaseSQLite = sq.prepareMount(ctx, item.Name, mount, readSource, mapExclusionsToVolume(exclusions, mount.Destination), volCS, parentInListing(prevPaths), q.readsSnapshot())
 			}
@@ -1643,7 +1645,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				changed, cached := volChanges[mount.Source]
 				if !cached {
 					var err error
-					changed, err = volLinks.pathChanged(ctx, mount.Destination, readSource, changedSince, prevPaths)
+					changed, err = volLinks.pathChanged(ctx, mount.Destination, readSource, volumeSince(item.Settings, changedSince)(mount.Source), prevPaths)
 					if err != nil {
 						return fmt.Errorf("checking volume %s changes: %w", mount.Source, err)
 					}
@@ -1695,7 +1697,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				var volSkipped []string
 				var archiveErr error
 				if filterVolume {
-					volSkipped, archiveErr = tarDirectoryFilteredReporting(volCtx, readSource, volDest, changedSince, volExclusions, effectiveCompression, prevPaths)
+					volSkipped, archiveErr = tarDirectoryFilteredReporting(volCtx, readSource, volDest, volumeSince(item.Settings, changedSince)(mount.Source), volExclusions, effectiveCompression, prevPaths)
 				} else {
 					volSkipped, archiveErr = tarDirectoryReporting(volCtx, readSource, volDest, volExclusions, effectiveCompression)
 				}
@@ -1784,7 +1786,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 		if data, err := os.ReadFile(templatePath); err == nil { // #nosec G304 G703 — templatePath is fixed base dir + item.Name from Docker inspect
 			includeTemplate := true
 			if hasChangedSince {
-				changed, changeErr := pathChangedSince(ctx, templatePath, changedSince)
+				changed, changeErr := pathChangedSince(ctx, templatePath, changedSince.Add(-flashClockStep))
 				if changeErr != nil {
 					return fmt.Errorf("checking template changes: %w", changeErr)
 				}
@@ -1853,8 +1855,8 @@ func holdsFileMount(prevPaths map[string]struct{}, info os.FileInfo) bool {
 }
 
 // anyVolumeChangedSince reports whether at least one backupable, restorable,
-// non-skipped, non-excluded volume in mounts has been modified after
-// changedSince. It applies the same skip filters — in the same order — as
+// non-skipped, non-excluded volume in mounts has been modified after its
+// reference time, which since returns. It applies the same skip filters — in the same order — as
 // the Backup and BackupChunked volume loops: exclusions are checked BEFORE
 // pathChangedSince so an excluded host-root bind mount (/ → /rootfs —
 // Telegraf, Netdata, Glances) is never walked (issues #70, #251).
@@ -1873,7 +1875,7 @@ func holdsFileMount(prevPaths map[string]struct{}, info os.FileInfo) bool {
 // container at all: when no volume changed, the in-loop per-volume
 // pathChangedSince checks skip every volume anyway, so the stop/restart
 // cycle would be pure downtime with no consistency benefit.
-func anyVolumeChangedSince(ctx context.Context, mounts []container.MountPoint, exclusions []string, includedMounts []string, appdataOnly bool, effectivePrefixes []string, changedSince time.Time, prevBySource map[string]map[string]struct{}, prevResolvedBySource map[string]string, links *volumeLinkCollector) (map[string]bool, bool, error) {
+func anyVolumeChangedSince(ctx context.Context, mounts []container.MountPoint, exclusions []string, includedMounts []string, appdataOnly bool, effectivePrefixes []string, since func(source string) time.Time, prevBySource map[string]map[string]struct{}, prevResolvedBySource map[string]string, links *volumeLinkCollector) (map[string]bool, bool, error) {
 	changes := make(map[string]bool)
 	anyChanged := false
 	for _, mnt := range mounts {
@@ -1913,7 +1915,7 @@ func anyVolumeChangedSince(ctx context.Context, mounts []container.MountPoint, e
 		prevPaths, hasBaseline := prevBySource[mnt.Source]
 		changed := !holdsFileMount(prevPaths, info)
 		if prevBySource == nil || filtersVolume(info, hasBaseline, reuseParentVolumeListing(mnt.Source, resolved, prevResolvedBySource)) {
-			changed, err = links.pathChanged(ctx, mnt.Destination, resolved, changedSince, prevPaths)
+			changed, err = links.pathChanged(ctx, mnt.Destination, resolved, since(mnt.Source), prevPaths)
 			if err != nil {
 				return nil, false, fmt.Errorf("checking volume %s changes: %w", mnt.Source, err)
 			}
@@ -3071,6 +3073,7 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 	if repo == nil {
 		return dedup.ID{}, fmt.Errorf("container: dedup repo is nil")
 	}
+	began := time.Now()
 
 	// Resolve container ID first, then inspect (mirrors classic Backup's
 	// fallback: stored ID may be stale, so re-resolve by name).
@@ -3200,7 +3203,7 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 		prevBySource := chunkedPrevBySource(parent, inspect.Mounts, repo)
 		// The chunked parent records no symlink resolution, so there is
 		// nothing to compare against and the listing is used as-is.
-		volChanges, anyChanged, err = anyVolumeChangedSince(ctx, inspect.Mounts, exclusions, includedMounts, appdataOnly, effectivePrefixes, changedSince, prevBySource, nil, nil)
+		volChanges, anyChanged, err = anyVolumeChangedSince(ctx, inspect.Mounts, exclusions, includedMounts, appdataOnly, effectivePrefixes, volumeSince(item.Settings, changedSince), prevBySource, nil, nil)
 		if err != nil {
 			return dedup.ID{}, err
 		}
@@ -3253,6 +3256,7 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 		return dedup.ID{}, err
 	}
 	defer q.cleanup()
+	q.reportReadStart(began, nil) // it reads every volume after the stop
 	if progress != nil {
 		progress(item.Name, 60, "backing up volumes")
 		// One counter for every volume, under the container's name (#456).
@@ -3392,7 +3396,7 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 			// skips databases that did not change.
 			var volCS time.Time
 			if hasChangedSince && volParent != nil {
-				volCS = sqliteReference(item.Settings)
+				volCS = volumeSince(item.Settings, sqliteReference(item.Settings))(mnt.Source)
 			}
 			// buildChunkedManifest walks readSource with its links resolved,
 			// so the snapshots are keyed the same way.
@@ -3407,7 +3411,7 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 				changed, cached := volChanges[mnt.Source]
 				if !cached {
 					var err error
-					changed, err = pathChangedSince(ctx, readSource, changedSince)
+					changed, err = pathChangedSince(ctx, readSource, volumeSince(item.Settings, changedSince)(mnt.Source))
 					if err != nil {
 						return fmt.Errorf("checking volume %s changes: %w", mnt.Source, err)
 					}
@@ -3453,7 +3457,7 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 				},
 			}
 			if volParent != nil {
-				volItem.Settings["changed_since"] = item.Settings["changed_since"]
+				volItem.Settings["changed_since"] = volumeSince(item.Settings, changedSince)(mnt.Source).Format(time.RFC3339Nano)
 			}
 			volManifestID, vErr := fh.backupMountChunked(volCtx, volItem, readSource, repo, volParent, progress)
 			releaseSQLite()

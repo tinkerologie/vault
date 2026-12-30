@@ -97,6 +97,7 @@ type capturedItemEntry struct {
 	result      *engine.BackupResult
 	vmMeta      map[string]any
 	fullCapture bool
+	readFrom    engine.ReadStart
 }
 
 // runBackupPipeline executes every Backup Run: one pipeline for a Job's
@@ -1501,6 +1502,7 @@ func (r *Runner) recoverFanoutWorkerPanic(jobID, runID int64, t *fanoutTarget, r
 
 func selectFanoutEarliestParent(healthy []*fanoutTarget, item db.JobItem) (*fanoutTarget, bool) {
 	var earliest *fanoutTarget
+	var earliestSince time.Time
 	for _, t := range healthy {
 		if t.bt.BackupType == "full" || t.bt.ParentRP == nil || !itemCapturedInParentRP(t.bt.ParentRP, item.ItemName) || t.mixedParents[item.ItemName] {
 			return nil, true
@@ -1510,8 +1512,8 @@ func selectFanoutEarliestParent(healthy []*fanoutTarget, item db.JobItem) (*fano
 				return nil, true
 			}
 		}
-		if earliest == nil || t.bt.ParentRP.CreatedAt.Before(earliest.bt.ParentRP.CreatedAt) {
-			earliest = t
+		if since, _, _ := t.bt.changedSince(item.ItemName); earliest == nil || since.Before(earliestSince) {
+			earliest, earliestSince = t, since
 		}
 	}
 	if earliest == nil {
@@ -1628,7 +1630,7 @@ func buildFanoutProbeItem(
 		bi.Settings["id"] = resolved
 	}
 	if earliest, needFull := selectFanoutEarliestParent(healthy, item); !needFull && earliest != nil && (!earliest.dest.DedupEnabled || streamingTarget(job, healthy) != nil) {
-		bi.Settings["changed_since"] = earliest.bt.ParentRP.CreatedAt.Format(time.RFC3339)
+		earliest.bt.setChangedSince(bi.Settings, item.ItemType, item.ItemName)
 		bi.Settings[engine.SettingStreamedCapture] = earliest.dest.DedupEnabled
 	}
 	return bi
@@ -1710,8 +1712,7 @@ func (p *fanoutRun) configureBackupItem(backupItem *engine.BackupItem, item db.J
 	}
 
 	if !needFullCapture && earliestTarget != nil && classicDiffListingType(item.ItemType) {
-		backupItem.Settings["changed_since"] = earliestTarget.bt.ParentRP.CreatedAt.Format(time.RFC3339)
-		r.setSQLiteReference(backupItem.Settings, item.ItemType, earliestTarget.bt.ParentRP)
+		earliestTarget.bt.setChangedSince(backupItem.Settings, item.ItemType, item.ItemName)
 		if !earliestTarget.dest.DedupEnabled {
 			if item.ItemType == "container" {
 				if prevDigest, ok := sharedClassicFanoutParentDigest(healthy, item.ItemName); ok {
@@ -1892,6 +1893,8 @@ type fanoutDelivery struct {
 	itemManifests    map[string]string
 	itemImageFormats map[string]string
 	itemImageDigests map[string]string
+	itemReadFrom     map[string]string
+	volumesReadFrom  map[string]map[string]string
 	vmCheckpoints    map[string]string
 	zfsSnapshots     map[string]string
 	dedupVerified    bool
@@ -1915,6 +1918,8 @@ func (r *Runner) beginFanoutDelivery(job db.Job, runID int64, t *fanoutTarget, a
 		itemManifests:    make(map[string]string),
 		itemImageFormats: make(map[string]string),
 		itemImageDigests: make(map[string]string),
+		itemReadFrom:     make(map[string]string),
+		volumesReadFrom:  make(map[string]map[string]string),
 		vmCheckpoints:    make(map[string]string),
 		zfsSnapshots:     make(map[string]string),
 		allDeliveredFull: true,
@@ -2066,6 +2071,7 @@ func noteItemDelivered(t *fanoutTarget, c capturedItemEntry, itemSize int64, che
 	}
 	t.sizeBytes += itemSize
 	d.itemSizes[c.dbItem.ItemName] = itemSize
+	d.noteReadStart(c)
 	if prior, found := d.itemTypes[c.dbItem.ItemName]; found && prior != c.dbItem.ItemType {
 		d.itemTypes[c.dbItem.ItemName] = ""
 	} else {
@@ -2096,6 +2102,26 @@ func noteItemDelivered(t *fanoutTarget, c capturedItemEntry, itemSize int64, che
 		if digestStr, ok := c.result.Meta[engine.MetaContainerImageDigest].(string); ok && digestStr != "" {
 			d.itemImageDigests[c.dbItem.ItemName] = digestStr
 		}
+	}
+}
+
+// noteReadStart records from when on a change to the item may be missing.
+func (d *fanoutDelivery) noteReadStart(c capturedItemEntry) {
+	name := c.dbItem.ItemName
+	if !classicDiffListingType(c.dbItem.ItemType) || c.readFrom.Item.IsZero() {
+		return
+	}
+	// Two items can share a name: the earlier time is right for both.
+	prior, err := time.Parse(time.RFC3339, d.itemReadFrom[name])
+	if err != nil || c.readFrom.Item.Before(prior) {
+		d.itemReadFrom[name] = c.readFrom.Item.UTC().Format(time.RFC3339Nano)
+	}
+	if len(c.readFrom.Volumes) > 0 {
+		volumes := make(map[string]string, len(c.readFrom.Volumes))
+		for source, from := range c.readFrom.Volumes {
+			volumes[source] = from.UTC().Format(time.RFC3339Nano)
+		}
+		d.volumesReadFrom[name] = volumes
 	}
 }
 
@@ -2142,6 +2168,8 @@ func (p *fanoutRun) finishDelivery(ctx context.Context, t *fanoutTarget, timesta
 			ItemManifests:    d.itemManifests,
 			ItemImageFormats: d.itemImageFormats,
 			ItemImageDigests: d.itemImageDigests,
+			ItemReadFrom:     d.itemReadFrom,
+			VolumesReadFrom:  d.volumesReadFrom,
 			VMCheckpoints:    d.vmCheckpoints,
 			ZFSSnapshots:     d.zfsSnapshots,
 		}

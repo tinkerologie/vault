@@ -86,13 +86,7 @@ func (r *Runner) reduceToChanges(ctx context.Context, runID int64, c capturedIte
 // t's parent. changed_since stays away when the parent has no list of files.
 func (r *Runner) setParentBaseline(item engine.BackupItem, t *fanoutTarget, passphrase string) {
 	parent := t.bt.ParentRP
-	// The Restore Point was recorded at the end of its run. What changed while
-	// that run was going on may not be in it.
-	since := parent.CreatedAt
-	if run, err := r.db.GetJobRun(parent.JobRunID); err == nil && !run.StartedAt.IsZero() && run.StartedAt.Before(since) {
-		since = run.StartedAt
-	}
-	item.Settings["changed_since"] = since.UTC().Format(time.RFC3339)
+	t.bt.setChangedSince(item.Settings, item.Type, item.Name)
 	if item.Type == "container" {
 		if digest := parent.ItemImageDigests()[item.Name]; digest != "" {
 			item.Settings[engine.SettingPrevImageDigest] = digest

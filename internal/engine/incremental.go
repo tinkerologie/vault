@@ -19,6 +19,10 @@ var (
 
 var errPathChanged = errors.New("path changed since reference")
 
+// flashClockStep is how far a file time on the flash drive (FAT) can be behind the
+// moment of the write.
+const flashClockStep = 2 * time.Second
+
 func parseChangedSince(settings map[string]any) (time.Time, bool) {
 	if settings == nil {
 		return time.Time{}, false
@@ -35,6 +39,23 @@ func parseChangedSince(settings map[string]any) (time.Time, bool) {
 	}
 
 	return changedSince, true
+}
+
+// SettingVolumesChangedSince is the BackupItem.Settings key with an earlier
+// reference time (RFC 3339) for some volumes of a container, by mount source: those
+// that the parent run checked before it stopped the container (#1131).
+const SettingVolumesChangedSince = "volumes_changed_since"
+
+// volumeSince returns the reference time of each volume, by mount source: since, or
+// an earlier one from SettingVolumesChangedSince.
+func volumeSince(settings map[string]any, since time.Time) func(source string) time.Time {
+	earlier, _ := settings[SettingVolumesChangedSince].(map[string]string)
+	return func(source string) time.Time {
+		if t, err := time.Parse(time.RFC3339, earlier[source]); err == nil && t.Before(since) {
+			return t
+		}
+		return since
+	}
 }
 
 func pathChangedSince(ctx context.Context, path string, changedSince time.Time) (bool, error) {

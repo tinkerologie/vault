@@ -218,6 +218,7 @@ type batchCoordinator struct {
 
 	sessions []*trackedSnapshotSession
 	views    map[string]batchSnapshotSession
+	viewsAt  map[string]time.Time // just before the snapshot
 	archived map[string]bool
 
 	outcomes        map[string]*memberOutcome
@@ -249,6 +250,7 @@ func newBatchCoordinator(cfg batchCoordinatorConfig) *batchCoordinator {
 		restartPolicy:   cfg.restartPolicy,
 		probeChanged:    cfg.probeChanged,
 		views:           map[string]batchSnapshotSession{},
+		viewsAt:         map[string]time.Time{},
 		archived:        map[string]bool{},
 		outcomes:        outcomes,
 		restartFailures: restartFailures,
@@ -530,6 +532,7 @@ func (c *batchCoordinator) takeSharedSnapshot(ctx context.Context, idx []int, do
 		}
 	}
 
+	taken := time.Now()
 	sess, err := plan.Take(ctx)
 	if err != nil {
 		var inel *snapresume.IneligibleError
@@ -564,7 +567,7 @@ func (c *batchCoordinator) takeSharedSnapshot(ctx context.Context, idx []int, do
 				continue
 			}
 			early[m.name()] = true
-			c.views[m.name()] = sess
+			c.views[m.name()], c.viewsAt[m.name()] = sess, taken
 			tracked.readers = append(tracked.readers, m.name())
 			c.outcomes[m.name()].mode = string(sess.Filesystem())
 			covered = append(covered, m.name())
@@ -752,7 +755,7 @@ func (c *batchCoordinator) prepare(ctx context.Context, name string, settings ma
 	}
 	if v, ok := c.views[name]; ok {
 		settings[engine.SettingSnapshotViewRequired] = true
-		ctx = engine.WithSnapshotView(ctx, v)
+		ctx = engine.WithSnapshotView(ctx, v, c.viewsAt[name])
 	}
 	return ctx
 }

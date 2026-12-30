@@ -1358,7 +1358,7 @@ func TestAnyVolumeChangedSince(t *testing.T) {
 			if ctx == nil {
 				ctx = context.Background()
 			}
-			volChanges, anyChanged, err := anyVolumeChangedSince(ctx, tc.mounts, tc.exclusions, tc.includedMounts, tc.appdataOnly, tc.prefixes, reference, tc.prevBySource, nil, nil)
+			volChanges, anyChanged, err := anyVolumeChangedSince(ctx, tc.mounts, tc.exclusions, tc.includedMounts, tc.appdataOnly, tc.prefixes, volumeSince(nil, reference), tc.prevBySource, nil, nil)
 			if tc.wantErr {
 				if err == nil {
 					t.Fatal("expected error, got nil")

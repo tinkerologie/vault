@@ -74,6 +74,7 @@ type SnapshotResumeReport struct {
 
 type snapshotReporterKey struct{}
 type snapshotViewKey struct{}
+type readStartKey struct{}
 
 // WithSnapshotResumeReporter returns ctx carrying fn, which BackupChunked
 // calls with the container's report (it returns only a manifest ID).
@@ -112,11 +113,57 @@ type SnapshotView interface {
 	Filesystem() snapresume.Filesystem
 }
 
-// WithSnapshotView returns ctx carrying a shared snapshot. A container
-// backup whose every included volume the view covers archives from it
-// instead of the live paths; the orchestrator owns the view's lifecycle.
-func WithSnapshotView(ctx context.Context, v SnapshotView) context.Context {
-	return context.WithValue(ctx, snapshotViewKey{}, v)
+// timedView is a shared snapshot and when it was taken.
+type timedView struct {
+	SnapshotView
+	taken time.Time
+}
+
+// WithSnapshotView returns ctx carrying a shared snapshot, and the time just
+// before it was taken. A container backup whose every included volume the view
+// covers archives from it instead of the live paths; the orchestrator owns the
+// view's lifecycle.
+func WithSnapshotView(ctx context.Context, v SnapshotView, taken time.Time) context.Context {
+	return context.WithValue(ctx, snapshotViewKey{}, timedView{v, taken})
+}
+
+// ReadStart says from when on a change to a container may be missing in its backup
+// (#1131). That is not when the backup began: a container writes its last files
+// while it stops.
+type ReadStart struct {
+	Item time.Time
+	// Volumes has an earlier time for the volumes, by mount source, that were found
+	// unchanged before the stop. They are not read again while the container is down.
+	Volumes map[string]time.Time
+}
+
+// WithReadStartReporter returns ctx carrying fn, which a container backup calls
+// once with its ReadStart. Other backups do not call it.
+func WithReadStartReporter(ctx context.Context, fn func(ReadStart)) context.Context {
+	return context.WithValue(ctx, readStartKey{}, fn)
+}
+
+// reportReadStart calls the reporter on ctx. began is when the backup started,
+// before it looked at any volume. changes is what it found before the stop.
+func (q *quiesce) reportReadStart(began time.Time, changes map[string]bool) {
+	fn, ok := q.ctx.Value(readStartKey{}).(func(ReadStart))
+	if !ok {
+		return
+	}
+	start := ReadStart{Item: began, Volumes: map[string]time.Time{}}
+	if q.view != nil {
+		if v, ok := q.view.(timedView); ok {
+			start.Item = v.taken
+		}
+	} else if !q.readable.IsZero() {
+		start.Item = q.readable
+		for source, changed := range changes {
+			if !changed {
+				start.Volumes[source] = began
+			}
+		}
+	}
+	fn(start)
 }
 
 // SnapshotViewFrom returns the shared snapshot view on ctx, or nil.
@@ -188,6 +235,7 @@ type quiesce struct {
 
 	stopped    bool // stopped by this backup and not yet restarted
 	stoppedAt  time.Time
+	readable   time.Time // when the stop had finished; zero without one
 	restartErr error
 	session    snapshotSession
 	view       SnapshotView
@@ -229,7 +277,7 @@ func (h *ContainerHandler) beginQuiesce(ctx context.Context, item BackupItem, co
 	if err := h.stopForBackup(ctx, containerID, item.Name, item.Settings); err != nil {
 		return nil, err
 	}
-	q.stopped = true
+	q.stopped, q.readable = true, time.Now()
 	// From here on a panic must not leave the container down.
 	defer func() {
 		if r := recover(); r != nil {

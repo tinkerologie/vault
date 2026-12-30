@@ -137,6 +137,8 @@ func (d *derivation) container(item BackupItem, full *BackupResult) error {
 		return fmt.Errorf("reading the volume list: %w", err)
 	}
 	prevBySource, prevResolved := prevVolumeListingSet(item.Settings), prevVolumeResolvedSources(item.Settings)
+	itemSince := d.since
+	defer func() { d.since = itemSince }()
 	same := map[string]bool{} // by archive: a source can be mounted twice
 	for i, v := range volumes {
 		if !v.BackedUp || v.Archive == "" {
@@ -147,6 +149,7 @@ func (d *derivation) container(item BackupItem, full *BackupResult) error {
 			prev, hasBaseline := prevBySource[v.Source]
 			if !v.IsFile && hasBaseline && reuseParentVolumeListing(v.Source, v.ResolvedSource, prevResolved) {
 				root := &TarIndexEntry{Path: ".", IsDir: true, Mode: fmt.Sprintf("%04o", v.RootMode), UID: &v.RootUID, GID: &v.RootGID}
+				d.since = volumeSince(item.Settings, itemSince)(v.Source)
 				delta, err := d.compare(v.Archive, prev, root)
 				if err != nil {
 					return fmt.Errorf("volume %s: %w", v.Source, err)
@@ -212,7 +215,7 @@ func (d *derivation) containerTemplate(name string) (changed bool, err error) {
 	if _, err := os.Lstat(filepath.Join(d.from, "template.xml")); err != nil {
 		return false, nil //nolint:nilerr // it has none
 	}
-	changed, err = pathChangedSince(d.ctx, containerTemplatePath(name), d.since)
+	changed, err = pathChangedSince(d.ctx, containerTemplatePath(name), d.since.Add(-flashClockStep))
 	if err != nil {
 		if d.ctx.Err() != nil {
 			return false, err
@@ -250,7 +253,7 @@ func (d *derivation) compare(archive string, prev map[string]struct{}, root *Tar
 		listed[e.Path] = true
 		modified, err := time.Parse(time.RFC3339, e.ModTime)
 		// The listing has whole seconds, so the same second counts as changed.
-		if err == nil && modified.Before(d.since) && !twice && !e.SQLiteSnapshot && d.held(prev, e) {
+		if err == nil && modified.Before(d.since.Truncate(time.Second)) && !twice && !e.SQLiteSnapshot && d.held(prev, e) {
 			if !e.IsDir && !e.IsSymlink {
 				delta.same[e.Path] = true
 			}

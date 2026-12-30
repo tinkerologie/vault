@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	containertypes "github.com/moby/moby/api/types/container"
 	mounttypes "github.com/moby/moby/api/types/mount"
@@ -352,7 +353,7 @@ func TestBackupUsesASharedSnapshotView(t *testing.T) {
 	f := newSnapFixture(t)
 	f.item.Settings["no_stop"] = true // a stop_all batch already stopped it
 	view := &fakeSession{f: f.snaps}
-	res, err := f.h.Backup(WithSnapshotView(context.Background(), view), f.item, t.TempDir(), f.progress())
+	res, err := f.h.Backup(WithSnapshotView(context.Background(), view, time.Now()), f.item, t.TempDir(), f.progress())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -365,7 +366,7 @@ func TestBackupUsesASharedSnapshotView(t *testing.T) {
 	// A view that does not cover the container is ignored.
 	f2 := newSnapFixture(t)
 	f2.item.Settings["no_stop"] = true
-	res, _ = f2.h.Backup(WithSnapshotView(context.Background(), &fakeSession{f: &fakeSnapshotter{ev: f2.ev}}), f2.item, t.TempDir(), f2.progress())
+	res, _ = f2.h.Backup(WithSnapshotView(context.Background(), &fakeSession{f: &fakeSnapshotter{ev: f2.ev}}, time.Now()), f2.item, t.TempDir(), f2.progress())
 	if rep, _ := SnapshotResumeReportFrom(res); rep.Mode != SnapshotModeDisabled {
 		t.Fatalf("uncovered view mode = %q", rep.Mode)
 	}
