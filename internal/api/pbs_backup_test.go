@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -283,7 +284,15 @@ func pbsBackupThroughTheAPI(t *testing.T, pbsServer *pbstest.Server) {
 		t.Errorf("busy = %s", out)
 	}
 	release()
-	call("DELETE", point(), nil, 204)
+	// The retention of the run can still use the Destination.
+	newest := "/api/v1" + point()
+	wait("the deletion of a Restore Point", func() bool {
+		w := serve(srv, asLocal(httptest.NewRequest("DELETE", newest, http.NoBody)))
+		if w.Code != http.StatusNoContent && w.Code != http.StatusConflict {
+			t.Fatalf("DELETE %s = %d %s", newest, w.Code, w.Body)
+		}
+		return w.Code == http.StatusNoContent
+	})
 	if n := snapshots(); n != 1 { // the one whose record went before
 		t.Errorf("%d snapshots, want 1", n)
 	}
