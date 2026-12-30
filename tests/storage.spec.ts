@@ -416,7 +416,7 @@ test.describe('Proxmox Backup Server (#1118)', () => {
     await setupVaultMockApi(page, { storage: [...createInitialMockStorage(), server] });
     await page.goto('/#/storage');
     await expect(page.getByText('Namespace: unraid')).toBeVisible();
-    await expect(page.getByText('The server hides it from a token that is limited to a namespace')).toBeVisible();
+    await expect(page.getByText('The server hides it from a login that is limited to a namespace')).toBeVisible();
     await page.getByRole('button', { name: 'Delete storage: Backup Server' }).click();
     await expect(page.getByRole('dialog').getByRole('radio', { name: /Delete Vault backup files/ })).toBeDisabled();
   });
