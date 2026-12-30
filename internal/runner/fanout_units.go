@@ -403,6 +403,10 @@ func (p *fanoutRun) cleanupAll() {
 // time.Now.
 const fileClockStep = 10 * time.Millisecond
 
+// flashClockStep is the step of file times on the flash drive (FAT). A change can
+// have a time that is this much earlier.
+const flashClockStep = 2 * time.Second
+
 // captureItem stages one item, or streams it into p.streamTo. It returns
 // the item's index in p.captured, or false when there is nothing left to
 // deliver: the item was streamed, or not captured (a Coordinate stop/start
@@ -489,10 +493,9 @@ func (p *fanoutRun) captureItem(ctx context.Context, item db.JobItem) (int, bool
 	p.liveItems.start(fanoutItemKey{itemType: item.ItemType, itemName: item.ItemName})
 
 	stageCtx, vmCapture := withVMShutdownCapture(itemCtx, item.ItemType)
-	// The flash drive keeps times in steps of two seconds. A container says more
-	// exactly when it was read: a wide margin would include what it wrote while it
-	// stopped, and the next run would stop it for that.
-	readFrom := engine.ReadStart{Item: time.Now().Add(-2 * time.Second)}
+	// A container says more exactly when it was read: a wide margin would include
+	// what it wrote while it stopped, and the next run would stop it for that.
+	readFrom := engine.ReadStart{Item: time.Now().Add(-flashClockStep)}
 	stageCtx = engine.WithReadStartReporter(stageCtx, func(start engine.ReadStart) {
 		readFrom.Item, readFrom.Volumes = start.Item.Add(-fileClockStep), start.Volumes
 		for source, from := range readFrom.Volumes {

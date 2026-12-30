@@ -7242,9 +7242,9 @@ func (bt backupTypeResult) changedSince(itemName string) (since time.Time, volum
 		return t, volumes, true
 	}
 	if !bt.parentStart.IsZero() && bt.parentStart.Before(recorded.Add(time.Second)) {
-		return bt.parentStart, nil, true
+		return bt.parentStart.Add(-flashClockStep), nil, true
 	}
-	return recorded, nil, false
+	return recorded.Add(-flashClockStep), nil, false
 }
 
 // setChangedSince gives an incremental capture its reference times. Without a

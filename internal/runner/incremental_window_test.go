@@ -1,6 +1,11 @@
 package runner
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -77,9 +82,9 @@ func TestParentReferenceTime(t *testing.T) {
 		hasVolume bool
 	}{
 		"recorded":              {backupTypeResult{ParentRP: &db.RestorePoint{CreatedAt: end, Metadata: meta(read)}, parentStart: start}, read, true, true},
-		"older release":         {backupTypeResult{ParentRP: &db.RestorePoint{CreatedAt: end}, parentStart: start}, start, true, false},
-		"later than its point":  {backupTypeResult{ParentRP: &db.RestorePoint{CreatedAt: end, Metadata: meta(end.Add(time.Hour))}, parentStart: start}, start, true, false},
-		"imported, without run": {backupTypeResult{ParentRP: &db.RestorePoint{CreatedAt: end, Metadata: `{`}}, end, false, false},
+		"older release":         {backupTypeResult{ParentRP: &db.RestorePoint{CreatedAt: end}, parentStart: start}, start.Add(-2 * time.Second), true, false},
+		"later than its point":  {backupTypeResult{ParentRP: &db.RestorePoint{CreatedAt: end, Metadata: meta(end.Add(time.Hour))}, parentStart: start}, start.Add(-2 * time.Second), true, false},
+		"imported, without run": {backupTypeResult{ParentRP: &db.RestorePoint{CreatedAt: end, Metadata: `{`}}, end.Add(-2 * time.Second), false, false},
 	} {
 		since, volumes, known := tc.bt.changedSince("web")
 		if !since.Equal(tc.want) || known != tc.known || (len(volumes) > 0) != tc.hasVolume {
@@ -110,5 +115,48 @@ func TestReadStartOfItemsWithOneName(t *testing.T) {
 	note("folder", engine.ReadStart{Item: at.Add(time.Minute)})
 	if d.itemReadFrom["web"] != "2026-12-30T10:00:00.005Z" || d.volumesReadFrom["web"]["/a"] != "2026-12-30T09:59:00.005Z" {
 		t.Errorf("recorded %v, %v", d.itemReadFrom, d.volumesReadFrom)
+	}
+}
+
+// What a container writes while it stops is in the backup, so the stored time must
+// not make the next run stop it again.
+func TestContainerIsNotStoppedAgainForWhatItWroteAtTheStop(t *testing.T) {
+	config := t.TempDir()
+	write1084(t, filepath.Join(config, "a.txt"), "a", time.Hour)
+	c := startChain1084(t, "incremental", config, nil)
+	if _, err := c.d.Exec(`UPDATE job_items SET settings = json_remove(settings, '$.no_stop', '$.' || ?) WHERE job_id = ?`, engine.SettingSQLiteOnlineBackup, c.run.JobID); err != nil {
+		t.Fatal(err)
+	}
+	var stops atomic.Int32
+	docker := c.fake.serve("plex", config)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/stop"):
+			stops.Add(1)
+			write1084(t, filepath.Join(config, "last-words.txt"), "written while it stops", 0)
+			time.Sleep(50 * time.Millisecond) // Docker answers after it cleaned up
+			w.WriteHeader(http.StatusNoContent)
+		case strings.HasSuffix(r.URL.Path, "/start"):
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			docker.ServeHTTP(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("DOCKER_HOST", "tcp://"+strings.TrimPrefix(srv.URL, "http://"))
+
+	time.Sleep(20 * time.Millisecond)
+	write1084(t, filepath.Join(config, "a.txt"), "changed", 0)
+	rp := c.backup()
+	c.wantArchived(rp, "/config", "a.txt,last-words.txt")
+	if n := stops.Load(); n != 1 {
+		t.Fatalf("%d stops, want 1", n)
+	}
+	for range 2 {
+		rp = c.backup()
+		c.wantArchived(rp, "/config", engine.SkipReasonUnchanged)
+	}
+	if n := stops.Load(); n != 1 {
+		t.Errorf("%d stops, want 1", n)
 	}
 }

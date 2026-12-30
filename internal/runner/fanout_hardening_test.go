@@ -769,7 +769,7 @@ func TestFanoutBuildProbeItemDedupVsClassic(t *testing.T) {
 
 	// Earliest is Classic (and Dedup target has valid manifest) -> changed_since MUST be set.
 	biClassic := buildFanoutProbeItem(job, item, []*fanoutTarget{tClassic, tDedupLater}, nil, nil, "/appdata", false)
-	if biClassic.Settings["changed_since"] != tClassic.bt.ParentRP.CreatedAt.UTC().Format(time.RFC3339Nano) {
+	if biClassic.Settings["changed_since"] != tClassic.bt.ParentRP.CreatedAt.Add(-flashClockStep).UTC().Format(time.RFC3339Nano) {
 		t.Fatalf("expected changed_since from earliest classic target, got %v", biClassic.Settings["changed_since"])
 	}
 	if biClassic.Settings[engine.SettingStreamedCapture] != false {
