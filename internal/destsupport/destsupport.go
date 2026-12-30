@@ -132,6 +132,7 @@ var table = map[string]entry{
 			Primary:           true,
 			Secondary:         true,
 			BackupFolders:     true,
+			BackupContainers:  true,
 			Restore:           true,
 			Browse:            true,
 			KeyfileEncryption: true,

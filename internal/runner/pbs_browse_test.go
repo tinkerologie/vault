@@ -327,7 +327,7 @@ func TestPBSStagingComparesTheReviewedContent(t *testing.T) {
 		"other item":   {rp.Metadata, ItemSelection{ItemName: "other", ItemType: "folder"}, Missing},
 		"other type":   {rp.Metadata, ItemSelection{ItemName: "docs", ItemType: "vm"}, Missing},
 		"lost archive": {strings.ReplaceAll(rp.Metadata, "folder-docs", "folder-gone"), ItemSelection{ItemName: "docs", ItemType: "folder"}, Missing},
-		"container":    {rp.Metadata, ItemSelection{ItemName: "docs", ItemType: "container"}, Unknown},
+		"container":    {rp.Metadata, ItemSelection{ItemName: "docs", ItemType: "container"}, Missing},
 	} {
 		point := rp
 		point.Metadata = tc.metadata

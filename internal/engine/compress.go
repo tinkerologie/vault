@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/klauspost/compress/zstd"
@@ -169,6 +170,18 @@ var (
 // releases the decoder.
 func DecompressingReader(r io.Reader) (io.Reader, func() error, error) {
 	return detectingReader(r)
+}
+
+// PlainStagedName returns the name without the compression suffix for a staged
+// container image or Database Dump that is compressed. A restore finds both
+// under either name.
+func PlainStagedName(name string) (plain string, ok bool) {
+	for _, ext := range []string{".gz", ".zst"} {
+		if plain, ok = strings.CutSuffix(name, ext); ok {
+			return plain, plain == "image.tar" || slices.Contains(databaseDumpArtifacts, plain)
+		}
+	}
+	return name, false
 }
 
 // detectingReader sniffs the first few bytes of r and returns a reader that
