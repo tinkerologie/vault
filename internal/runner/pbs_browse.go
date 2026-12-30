@@ -34,7 +34,7 @@ func pbsGone(err error) bool {
 }
 
 // ContentsError is why the files of an item on a Proxmox Backup Server cannot be
-// listed. Its text is for the operator.
+// listed or downloaded. Its text is for the operator.
 type ContentsError struct {
 	Gone bool // the backup is not there any more, so a restore fails too
 	err  error

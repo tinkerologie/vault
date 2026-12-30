@@ -8,22 +8,22 @@ Vault writes compressed (and optionally encrypted) backup archives to a storage 
 
 ![Storage type picker](../screenshots/13-add-storage-picker.png)
 
-| Type                      | When to use                                                                                  |
-| ------------------------- | -------------------------------------------------------------------------------------------- |
-| **Local**                 | Unraid array share, directly attached USB/SSD, or any locally mounted path                   |
-| **SFTP**                  | Any Linux/BSD server reachable by SSH — another NAS, a VPS, a cloud VM                       |
-| **SMB**                   | Windows shares and Samba servers, including Synology and TrueNAS SCALE                       |
-| **NFS**                   | NFS exports from Linux/BSD servers and most NAS devices                                      |
-| **WebDAV**                | Stateless HTTP backup target — Nextcloud, ownCloud, Synology WebDAV, generic WebDAV servers  |
-| **S3**                    | AWS S3 and S3-compatible object storage — Backblaze B2, MinIO, Cloudflare R2, Wasabi         |
-| **Google Drive**          | An offsite copy in a Google account you already have                                         |
-| **Proxmox Backup Server** | Folder backups with deduplication and verification by the server, next to Proxmox VE backups |
+| Type                      | When to use                                                                                 |
+| ------------------------- | ------------------------------------------------------------------------------------------- |
+| **Local**                 | Unraid array share, directly attached USB/SSD, or any locally mounted path                  |
+| **SFTP**                  | Any Linux/BSD server reachable by SSH — another NAS, a VPS, a cloud VM                      |
+| **SMB**                   | Windows shares and Samba servers, including Synology and TrueNAS SCALE                      |
+| **NFS**                   | NFS exports from Linux/BSD servers and most NAS devices                                     |
+| **WebDAV**                | Stateless HTTP backup target — Nextcloud, ownCloud, Synology WebDAV, generic WebDAV servers |
+| **S3**                    | AWS S3 and S3-compatible object storage — Backblaze B2, MinIO, Cloudflare R2, Wasabi        |
+| **Google Drive**          | An offsite copy in a Google account you already have                                        |
+| **Proxmox Backup Server** | Backups with deduplication and verification by the server, next to Proxmox VE backups       |
 
 ---
 
 ### What a destination supports
 
-Every type except [Proxmox Backup Server](#proxmox-backup-server), which holds folders only, can hold the backups of all Backup Item types. Some features depend on deduplication:
+Every type except [Proxmox Backup Server](#proxmox-backup-server), which holds folders, plugins and Flash Drive Backups, can hold the backups of all Backup Item types. Some features depend on deduplication:
 
 | Feature                         | Classic | Deduplicated                    |
 | ------------------------------- | ------- | ------------------------------- |
@@ -269,9 +269,9 @@ Keep the client. Without it, Vault cannot see the backups that were made with it
 
 ## Proxmox Backup Server
 
-Vault can back up folders to a Proxmox Backup Server (PBS) and restore them. Vault is tested with PBS 4.2.
+Vault can back up folders, plugins and the flash drive to a Proxmox Backup Server (PBS) and restore them. Vault is tested with PBS 4.2.
 
-**What works now:** a Job with folder items only. PBS can be its only destination, or the Primary or an [additional destination](backup-jobs.md#multiple-storage-destinations-primary--secondary) next to others. Vault refuses a Job with containers, VMs, plugins, ZFS datasets or a Flash Drive Backup, and an encrypted Job. The Job editor says why.
+**What works now:** a Job with folders, plugins and the flash drive. PBS can be its only destination, or the Primary or an [additional destination](backup-jobs.md#multiple-storage-destinations-primary--secondary) next to others. Vault refuses a Job with containers, VMs or ZFS datasets, and an encrypted Job. The Job editor says why.
 
 **In Proxmox Backup Server:**
 
@@ -294,7 +294,7 @@ Vault can back up folders to a Proxmox Backup Server (PBS) and restore them. Vau
 
 **How Vault stores the backups:**
 
-- Each Backup Run makes one snapshot with one archive for each folder. The files are not packed, so you can browse and download them in PBS.
+- Each Backup Run makes one snapshot with one archive for each folder, plugin or flash drive. The files are not packed, so you can browse and download them in PBS.
 - Each snapshot is a full backup, but Vault sends only the data that PBS does not have. A second run without changes sends almost nothing.
 - Vault first copies a folder to the [staging folder](backup-jobs.md), so that folder needs enough free space.
 - All snapshots of a Job are in one backup group, `host/<server>-<random ID>-job-<number>`. The group stays the same when you rename the Job or the server. The Job name is in the notes of each snapshot.
@@ -303,6 +303,13 @@ Vault can back up folders to a Proxmox Backup Server (PBS) and restore them. Vau
 - PBS keeps a snapshot only when the run completes it. If the connection to PBS is lost before that, the run has no snapshot on PBS, also not of the folders that were already sent. The other destinations of the Job are not affected. A server that does not respond for 5 minutes counts as lost.
 - You can restore a whole folder, or select single files and folders. Vault shows the file list without downloading the backup, and downloads only the data that it needs for the files you select.
 - You cannot mount a Restore Point from PBS.
+
+**Plugins and the flash drive:**
+
+- A plugin comes back with its installer and its configuration, as from any other destination.
+- A Flash Drive Backup holds server secrets such as `vault.key`, the licence key and passwords. Everybody who can read the datastore can read them in a snapshot without encryption, so Vault shows a warning.
+- Vault never restores a Flash Drive Backup onto the running flash drive. [Restore it to a staging folder, or download the ZIP or one file](disaster-recovery.md#restoring-a-flash-drive-backup). Vault then sets the array not to start on its own. The snapshot on PBS is not changed.
+- **If you download the files in the PBS web UI,** or restore them with the official client, Vault cannot do that. Set `startArray="no"` in `config/disk.cfg` yourself before the first start.
 
 **Next to other destinations:**
 

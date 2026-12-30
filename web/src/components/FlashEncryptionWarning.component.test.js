@@ -9,7 +9,7 @@ describe('FlashEncryptionWarning', () => {
     expect(note).toBeTruthy()
     expect(note.textContent).toContain('Flash Drive Backup without encryption')
     expect(note.textContent).toContain('/boot/config')
-    expect(note.textContent).toMatch(/age encryption/)
+    expect(note.textContent).toMatch(/Encrypt the Job/)
     expect(note.textContent).toMatch(/Deduplicated Destination/)
     // Advisory only: never an alert that interrupts.
     expect(screen.queryByRole('alert')).toBeNull()

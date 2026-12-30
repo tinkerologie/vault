@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -183,7 +184,8 @@ func (o Options) ExtractionDir(dir string) string {
 }
 
 // WritesDiskCfg reports whether restoring filePaths (archive-relative, as the
-// file picker sends them; empty means everything) writes config/disk.cfg.
+// file picker sends them; empty means everything) writes config/disk.cfg. The
+// boot drive is FAT, so the case of names does not matter.
 func (o Options) WritesDiskCfg(filePaths []string) bool {
 	if len(filePaths) == 0 {
 		return true
@@ -191,7 +193,7 @@ func (o Options) WritesDiskCfg(filePaths []string) bool {
 	rel := strings.TrimPrefix(DiskCfg, o.ArchivePrefix())
 	for _, p := range filePaths {
 		c := path.Clean(strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(p)), "/"))
-		if c == "." || c == rel || strings.HasPrefix(rel, c+"/") {
+		if c == "." || strings.EqualFold(c, rel) || len(c) < len(rel) && strings.EqualFold(c+"/", rel[:len(c)+1]) {
 			return true
 		}
 	}
@@ -248,36 +250,85 @@ func DisableArrayAutostartIn(dir string) (AutostartResult, error) {
 }
 
 // DisableArrayAutostartInRoot applies DisableArrayAutostart to
-// config/disk.cfg in root, a restored tree in boot-drive layout. A missing
-// disk.cfg is a clean no-op. Every access goes through the handle, so a path
-// swapped after the restore cannot redirect the write, and a disk.cfg that
-// is not a regular file is refused.
+// config/disk.cfg in root, a restored tree in boot-drive layout. The boot drive
+// is FAT, where that file can be stored as CONFIG/Disk.cfg, so every spelling of
+// the name counts. A missing disk.cfg is a clean no-op. Every access goes
+// through the handle, so a path swapped after the restore cannot redirect the
+// write, and a disk.cfg that is not a regular file is refused.
 func DisableArrayAutostartInRoot(root *os.Root) (AutostartResult, error) {
-	info, err := root.Lstat(DiskCfg)
-	if errors.Is(err, os.ErrNotExist) {
-		return AutostartResult{}, nil
-	}
+	var res AutostartResult
+	files, err := diskCfgFiles(root)
 	if err != nil {
-		return AutostartResult{}, fmt.Errorf("inspecting %s: %w", DiskCfg, err)
+		return res, err
+	}
+	for _, name := range files {
+		one, err := disableAutostartInFile(root, name)
+		if err != nil {
+			return AutostartResult{}, err
+		}
+		if one.Changed {
+			res.Changed, res.Before = true, one.Before
+		}
+		if one.Unrecognised != "" {
+			res.Unrecognised = one.Unrecognised
+		}
+	}
+	return res, nil
+}
+
+// diskCfgFiles returns every spelling of config/disk.cfg in root.
+func diskCfgFiles(root *os.Root) ([]string, error) {
+	named := func(dir, want string) ([]string, error) {
+		list, err := fs.ReadDir(root.FS(), dir)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("looking for %s: %w", DiskCfg, err)
+		}
+		var names []string
+		for _, entry := range list {
+			if strings.EqualFold(entry.Name(), want) {
+				names = append(names, path.Join(dir, entry.Name()))
+			}
+		}
+		return names, nil
+	}
+	dirs, err := named(".", configDir)
+	if err != nil {
+		return nil, err
+	}
+	var files []string
+	for _, dir := range dirs {
+		found, err := named(dir, path.Base(DiskCfg))
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, found...)
+	}
+	return files, nil
+}
+
+func disableAutostartInFile(root *os.Root, name string) (AutostartResult, error) {
+	info, err := root.Lstat(name)
+	if err != nil {
+		return AutostartResult{}, fmt.Errorf("inspecting %s: %w", name, err)
 	}
 	if !info.Mode().IsRegular() {
-		return AutostartResult{}, fmt.Errorf("%s is not a regular file", DiskCfg)
+		return AutostartResult{}, fmt.Errorf("%s is not a regular file", name)
 	}
 	if info.Size() > maxDiskCfgSize {
-		return AutostartResult{}, fmt.Errorf("%s is larger than %d bytes", DiskCfg, maxDiskCfgSize)
+		return AutostartResult{}, fmt.Errorf("%s is larger than %d bytes", name, maxDiskCfgSize)
 	}
-	data, err := root.ReadFile(DiskCfg)
+	data, err := root.ReadFile(name)
 	if err != nil {
-		return AutostartResult{}, fmt.Errorf("reading %s: %w", DiskCfg, err)
+		return AutostartResult{}, fmt.Errorf("reading %s: %w", name, err)
 	}
 	out, res := DisableArrayAutostart(data)
 	if bytes.Equal(out, data) {
 		return res, nil
 	}
-	if err := root.WriteFile(DiskCfg, out, info.Mode().Perm()); err != nil {
-		return AutostartResult{}, fmt.Errorf("rewriting %s: %w", DiskCfg, err)
+	if err := root.WriteFile(name, out, info.Mode().Perm()); err != nil {
+		return AutostartResult{}, fmt.Errorf("rewriting %s: %w", name, err)
 	}
-	_ = root.Chtimes(DiskCfg, info.ModTime(), info.ModTime())
+	_ = root.Chtimes(name, info.ModTime(), info.ModTime())
 	return res, nil
 }
 

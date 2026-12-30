@@ -57,6 +57,16 @@ The root of an archive holds the staged files of the item, for every item type:
 - A container image (`image.tar`) stays one file.
 - Every other file is stored as it is, for example `folder_meta.json`.
 
+A plugin has `<name>.plg`, `plugin_meta.json`, and the folder `config` when it had
+a configuration. `has_config` in `plugin_meta.json` says whether it had one, so a
+lost folder is an error and not a plugin without settings.
+
+A Flash Drive Backup is a `folder` item. `flash_items` in the manifest names it,
+with its scope: `data` holds `/boot`, or only `/boot/config`. A reader must know
+such an item before it restores it, because Vault never writes it to the running
+flash drive, and sets `startArray="no"` in what it restores. The snapshot holds
+`disk.cfg` as it was.
+
 A restore makes the staged files again, with each folder as an uncompressed tar.
 The engine then restores them as from any other Destination, with the same checks
 of paths and links. Staging refuses hard links, special files, links in the root,

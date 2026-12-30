@@ -132,8 +132,8 @@ func JobAdvisories(database *db.DB, job db.Job, items []db.JobItem) []JobAdvisor
 		Code:     AdvisoryFlashUnencrypted,
 		Severity: "warning",
 		Message: "This Job backs up the Flash Drive to a Destination without encryption. /boot/config holds server secrets " +
-			"(licence key, passwords, WireGuard keys, vault.key). Turn on age encryption or use a Deduplicated Destination, " +
-			"unless this Destination is already encrypted or kept offline.",
+			"(licence key, passwords, WireGuard keys, vault.key). Encrypt the Job, or use a Destination that encrypts what it stores, " +
+			"such as a Deduplicated Destination, unless this Destination is already encrypted or kept offline.",
 	})
 }
 

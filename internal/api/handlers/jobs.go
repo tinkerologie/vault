@@ -635,13 +635,7 @@ func (h *JobHandler) RestorePointContents(w http.ResponseWriter, r *http.Request
 	listing, err := h.runner.ItemContents(r.Context(), dest, chain, contents.Query{
 		Name: itemName, Type: itemType, FromArchives: true, Archive: archiveName,
 	})
-	if problem, ok := errors.AsType[*runner.ContentsError](err); ok {
-		log.Printf("api: restore point %d: listing contents: %v", rp.ID, problem) // #nosec G706 //nolint:gosec // IDs are validated int64s, the text is redacted
-		status := http.StatusServiceUnavailable
-		if problem.Gone {
-			status = http.StatusGone
-		}
-		respondError(w, status, problem.Error())
+	if respondContentsError(w, rp.ID, err) {
 		return
 	}
 	if err != nil {
