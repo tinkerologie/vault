@@ -453,10 +453,20 @@ func fsLabel(fs snapresume.Filesystem) string {
 }
 
 // snapshotSources lists the resolved source of every volume the archive
-// loops of Backup and BackupChunked would read, applying the same filters
-// in the same order. Snapshot-and-Resume is all-or-nothing over this list.
+// loops of Backup and BackupChunked would read. Snapshot-and-Resume is
+// all-or-nothing over this list.
 func snapshotSources(mounts []container.MountPoint, exclusions, includedMounts []string, appdataOnly bool, prefixes []string) []string {
 	var out []string
+	for _, mnt := range mountsToRead(mounts, exclusions, includedMounts, appdataOnly, prefixes) {
+		out = append(out, mnt.Source)
+	}
+	return out
+}
+
+// mountsToRead lists the mounts that those loops would read, each with its
+// resolved source. It applies the same filters in the same order.
+func mountsToRead(mounts []container.MountPoint, exclusions, includedMounts []string, appdataOnly bool, prefixes []string) []container.MountPoint {
+	var out []container.MountPoint
 	for _, mnt := range mounts {
 		if !backupableMount(string(mnt.Type)) || mnt.Source == "" || mnt.Destination == "" {
 			continue
@@ -475,7 +485,8 @@ func snapshotSources(mounts []container.MountPoint, exclusions, includedMounts [
 		if resolvesIntoProtectedTree(mnt, resolved) {
 			continue
 		}
-		out = append(out, resolved)
+		mnt.Source = resolved
+		out = append(out, mnt)
 	}
 	return out
 }

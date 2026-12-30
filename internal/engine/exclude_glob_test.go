@@ -66,14 +66,61 @@ func TestFullPathGlobExcludes(t *testing.T) {
 
 // A pattern that leaves out everything in every volume must not give an empty backup
 // that looks complete.
-func TestGlobForAWholeVolumeCountsAsExcluded(t *testing.T) {
-	mounts := []containertypes.MountPoint{
-		{Type: mounttypes.TypeBind, Source: "/mnt/user/a", Destination: "/data"},
-		{Type: mounttypes.TypeBind, Source: "/mnt/user/b", Destination: "/config"},
+func TestExcludesThatLeaveNothing(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "app.conf")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
 	}
-	for glob, want := range map[string]int{"/data/*": 1, "/*/*": 2, "/data/**": 1, "/data/*.log": 0, "/data/a/*": 0, "*.log": 0, "/config": 1} {
-		if _, excluded := countExcludedMounts(mounts, []string{glob}); excluded != want {
-			t.Errorf("%s: %d volumes excluded, want %d", glob, excluded, want)
+	folder := func(dest string) containertypes.MountPoint {
+		return containertypes.MountPoint{Type: mounttypes.TypeBind, Source: dir, Destination: dest}
+	}
+	skipped := containertypes.MountPoint{Type: mounttypes.TypeBind, Source: "/etc/localtime", Destination: "/etc/localtime"}
+	oneFile := containertypes.MountPoint{Type: mounttypes.TypeBind, Source: file, Destination: "/config"}
+	type mounts = []containertypes.MountPoint
+	for name, tc := range map[string]struct {
+		mounts     mounts
+		exclusions []string
+		fails      bool
+	}{
+		"the only volume":             {mounts{folder("/config")}, []string{"/config/*"}, true},
+		"two stars":                   {mounts{folder("/config")}, []string{"/config/**"}, true},
+		"every volume":                {mounts{folder("/config"), folder("/data")}, []string{"/*/*"}, true},
+		"glob and whole volume":       {mounts{folder("/config"), folder("/data")}, []string{"/config/*", "/data"}, true},
+		"next to a skipped mount":     {mounts{folder("/config"), skipped}, []string{"/config/*"}, true},
+		"another volume is left":      {mounts{folder("/config"), folder("/data")}, []string{"/config/*"}, false},
+		"some files are left":         {mounts{folder("/config")}, []string{"/config/*.log", "/config/a/*"}, false},
+		"a mounted file is not in it": {mounts{oneFile}, []string{"/config/*"}, false},
+		// These worked before: the person excluded the volume, and the rest is skipped.
+		"whole volume next to a skipped mount": {mounts{folder("/config"), skipped}, []string{"/config"}, false},
+		"no volumes":                           {nil, []string{"/config/*"}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := checkSomethingIsLeft("app", tc.mounts, mountsToRead(tc.mounts, tc.exclusions, nil, false, nil), tc.exclusions)
+			if (err != nil) != tc.fails {
+				t.Errorf("err = %v, want an error: %v", err, tc.fails)
+			}
+		})
+	}
+}
+
+// The [ of a full path is part of the name for a whole mount too.
+func TestExcludeOfAMountWithBrackets(t *testing.T) {
+	for _, tc := range []struct {
+		exclusion, mount string
+		want             bool
+	}{
+		{"/config/Backup [1]", "/config/Backup [1]", true},
+		{"/config/Backup [1]/", "/config/Backup [1]/deep", true},
+		{"/config/Backup [1]", "/config/Backup 1", false},
+		{"/config/*[1]", "/config/Backup [1]", true},
+		{"/config/*[1]", "/config/Backup 1", false},
+		{`/config/\[1]`, "/config/[1]", true},
+		{"/config/*", "/config/sub", true},
+		{"[ab].sock", "/run/a.sock", true},
+	} {
+		if got := shouldExcludeMount([]string{tc.exclusion}, tc.mount); got != tc.want {
+			t.Errorf("%s for the mount %s: %v", tc.exclusion, tc.mount, got)
 		}
 	}
 }

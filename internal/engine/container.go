@@ -685,7 +685,8 @@ func shouldExcludeMount(exclusions []string, mountDestination string) bool {
 		if pattern == "" {
 			continue
 		}
-		if isGlobPattern(pattern) {
+		pattern = literalBrackets(pattern)
+		if isGlobPattern(pattern) && !isBracketPath(pattern) {
 			if m, _ := filepath.Match(pattern, cleanDest); m {
 				return true
 			}
@@ -754,20 +755,36 @@ func mapExclusionsToVolume(exclusions []string, mountDestination string) []strin
 	return mapped
 }
 
+// literalBrackets makes each [ of a full-path glob a part of the name: there it is much
+// more often a folder such as "Backup [1]" than a set of characters. A path without
+// other wildcards stays as it is, see isBracketPath.
+func literalBrackets(glob string) string {
+	if !strings.HasPrefix(glob, "/") || strings.Contains(glob, `\`) || isBracketPath(glob) {
+		return glob
+	}
+	return strings.ReplaceAll(glob, "[", "[[]")
+}
+
+// isBracketPath reports whether an exclusion is a plain full path with a [ in it.
+func isBracketPath(excl string) bool {
+	return strings.HasPrefix(excl, "/") && !strings.ContainsAny(excl, `*?\`)
+}
+
 // anchoredGlob starts a glob that matches the path from the top of the volume
 // only. Without it, /data/*.log would become *.log and leave out the logs of every
 // folder below /data.
 const anchoredGlob = "./"
 
 // globInMount returns what a full-path glob selects below a mount. ok is false
-// when it selects nothing there (#1132). A [ is part of the name: in a full path it
-// is much more often a folder such as "Backup [1]" than a set of characters.
+// when it selects nothing there (#1132).
 func globInMount(glob, mountDest string) (rel string, ok bool) {
 	if !strings.HasPrefix(glob, "/") {
 		return "", false
 	}
-	if !strings.Contains(glob, `\`) {
+	if isBracketPath(glob) {
 		glob = strings.ReplaceAll(glob, "[", "[[]")
+	} else {
+		glob = literalBrackets(glob)
 	}
 	split := func(p string) []string {
 		return strings.FieldsFunc(p, func(r rune) bool { return r == '/' })
@@ -782,6 +799,30 @@ func globInMount(glob, mountDest string) (rel string, ok bool) {
 		}
 	}
 	return strings.Join(pattern[len(mount):], "/"), true
+}
+
+// checkSomethingIsLeft fails a backup that would look complete and have no volume data,
+// because the exclusions leave out every mount, or everything in the mounts that the
+// backup reads. read are those mounts.
+func checkSomethingIsLeft(name string, mounts, read []container.MountPoint, exclusions []string) error {
+	advice := fmt.Sprintf("check the job's exclusions, the global exclusion list, and any %s label on the container", VaultExcludeLabel)
+	if eligible, excluded := countExcludedMounts(mounts, exclusions); eligible > 0 && excluded == eligible {
+		return fmt.Errorf("every backup-eligible mount of container %s is excluded (%d of %d); %s", name, excluded, eligible, advice)
+	}
+	if len(read) == 0 {
+		return nil
+	}
+	for _, m := range read {
+		// A glob selects what is in a folder. It does not select a mounted file.
+		info, err := os.Stat(m.Source)
+		if err != nil || !info.IsDir() || !slices.ContainsFunc(exclusions, func(excl string) bool {
+			rel, ok := globInMount(excl, filepath.Clean(m.Destination))
+			return ok && strings.Trim(rel, "*") == ""
+		}) {
+			return nil
+		}
+	}
+	return fmt.Errorf("the exclusions leave out everything in the volumes of container %s; %s", name, advice)
 }
 
 // ContainerHandler implements Handler for Docker containers.
@@ -1115,11 +1156,7 @@ func countExcludedMounts(mounts []container.MountPoint, exclusions []string) (el
 			continue
 		}
 		eligible++
-		dest := filepath.Clean(m.Destination)
-		if shouldExcludeMount(exclusions, dest) || slices.ContainsFunc(exclusions, func(excl string) bool {
-			rel, ok := globInMount(excl, dest)
-			return ok && strings.Trim(rel, "*") == "" // everything in the volume
-		}) {
+		if shouldExcludeMount(exclusions, filepath.Clean(m.Destination)) {
 			excluded++
 		}
 	}
@@ -1563,10 +1600,8 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 		// domain has no file-backed disks. Reachable through a broad global
 		// rule or a container's own label, neither of which the person running
 		// the job necessarily wrote, so fail loudly instead.
-		if eligible, excluded := countExcludedMounts(inspect.Mounts, exclusions); eligible > 0 && excluded == eligible {
-			return fmt.Errorf("every backup-eligible mount of container %s is excluded (%d of %d); "+
-				"check the job's exclusions, the global exclusion list, and any %s label on the container",
-				item.Name, excluded, eligible, VaultExcludeLabel)
+		if err := checkSomethingIsLeft(item.Name, inspect.Mounts, mountsToRead(inspect.Mounts, exclusions, includedMounts, appdataOnly, effectivePrefixes), exclusions); err != nil {
+			return err
 		}
 		var manifest []VolumeManifestEntry
 		for i, mount := range inspect.Mounts {
@@ -3212,10 +3247,8 @@ func (h *ContainerHandler) BackupChunked(ctx context.Context, item BackupItem, r
 	// data at all — a restore point that cannot reconstruct the container, which
 	// retention may later keep in place of a complete one. Checked before the
 	// stop so a doomed run never takes the container down.
-	if eligible, excluded := countExcludedMounts(inspect.Mounts, exclusions); eligible > 0 && excluded == eligible {
-		return dedup.ID{}, fmt.Errorf("every backup-eligible mount of container %s is excluded (%d of %d); "+
-			"check the job's exclusions, the global exclusion list, and any %s label on the container",
-			item.Name, excluded, eligible, VaultExcludeLabel)
+	if err := checkSomethingIsLeft(item.Name, inspect.Mounts, mountsToRead(inspect.Mounts, exclusions, includedMounts, appdataOnly, effectivePrefixes), exclusions); err != nil {
+		return dedup.ID{}, err
 	}
 	changedSince, hasChangedSince := parseChangedSince(item.Settings)
 	// Stop container for consistent backup (mirrors classic Backup path).
