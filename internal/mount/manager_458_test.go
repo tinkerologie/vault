@@ -290,9 +290,9 @@ func TestManager458_AdapterAndRepoFailures(t *testing.T) {
 	}
 	mgr := NewManager(d, nil, bytes.Repeat([]byte{1}, dedup.SecretSize))
 
-	jobID, rpID := mk("bogus-type", `{}`)
+	jobID, rpID := mk("s3", `{`)
 	if _, err := mgr.MountRestorePoint(context.Background(), jobID, rpID); err == nil || !strings.Contains(err.Error(), "init storage adapter") {
-		t.Errorf("bad adapter type: %v", err)
+		t.Errorf("bad adapter config: %v", err)
 	}
 	jobID, rpID = mk("local", `{"path":"`+filepath.Join(dir, "norepo")+`"}`)
 	if _, err := mgr.MountRestorePoint(context.Background(), jobID, rpID); err == nil || !strings.Contains(err.Error(), "open dedup repo") {

@@ -5,6 +5,7 @@
   import { isEmbedded } from '../lib/runtime-config.js'
   import { scrollHostTo } from '../lib/embed.js'
   import InlineSpinner from './InlineSpinner.svelte'
+  import { pointSupports } from '../lib/supports.js'
   import { ICONS } from '../lib/icons.js'
 
   let {
@@ -139,6 +140,14 @@
     const kinds = Object.keys(day.types).sort((a, b) => rank(a) - rank(b))
     const detail = kinds.length === 1 ? kinds[0] : kinds.map((k) => `${day.types[k]} ${k}`).join(', ')
     return `${plural(day.points.length, 'restore point')} (${detail})`
+  }
+
+  function canDrill(rp) {
+    return !!drills?.canDrill(rp) && pointSupports(rp, 'restore_drills', storageList, jobs)
+  }
+
+  function canDelete(rp) {
+    return !!onDelete && pointSupports(rp, 'delete_backups', storageList, jobs)
   }
 
   function destLabelFor(rp) {
@@ -285,6 +294,9 @@
                       <svg aria-hidden="true" class="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={badge.icon}/></svg>{badge.label}
                     </span>
                   {/if}
+                  {#if rp.unavailable_reason}
+                    <span class="text-xs px-1.5 py-0.5 rounded-full font-medium bg-warning/15 text-warning">Unavailable</span>
+                  {/if}
                   {#if rp.chain_status === 'broken'}
                     <span class="text-xs px-1.5 py-0.5 rounded-full font-medium bg-danger/15 text-danger">Broken chain</span>
                   {:else if chainDeps(rp) > 0}
@@ -343,6 +355,9 @@
                   </span>
                 {/if}
 
+                {#if rp.unavailable_reason}
+                  <span class="block mt-2 text-xs text-warning">{rp.unavailable_reason}</span>
+                {/if}
                 {#if rp.chain_status === 'broken'}
                   <span class="block mt-2 text-xs text-danger">{rp.chain_warning}</span>
                 {:else if chainDeps(rp) > 0}
@@ -356,9 +371,9 @@
               </span>
             </svelte:element>
 
-            {#if drills?.canDrill(rp) || onDelete}
+            {#if canDrill(rp) || canDelete(rp)}
               <div class="shrink-0 flex items-start gap-1 p-2">
-                {#if drills?.canDrill(rp)}
+                {#if canDrill(rp)}
                   {@const running = drills.isRunning(rp)}
                   <button
                     type="button"
@@ -375,7 +390,7 @@
                     {/if}
                   </button>
                 {/if}
-                {#if onDelete}
+                {#if canDelete(rp)}
                 <button
                   type="button"
                   onclick={() => onDelete(rp)}

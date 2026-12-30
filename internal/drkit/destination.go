@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
@@ -47,6 +48,7 @@ var publicFields = map[string][]string{
 	"nfs":    {"host", "export", "base_path", "version", "options"},
 	"webdav": {"url", "username", "base_path", "insecure_skip_verify"},
 	"gdrive": {"client_id", "base_path"},
+	"pbs":    {"host", "port", "datastore", "namespace", "token_id", "username", "fingerprint", "ca_cert", "insecure_skip_verify", "encryption_key_fingerprint"},
 }
 
 // secretFields lists, per backend, the secret fields the recover CLI reads.
@@ -58,6 +60,7 @@ var secretFields = map[string][]string{
 	"smb":    {"password"},
 	"webdav": {"password"},
 	"gdrive": {"client_secret"},
+	"pbs":    {"token_secret", "password", "encryption_key", "encryption_key_passphrase"},
 }
 
 // ignoredFields lists, per backend, adapter config fields that are deliberately
@@ -73,6 +76,7 @@ var ignoredFields = map[string][]string{
 	"webdav": {"timeout_seconds", "stall_timeout_seconds", "chunk_size_mb"},
 	// A secret nobody can write down: vault recover signs in to Google instead.
 	"gdrive": {"refresh_token"},
+	"pbs":    {"bandwidth_limit_mbps", "retention_mode"},
 }
 
 var alwaysSecret = map[string]bool{"s3/access_key": true, "s3/secret_key": true}
@@ -85,7 +89,7 @@ func describeDestination(d db.StorageDestination, passphrase bool) Destination {
 	typ := strings.ToLower(d.Type)
 	cfg := parseConfig(d.Config)
 	out := Destination{
-		Name: d.Name, Type: typ, Deduplicated: d.DedupEnabled, DatabaseBackup: d.BackupDatabaseEnabled,
+		Name: d.Name, Type: typ, Deduplicated: d.DedupEnabled, DatabaseBackup: d.BackupDatabaseEnabled && d.Supports(destsupport.DatabaseBackup),
 		Details: map[string]any{}, SecretsNeeded: []string{},
 	}
 	// A URL with a login in it is sealed whole at rest. Opened, its login is
@@ -145,6 +149,10 @@ func describeDestination(d db.StorageDestination, passphrase bool) Destination {
 	if passphrase {
 		flags += " --passphrase-file passphrase.txt"
 	}
+	if err := d.Check(destsupport.Recover); err != nil {
+		out.RecoverCommand = err.Error() + "."
+		return out
+	}
 	switch typ {
 	case "local":
 		out.RecoverCommand = "vault recover list --path " + quote(stringDetail(out.Details, "path")) + flags
@@ -162,8 +170,6 @@ func describeDestination(d db.StorageDestination, passphrase bool) Destination {
 		out.RecoverTemplate = tmpl
 		out.TemplateFile = fmt.Sprintf("templates/destination-%d-%s.json", d.ID, typ)
 		out.RecoverCommand = "vault recover list --type " + typ + " --config-file " + quote(out.TemplateFile[len("templates/"):]) + flags
-	default:
-		out.RecoverCommand = "This Destination type cannot be read by vault recover."
 	}
 	return out
 }

@@ -156,9 +156,21 @@ _Avoid_: one repository per job
 A Destination backed by a Proxmox Backup Server datastore and optional namespace that stores each Backup Run as a self-contained snapshot with server-managed deduplication and garbage collection.
 _Avoid_: PBS repository, PBS target, Proxmox storage
 
+**Unavailable Restore Point**:
+A Restore Point on a PBS Destination whose snapshot Proxmox Backup Server did not show the last time Vault looked, without proof that the snapshot was deleted. Vault keeps it, but does not count it as a backup.
+_Avoid_: missing backup, orphaned point
+
+**Retention mode**:
+The setting of a PBS Destination that says who deletes old snapshots: **PBS-managed** (prune jobs on the server, the default) or **Vault-managed** (the Retention Policy of each Job).
+_Avoid_: prune mode
+
 **PBS Backup Group**:
 The Proxmox Backup Server snapshot group that holds all snapshots of one Job from one Vault server on a PBS Destination.
 _Avoid_: backup chain, job folder
+
+**PBS Keyfile**:
+The Proxmox Backup Server encryption key that the operator imports into a PBS Destination, and that encrypts everything Vault stores there.
+_Avoid_: Backup Passphrase, Server Key, PBS password
 
 **Staging Area**:
 Temporary local space used while preparing, transferring or restoring backup data.

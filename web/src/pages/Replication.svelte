@@ -16,6 +16,7 @@
   import InlineSpinner from '../components/InlineSpinner.svelte'
   import { ICONS, ITEM_TYPE_ICONS, PAGE_ICONS } from '../lib/icons.js'
   import { guardUnload, isDirty, snapshot } from '../lib/unsaved.js'
+  import { supports } from '../lib/supports.js'
   import { onBeforeLeave } from '../lib/router.svelte.js'
 
   let loading = $state(true)
@@ -38,7 +39,7 @@
   // Where synced backups are stored (#1040). Null until the list has loaded.
   let destinations = $state(null)
   let destinationsError = $state('')
-  const writableDestinations = $derived((destinations || []).filter(d => !d.read_only && !d.migration_source))
+  const writableDestinations = $derived((destinations || []).filter(d => !d.read_only && !d.migration_source && supports(d, 'replication')))
 
   function destinationLabel(src) {
     if (!src.storage_dest_id) return 'Chosen at the first sync'

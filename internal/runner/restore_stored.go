@@ -15,6 +15,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/contents"
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/storage"
 )
@@ -459,7 +460,7 @@ func (f *recordedFiles) add(r *Runner, dir string, rp db.RestorePoint, itemName 
 	}
 	adapter, ok := f.opened[dest.ID]
 	if !ok {
-		if adapter, err = newRunAdapter(f.ctx, dest); err != nil {
+		if adapter, err = newRunAdapter(f.ctx, dest, destsupport.Restore); err != nil {
 			return fmt.Errorf("creating storage adapter: %w", err)
 		}
 		f.opened[dest.ID] = adapter

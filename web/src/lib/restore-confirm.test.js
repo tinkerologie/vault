@@ -154,4 +154,13 @@ describe('deleteRestorePointSummary', () => {
   it('falls back to the job number when the name is unknown', () => {
     expect(deleteRestorePointSummary({ jobId: 3 }, 'Oct 1').source[0].value).toBe('Job #3')
   })
+
+  it('says that the backup stays where Proxmox Backup Server manages the retention (#1128)', () => {
+    const { consequences } = deleteRestorePointSummary({ jobId: 3 }, 'Oct 1', 'Backup Server')
+    expect(consequences).toEqual([
+      'Vault removes only its record, and can then no longer restore or browse this backup.',
+      'The snapshot stays on Backup Server, because Proxmox Backup Server manages the retention there. Delete it in Proxmox Backup Server.',
+      'This cannot be undone.',
+    ])
+  })
 })

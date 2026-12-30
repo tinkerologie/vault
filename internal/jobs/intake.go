@@ -9,12 +9,16 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/tinkerologie/vault/internal/anomaly"
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/deststore"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/flash"
+	"github.com/tinkerologie/vault/internal/pbsdest"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/safepath"
 	"github.com/tinkerologie/vault/internal/storage"
@@ -43,6 +47,8 @@ type Runner interface {
 	Status() runner.RunStatus
 	CancelJob(jobID int64) error
 	CleanupJobStorageAsync(jobID int64, jobName string, dest db.StorageDestination, storagePaths []string)
+	ForgetJobSnapshotsAsync(jobID int64, jobName string, dest db.StorageDestination, points []db.RestorePoint)
+	SetJobFilesDeleted(jobID int64, deleted bool)
 	Broadcast(data map[string]any)
 }
 
@@ -260,6 +266,9 @@ type DeleteOutcome struct {
 // queued) is cancelled first, best-effort — before this guard existed, delete
 // removed the rows while the backup goroutine kept going, which is what made
 // "delete" look like the only way to stop a job (issue #235).
+//
+// Where Proxmox Backup Server manages the retention, the backups stay on the
+// server whatever opts says: only Vault's records go.
 func (i *Intake) Delete(id int64, opts DeleteOptions) (DeleteOutcome, error) {
 	// Refuse deleting any Legacy History Job regardless of deleteFiles so
 	// imported legacy Restore Points are never cascade-deleted (ADR 0011).
@@ -280,15 +289,18 @@ func (i *Intake) Delete(id int64, opts DeleteOptions) (DeleteOutcome, error) {
 	// BEFORE removing the job row — the job and its restore points
 	// cascade-delete, so they're gone once DeleteJob runs.
 	type destCleanup struct {
-		dest  db.StorageDestination
-		paths []string
+		dest   db.StorageDestination
+		paths  []string
+		points []db.RestorePoint // for a PBS Destination, which has no paths; known after the delete
 	}
 	var (
 		cleanupJobName string
+		job            db.Job
 		cleanups       []destCleanup
 	)
 	if opts.DeleteFiles && i.runner != nil {
-		job, jErr := i.db.GetJob(id)
+		var jErr error
+		job, jErr = i.db.GetJob(id)
 		switch {
 		case jErr == nil:
 			if job.IsLegacyHistory() {
@@ -329,6 +341,12 @@ func (i *Intake) Delete(id int64, opts DeleteOptions) (DeleteOutcome, error) {
 					if dest.IsReadOnlyLegacy() {
 						return DeleteOutcome{}, invalid("deleteFiles", "cannot delete files on a read-only legacy storage destination")
 					}
+					if err := dest.Check(destsupport.DeleteBackups); err != nil {
+						return DeleteOutcome{}, invalidCause("deleteFiles", err, "%s", err.Error())
+					}
+					if dest.Type == pbsdest.Type && !deststore.AppliesRetention(dest) {
+						continue // PBS deletes the snapshots
+					}
 					cleanups = append(cleanups, destCleanup{dest: dest, paths: pathsByDest[destID]})
 				case errors.Is(dErr, db.ErrNotFound):
 					// Orphaned job/destination (issue #113): no destination to clean.
@@ -345,13 +363,30 @@ func (i *Intake) Delete(id int64, opts DeleteOptions) (DeleteOutcome, error) {
 		}
 	}
 
-	if err := i.db.DeleteJob(id); err != nil {
+	pbsPoints, err := i.db.DeleteJobWithPBSPoints(id, func() {
+		if i.runner != nil {
+			i.runner.SetJobFilesDeleted(id, opts.DeleteFiles)
+		}
+	})
+	if err != nil {
 		if errors.Is(err, db.ErrApprovedRestoreRunning) {
 			return DeleteOutcome{}, ErrRestoreInProgress
 		}
 		return DeleteOutcome{}, err
 	}
+	for _, rp := range pbsPoints {
+		for n := range cleanups {
+			if cleanups[n].dest.Type == pbsdest.Type && cleanups[n].dest.ID == db.EffectiveStorageDestID(rp, job) {
+				cleanups[n].points = append(cleanups[n].points, rp)
+			}
+		}
+	}
+	cleanups = slices.DeleteFunc(cleanups, func(c destCleanup) bool { return c.dest.Type == pbsdest.Type && len(c.points) == 0 })
 	for _, c := range cleanups {
+		if c.dest.Type == pbsdest.Type {
+			i.runner.ForgetJobSnapshotsAsync(id, cleanupJobName, c.dest, c.points)
+			continue
+		}
 		i.runner.CleanupJobStorageAsync(id, cleanupJobName, c.dest, c.paths)
 	}
 	i.applyEffects()
@@ -423,9 +458,16 @@ func (i *Intake) checkMutation(job db.Job, items []db.JobItem) func(db.JobMutati
 		if i.emptying != nil && i.emptying(destID) {
 			return ErrDestinationEmptying
 		}
+		var attached []db.StorageDestination
 		overlapItems := items
 		if overlapItems == nil {
 			overlapItems = state.Items
+		}
+		if state.DestinationFound {
+			if err := deststore.CheckTarget(state.Destination, false, job, overlapItems); err != nil {
+				return invalidCause("storage_dest_id", err, "%s", err.Error())
+			}
+			attached = append(attached, state.Destination)
 		}
 		if reason, bad := folderSourceOverlap(localDestPath(state.Destination), overlapItems); bad {
 			return invalid("", "%s", reason)
@@ -451,9 +493,19 @@ func (i *Intake) checkMutation(job db.Job, items []db.JobItem) func(db.JobMutati
 			if secDest.IsReadOnlyLegacy() {
 				return invalid("secondary_destinations", "cannot assign a read-only legacy storage destination as a secondary destination")
 			}
+			if err := deststore.CheckTarget(secDest, true, job, overlapItems); err != nil {
+				return invalidCause("secondary_destinations", err, "%s", err.Error())
+			}
+			if err := deststore.CheckTogether(attached, secDest); err != nil {
+				return invalidCause("secondary_destinations", err, "%s", err.Error())
+			}
+			attached = append(attached, secDest)
 			if reason, bad := folderSourceOverlap(localDestPath(secDest), overlapItems); bad {
 				return invalid("", "%s", reason)
 			}
+		}
+		if err := deststore.CheckOptions(job, attached); err != nil {
+			return invalidCause("", err, "%s", err.Error())
 		}
 		return checkSharedStorageFolders(state, overlapItems, destID, effectiveSecondaries)
 	}

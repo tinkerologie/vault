@@ -23,6 +23,9 @@ import (
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
 	destintake "github.com/tinkerologie/vault/internal/destinations"
+	"github.com/tinkerologie/vault/internal/deststore"
+	"github.com/tinkerologie/vault/internal/destsupport"
+	"github.com/tinkerologie/vault/internal/pbsdest"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/storage"
 )
@@ -160,6 +163,10 @@ func respondDestinationError(w http.ResponseWriter, err error) {
 		respondStorageInUse(w, inUse)
 		return
 	}
+	if inUse, ok := errors.AsType[*destintake.KeyfileInUseError](err); ok {
+		respondError(w, http.StatusConflict, inUse.Error())
+		return
+	}
 	switch {
 	case errors.Is(err, destintake.ErrNotFound):
 		respondError(w, http.StatusNotFound, "not found")
@@ -204,12 +211,14 @@ func (h *StorageHandler) Update(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	saved, err := h.intake.Update(id, change)
+	saved, warnings, err := h.intake.Update(id, change)
 	if err != nil {
 		respondDestinationError(w, err)
 		return
 	}
-	respondJSON(w, http.StatusOK, storageResponseWithCapacity(saved))
+	resp := storageResponseWithCapacity(saved)
+	resp["warnings"] = append([]string{}, warnings...) // [] and not null
+	respondJSON(w, http.StatusOK, resp)
 }
 
 // decodeDestinationChange reads a partial edit, in which an omitted field
@@ -299,13 +308,16 @@ func (h *StorageHandler) TestConnection(w http.ResponseWriter, r *http.Request) 
 		respondError(w, http.StatusNotFound, "not found")
 		return
 	}
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	conn, err := deststore.Connect(dest)
+	if respondUnsupported(w, err) {
+		return
+	}
 	if err != nil {
 		respondError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	defer storage.CloseAdapter(adapter)
-	if err := adapter.TestConnection(); err != nil {
+	defer deststore.Close(conn)
+	if err := conn.TestConnection(); err != nil {
 		respondJSON(w, http.StatusOK, map[string]any{"success": false, "error": err.Error()})
 		return
 	}
@@ -314,7 +326,7 @@ func (h *StorageHandler) TestConnection(w http.ResponseWriter, r *http.Request) 
 
 // TestConfig handles POST /api/v1/storage/test — tests an unsaved config blob so
 // the add/edit modal can validate a destination before persisting it (issue
-// #206 / E8). Mirrors TestConnection but builds an ephemeral adapter from the
+// #206 / E8). Mirrors TestConnection but opens it from the
 // posted {type, config} instead of loading a saved row.
 func (h *StorageHandler) TestConfig(w http.ResponseWriter, r *http.Request) {
 	dest, ok := h.decodeUnsavedDestination(w, r, func(msg string) {
@@ -323,13 +335,13 @@ func (h *StorageHandler) TestConfig(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	conn, err := deststore.Connect(dest)
 	if err != nil {
 		respondJSON(w, http.StatusOK, map[string]any{"success": false, "error": err.Error()})
 		return
 	}
-	defer storage.CloseAdapter(adapter)
-	if err := adapter.TestConnection(); err != nil {
+	defer deststore.Close(conn)
+	if err := conn.TestConnection(); err != nil {
 		respondJSON(w, http.StatusOK, map[string]any{"success": false, "error": err.Error()})
 		return
 	}
@@ -393,7 +405,7 @@ func (h *StorageHandler) DetectDedup(w http.ResponseWriter, r *http.Request) {
 	// (see probeTimeoutHeadroom).
 	ctx, cancel := context.WithTimeout(r.Context(), probeTimeout())
 	defer cancel()
-	adapter, err := storage.NewAdapterWithOptions(dest.Type, dest.Config, storage.Options{
+	adapter, err := deststore.OpenWith(dest, destsupport.FileStorage, storage.Options{
 		MetadataProbeLimit: 1, MetadataProbeContext: ctx,
 	})
 	if err != nil {
@@ -570,6 +582,8 @@ func (h *StorageHandler) Scan(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Path       string `json:"path"`
 		Passphrase string `json:"passphrase"`
+		// After is the "next" of an earlier scan, for a PBS Destination only.
+		After string `json:"after"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
@@ -582,17 +596,28 @@ func (h *StorageHandler) Scan(w http.ResponseWriter, r *http.Request) {
 		path = r.URL.Query().Get("path")
 	}
 
-	scan, err := h.runner.ScanStorageManifestsContext(r.Context(), dest, req.Passphrase)
+	var scan runner.ManifestScan
+	switch {
+	case req.After == "":
+		scan, err = h.runner.ScanStorageManifestsContext(r.Context(), dest, req.Passphrase)
+	case dest.Type == pbsdest.Type:
+		scan, err = h.runner.ScanPBSAfter(r.Context(), dest, req.After)
+	default:
+		err = runner.ErrScanPosition
+	}
 	if err != nil {
-		respondInternalError(w, err)
+		respondImportError(w, err)
 		return
 	}
 
 	// Detect appdata.backup (ab_*) directories without returning them as
 	// importable native container backups (#765); guide users to /migration.
-	appdataSetsFound, abErr := h.runner.CountAppdataBackupSets(dest, path)
-	if abErr != nil {
-		log.Printf("Warning: appdata.backup set detection failed: %v", abErr)
+	appdataSetsFound := 0
+	if dest.Supports(destsupport.FileStorage) {
+		var abErr error
+		if appdataSetsFound, abErr = h.runner.CountAppdataBackupSets(dest, path); abErr != nil {
+			log.Printf("Warning: appdata.backup set detection failed: %v", abErr)
+		}
 	}
 
 	manifests, skipped := scan.Manifests, scan.Skipped
@@ -606,7 +631,7 @@ func (h *StorageHandler) Scan(w http.ResponseWriter, r *http.Request) {
 	// Offer the newest database backup, or the _vault/vault.db that older
 	// versions wrote.
 	var vaultDB map[string]any
-	adapter, adapterErr := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, adapterErr := deststore.Open(dest, destsupport.DatabaseBackup)
 	if adapterErr == nil {
 		if entries, listErr := dbBackups(adapter); listErr != nil {
 			log.Printf("Warning: listing database backups on destination %d failed: %v", id, listErr) // #nosec G706 //nolint:gosec // id is int64 from URL param, err is from an admin-configured adapter
@@ -629,6 +654,9 @@ func (h *StorageHandler) Scan(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]any{
 		"backups":                    manifests,
 		"skipped":                    skipped,
+		"already_imported":           scan.AlreadyImported,
+		"notice":                     scan.Notice,
+		"next":                       scan.Next,
 		"vault_db":                   vaultDB,
 		"appdata_migration_required": appdataSetsFound > 0,
 		"appdata_sets_found":         appdataSetsFound,
@@ -638,6 +666,30 @@ func (h *StorageHandler) Scan(w http.ResponseWriter, r *http.Request) {
 	}
 
 	respondJSON(w, http.StatusOK, resp)
+}
+
+// StorageImportWriteTimeout is the write deadline of a scan and an import, which
+// read a manifest for each backup (#1129). Layer order: runner 90 s < daemon
+// 120 s < Unraid PHP proxy 125 s (VAULT_HTTP_TIMEOUT_CONTENTS in
+// plugin/pages/include/api.php) < browser 130 s (LONG_REQUEST_TIMEOUT_MS in
+// web/src/lib/api.js).
+const StorageImportWriteTimeout = 120 * time.Second
+
+// respondImportError answers why a scan or an import could not start.
+func respondImportError(w http.ResponseWriter, err error) {
+	if source, ok := errors.AsType[*runner.ImportSourceError](err); ok {
+		respondError(w, http.StatusServiceUnavailable, source.Error())
+		return
+	}
+	if errors.Is(err, runner.ErrScanPosition) {
+		respondError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if errors.Is(err, runner.ErrImportRunning) {
+		respondError(w, http.StatusConflict, err.Error())
+		return
+	}
+	respondInternalError(w, err)
 }
 
 // Import creates job and restore point records from previously scanned
@@ -666,13 +718,13 @@ func (h *StorageHandler) Import(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, err := h.runner.ImportBackups(id, req.Backups, req.Passphrase)
+	result, err := h.runner.ImportBackupsContext(r.Context(), id, req.Backups, req.Passphrase)
 	if err != nil {
 		if errors.Is(err, runner.ErrAppdataMigrationRequired) {
 			respondError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		respondInternalError(w, err)
+		respondImportError(w, err)
 		return
 	}
 
@@ -734,7 +786,7 @@ func (h *StorageHandler) RestoreDB(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.DatabaseBackup)
 	if err != nil {
 		respondInternalError(w, err)
 		return
@@ -1088,7 +1140,7 @@ func (h *StorageHandler) ListDBBackups(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusNotFound, "storage destination not found")
 		return
 	}
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.DatabaseBackup)
 	if err != nil {
 		respondInternalError(w, err)
 		return
@@ -1226,7 +1278,7 @@ func (h *StorageHandler) ListFiles(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.FileStorage)
 	if err != nil {
 		respondInternalError(w, err)
 		return
@@ -1268,7 +1320,7 @@ func (h *StorageHandler) DownloadFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.FileStorage)
 	if err != nil {
 		respondInternalError(w, err)
 		return
@@ -1317,8 +1369,8 @@ func (h *StorageHandler) GetDedupStats(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusNotFound, "destination not found")
 		return
 	}
-	if !dest.DedupEnabled {
-		respondError(w, http.StatusNotFound, "destination is not dedup-enabled")
+	if err := dest.Check(destsupport.Deduplication); err != nil {
+		respondError(w, http.StatusNotFound, "destination is not dedup-enabled: "+err.Error())
 		return
 	}
 	stats, err := h.runner.GetDedupStatsContext(r.Context(), dest)
@@ -1364,8 +1416,8 @@ func (h *StorageHandler) RunDedupGC(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusNotFound, "destination not found")
 		return
 	}
-	if !dest.DedupEnabled {
-		respondError(w, http.StatusBadRequest, "destination is not dedup-enabled")
+	if err := dest.Check(destsupport.Deduplication); err != nil {
+		respondError(w, http.StatusBadRequest, "destination is not dedup-enabled: "+err.Error())
 		return
 	}
 	if h.runner == nil {
@@ -1436,6 +1488,7 @@ func storageResponseWithCapacity(d db.StorageDestination) map[string]any {
 		"counts_as_offsite":        d.CountsAsOffsite,
 		"health_check_on_demand":   d.HealthCheckOnDemand,
 		"offsite":                  d.IsOffsite(),
+		"supports":                 d.Support(),
 		"read_only":                d.ReadOnly,
 		"migration_source":         d.MigrationSource,
 		"last_health_check_at":     d.LastHealthCheckAt,
@@ -1499,19 +1552,22 @@ func (h *StorageHandler) RefreshCapacity(w http.ResponseWriter, r *http.Request)
 		respondError(w, http.StatusNotFound, "not found")
 		return
 	}
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	conn, err := deststore.Connect(dest)
+	if respondUnsupported(w, err) {
+		return
+	}
 	if err != nil {
 		respondError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	defer storage.CloseAdapter(adapter)
+	defer deststore.Close(conn)
 
 	// Must finish before the server's WriteTimeout or the 504/502 below can
 	// never be flushed and the caller sees an empty reply (see
 	// probeTimeoutHeadroom).
 	ctx, cancel := context.WithTimeout(r.Context(), probeTimeout())
 	defer cancel()
-	cap, capErr := adapter.GetCapacity(ctx)
+	cap, capErr := conn.GetCapacity(ctx)
 	if capErr != nil {
 		_ = h.db.UpdateStorageDestinationCapacity(id, db.CapacityRecord{}, capErr.Error())
 		if errors.Is(capErr, context.DeadlineExceeded) {

@@ -104,6 +104,7 @@ test-pkg: internal/release/CHANGELOG.md
 # root ./... patterns never reach their tests (issue #498).
 test-third-party:
 	cd third_party/dnssd && go test ./... -count=1
+	cd third_party/pxar && go test ./... -count=1
 
 # The NFS adapter's mount, unmount, and background retry run concurrently, and
 # a single -count=1 run once hid a data race and a hang in them (#981). Repeat
@@ -209,10 +210,12 @@ gosec: internal/release/CHANGELOG.md web/dist/index.html $(GOSEC)
 govulncheck: internal/release/CHANGELOG.md web/dist/index.html $(GOVULNCHECK)
 	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) $(GOVULNCHECK) ./...
 	cd third_party/dnssd && CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) "$(CURDIR)/$(GOVULNCHECK)" ./...
+	cd third_party/pxar && CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) "$(CURDIR)/$(GOVULNCHECK)" ./...
 
 mod-verify:
 	go mod verify
 	cd third_party/dnssd && go mod verify
+	cd third_party/pxar && go mod verify
 
 # Installs the commit and the push hooks (default_install_hook_types).
 pre-commit-install:

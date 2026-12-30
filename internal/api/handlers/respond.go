@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"strconv"
@@ -9,6 +10,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/destsupport"
 )
 
 // respondJSON writes a JSON response with the given status code.
@@ -27,9 +29,31 @@ func respondError(w http.ResponseWriter, status int, msg string) {
 
 // respondInternalError logs the real error server-side and returns a generic
 // message to the client, preventing internal details from leaking in responses.
+// A refusal of something the Destination type does not support is no fault of the
+// server: it answers 422 with the reason, whichever handler met it.
 func respondInternalError(w http.ResponseWriter, err error) {
+	if respondUnsupported(w, err) {
+		return
+	}
 	log.Printf("internal error: %v", err)
 	respondError(w, http.StatusInternalServerError, "internal server error")
+}
+
+// destinationUnsupportedCode is the stable error code for an action that the
+// Destination type does not support.
+const destinationUnsupportedCode = "destination_unsupported"
+
+// respondUnsupported answers a *destsupport.UnsupportedError and reports whether
+// err was one.
+func respondUnsupported(w http.ResponseWriter, err error) bool {
+	refused, ok := errors.AsType[*destsupport.UnsupportedError](err)
+	if ok {
+		respondJSON(w, http.StatusUnprocessableEntity, map[string]string{
+			"error": refused.Error(),
+			"code":  destinationUnsupportedCode,
+		})
+	}
+	return ok
 }
 
 // respondWriteError maps a DB write error to an HTTP response. A UNIQUE

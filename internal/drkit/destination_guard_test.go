@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tinkerologie/vault/internal/pbsdest"
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
@@ -61,6 +62,9 @@ func TestStorageAdapterFieldsClassified(t *testing.T) {
 			backendFields[backend] = spec.inlineFields
 		}
 	}
+
+	// PBS does not store files, so the factory does not know its config.
+	backendFields[pbsdest.Type] = jsonKeysFromType(reflect.TypeOf(pbsdest.PBSConfig{}))
 
 	// Ensure "local" is explicitly covered by the factory scan.
 	if _, ok := backendFields["local"]; !ok {

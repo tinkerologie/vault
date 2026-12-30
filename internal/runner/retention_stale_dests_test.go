@@ -582,7 +582,7 @@ func TestRetentionKeepsAncestorsOfPointsOnReadOnlyDestination(t *testing.T) {
 		}
 		// Once A can be swept, its points go first and the ancestor after them.
 		f.r.enforceStaleDestinationRetention(t.Context(), f.jobID, 0, []int64{f.destB.ID})
-		f.r.enforceRetention(t.Context(), f.destB, job)
+		f.r.enforceRetention(t.Context(), f.destB, job, 0)
 		if got := f.pointIDsOn(t, f.destB.ID); !slices.Equal(got, want.left) {
 			t.Errorf("points left = %v, want %v (full %d, expired %d)", got, want.left, full.ID, expired.ID)
 		}
@@ -605,7 +605,7 @@ func TestRetentionWaitsForPointsOnSkippedDestination(t *testing.T) {
 	}
 	sweep := func() {
 		t.Helper()
-		f.r.enforceRetention(t.Context(), f.destB, job)
+		f.r.enforceRetention(t.Context(), f.destB, job, 0)
 		f.r.enforceStaleDestinationRetention(t.Context(), f.jobID, 0, []int64{f.destB.ID})
 	}
 
@@ -673,7 +673,7 @@ func TestRetentionEvaluatesUnderTheClaim(t *testing.T) {
 	if !claimed {
 		t.Fatal("could not claim the Destination")
 	}
-	f.r.enforceRetention(t.Context(), f.destA, job)
+	f.r.enforceRetention(t.Context(), f.destA, job, 0)
 	release()
 	if out := logs.String(); !strings.Contains(out, "deferring retention sweep") || strings.Contains(out, "keeping ") {
 		t.Errorf("a held Destination was evaluated:\n%s", out)

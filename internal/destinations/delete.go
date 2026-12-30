@@ -7,6 +7,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/anomaly"
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/maintlock"
 	"github.com/tinkerologie/vault/internal/runner"
 )
@@ -47,6 +48,11 @@ func (i *Intake) Delete(id int64, opts DeleteOptions) (Deleted, error) {
 	}
 	if dest.IsReadOnlyLegacy() {
 		return Deleted{}, ErrReadOnlyLegacyDelete
+	}
+	if err == nil && opts.Files {
+		if err := dest.Check(destsupport.DeleteAllFiles); err != nil {
+			return Deleted{}, fmt.Errorf("%w: %w", runner.ErrCleanupUnavailable, err)
+		}
 	}
 
 	release, claimed := maintlock.TryExclusiveDestination(i.db, id)

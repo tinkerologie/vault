@@ -1,6 +1,7 @@
 <script>
   import { api, isReplicaMode } from '../lib/api.js'
   import { navigate } from '../lib/router.svelte.js'
+  import { newestAvailable } from '../lib/supports.js'
   import { formatDate } from '../lib/utils.js'
   import { tick, untrack } from 'svelte'
   import ConfirmDialog from './ConfirmDialog.svelte'
@@ -98,8 +99,7 @@
         return job ? [{ ...point, jobName: job.name }] : []
       })
       // Restore-point index: the single most-recent point per job (looked up once
-      // per job and cached). getRestorePoints returns points newest-first, so [0] is the
-      // latest. Capped at a small concurrency so opening the palette on an
+      // per job and cached). getRestorePoints returns points newest-first. Capped at a small concurrency so opening the palette on an
       // install with many jobs can't burst one request per job at once.
       const points = []
       const missing = jobs.filter((job) => !indexedJobs[job.id])
@@ -111,7 +111,8 @@
               .then(rps => {
                 if (!rps?.[0]) return null
                 indexedJobs[job.id] = true
-                return { jobId: job.id, jobName: job.name, date: rps[0].created_at }
+                const newest = newestAvailable(rps)
+                return { jobId: job.id, jobName: job.name, date: newest?.created_at, lost: !newest }
               })
               .catch(() => null)
           )
@@ -173,7 +174,7 @@
       cmds.push({
         id: `rp-${p.jobId}`,
         label: `Restore: ${p.jobName}`,
-        meta: p.date ? formatDate(p.date) : 'latest',
+        meta: p.lost ? 'backup not found' : p.date ? formatDate(p.date) : 'latest',
         icon: PAGE_ICONS['/restore'],
         category: 'Restore Points',
         action: () => navigate(`/restore?job=${p.jobId}`),

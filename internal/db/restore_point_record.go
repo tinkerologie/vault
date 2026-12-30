@@ -29,6 +29,11 @@ const (
 	ManifestVersionCurrent = manifestVersionDigestOnly
 )
 
+// EncryptionKeyfile is the "encryption" of a Restore Point that the PBS keyfile of
+// its Destination protects. The others are "none" and "age", the Backup
+// Passphrase.
+const EncryptionKeyfile = "keyfile"
+
 // LegacySourceAppdataBackup marks what came from the AppData Backup plugin.
 const LegacySourceAppdataBackup = "appdata.backup"
 
@@ -62,6 +67,9 @@ type RestorePointRecord struct {
 	ItemImageDigests map[string]string
 	VMCheckpoints    map[string]string
 	ZFSSnapshots     map[string]string
+	// PBS is the snapshot that holds the backup, on a PBS Destination only. Such
+	// a Restore Point has no files: its storage path is empty.
+	PBS *PBSSnapshot
 }
 
 // RestorePoint returns the row to store. The caller adds the IDs of the run,
@@ -74,7 +82,10 @@ func (r RestorePointRecord) RestorePoint(jobName string) RestorePoint {
 		"backup_type":  r.BackupType,
 		"encryption":   "none",
 	}
-	if r.Encrypted {
+	switch {
+	case r.PBS != nil && r.PBS.KeyFingerprint != "":
+		meta["encryption"] = EncryptionKeyfile
+	case r.Encrypted && r.PBS == nil: // the Backup Passphrase is not used on PBS
 		meta["encryption"] = "age"
 	}
 	if r.Verified {
@@ -106,6 +117,9 @@ func (r RestorePointRecord) addItemFacts(m map[string]any) {
 	setMap(m, "item_image_digests", r.ItemImageDigests)
 	setMap(m, "vm_checkpoints", r.VMCheckpoints)
 	setMap(m, "zfs_snapshots", r.ZFSSnapshots)
+	if r.PBS != nil {
+		m[pbsKey] = r.PBS
+	}
 }
 
 func setMap[V any](m map[string]any, key string, values map[string]V) {
@@ -149,7 +163,7 @@ func (r RestorePointRecord) Manifest(job Job, items []JobItem, runID int64, time
 		"items_done":                  r.ItemsDone,
 		"items_failed":                r.ItemsFailed,
 		"size_bytes":                  r.SizeBytes,
-		"verified":                    job.VerifyBackup,
+		"verified":                    job.VerifyBackup && r.PBS == nil, // PBS checks its own data
 		"timestamp":                   timestamp,
 		"created_at":                  time.Now().UTC().Format(time.RFC3339),
 	}
@@ -226,6 +240,9 @@ type ImportedRun struct {
 	ParentStoragePath string
 	// CreatedJob is true when an import created the Job.
 	CreatedJob bool
+	// PBS is the snapshot as the import checked it, on a PBS Destination only. What
+	// the manifest says about the snapshot and its encryption is then left out.
+	PBS *PBSSnapshot
 }
 
 // ImportedRestorePoint returns the row for a run found on storage. It has every
@@ -279,6 +296,13 @@ func ImportedRestorePoint(manifest map[string]any, run ImportedRun) RestorePoint
 	if v := manifest["item_manifests"]; v != nil {
 		if _, ok := v.(map[string]any); !ok {
 			meta["item_manifests"] = v // refused by every reader
+		}
+	}
+	if run.PBS != nil {
+		meta[pbsKey] = run.PBS
+		meta["encryption"] = "none"
+		if run.PBS.KeyFingerprint != "" {
+			meta["encryption"] = EncryptionKeyfile
 		}
 	}
 	return RestorePoint{

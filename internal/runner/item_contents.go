@@ -9,6 +9,8 @@ import (
 	"github.com/tinkerologie/vault/internal/contents"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/deststore"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
@@ -40,7 +42,7 @@ func (d *itemReader) connect() error {
 	if d.Adapter != nil {
 		return nil
 	}
-	adapter, err := storage.NewAdapter(d.dest.Type, d.dest.Config)
+	adapter, err := deststore.Open(d.dest, destsupport.Browse)
 	if err != nil {
 		return fmt.Errorf("adapter: %w", err)
 	}
@@ -52,8 +54,8 @@ func (d *itemReader) repository(ctx context.Context) (*dedup.Repo, error) {
 	if d.repo != nil {
 		return d.repo, nil
 	}
-	if !d.dest.DedupEnabled {
-		return nil, fmt.Errorf("destination %q is not dedup-enabled", d.dest.Name)
+	if err := d.dest.Check(destsupport.Deduplication); err != nil {
+		return nil, fmt.Errorf("destination %q is not dedup-enabled: %w", d.dest.Name, err)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -80,6 +82,9 @@ func (d *itemReader) close() {
 // backup or holds the item deduplicated. It fills in q.Chain. The restore file
 // picker and Restore Drills both list through it.
 func (r *Runner) ItemContents(ctx context.Context, dest db.StorageDestination, chain []db.RestorePoint, q contents.Query) (contents.Listing, error) {
+	if isPBS(dest) {
+		return pbsItemContents(ctx, dest, chain[len(chain)-1], q)
+	}
 	d := r.newItemReader(ctx, dest)
 	defer d.close()
 	return d.list(ctx, itemSteps(chain, q))

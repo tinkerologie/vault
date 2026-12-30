@@ -304,13 +304,13 @@ func TestChangesDuringAFileCleanup(t *testing.T) {
 		}
 		into := db.StorageDestination{Name: "new", Type: "local", Config: localConfig(root + "/")}
 		_, createErr := i.Create(into)
-		_, updateErr := i.Update(other.ID, Change{Config: &into.Config})
+		_, _, updateErr := i.Update(other.ID, Change{Config: &into.Config})
 		for name, err := range map[string]error{"Create": createErr, "Update": updateErr, "Remap": i.Remap(other.ID, root)} {
 			if !errors.Is(err, ErrLocationEmptying) {
 				t.Errorf("%s into the location = %v, want ErrLocationEmptying", name, err)
 			}
 		}
-		if _, err := i.Update(other.ID, Change{Name: new("renamed")}); err != nil {
+		if _, _, err := i.Update(other.ID, Change{Name: new("renamed")}); err != nil {
 			t.Errorf("an unrelated edit = %v", err)
 		}
 		create(t, i, local(t, "unrelated"))

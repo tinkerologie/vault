@@ -178,3 +178,21 @@ describe('Storage delete dialog — Primary vs Secondary Destination (#803)', ()
     expect(dialog.querySelector('[data-restore-points-warning]')).toBeNull()
   })
 })
+
+describe('Storage page — a Destination that supports less (#1123)', () => {
+  it('hides or disables what the daemon would refuse', async () => {
+    const supports = { file_storage: false, import: false, database_backup: false, delete_all_files: false }
+    api.listStorage.mockResolvedValue([{ ...destOffsite, name: 'Bare', dedup_enabled: false, supports }])
+    api.getDependentJobs.mockResolvedValue({})
+    render(Storage)
+    await screen.findByRole('heading', { name: 'Bare' })
+    expect(screen.queryByRole('button', { name: 'Browse destination files: Bare' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Import backups: Bare' })).toBeNull()
+    expect(screen.queryByText('Include in DB backup')).toBeNull()
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Delete storage: Bare' }))
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByRole('radio', { name: /Delete Vault backup files/ }).disabled).toBe(true)
+    expect(dialog.textContent).toContain('does not support deleting its backup files')
+  })
+})

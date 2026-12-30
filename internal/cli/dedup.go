@@ -15,6 +15,8 @@ import (
 	"github.com/tinkerologie/vault/internal/crypto"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/deststore"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/docsmeta"
 	"github.com/tinkerologie/vault/internal/maintlock"
 	"github.com/tinkerologie/vault/internal/runner"
@@ -167,9 +169,9 @@ func openDedupContext(ctx context.Context, dbPath, keyPath, explicitDedupDB stri
 		database.Close()
 		return nil, nil, fmt.Errorf("get destination %d: %w", dedupDestID, err)
 	}
-	if !dest.DedupEnabled {
+	if err := dest.Check(destsupport.Deduplication); err != nil {
 		database.Close()
-		return nil, nil, fmt.Errorf("destination %d (%q) is not dedup-enabled", dedupDestID, dest.Name)
+		return nil, nil, fmt.Errorf("destination %d (%q) is not dedup-enabled: %w", dedupDestID, dest.Name, err)
 	}
 
 	if keyPath == "" {
@@ -190,7 +192,7 @@ func openDedupContext(ctx context.Context, dbPath, keyPath, explicitDedupDB stri
 	}
 
 	storage.SetHostKeyPinner(database.PinSFTPHostKey)
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.Deduplication)
 	if err != nil {
 		database.Close()
 		return nil, nil, fmt.Errorf("build storage adapter: %w", err)

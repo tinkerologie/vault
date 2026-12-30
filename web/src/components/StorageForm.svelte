@@ -6,6 +6,8 @@
   import Tooltip from './Tooltip.svelte'
   import PasswordInput from './PasswordInput.svelte'
   import GDriveFields from './GDriveFields.svelte'
+  import PBSFields from './PBSFields.svelte'
+  import { pbsChoices, pbsConfig, pbsLogin, pbsOwnerChanged, pbsServer } from '../lib/pbs.js'
   import { tick } from 'svelte'
   import { SvelteSet } from 'svelte/reactivity'
   import { nameFieldError } from '../lib/jobForm.js'
@@ -19,7 +21,7 @@
   // The value the API returns in place of a stored secret
   // (internal/credentials RedactionMarker). Sending it back keeps the secret.
   const REDACTED = '••••••••'
-  const SECRET_KEYS = ['password', 'secret_key', 'client_secret', 'refresh_token']
+  const SECRET_KEYS = ['password', 'secret_key', 'client_secret', 'refresh_token', 'token_secret', 'encryption_key', 'encryption_key_passphrase']
 
   let {
     initial = null, // existing destination object when editing, null when adding
@@ -58,6 +60,7 @@
       name: '',
       type: 'local',
       config: { path: '' },
+      pbs: pbsChoices({}),
       dedup_enabled: false,
       stage_beside_destination: false,
       offsite: 'auto',
@@ -67,7 +70,7 @@
 
   // "Counts as offsite copy" (#785): auto follows the backend (local no,
   // remote yes); yes or no is an explicit override for the No Offsite Copy check.
-  const REMOTE_TYPES = new Set(['s3', 'sftp', 'webdav', 'smb', 'nfs', 'gdrive'])
+  const REMOTE_TYPES = new Set(['s3', 'sftp', 'webdav', 'smb', 'nfs', 'gdrive', 'pbs'])
   const offsiteChoice = (v) => (v === true ? 'yes' : v === false ? 'no' : 'auto')
   const offsiteValue = (choice) => (choice === 'yes' ? true : choice === 'no' ? false : null)
 
@@ -93,6 +96,7 @@
       name: dest.name,
       type: dest.type,
       config: cfg,
+      pbs: pbsChoices(cfg),
       dedup_enabled: !!dest.dedup_enabled,
       // Carry the DB-backup fan-out flag through the modal save so editing
       // an unrelated field doesn't reset it. The dedicated row toggle on
@@ -121,14 +125,20 @@
   // A secret left blank in edit mode keeps the stored one: send the marker
   // back, which the server swaps for the saved value.
   function configForServer() {
-    const cfg = { ...form.config }
+    const cfg = form.type === 'pbs' ? pbsNow() : { ...form.config }
     for (const key of savedSecrets) {
       if (key in cfg && (cfg[key] ?? '') === '') cfg[key] = REDACTED
     }
     return cfg
   }
 
-  const keepsSecret = (key) => savedSecrets.has(key) && !(form.config[key] ?? '')
+  const keepsSecret = (key) => savedSecrets.has(key) && !(form.config[key] ?? '') && !pbsServerChanged
+
+  // What a Proxmox Backup Server destination would be saved with (#1130).
+  const pbsNow = () => pbsConfig(form.config, form.pbs)
+  // svelte-ignore state_referenced_locally
+  const openedPbs = form.type === 'pbs' ? pbsNow() : null
+  let pbsServerChanged = $derived(form.type === 'pbs' && !!openedPbs && pbsServer(pbsNow()) !== pbsServer(openedPbs))
 
   // What the server refuses to be without, by type: [config key, input id, name].
   const REQUIRED = {
@@ -139,8 +149,16 @@
     s3: [['bucket', 's3_bucket', 'bucket'], ['region', 's3_region', 'region']],
     gdrive: [['refresh_token', 'gd_connect', 'Google sign-in']],
   }
+  const PBS_LOGIN = {
+    token: [['token_id', 'pbs_token', 'API token ID'], ['token_secret', 'pbs_secret', 'API token secret']],
+    password: [['username', 'pbs_user', 'user name'], ['password', 'pbs_password', 'password']],
+  }
+  const requiredFields = () => (form.type !== 'pbs' ? REQUIRED[form.type] || [] : [
+    ['host', 'pbs_host', 'host'], ['datastore', 'pbs_datastore', 'datastore'], ...PBS_LOGIN[form.pbs.login],
+    ...(form.pbs.check === 'ca' ? [['ca_cert', 'pbs_ca', 'CA certificate']] : []),
+  ])
   let requiredTried = $state(false)
-  let missing = $derived((REQUIRED[form.type] || []).filter(([key]) => !String(form.config[key] ?? '').trim() && !keepsSecret(key)))
+  let missing = $derived(requiredFields().filter(([key]) => !String(form.config[key] ?? '').trim() && !keepsSecret(key)))
 
   const requiredProps = (id) => (requiredTried && missing.some((m) => m[1] === id)
     ? { 'aria-invalid': 'true', 'aria-describedby': `${uid}-missing` }
@@ -148,14 +166,18 @@
 
   // Vault looks for the Restore Points of a destination where it points now, so
   // moving it leaves them behind (#1051).
-  const LOCATION_KEYS = ['path', 'host', 'share', 'export', 'url', 'bucket', 'endpoint', 'client_id', 'base_path']
+  const LOCATION_KEYS = ['path', 'host', 'share', 'export', 'url', 'bucket', 'endpoint', 'client_id', 'base_path', 'datastore', 'namespace']
   const locationOf = (config) => JSON.stringify(LOCATION_KEYS.map((key) => config[key] ?? ''))
   // svelte-ignore state_referenced_locally
   const openedLocation = locationOf(form.config)
   let moved = $derived(!recovery && !!init?.id && locationOf(form.config) !== openedLocation)
+  // PBS gives each backup group to the login that made it, so another login
+  // cannot use it.
+  const openedLogin = openedPbs ? pbsLogin(openedPbs) : ''
+  let ownerChanged = $derived(!!openedPbs && !recovery && !!init?.id && pbsOwnerChanged(openedLogin, pbsLogin(pbsNow())))
   let restorePoints = $state(null)
   $effect(() => {
-    if (!moved || restorePoints !== null) return
+    if (!(moved || ownerChanged) || restorePoints !== null) return
     api.getDependentJobs(init.id).then(
       (r) => { restorePoints = r?.restore_point_count ?? 0 },
       () => { restorePoints = -1 }, // unknown, so warn
@@ -312,6 +334,7 @@
       webdav: { url: '', username: '', password: '', base_path: '', insecure_skip_verify: false, timeout_seconds: 0, stall_timeout_seconds: 300, chunk_size_mb: 0, bandwidth_limit_mbps: 0 },
       s3: { bucket: '', region: '', access_key: '', secret_key: '', endpoint: '', base_path: '', force_path_style: false, upload_timeout_minutes: 0, part_size_mb: 0, bandwidth_limit_mbps: 0 },
       gdrive: { client_id: '', client_secret: '', refresh_token: '', base_path: 'Vault', bandwidth_limit_mbps: 0 },
+      pbs: { host: '', port: 8007, datastore: '', namespace: '', token_id: '', token_secret: '', username: '', password: '', fingerprint: '', ca_cert: '', encryption_key: '', encryption_key_passphrase: '', retention_mode: 'pbs', bandwidth_limit_mbps: 0 },
     }
     // Reassign the full form object so Svelte always re-renders the keyed
     // config block when switching destination type.
@@ -320,12 +343,15 @@
       ...form,
       type: nextType,
       config: defaults[nextType] || {},
+      pbs: pbsChoices({}),
       stage_beside_destination: nextType === 'local' ? form.stage_beside_destination : false,
+      dedup_enabled: nextType !== 'pbs' && form.dedup_enabled,
     }
     formTestResult = null
   }
 
   // Backend types offered in the add/edit picker (issue #206 / E8).
+  // svelte-ignore state_referenced_locally
   const storageTypes = [
     { value: 'local', label: 'Local Path' },
     { value: 'sftp', label: 'SFTP' },
@@ -334,6 +360,9 @@
     { value: 'webdav', label: 'WebDAV' },
     { value: 's3', label: 'S3', srLabel: ' / S3-Compatible' },
     { value: 'gdrive', label: 'Google Drive' },
+    // Recovery needs a Database Backup, which it cannot hold. The wizard points to
+    // the import on the Storage page instead (#1129).
+    ...(recovery ? [] : [{ value: 'pbs', label: 'Proxmox Backup Server' }]),
   ]
 
   // Quick-select S3 providers — prefill endpoint/region hints. Placeholders with
@@ -430,7 +459,7 @@
           class="flex items-center gap-2 px-3 py-2.5 rounded-lg border text-sm text-left transition-colors disabled:opacity-50 disabled:cursor-not-allowed
             {cardClass(form.type === t.value)} {form.type === t.value ? 'text-text' : 'text-text-muted hover:text-text'}">
           <svg aria-hidden="true" class="w-5 h-5 shrink-0 {storageColors[t.value] || 'text-text-muted'}" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d={storageIcons[t.value]}/></svg>
-          <span class="font-medium truncate">{t.label}{#if t.srLabel}<span class="sr-only">{t.srLabel}</span>{/if}</span>
+          <span class="font-medium min-w-0 leading-tight [overflow-wrap:anywhere]">{t.label}{#if t.srLabel}<span class="sr-only">{t.srLabel}</span>{/if}</span>
         </button>
       {/each}
     </div>
@@ -765,6 +794,8 @@
   {:else if form.type === 'gdrive'}
     <GDriveFields bind:config={form.config} {savedSecrets} destinationId={init?.id} {configForServer}
       invalid={requiredTried && missing.length > 0} describedby="{uid}-missing" />
+  {:else if form.type === 'pbs'}
+    <PBSFields bind:config={form.config} bind:choices={form.pbs} {savedSecrets} serverChanged={pbsServerChanged} {requiredProps} />
   {/if}
   {/key}
   {#if requiredTried && missing.length > 0}
@@ -773,7 +804,13 @@
   {#if moved && restorePoints}
     <InlineNotice role="status">
       {#if restorePoints > 0}{restorePoints} Restore Point{restorePoints === 1 ? ' is' : 's are'} stored at the old location.{:else}Restore Points can be stored at the old location.{/if}
-      Vault does not move them, and cannot restore them until you copy the files to the new one.
+      Vault does not move them, and cannot restore them until you copy the {form.type === 'pbs' ? 'snapshots' : 'files'} to the new one.
+    </InlineNotice>
+  {/if}
+  {#if ownerChanged && restorePoints}
+    <InlineNotice role="status" data-testid="owner-changed">
+      {#if restorePoints > 0}{restorePoints} Restore Point{restorePoints === 1 ? ' was' : 's were'} made with the login <code>{openedLogin}</code>.{:else}Restore Points can exist that were made with the login <code>{openedLogin}</code>.{/if}
+      Proxmox Backup Server keeps that login as the owner of the backup groups, so another one cannot back up to them or restore from them. After you save, select <strong>Change Owner</strong> for these groups in Proxmox Backup Server.
     </InlineNotice>
   {/if}
 
@@ -787,6 +824,8 @@
       <label for="bandwidth_limit_mbps">{bandwidthLabel}</label>
       {#if form.type === 'local'}
         <Tooltip label={bandwidthLabel} text="Caps how fast backups WRITE to this destination so apps streaming from the same disks (e.g. Plex or Jellyfin) keep their I/O headroom while a backup runs. Restores and verification always read at full speed. Note the unit is megabits: 8 Mbps = 1 MB/s, so to cap at 100 MB/s enter 800. Recommended: 0 (unlimited) unless playback stutters during backups." />
+      {:else if form.type === 'pbs'}
+        <Tooltip label={bandwidthLabel} text="Limits the data of backups and restores with this server, in megabits per second. All parallel transfers share the limit. Recommended: 0 (unlimited) on a local network; set a limit if backups or restores slow down other traffic." />
       {:else}
         <Tooltip label={bandwidthLabel} text="Limits how much bandwidth this destination may use, in megabits per second, so backups don't saturate a shared internet line. Recommended: 0 (unlimited) on a dedicated link; set a cap if backups slow down other traffic." />
       {/if}
@@ -824,7 +863,9 @@
 
   <!-- Universal: deduplication. Top-level column on storage_destinations.
        Immutable after creation – backend ignores any update attempt and
-       the UI disables the toggle when editing. -->
+       the UI disables the toggle when editing. Proxmox Backup Server
+       deduplicates by itself. -->
+  {#if form.type !== 'pbs'}
   <div class="border-t border-border pt-4">
     <label class="flex items-start gap-2 text-sm">
       <input
@@ -848,6 +889,7 @@
       </span>
     </label>
   </div>
+  {/if}
   {/if}
 
   {#if !actionsInFooter}

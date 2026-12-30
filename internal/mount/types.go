@@ -16,7 +16,7 @@ type RefusedError struct {
 }
 
 func (e *RefusedError) Error() string {
-	if e.Err == nil {
+	if e.Err == nil || e.Err.Error() == e.Reason {
 		return "mount: " + e.Reason
 	}
 	return "mount: " + e.Reason + ": " + e.Err.Error()

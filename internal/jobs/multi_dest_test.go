@@ -1,7 +1,9 @@
 package jobs_test
 
 import (
+	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -12,13 +14,28 @@ import (
 )
 
 type recordingCleanupRunner struct {
-	mu       sync.Mutex
-	cleanups map[int64][]string
+	filesDeleted []bool
+	mu           sync.Mutex
+	cleanups     map[int64][]string
+}
+
+func (r *recordingCleanupRunner) SetJobFilesDeleted(_ int64, deleted bool) {
+	r.filesDeleted = append(r.filesDeleted, deleted)
 }
 
 func (r *recordingCleanupRunner) Status() runner.RunStatus { return runner.RunStatus{} }
 func (r *recordingCleanupRunner) CancelJob(int64) error    { return nil }
 func (r *recordingCleanupRunner) Broadcast(map[string]any) {}
+func (r *recordingCleanupRunner) ForgetJobSnapshotsAsync(_ int64, _ string, dest db.StorageDestination, points []db.RestorePoint) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cleanups == nil {
+		r.cleanups = map[int64][]string{}
+	}
+	for _, rp := range points {
+		r.cleanups[dest.ID] = append(r.cleanups[dest.ID], fmt.Sprintf("snapshot of point %d", rp.ID))
+	}
+}
 func (r *recordingCleanupRunner) CleanupJobStorageAsync(_ int64, _ string, dest db.StorageDestination, paths []string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -296,5 +313,83 @@ func TestIntakeSecondaryDestinationsValidationAndLifecycle(t *testing.T) {
 		SecondaryDestinations: []db.JobDestination{{StorageDestID: secID, InheritRetention: true}},
 	}, nil); err == nil || !strings.Contains(err.Error(), "replicated jobs") {
 		t.Fatalf("expected Update replicated secondary rejection, got %v", err)
+	}
+}
+
+// A Job on PBS Destinations has its snapshots deleted only where Vault manages
+// the retention, also on a former Destination (#1128).
+func TestDeleteJobWithBackupsOnPBS(t *testing.T) {
+	d, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	id := func(id int64, err error) int64 {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	byVault := id(d.CreateStorageDestination(db.StorageDestination{Name: "vault", Type: "pbs", Config: `{"retention_mode":"vault"}`}))
+	byPBS := id(d.CreateStorageDestination(db.StorageDestination{Name: "pbs", Type: "pbs", Config: `{}`}))
+	empty := id(d.CreateStorageDestination(db.StorageDestination{Name: "empty", Type: "pbs", Config: `{"retention_mode":"vault"}`}))
+	for name, tc := range map[string]struct {
+		points []int64
+		want   int
+	}{
+		"both":        {[]int64{byVault, byPBS, byVault}, 2},
+		"only by PBS": {[]int64{byPBS}, 0},
+		"no backups":  {nil, 0},
+	} {
+		job := id(d.CreateJob(db.Job{Name: name, StorageDestID: empty}))
+		run := id(d.CreateJobRun(db.JobRun{JobID: job, Status: "completed"}))
+		for _, dest := range tc.points {
+			id(d.CreateRestorePoint(db.RestorePoint{JobRunID: run, JobID: job, StorageDestID: dest}))
+		}
+		fake := &recordingCleanupRunner{}
+		outcome, err := jobs.New(d, fake, nil, nil, nil).Delete(job, jobs.DeleteOptions{DeleteFiles: true})
+		if err != nil || outcome.CleanupStarted != (tc.want > 0) {
+			t.Errorf("%s: %+v, %v", name, outcome, err)
+		}
+		// The Job is gone, so a second request has no say about its backups.
+		if _, err := jobs.New(d, fake, nil, nil, nil).Delete(job, jobs.DeleteOptions{}); err != nil {
+			t.Errorf("%s: second request: %v", name, err)
+		}
+		if !slices.Equal(fake.filesDeleted, []bool{true}) {
+			t.Errorf("%s: the Runner was told %v", name, fake.filesDeleted)
+		}
+		if len(fake.cleanups[byVault]) != tc.want || len(fake.cleanups[byPBS]) != 0 || len(fake.cleanups[empty]) != 0 {
+			t.Errorf("%s: cleanups = %v", name, fake.cleanups)
+		}
+	}
+}
+
+// PBS lets one session at a time write to a Backup Group, so two Destinations of
+// one Job cannot share the server, datastore and namespace (#1093).
+func TestIntakeRefusesOnePBSGroupTwice(t *testing.T) {
+	d, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	dest := func(name, namespace string) int64 {
+		t.Helper()
+		id, err := d.CreateStorageDestination(db.StorageDestination{Name: name, Type: "pbs", Config: `{"host":"pbs.example","datastore":"store","namespace":"` + namespace + `"}`})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	first, same, other := dest("first", "a"), dest("same", "/a/"), dest("other", "b")
+	intake := jobs.New(d, nil, nil, nil, nil)
+	for second, refused := range map[int64]bool{same: true, other: false} {
+		_, _, err := intake.Create(db.Job{
+			Name: fmt.Sprint("job ", second), StorageDestID: first, BackupTypeChain: "full",
+			SecondaryDestinations: []db.JobDestination{{StorageDestID: second, InheritRetention: true}},
+		}, []db.JobItem{{ItemType: "folder", ItemName: "docs", Settings: `{"path":"/mnt/user/docs"}`}})
+		if (err != nil) != refused || refused && !strings.Contains(err.Error(), "same") {
+			t.Errorf("destination %d: %v", second, err)
+		}
 	}
 }

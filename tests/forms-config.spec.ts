@@ -393,13 +393,14 @@ test.describe('layout (#697, #699, #715)', () => {
     }
   });
 
-  test('the S3 type button is not truncated', async ({ page }) => {
+  test('no storage type button is truncated', async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto('/#/storage');
     await page.locator('main').getByRole('button', { name: /add storage/i }).first().click();
-    const label = page.getByRole('dialog').getByRole('button', { name: 'S3 / S3-Compatible' }).locator('span.truncate');
-    const clipped = await label.evaluate((el) => el.scrollWidth > el.clientWidth);
-    expect(clipped).toBe(false);
+    const labels = page.getByRole('dialog').getByRole('group', { name: 'Storage type' }).locator('button > span');
+    await expect(labels).toHaveCount(8);
+    const clipped = await labels.evaluateAll((els) => els.filter((el) => el.scrollWidth > el.clientWidth).map((el) => el.textContent));
+    expect(clipped).toEqual([]);
   });
 
   test('Jobs rows set Delete apart and use the Run Now treatment', async ({ page }) => {

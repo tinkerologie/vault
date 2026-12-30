@@ -94,7 +94,7 @@ func TestStorageDelete458_Branches(t *testing.T) {
 	t.Run("deleteFiles with an unusable adapter fails before deleting", func(t *testing.T) {
 		t.Parallel()
 		h := newStorageHandlerForTest(t)
-		bogus := seedDest458(t, h.db, "bogus-type", "{}", false)
+		bogus := seedDest458(t, h.db, "local", "{", false)
 		w := httptest.NewRecorder()
 		h.Delete(w, reqWithID(http.MethodDelete, "/x?deleteFiles=true", idStr(bogus), nil))
 		wantStatus458(t, w, http.StatusBadRequest)
@@ -168,7 +168,7 @@ func TestStorageOrphans458(t *testing.T) {
 		h, destID := newDedupStorageHandler(t, true)
 		w := httptest.NewRecorder()
 		h.ScanOrphans(w, reqWithID(http.MethodPost, "/x", idStr(destID), nil))
-		wantStatus458(t, w, http.StatusInternalServerError)
+		wantStatus458(t, w, http.StatusUnprocessableEntity)
 	})
 
 	t.Run("delete with paths", func(t *testing.T) {
@@ -260,7 +260,7 @@ func TestStorageListDBBackups458(t *testing.T) {
 	h.ListDBBackups(w, reqWithID(http.MethodGet, "/x", "9999", nil))
 	wantStatus458(t, w, http.StatusNotFound)
 
-	bogus := seedDest458(t, h.db, "bogus-type", "{}", false)
+	bogus := seedDest458(t, h.db, "local", "{", false)
 	w = httptest.NewRecorder()
 	h.ListDBBackups(w, reqWithID(http.MethodGet, "/x", idStr(bogus), nil))
 	wantStatus458(t, w, http.StatusInternalServerError)
@@ -269,7 +269,7 @@ func TestStorageListDBBackups458(t *testing.T) {
 func TestStorageAdapterErrors458(t *testing.T) {
 	t.Parallel()
 	h := newStorageHandlerForTest(t)
-	bogus := seedDest458(t, h.db, "bogus-type", "{}", false)
+	bogus := seedDest458(t, h.db, "local", "{", false)
 
 	w := httptest.NewRecorder()
 	h.DownloadFile(w, reqWithID(http.MethodGet, "/x?path=a.txt", idStr(bogus), nil))

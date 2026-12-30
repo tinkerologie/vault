@@ -25,6 +25,7 @@
   import Spinner from './Spinner.svelte'
   import RestorePointTimeline from './RestorePointTimeline.svelte'
   import Tooltip from './Tooltip.svelte'
+  import InlineNotice from './InlineNotice.svelte'
   import ConfirmDialog from './ConfirmDialog.svelte'
   import { restoreAnywaySummary } from '../lib/risky-actions.js'
   import { restoreTargetFor, clearingRestoreSummary, PASSPHRASE_FOR_PATHS } from '../lib/restore-confirm.js'
@@ -36,6 +37,7 @@
   import ItemIcon from './ItemIcon.svelte'
   import FlashRestorePanel from './FlashRestorePanel.svelte'
   import { flashScopeOfPoint } from '../lib/flash.js'
+  import { newestAvailable, pointSupports } from '../lib/supports.js'
   import { DrillTracker } from '../lib/drill-tracker.svelte.js'
 
   let { jobs = [], onrestore = () => {}, initialJobId = null, initialType = null, initialName = null, onmount = null } = $props()
@@ -574,6 +576,11 @@
   // timeout, network error or 5xx — is transient and worth a retry (#449).
   function isPickerUnavailable(entry) {
     return entry?.errorStatus === 404 || entry?.errorStatus === 424
+  }
+
+  // 410: the backup itself is gone, so restoring the whole item fails too (#1120).
+  function isPickerGone(entry) {
+    return entry?.errorStatus === 410
   }
 
   // Each load is tagged so a slow response that lands after the user changed
@@ -1254,7 +1261,7 @@
     !allUnitsPreflightPassing
   )
 
-  let recommendedRpId = $derived(filteredRestorePoints[0]?.id ?? null)
+  let recommendedRpId = $derived(newestAvailable(filteredRestorePoints)?.id ?? null)
 
   function chainDependencies(rp) {
     return Math.max(0, (rp?.chain_depth || 1) - 1)
@@ -2114,6 +2121,10 @@
           </div>
         {/if}
 
+        {#if unit.point?.unavailable_reason}
+          <InlineNotice>This backup was not found the last time Vault looked. {unit.point.unavailable_reason}</InlineNotice>
+        {/if}
+
         <!-- Broken chain alert -->
         {#if isBroken}
           <div class="bg-danger/10 border border-danger/30 rounded-xl p-4 flex items-start gap-3">
@@ -2412,7 +2423,7 @@
             {@const sel = entry?.selectedCount || 0}
             {@const total = entry?.totalFiles || 0}
             {@const emptyContents = !!entry?.contents && total === 0}
-            {#if !supportsFilePicker(item.type)}
+            {#if !supportsFilePicker(item.type) || !pointSupports(unit.point, 'browse', storageList, jobs)}
               <div class="bg-surface border border-border rounded-xl p-3 text-sm flex items-center justify-between gap-3">
                 <span class="flex items-center gap-2 min-w-0">
                   <span class="font-medium text-text truncate" title={itemDisplayLabel(item)}>{itemDisplayLabel(item)}</span>
@@ -2468,12 +2479,17 @@
                             class="px-2.5 py-1 rounded bg-surface-3 hover:bg-surface-4 text-text font-medium cursor-pointer">
                             Retry
                           </button>
-                          <button type="button" onclick={() => updateEntry(item, { error: '', errorStatus: 0, open: false, wholeItem: true })}
-                            class="px-2.5 py-1 rounded bg-surface-3 hover:bg-surface-4 text-text-muted hover:text-text cursor-pointer">
-                            Restore whole item
-                          </button>
+                          {#if !isPickerGone(entry)}
+                            <button type="button" onclick={() => updateEntry(item, { error: '', errorStatus: 0, open: false, wholeItem: true })}
+                              class="px-2.5 py-1 rounded bg-surface-3 hover:bg-surface-4 text-text-muted hover:text-text cursor-pointer">
+                              Restore whole item
+                            </button>
+                          {/if}
                         </span>
                       </div>
+                      {#if isPickerGone(entry)}
+                        <p class="text-xs text-text-muted">This Restore Point cannot restore {item.name}. Choose another Restore Point.</p>
+                      {/if}
                     {:else if !entry.contents}
                       <p class="text-xs text-text-muted">No contents loaded.</p>
                     {:else if emptyContents}
@@ -2517,7 +2533,13 @@
           <p class="text-xs text-danger font-medium">One or more items have 0 files selected. Please select at least one file or remove the item in Step 1.</p>
         {/if}
         {#if unitPendingList}
-          <p class="text-xs text-danger font-medium">Wait for the file list to load, retry it, or choose to restore the whole item.</p>
+          <p class="text-xs text-danger font-medium">
+            {#if unit.items.some(item => isPickerGone(picker.get(itemKey(item))))}
+              The backup of an item no longer exists. Choose another Restore Point.
+            {:else}
+              Wait for the file list to load, retry it, or choose to restore the whole item.
+            {/if}
+          </p>
         {/if}
 
         <!-- Preflight card per unit -->
@@ -2606,7 +2628,7 @@
         {/if}
       </button>
 
-      {#if isDeduplicated && restoreUnits.length === 1}
+      {#if isDeduplicated && restoreUnits.length === 1 && pointSupports(restoreUnits[0].point, 'mount', storageList, jobs)}
         <button type="button" onclick={() => doMount(restoreUnits[0])} disabled={mounting || isRestoreRunning || !!mountedSession}
           class="w-full sm:w-auto px-4 py-2.5 text-sm font-medium text-text bg-surface-3 hover:bg-surface-4 border border-border rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 cursor-pointer">
           {#if mounting}

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/docsmeta"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/fsstat"
@@ -423,10 +424,57 @@ func (s *Service) prepare(ctx context.Context, req Request) ([]Candidate, error)
 	if err != nil {
 		return nil, err
 	}
+	if err := s.checkDestination(ctx, req.RestorePoint); err != nil {
+		return nil, err
+	}
 	if len(candidates) == 0 {
 		return nil, ErrNoDatabaseDumps
 	}
 	return candidates, nil
+}
+
+// checkDestination refuses a Restore Point on a Destination without Restore
+// Drills. A Job or Destination that cannot be read is reported by the drill.
+func (s *Service) checkDestination(ctx context.Context, rp db.RestorePoint) error {
+	job, err := s.db.GetJobContext(ctx, rp.JobID)
+	if err != nil {
+		return nil //nolint:nilerr // the drill itself reports it
+	}
+	dest, err := s.db.GetStorageDestinationContext(ctx, db.EffectiveStorageDestID(rp, job))
+	if err != nil {
+		return nil //nolint:nilerr // the drill itself reports it
+	}
+	return dest.Check(destsupport.RestoreDrills)
+}
+
+// LatestRestorePoint returns the Restore Point that a drill of a Job tests: the
+// newest one on a Destination with Restore Drills. skipped names the Destination
+// that was passed over for it, when the newest point of all is on another. When
+// no Destination of the Job has Restore Drills, it returns the newest point, and
+// the drill refuses it with the reason.
+func LatestRestorePoint(ctx context.Context, database *db.DB, job db.Job) (rp db.RestorePoint, skipped string, err error) {
+	newest, err := database.GetLastRestorePoint(job.ID)
+	if err != nil {
+		return db.RestorePoint{}, "", err
+	}
+	drillable := func(rp db.RestorePoint) (name string, ok bool) {
+		dest, err := database.GetStorageDestinationContext(ctx, db.EffectiveStorageDestID(rp, job))
+		return dest.Name, err != nil || dest.Supports(destsupport.RestoreDrills) // the drill reports the error
+	}
+	name, ok := drillable(newest)
+	if ok {
+		return newest, "", nil
+	}
+	points, err := database.ListRestorePointsContext(ctx, job.ID)
+	if err != nil {
+		return db.RestorePoint{}, "", err
+	}
+	for _, point := range points {
+		if _, ok := drillable(point); ok {
+			return point, name, nil
+		}
+	}
+	return newest, "", nil
 }
 
 // begin admits the drill with the Runner and records it. The caller holds the

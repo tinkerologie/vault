@@ -522,6 +522,9 @@ func completeVolumeRoots(volumes []byte, steps [][]byte) ([]byte, error) {
 			stored := slices.IndexFunc(step, func(e VolumeManifestEntry) bool { return e.BackedUp && e.Source == entry.Source })
 			if stored >= 0 {
 				entry.RootMode, entry.RootUID, entry.RootGID = step[stored].RootMode, step[stored].RootUID, step[stored].RootGID
+				if entry.RootModTime.IsZero() {
+					entry.RootModTime = step[stored].RootModTime
+				}
 				entry.IsFile = step[stored].IsFile
 				completed = completed || entry.RootMode != 0 || entry.IsFile
 				break

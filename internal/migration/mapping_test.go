@@ -367,6 +367,18 @@ func TestReconstructProductionJobs_ConflictsAndUntouchedExistingRecords(t *testi
 		t.Fatal(err)
 	}
 
+	// A Destination that cannot store containers is refused before any change.
+	bareID, err := database.CreateStorageDestination(db.StorageDestination{Name: "Bare", Type: "nothing", Config: `{}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{
+		Schedules: []migration.ReconstructScheduleInput{{ScheduleKey: "main", ProductionJobName: "Bare job", DestinationID: bareID}},
+	})
+	if !errors.Is(err, migration.ErrInvalidInput) || !strings.Contains(err.Error(), "do not support being the Primary Destination") {
+		t.Fatalf("unsupported destination: %v", err)
+	}
+
 	// 1. Colliding Job name + Destination name must fail with ConflictError and leave existing records untouched.
 	_, err = svc.ReconstructProductionJobs(context.Background(), sess.ID, migration.ReconstructRequest{
 		Schedules: []migration.ReconstructScheduleInput{

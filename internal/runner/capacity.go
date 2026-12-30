@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/deststore"
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
@@ -16,7 +17,7 @@ import (
 // without holding up the whole sweep on a single pathological host.
 const capacityProbeTimeout = 60 * time.Second
 
-// probeCapacity runs GetCapacity on the given adapter and persists the
+// probeCapacity runs GetCapacity on the given connection and persists the
 // result. Failures are logged and stored in capacity_error but do NOT
 // change the health-check verdict — capacity is informational only.
 // Returns the persisted Capacity (or zero on failure) and any error.
@@ -24,10 +25,10 @@ const capacityProbeTimeout = 60 * time.Second
 // The probe is fire-and-forget from the daily-sweep caller's
 // perspective; we don't return an error that could mistakenly be
 // interpreted as a health-check failure.
-func (r *Runner) probeCapacity(parent context.Context, dest db.StorageDestination, adapter storage.Adapter) (storage.Capacity, error) {
+func (r *Runner) probeCapacity(parent context.Context, dest db.StorageDestination, conn deststore.Connection) (storage.Capacity, error) {
 	ctx, cancel := context.WithTimeout(parent, capacityProbeTimeout)
 	defer cancel()
-	cap, err := adapter.GetCapacity(ctx)
+	cap, err := conn.GetCapacity(ctx)
 	if err != nil {
 		log.Printf("runner: capacity probe failed for %q (id=%d): %v", dest.Name, dest.ID, err)
 		_ = r.db.UpdateStorageDestinationCapacity(dest.ID, db.CapacityRecord{}, err.Error())

@@ -277,7 +277,7 @@ func TestOpenDedupContext458_Errors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bogusID, err := d.CreateStorageDestination(db.StorageDestination{Name: "bogus", Type: "bogus", Config: `{}`, DedupEnabled: true})
+	bogusID, err := d.CreateStorageDestination(db.StorageDestination{Name: "bogus", Type: "local", Config: `{`, DedupEnabled: true})
 	if err != nil {
 		t.Fatal(err)
 	}

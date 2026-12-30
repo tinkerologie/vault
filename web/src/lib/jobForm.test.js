@@ -260,24 +260,30 @@ describe('classifyJobDestinations (#878)', () => {
   ]
 
   it('reports none selected when primary is unset and secondaries are empty', () => {
-    expect(classifyJobDestinations(0, [], storage)).toEqual({ hasSelected: false, hasClassic: false, allDedup: false })
-    expect(classifyJobDestinations(null, null, storage)).toEqual({ hasSelected: false, hasClassic: false, allDedup: false })
-    expect(classifyJobDestinations(999, [], storage)).toEqual({ hasSelected: false, hasClassic: false, allDedup: false })
+    expect(classifyJobDestinations(0, [], storage)).toEqual({ hasSelected: false, hasClassic: false, allDedup: false, hasPBS: false })
+    expect(classifyJobDestinations(null, null, storage)).toEqual({ hasSelected: false, hasClassic: false, allDedup: false, hasPBS: false })
+    expect(classifyJobDestinations(999, [], storage)).toEqual({ hasSelected: false, hasClassic: false, allDedup: false, hasPBS: false })
   })
 
   it('identifies classic-only destinations', () => {
-    expect(classifyJobDestinations(1, [], storage)).toEqual({ hasSelected: true, hasClassic: true, allDedup: false })
-    expect(classifyJobDestinations(1, [{ storage_dest_id: 3 }], storage)).toEqual({ hasSelected: true, hasClassic: true, allDedup: false })
+    expect(classifyJobDestinations(1, [], storage)).toEqual({ hasSelected: true, hasClassic: true, allDedup: false, hasPBS: false })
+    expect(classifyJobDestinations(1, [{ storage_dest_id: 3 }], storage)).toEqual({ hasSelected: true, hasClassic: true, allDedup: false, hasPBS: false })
   })
 
   it('identifies deduplicated-only destinations', () => {
-    expect(classifyJobDestinations(2, [], storage)).toEqual({ hasSelected: true, hasClassic: false, allDedup: true })
-    expect(classifyJobDestinations(2, [{ storage_dest_id: 4 }], storage)).toEqual({ hasSelected: true, hasClassic: false, allDedup: true })
+    expect(classifyJobDestinations(2, [], storage)).toEqual({ hasSelected: true, hasClassic: false, allDedup: true, hasPBS: false })
+    expect(classifyJobDestinations(2, [{ storage_dest_id: 4 }], storage)).toEqual({ hasSelected: true, hasClassic: false, allDedup: true, hasPBS: false })
+  })
+
+  it('keeps PBS apart from Classic Destinations (#1124)', () => {
+    const withPBS = [...storage, { id: 5, name: 'Backup Server', type: 'pbs', dedup_enabled: false }]
+    expect(classifyJobDestinations(5, [], withPBS)).toEqual({ hasSelected: true, hasClassic: false, allDedup: false, hasPBS: true })
+    expect(classifyJobDestinations(5, [{ storage_dest_id: 1 }], withPBS)).toEqual({ hasSelected: true, hasClassic: true, allDedup: false, hasPBS: true })
   })
 
   it('identifies mixed classic and deduplicated destinations regardless of primary role', () => {
-    expect(classifyJobDestinations(1, [{ storage_dest_id: 2 }], storage)).toEqual({ hasSelected: true, hasClassic: true, allDedup: false })
-    expect(classifyJobDestinations(2, [{ storage_dest_id: 3 }], storage)).toEqual({ hasSelected: true, hasClassic: true, allDedup: false })
+    expect(classifyJobDestinations(1, [{ storage_dest_id: 2 }], storage)).toEqual({ hasSelected: true, hasClassic: true, allDedup: false, hasPBS: false })
+    expect(classifyJobDestinations(2, [{ storage_dest_id: 3 }], storage)).toEqual({ hasSelected: true, hasClassic: true, allDedup: false, hasPBS: false })
   })
 
   it('tolerates string IDs, duplicate entries, and missing storage lists', () => {
@@ -285,8 +291,9 @@ describe('classifyJobDestinations (#878)', () => {
       hasSelected: true,
       hasClassic: false,
       allDedup: true,
+      hasPBS: false,
     })
-    expect(classifyJobDestinations(1, [], null)).toEqual({ hasSelected: false, hasClassic: false, allDedup: false })
+    expect(classifyJobDestinations(1, [], null)).toEqual({ hasSelected: false, hasClassic: false, allDedup: false, hasPBS: false })
   })
 })
 

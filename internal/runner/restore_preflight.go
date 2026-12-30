@@ -14,6 +14,8 @@ import (
 	"github.com/tinkerologie/vault/internal/crypto"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/deststore"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/docsmeta"
 	"github.com/tinkerologie/vault/internal/fsstat"
 	"github.com/tinkerologie/vault/internal/safepath"
@@ -105,27 +107,21 @@ func (r *Runner) PreflightRestore(ctx context.Context, job db.Job, rp db.Restore
 		add(PreflightCheck{ID: "reachable", Label: "Storage reachable", Status: "fail", Detail: "storage destination not found"})
 		return PreflightResult{OK: false, Checks: checks}
 	}
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
-	if err != nil {
-		add(PreflightCheck{ID: "reachable", Label: "Storage reachable", Status: "fail", Detail: err.Error()})
+	probe := r.checkStoredPoint
+	if isPBS(dest) {
+		probe = r.checkPBSPoint
+	}
+	stored, reachable := probe(ctx, dest, job, rp, opts)
+	for _, c := range stored {
+		add(c)
+	}
+	if !reachable {
 		return PreflightResult{OK: false, Checks: checks}
 	}
-	defer storage.CloseAdapter(adapter)
-
-	// A restore only reads, so list the root rather than call TestConnection:
-	// that proves write access, which a write-protected copy of the backups
-	// does not give (#1005), and can create files or folders.
-	if _, err := storage.ListContext(ctx, adapter, ""); err != nil {
-		add(PreflightCheck{ID: "reachable", Label: "Storage reachable", Status: "fail", Detail: "cannot read the storage: " + err.Error()})
-		return PreflightResult{OK: false, Checks: checks}
-	}
-	add(PreflightCheck{ID: "reachable", Label: "Storage reachable", Status: "ok", Detail: dest.Name})
-
-	add(checkRestorePointPresent(adapter, dest, rp))
-	add(r.checkRestorable(ctx, adapter, job, rp, opts))
 
 	requirement := estimateRestoreSize(rp, opts.Items)
 	stagingItems, staged, archiveSizes := preflightStagingNeeds(rp, opts)
+	archiveSizes = archiveSizes && !isPBS(dest) // PBS records the size of the files
 	requirement.archiveSizes = archiveSizes
 	staging := requirement
 	if staged && len(stagingItems) < len(opts.Items) {
@@ -168,6 +164,28 @@ func (r *Runner) PreflightRestore(ctx context.Context, job db.Job, rp db.Restore
 	}
 
 	return PreflightResult{OK: !blocked, Checks: checks}
+}
+
+// checkStoredPoint reports whether the Destination can be read, still has the
+// Restore Point, and can be decrypted. reachable is false when it cannot be read.
+func (r *Runner) checkStoredPoint(ctx context.Context, dest db.StorageDestination, job db.Job, rp db.RestorePoint, opts PreflightRestoreOptions) (checks []PreflightCheck, reachable bool) {
+	c := PreflightCheck{ID: "reachable", Label: "Storage reachable", Status: "fail"}
+	adapter, err := deststore.Open(dest, destsupport.Restore)
+	if err != nil {
+		c.Detail = err.Error()
+		return []PreflightCheck{c}, false
+	}
+	defer storage.CloseAdapter(adapter)
+
+	// A restore only reads, so list the root rather than call TestConnection:
+	// that proves write access, which a write-protected copy of the backups
+	// does not give (#1005), and can create files or folders.
+	if _, err := storage.ListContext(ctx, adapter, ""); err != nil {
+		c.Detail = "cannot read the storage: " + err.Error()
+		return []PreflightCheck{c}, false
+	}
+	c.Status, c.Detail = "ok", dest.Name
+	return []PreflightCheck{c, checkRestorePointPresent(adapter, dest, rp), r.checkRestorable(ctx, adapter, job, rp, opts)}, true
 }
 
 // checkRestorePointPresent confirms the backup's data still exists on storage.

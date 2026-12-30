@@ -75,6 +75,7 @@ nav:
       - "Storage: NFS": reference/storage-nfs.md
       - "Storage: WebDAV": reference/storage-webdav.md
       - "Storage: Google Drive": reference/storage-gdrive.md
+      - "Storage: Proxmox Backup Server": reference/storage-pbs.md
       - "Storage: S3": reference/storage-s3.md
       - "Storage: Local": reference/storage-local.md
   - Architecture: architecture.md

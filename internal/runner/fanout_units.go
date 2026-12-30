@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/docsmeta"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/flash"
@@ -113,7 +114,7 @@ func chooseCaptureStrategy(estimate int64, free uint64) (captureStrategy, int64)
 // streamingTarget returns the target a run streams into: the Primary, when
 // it is the Job's only Destination and it is Deduplicated (#957).
 func streamingTarget(job db.Job, healthy []*fanoutTarget) *fanoutTarget {
-	if len(job.SecondaryDestinations) == 0 && len(healthy) == 1 && healthy[0].dest.DedupEnabled {
+	if len(job.SecondaryDestinations) == 0 && len(healthy) == 1 && healthy[0].dest.Supports(destsupport.Streaming) {
 		return healthy[0]
 	}
 	return nil
@@ -449,6 +450,7 @@ func (p *fanoutRun) captureItem(ctx context.Context, item db.JobItem) (int, bool
 	itemCtx := ctx
 	if item.ItemType == "container" {
 		maps.Copy(backupItem.Settings, containerItemSettings(job, settings, p.globalExcludes, p.appdataPath, p.labelExclusions))
+		imageForPBS(p.healthy, backupItem.Settings)
 		if job.ContainerMode == "stop_all" {
 			backupItem.Settings["no_stop"] = true
 			itemCtx = p.stopAll.prepare(ctx, item.ItemName, backupItem.Settings)

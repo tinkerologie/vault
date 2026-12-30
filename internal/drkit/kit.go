@@ -12,6 +12,7 @@ package drkit
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/crypto"
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/destsupport"
 )
 
 // FormatVersion is the recovery-manifest.json schema version.
@@ -69,6 +71,9 @@ type Job struct {
 	SecondaryDestinations []string      `json:"secondary_destinations,omitempty"`
 	Items                 []Item        `json:"items"`
 	LatestRestorePoint    *RestorePoint `json:"latest_restore_point"`
+	// BackupsNotFound is true when the Job has Restore Points, but Vault found the
+	// backup of none of them the last time it looked.
+	BackupsNotFound bool `json:"backups_not_found,omitempty"`
 	// RestorePointDestinations names every Destination still holding the
 	// Job's Restore Points, including ones the Job no longer backs up to
 	// (#857), sorted by name.
@@ -191,17 +196,18 @@ func describeJob(ctx context.Context, database *db.DB, j db.Job, names map[int64
 	for _, it := range items {
 		job.Items = append(job.Items, Item{Name: it.ItemName, Type: it.ItemType})
 	}
-	rps, err := database.ListRestorePointsPage(ctx, j.ID, 1)
-	if err != nil {
+	newest, err := database.GetLastAvailableRestorePoint(ctx, j.ID)
+	switch {
+	case err == nil:
+		job.LatestRestorePoint = &RestorePoint{CreatedAt: newest.CreatedAt.UTC(), SizeBytes: newest.SizeBytes, BackupType: newest.BackupType, Destination: newest.StorageDestName}
+	case !errors.Is(err, sql.ErrNoRows):
 		return Job{}, fmt.Errorf("reading the newest restore point of job %d: %w", j.ID, err)
-	}
-	if len(rps) > 0 {
-		job.LatestRestorePoint = &RestorePoint{CreatedAt: rps[0].CreatedAt.UTC(), SizeBytes: rps[0].SizeBytes, BackupType: rps[0].BackupType, Destination: rps[0].StorageDestName}
 	}
 	held, err := database.CountJobRestorePointsByDestination(ctx, j.ID)
 	if err != nil {
 		return Job{}, fmt.Errorf("reading where the restore points of job %d are stored: %w", j.ID, err)
 	}
+	job.BackupsNotFound = job.LatestRestorePoint == nil && len(held) > 0
 	for destID := range held {
 		if name := names[destID]; name != "" {
 			job.RestorePointDestinations = append(job.RestorePointDestinations, name)
@@ -216,19 +222,71 @@ func recoverySteps(kit Kit) []string {
 		"Reinstall Unraid on the new or repaired server and install the Vault plugin from Community Applications.",
 		"Before starting Vault, copy your saved vault.key to " + ServerKeyPath + ". Deduplicated backups and stored credentials need the original key" +
 			keyHint(kit.Server) + ".",
-		"Open Vault, go to Disaster Recovery and choose Recover Vault. Connect one of the Destinations listed in this kit and restore the Vault database from it.",
-		"Re-enter any storage password or secret key Vault asks for. They are not in this kit: take them from your password manager.",
 	}
+	files, imports := kit.recoveryDestinations()
+	if files {
+		from := "one of the Destinations listed in this kit"
+		if len(imports) > 0 {
+			from = "a Destination that holds a copy of the Vault database"
+			if names := kit.databaseCopies(); len(names) > 0 {
+				from += " (" + strings.Join(names, ", ") + ")"
+			}
+		}
+		steps = append(steps, "Open Vault, go to Disaster Recovery and choose Recover Vault. Connect "+from+" and restore the Vault database from it.")
+	}
+	for _, d := range imports {
+		step := fmt.Sprintf("The Destination %q holds no copy of the Vault database. ", d.Name)
+		if files {
+			step += "When you cannot restore the database from another Destination, import the backups: open"
+		} else {
+			step += "Import its backups instead: open"
+		}
+		steps = append(steps, step+" Storage in Vault, click Add Storage, select Proxmox Backup Server and enter the details in this kit. Then click Import on its card and select the backups. "+
+			"A login other than the one before sees none of them until it has the role DatastoreReader on the datastore or namespace, and an API token needs that role for its user too. New backups need DatastorePowerUser. "+
+			"An imported Job is disabled and has no schedule: check it, set a schedule and enable it.")
+	}
+	steps = append(steps, "Re-enter any storage password or secret key Vault asks for. They are not in this kit: take them from your password manager.")
 	if kit.Server.BackupPassphraseConfigured {
 		steps = append(steps, "Enter your Backup Passphrase when Vault asks for it. It is not in this kit.")
+	}
+	for _, d := range kit.Destinations {
+		if key := stringDetail(d.Details, "encryption_key_fingerprint"); key != "" {
+			steps = append(steps, fmt.Sprintf("Import the PBS keyfile with the fingerprint %s in the Destination %q. Without it, nothing can be restored from there. The keyfile and its passphrase are not in this kit: use the copy that you keep outside the server.", key, d.Name))
+		}
 	}
 	if kit.hasAlertingSecrets() {
 		steps = append(steps, "Re-enter Notification Channel secrets and Dead Man's Switch push URLs marked "+SecretPlaceholder+" under Settings → Notifications and each Job's settings so alerting stays active.")
 	}
-	return append(steps,
-		"Check folder paths on Disaster Recovery and remap any that differ on the new server, then restore your Backup Items from their Restore Points.",
-		"Without a running Vault server, read backups straight from a Destination with the vault recover commands in this kit. Save the Destination's template from recovery-manifest.json (or the templates folder) as a file and replace each "+SecretPlaceholder+" with the real value first.",
-	)
+	steps = append(steps, "Check folder paths on Disaster Recovery and remap any that differ on the new server, then restore your Backup Items from their Restore Points.")
+	if !files {
+		return steps
+	}
+	return append(steps, "Without a running Vault server, read backups straight from a Destination with the vault recover commands in this kit. Save the Destination's template from recovery-manifest.json (or the templates folder) as a file and replace each "+SecretPlaceholder+" with the real value first.")
+}
+
+// recoveryDestinations reports whether a Destination in the kit can hold a copy
+// of the Vault database, which vault recover reads too, and returns the ones
+// whose backups a new Vault can only import. An empty kit gets the usual steps.
+func (k Kit) recoveryDestinations() (files bool, imports []Destination) {
+	for _, d := range k.Destinations {
+		switch {
+		case destsupport.Supports(d.Type, d.Deduplicated, destsupport.DatabaseBackup):
+			files = true
+		case destsupport.Supports(d.Type, d.Deduplicated, destsupport.Import):
+			imports = append(imports, d)
+		}
+	}
+	return files || len(imports) == 0, imports
+}
+
+// databaseCopies names the Destinations that get a copy of the Vault database.
+func (k Kit) databaseCopies() (names []string) {
+	for _, d := range k.Destinations {
+		if d.DatabaseBackup {
+			names = append(names, d.Name)
+		}
+	}
+	return names
 }
 
 func (k Kit) hasAlertingSecrets() bool {

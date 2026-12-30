@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/tinkerologie/vault/internal/credentials"
+	"github.com/tinkerologie/vault/internal/destsupport"
 )
 
 // Options tunes the middleware chain. Zero value = production defaults with
@@ -50,6 +51,13 @@ func NewAdapter(storageType, configJSON string) (Adapter, error) {
 // sit outermost so they record the logical outcome (including all retry
 // attempts) rather than each individual attempt.
 func NewAdapterWithOptions(storageType, configJSON string, opts Options) (Adapter, error) {
+	// A type that does not store files, such as a backup server, has its own
+	// client. No feature may reach it as file storage (ADR 0023).
+	if destsupport.Known(storageType) {
+		if err := destsupport.Check(storageType, false, destsupport.FileStorage); err != nil {
+			return nil, err
+		}
+	}
 	// Every adapter is built here, so a sealed value can never be sent to a
 	// server as if it were the password.
 	if credentials.IsLocked(configJSON) {

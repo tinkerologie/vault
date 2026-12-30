@@ -4,12 +4,14 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"strconv"
 	"strings"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/deststore"
 	"github.com/tinkerologie/vault/internal/drill"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/scheduler"
@@ -62,11 +64,12 @@ func (h *DrillHandler) StartJobDrill(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if _, err := h.db.GetJob(jobID); err != nil {
+	job, err := h.db.GetJob(jobID)
+	if err != nil {
 		respondLookupError(w, err, "job not found")
 		return
 	}
-	rp, err := h.db.GetLastRestorePoint(jobID)
+	rp, skipped, err := drill.LatestRestorePoint(r.Context(), h.db, job)
 	if errors.Is(err, db.ErrNotFound) || errors.Is(err, sql.ErrNoRows) {
 		respondError(w, http.StatusNotFound, "this Job has no Restore Points yet")
 		return
@@ -74,6 +77,10 @@ func (h *DrillHandler) StartJobDrill(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		respondInternalError(w, err)
 		return
+	}
+	if skipped != "" {
+		h.db.LogActivity("info", "restore", fmt.Sprintf("Restore Drill for %q tests the backup on another Destination: %q does not support Restore Drills", job.Name, skipped),
+			fmt.Sprintf(`{"job_id":%d}`, jobID))
 	}
 	h.start(w, r, jobID, rp)
 }
@@ -291,6 +298,9 @@ func (h *DrillHandler) UpdateJobDrillSchedule(w http.ResponseWriter, r *http.Req
 		respondError(w, http.StatusUnprocessableEntity, drill.ErrLegacyRestorePoint.Error())
 		return
 	}
+	if respondUnsupported(w, h.checkDrillSchedule(job, schedule)) {
+		return
+	}
 	if err := h.db.UpdateJobDrillSchedule(r.Context(), jobID, schedule); err != nil {
 		respondLookupError(w, err, "job not found")
 		return
@@ -304,6 +314,18 @@ func (h *DrillHandler) UpdateJobDrillSchedule(w http.ResponseWriter, r *http.Req
 		h.configChanged()
 	}
 	respondJSON(w, http.StatusOK, RecoveryDrillJob{JobID: job.ID, JobName: job.Name, Enabled: job.Enabled, DrillSchedule: schedule})
+}
+
+// checkDrillSchedule is Job Intake's check for this one field. A Destination
+// that cannot be read is left out.
+func (h *DrillHandler) checkDrillSchedule(job db.Job, schedule string) error {
+	var dests []db.StorageDestination
+	for _, id := range job.AllStorageDestIDs() {
+		if dest, err := h.db.GetStorageDestination(id); err == nil {
+			dests = append(dests, dest)
+		}
+	}
+	return deststore.CheckOptions(db.Job{DrillSchedule: schedule}, dests)
 }
 
 // respondLookupError answers a failed lookup: 404 for a missing row.

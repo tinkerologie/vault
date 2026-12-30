@@ -142,6 +142,9 @@ type VolumeManifestEntry struct {
 	RootMode uint32 `json:"root_mode,omitempty"`
 	RootUID  int    `json:"root_uid,omitempty"`
 	RootGID  int    `json:"root_gid,omitempty"`
+	// RootModTime is zero in backups from before it was recorded. A volume that
+	// was left out as unchanged has it too, because it can change alone.
+	RootModTime time.Time `json:"root_mod_time,omitzero"`
 }
 
 // LeftOut reports whether the backup skipped the mount on purpose, rather than
@@ -1389,23 +1392,17 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 		// opted into Digest-Only Container Backups (#665, ADR 0018).
 		digestOnly, _ := item.Settings[SettingContainerImageDigestOnly].(bool)
 		var capturedDigestOnly bool
+		var imageTag string
+		if inspect.Config != nil {
+			imageTag = inspect.Config.Image
+		}
 		if digestOnly {
-			var imageTag string
-			if inspect.Config != nil {
-				imageTag = inspect.Config.Image
-			}
 			digestRef, fallbackReason := resolveRunningImageDigest(ctx, h.cli, imageTag, inspect.Image)
 			if digestRef != "" {
 				progress(item.Name, 40, "recording image digest")
-				ref := ContainerImageRef{
-					Version:     ContainerImageRefVersion,
-					Disposition: ImageDispositionDigest,
-					Image:       imageTag,
-					Digest:      digestRef,
-				}
-				refBytes, mErr := json.MarshalIndent(ref, "", "  ")
+				refBytes, mErr := newContainerImageRef(imageTag, digestRef)
 				if mErr != nil {
-					return fmt.Errorf("marshalling %s: %w", ContainerImageRefFile, mErr)
+					return mErr
 				}
 				refPath := filepath.Join(destDir, ContainerImageRefFile)
 				if wErr := os.WriteFile(refPath, refBytes, 0600); wErr != nil {
@@ -1437,6 +1434,15 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 			}
 		} else {
 			setMeta(MetaContainerImageFormat, ImageFormatArchive)
+			if refToo, _ := item.Settings[SettingContainerImageRefToo].(bool); refToo {
+				if digestRef, _ := resolveRunningImageDigest(ctx, h.cli, imageTag, inspect.Image); digestRef != "" {
+					refBytes, err := newContainerImageRef(imageTag, digestRef)
+					if err != nil {
+						return err
+					}
+					setMeta(MetaContainerImageRef, refBytes)
+				}
+			}
 		}
 
 		if !capturedDigestOnly {
@@ -1656,6 +1662,9 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 				if !changed {
 					entry.BackedUp = false
 					entry.SkipReason = SkipReasonUnchanged
+					if srcInfo.IsDir() {
+						entry.RootModTime = srcInfo.ModTime().UTC()
+					}
 					manifest = append(manifest, entry)
 					volLinks.record(result, mount.Destination)
 					continue
@@ -1672,6 +1681,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 			if srcInfo.IsDir() {
 				entry.RootMode = recordedMode(srcInfo)
 				entry.RootUID, entry.RootGID = fileOwner(srcInfo)
+				entry.RootModTime = srcInfo.ModTime().UTC()
 				volExclusions := mapExclusionsToVolume(exclusions, mount.Destination)
 
 				// Replace the volume's SQLite databases with verified
@@ -1698,6 +1708,7 @@ func (h *ContainerHandler) Backup(ctx context.Context, item BackupItem, destDir 
 					volSkipped[i] = filepath.Join(mount.Source, volSkipped[i])
 				}
 				recordSkippedFiles(result, volSkipped)
+				recordSpecialFiles(volCtx, result, mount.Source)
 
 				if len(volExclusions) > 0 {
 					entry.ExcludedPaths = volExclusions
@@ -2307,6 +2318,7 @@ func (h *ContainerHandler) Restore(ctx context.Context, item BackupItem, sourceD
 				return fmt.Errorf("restoring volume %s: %w", targetPath, err)
 			}
 			applyVolumeRootMeta(targetPath, savedEntry.RootMode, savedEntry.RootUID, savedEntry.RootGID)
+			applyModTimeFromTime(targetPath, savedEntry.RootModTime)
 			if len(volIncludes) == 0 {
 				inspect.restored.add(mount.Destination)
 			}
@@ -4415,6 +4427,7 @@ func tarDirectoryReporting(ctx context.Context, srcDir, destPath string, exclusi
 		// Skip special file types that tar cannot archive (sockets, devices, pipes).
 		if info.Mode()&(os.ModeSocket|os.ModeCharDevice|os.ModeDevice|os.ModeNamedPipe) != 0 {
 			log.Printf("engine: skipping special file %s (mode %s)", rel, info.Mode().String())
+			itemProgressFrom(ctx).addSpecial(rel)
 			return nil
 		}
 
@@ -4548,6 +4561,7 @@ func tarDirectoryFilteredReporting(ctx context.Context, srcDir, destPath string,
 		// Skip special file types that tar cannot archive (sockets, devices, pipes).
 		if info.Mode()&(os.ModeSocket|os.ModeCharDevice|os.ModeDevice|os.ModeNamedPipe) != 0 {
 			log.Printf("engine: skipping special file %s (mode %s)", rel, info.Mode().String())
+			itemProgressFrom(ctx).addSpecial(rel)
 			return nil
 		}
 

@@ -19,6 +19,7 @@ func TestStorageDestinationIsOffsiteDefaultsByBackend(t *testing.T) {
 		{"s3", nil, true},
 		{"sftp", nil, true},
 		{"webdav", nil, true},
+		{"pbs", nil, true},
 		{"smb", nil, true},
 		{"nfs", nil, true},
 		{"unknown", nil, false},

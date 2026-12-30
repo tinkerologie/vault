@@ -42,9 +42,7 @@ func WrapThrottled(adapter Adapter, mbps int) Adapter {
 	if mbps <= 0 || adapter == nil {
 		return adapter
 	}
-	bytesPerSec := float64(mbps) * 1_000_000 / 8
-	limiter := rate.NewLimiter(rate.Limit(bytesPerSec), int(bytesPerSec))
-	return &throttledAdapter{inner: adapter, limiter: limiter}
+	return &throttledAdapter{inner: adapter, limiter: newLimiter(mbps)}
 }
 
 // WrapThrottledWriteOnly caps only writes, leaving reads (restores,
@@ -54,9 +52,13 @@ func WrapThrottledWriteOnly(adapter Adapter, mbps int) Adapter {
 	if mbps <= 0 || adapter == nil {
 		return adapter
 	}
+	return &throttledAdapter{inner: adapter, limiter: newLimiter(mbps), writeOnly: true}
+}
+
+// newLimiter allows mbps megabits per second, with a burst of one second.
+func newLimiter(mbps int) *rate.Limiter {
 	bytesPerSec := float64(mbps) * 1_000_000 / 8
-	limiter := rate.NewLimiter(rate.Limit(bytesPerSec), int(bytesPerSec))
-	return &throttledAdapter{inner: adapter, limiter: limiter, writeOnly: true}
+	return rate.NewLimiter(rate.Limit(bytesPerSec), int(bytesPerSec))
 }
 
 func (t *throttledAdapter) Write(p string, reader io.Reader) error {
@@ -154,11 +156,11 @@ func waitPaced(ctx context.Context, lim *rate.Limiter, n int) error {
 		return nil
 	}
 	ctx = normalizeContext(ctx)
-	burst := lim.Burst()
-	if burst < 1 {
-		return nil
-	}
 	for n > 0 {
+		burst := lim.Burst()
+		if burst < 1 {
+			return nil
+		}
 		c := min(n, burst)
 		// WaitN blocks until enough tokens accumulate. Burst capacity
 		// equals one second of bytes so the very first read after a
@@ -168,11 +170,47 @@ func waitPaced(ctx context.Context, lim *rate.Limiter, n int) error {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
 			}
+			if c > lim.Burst() {
+				continue // the adaptive limit was lowered meanwhile
+			}
+			// The limiter does not wait when the deadline comes first.
+			if _, limited := ctx.Deadline(); limited {
+				return context.DeadlineExceeded
+			}
 			return err
 		}
 		n -= c
 	}
 	return nil
+}
+
+// Throttle is the bandwidth limit of one Destination for a client that is no
+// Adapter, such as the one for Proxmox Backup Server. Like the adapters of
+// network storage it has the fixed limit of the Destination and the adaptive
+// limit of the whole daemon, and it counts uploads for the adaptive one.
+type Throttle struct{ limiter *rate.Limiter }
+
+// NewThrottle returns a Throttle. Without a positive mbps, only the adaptive
+// limit applies.
+func NewThrottle(mbps int) *Throttle {
+	if mbps <= 0 {
+		return &Throttle{}
+	}
+	return &Throttle{limiter: newLimiter(mbps)}
+}
+
+// Rate is the fixed limit in bytes per second, or 0 without one.
+func (t *Throttle) Rate() float64 {
+	if t.limiter == nil {
+		return 0
+	}
+	return float64(t.limiter.Limit())
+}
+
+// WaitN returns when n more bytes may move, or with the error of ctx. Callers
+// that run at the same time share the limit.
+func (t *Throttle) WaitN(ctx context.Context, n int, upload bool) error {
+	return throttleChunk(ctx, n, t.limiter, true, upload)
 }
 
 func (tr *throttledReader) Read(p []byte) (int, error) {

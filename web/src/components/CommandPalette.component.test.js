@@ -132,6 +132,20 @@ describe('CommandPalette', () => {
     expect(api.getRestorePoints.mock.calls).toEqual([[2]])
   })
 
+  it('names the newest backup that can be restored, or says that none was found (#1128)', async () => {
+    const gone = { created_at: '2026-11-25T15:16:00Z', unavailable_reason: 'not found' }
+    api.getRestorePoints.mockResolvedValueOnce([gone, { created_at: '2025-03-02T15:16:00Z' }])
+    const view = await open()
+    const point = () => options().find((o) => o.textContent.includes('Restore: ')).textContent
+    expect(point()).toContain('2025')
+    api.listJobs.mockResolvedValueOnce([{ id: 3, name: 'Lost' }])
+    api.getRestorePoints.mockResolvedValueOnce([gone])
+    await view.rerender({ show: false })
+    await view.rerender({ show: true })
+    await flush()
+    expect(point()).toContain('backup not found')
+  })
+
   // #1066: a stray Enter on "Run Job" must not start a backup.
   describe('Run Job', () => {
     const pick = async () => {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -160,5 +161,59 @@ func TestThrottled_GetCapacityPassthrough(t *testing.T) {
 	}
 	if got != want {
 		t.Errorf("Capacity mutated by throttle:\n got:  %+v\n want: %+v", got, want)
+	}
+}
+
+func TestThrottleForOtherClients(t *testing.T) {
+	SetAutoThrottleLimit(0)
+	t.Cleanup(func() { SetAutoThrottleLimit(0) })
+	if NewThrottle(0).Rate() != 0 || NewThrottle(-1).Rate() != 0 || NewThrottle(8).Rate() != 1_000_000 {
+		t.Error("Rate")
+	}
+	// The fixed limit is shared by all callers: 1.5 MB at 1 MB/s with a burst of
+	// one second.
+	fixed, counted := NewThrottle(8), AutoThrottleUploadedBytes()
+	start := time.Now()
+	var wg sync.WaitGroup
+	for i := range 3 {
+		wg.Go(func() {
+			for range 5 {
+				if err := fixed.WaitN(t.Context(), 100_000, i > 0); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if took := time.Since(start); took < 450*time.Millisecond {
+		t.Errorf("1.5 MB took %s", took)
+	}
+	if n := AutoThrottleUploadedBytes() - counted; n != 1_000_000 {
+		t.Errorf("%d bytes counted as uploads, want only those of the two uploads", n)
+	}
+
+	// A client without a fixed limit follows the adaptive one, also when it
+	// changes while the client is open.
+	open := NewThrottle(0)
+	SetAutoThrottleLimit(1_000_000)
+	start = time.Now()
+	if err := open.WaitN(t.Context(), 1_300_000, false); err != nil {
+		t.Error(err)
+	}
+	if took := time.Since(start); took < 250*time.Millisecond {
+		t.Errorf("the adaptive limit did not apply: %s", took)
+	}
+
+	// Neither a deadline nor a lower limit shows an error of the limiter.
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if err := open.WaitN(ctx, 5_000_000, true); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("error = %v, want the deadline", err)
+	}
+	SetAutoThrottleLimit(4_000_000)
+	lowered := time.AfterFunc(20*time.Millisecond, func() { SetAutoThrottleLimit(3_000_000) })
+	defer lowered.Stop()
+	if err := open.WaitN(t.Context(), 9_000_000, true); err != nil {
+		t.Errorf("after a lower limit: %v", err)
 	}
 }

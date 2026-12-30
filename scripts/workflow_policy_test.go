@@ -176,6 +176,7 @@ func TestEveryBuildUsesTheGoVersionInGoMod(t *testing.T) {
 	for file, want := range map[string]string{
 		"Dockerfile":               "FROM golang:" + version[1] + "-alpine",
 		"third_party/dnssd/go.mod": "\ngo " + version[1] + "\n",
+		"third_party/pxar/go.mod":  "\ngo " + version[1] + "\n",
 	} {
 		if !strings.Contains(readRepoFile(t, file), want) {
 			t.Errorf("%s must contain %q", file, want)

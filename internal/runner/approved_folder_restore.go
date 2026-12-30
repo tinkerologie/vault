@@ -10,6 +10,7 @@ import (
 
 	"github.com/tinkerologie/vault/internal/contents"
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/docsmeta"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/flash"
@@ -84,7 +85,9 @@ func (work FolderRestoreWork) restore(ctx context.Context, r *Runner, approved *
 			return ErrReviewedRestoreChanged
 		}
 		start, end := i*40/len(plan.Steps), (i+1)*40/len(plan.Steps)
-		if err := r.stageRestorePointItemFrom(ctx, plan.Job, plan.Destination, step.Point, plan.Item.ItemName, dir, passphrase, start, end, reporter, step.Objects); err != nil {
+		reporter.ItemType = plan.Item.ItemType
+		err = r.stageRestorePointItemFrom(ctx, plan.Job, plan.Destination, step.Point, plan.Item.ItemName, dir, passphrase, start, end, reporter, step.Objects)
+		if err != nil {
 			return approvedRestoreStorageError(ctx, err)
 		}
 		if err := engine.ValidateStagedFolder(ctx, dir, work.Target.Resolved); err != nil {
@@ -153,6 +156,11 @@ func (r *Runner) checkApprovedFlashTarget(plan ApprovedRestorePlan, work FolderR
 	_, isFlash, err := r.FlashRestorePoint(plan.Point, plan.Item.ItemName, "folder")
 	if err != nil {
 		return err
+	}
+	if plan.Point.ImportedFromPBS() {
+		if err := engine.CheckOtherServerFolderTarget(work.Target.Resolved); err != nil {
+			return err
+		}
 	}
 	if !isFlash && !work.Flash {
 		return flash.CheckBootRootTarget(work.Target.Resolved)
@@ -248,7 +256,7 @@ func (p *preparedFolderChunks) get(id dedup.ID) ([]byte, error) {
 }
 
 func (r *Runner) stageApprovedFolderChunks(ctx context.Context, plan ApprovedRestorePlan, target string, manifestID dedup.ID, stage, passphrase string) (*preparedFolderChunks, error) {
-	adapter, err := newRunAdapter(ctx, plan.Destination)
+	adapter, err := newRunAdapter(ctx, plan.Destination, destsupport.Restore)
 	if err != nil {
 		return nil, approvedRestoreStorageError(ctx, err)
 	}

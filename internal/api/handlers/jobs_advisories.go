@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/deststore"
 	"github.com/tinkerologie/vault/internal/flash"
 	"github.com/tinkerologie/vault/internal/runner"
 )
@@ -66,6 +67,10 @@ func formerDestinationAdvisories(database *db.DB, job db.Job) []JobAdvisory {
 		if slices.Contains(current, rd.StorageDestID) {
 			continue
 		}
+		note := fate
+		if dest, err := database.GetStorageDestination(rd.StorageDestID); err == nil && deststore.ServerManagesRetention(dest) {
+			note = "Vault can still restore from them. Proxmox Backup Server manages the retention there, so Vault deletes none of them."
+		}
 		name := rd.StorageDestName
 		if name == "" {
 			name = fmt.Sprintf("Destination %d", rd.StorageDestID)
@@ -77,7 +82,7 @@ func formerDestinationAdvisories(database *db.DB, job db.Job) []JobAdvisory {
 		out = append(out, JobAdvisory{
 			Code:     advisoryRestorePointsOnFormerDestination,
 			Severity: "warning",
-			Message:  fmt.Sprintf("%s still stored on %s, which this Job no longer backs up to. %s", what, name, fate),
+			Message:  fmt.Sprintf("%s still stored on %s, which this Job no longer backs up to. %s", what, name, note),
 		})
 	}
 	return out
@@ -120,7 +125,7 @@ func JobAdvisories(database *db.DB, job db.Job, items []db.JobItem) []JobAdvisor
 		if err != nil {
 			continue
 		}
-		if flash.UnencryptedDestination(job, dest, items) {
+		if !deststore.HasKeyfile(dest) && flash.UnencryptedDestination(job, dest, items) {
 			unencrypted = true
 			break
 		}
@@ -132,8 +137,8 @@ func JobAdvisories(database *db.DB, job db.Job, items []db.JobItem) []JobAdvisor
 		Code:     AdvisoryFlashUnencrypted,
 		Severity: "warning",
 		Message: "This Job backs up the Flash Drive to a Destination without encryption. /boot/config holds server secrets " +
-			"(licence key, passwords, WireGuard keys, vault.key). Turn on age encryption or use a Deduplicated Destination, " +
-			"unless this Destination is already encrypted or kept offline.",
+			"(licence key, passwords, WireGuard keys, vault.key). Encrypt the Job, or use a Destination that encrypts what it stores, " +
+			"such as a Deduplicated Destination, unless this Destination is already encrypted or kept offline.",
 	})
 }
 

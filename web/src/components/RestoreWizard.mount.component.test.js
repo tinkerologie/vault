@@ -27,11 +27,15 @@ const POINT = {
   metadata: JSON.stringify({ item_types: { docs: 'folder' }, item_sizes: { docs: 1024 }, item_manifests: { docs: 'ab'.repeat(32) } }),
 }
 
-async function mount() {
-  render(RestoreWizard, { jobs: [{ id: 1, name: 'Test Job', encryption: 'none', items: [DOCS], historical_items: [] }], initialJobId: 1 })
+async function choosePoint() {
+  render(RestoreWizard, { jobs: [{ id: 1, name: 'Test Job', storage_dest_id: 4, encryption: 'none', items: [DOCS], historical_items: [] }], initialJobId: 1 })
   await fireEvent.click(await screen.findByRole('button', { name: /^Next/ }))
   const points = await screen.findAllByRole('button', { pressed: false })
   await fireEvent.click(points.find((b) => b.getAttribute('aria-describedby')?.includes('-rp-7')))
+}
+
+async function mount() {
+  await choosePoint()
   await fireEvent.click(await screen.findByRole('button', { name: 'Mount as Filesystem' }))
 }
 
@@ -56,5 +60,44 @@ describe('RestoreWizard mount', () => {
     await mount()
     expect(await screen.findByText('Backup mounted read-only')).toBeTruthy()
     expect(screen.queryByTestId('mount-warning')).toBeNull()
+  })
+})
+
+describe('RestoreWizard with a Proxmox Backup Server Destination', () => {
+  const pbs = (browse) => api.listStorage.mockResolvedValueOnce([{ id: 4, name: 'Backup Server', type: 'pbs', supports: { restore: true, browse, mount: false } }])
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    api.getRestorePoints.mockResolvedValue([POINT])
+  })
+
+  it('offers the whole folder only when Vault cannot browse it', async () => {
+    pbs(false)
+    await choosePoint()
+    expect(await screen.findByText('Restored in full')).toBeTruthy()
+    expect(screen.queryByText('Click to browse contents')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Mount as Filesystem' })).toBeNull()
+  })
+
+  it('does not offer the whole item when the snapshot is gone', async () => {
+    pbs(true)
+    const text = 'The snapshot no longer exists on Proxmox Backup Server.'
+    api.getRestorePointContents.mockRejectedValue(Object.assign(new Error(text), { status: 410 }))
+    await choosePoint()
+    await fireEvent.click(await screen.findByText('Click to browse contents'))
+    expect(await screen.findByText(`Could not load the file list: ${text}`)).toBeTruthy()
+    expect(screen.getByText('This Restore Point cannot restore docs. Choose another Restore Point.')).toBeTruthy()
+    expect(screen.getByText('The backup of an item no longer exists. Choose another Restore Point.')).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Restore whole item' })).toBeNull()
+  })
+
+  it('offers the whole item when only the list failed', async () => {
+    pbs(true)
+    api.getRestorePointContents.mockRejectedValue(Object.assign(new Error('timed out'), { status: 503 }))
+    await choosePoint()
+    await fireEvent.click(await screen.findByText('Click to browse contents'))
+    expect(await screen.findByRole('button', { name: 'Restore whole item' })).toBeTruthy()
+    expect(screen.getByText(/or choose to restore the whole item/)).toBeTruthy()
   })
 })

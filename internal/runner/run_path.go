@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/deststore"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/storage"
 )
 
@@ -35,7 +37,7 @@ func uniqueRunPath(dest db.StorageDestination, basePath string, runID int64) str
 	// Unique without asking the destination anything: run IDs are unique.
 	fallback := fmt.Sprintf("%s-r%d", basePath, runID)
 
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.FileStorage)
 	if err != nil {
 		log.Printf("runner: cannot check %s for an existing run folder: %v (using %s)", dest.Name, err, fallback)
 		return fallback

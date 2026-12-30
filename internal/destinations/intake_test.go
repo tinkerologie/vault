@@ -107,7 +107,7 @@ func TestSavedChangeRunsEachEffectOnce(t *testing.T) {
 	if got := e.take(); !slices.Equal(got, want) {
 		t.Errorf("effects of Create = %v, want %v", got, want)
 	}
-	if _, err := i.Update(dest.ID, Change{Name: new("renamed")}); err != nil {
+	if _, _, err := i.Update(dest.ID, Change{Name: new("renamed")}); err != nil {
 		t.Fatal(err)
 	}
 	if got := e.take(); !slices.Equal(got, want) {
@@ -147,6 +147,8 @@ func TestCreateRefusesInvalidInput(t *testing.T) {
 		{"blank name", db.StorageDestination{Name: "  ", Type: "local", Config: good}, "name", "name is required"},
 		{"blank type", db.StorageDestination{Name: "n", Type: " ", Config: good}, "type", "type is required"},
 		{"unknown type", db.StorageDestination{Name: "n", Type: "bogus", Config: "{}"}, "config", "bogus"},
+		{"deduplication on an unknown type", db.StorageDestination{Name: "n", Type: "bogus", Config: "{}", DedupEnabled: true}, "dedup_enabled", "do not support deduplication"},
+		{"database backup on an unknown type", db.StorageDestination{Name: "n", Type: "bogus", Config: "{}", BackupDatabaseEnabled: true}, "backup_database_enabled", "do not support Database Backups"},
 		{"malformed config", db.StorageDestination{Name: "n", Type: "local", Config: "{"}, "config", "parse local config"},
 		{
 			"staging beside a remote", db.StorageDestination{Name: "n", Type: "s3", Config: `{"bucket":"b","region":"r","access_key":"k","secret_key":"s"}`, StageBesideDestination: true},
@@ -184,7 +186,7 @@ func TestDuplicateNameIsAUniqueViolation(t *testing.T) {
 	if _, err := i.Create(local(t, " nas ")); !db.IsUniqueViolation(err) {
 		t.Errorf("Create = %v, want a unique violation", err)
 	}
-	if _, err := i.Update(other.ID, Change{Name: new("nas")}); !db.IsUniqueViolation(err) {
+	if _, _, err := i.Update(other.ID, Change{Name: new("nas")}); !db.IsUniqueViolation(err) {
 		t.Errorf("Update = %v, want a unique violation", err)
 	}
 	if got := e.take(); len(got) != 0 {
@@ -195,7 +197,7 @@ func TestDuplicateNameIsAUniqueViolation(t *testing.T) {
 func TestUpdateKeepsOmittedFields(t *testing.T) {
 	i, _, _ := newIntake(t)
 	dest := create(t, i, local(t, "nas"))
-	full, err := i.Update(dest.ID, Change{
+	full, _, err := i.Update(dest.ID, Change{
 		Name: new(" renamed "), Type: new(" local "), DedupEnabled: new(false),
 		BackupDatabaseEnabled: new(true), StageBesideDestination: new(true), HealthCheckOnDemand: new(true),
 		CountsAsOffsite: &OffsiteOverride{Value: new(true)},
@@ -211,13 +213,13 @@ func TestUpdateKeepsOmittedFields(t *testing.T) {
 		}
 	}
 	check(full)
-	same, err := i.Update(dest.ID, Change{})
+	same, _, err := i.Update(dest.ID, Change{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	check(same)
 
-	cleared, err := i.Update(dest.ID, Change{CountsAsOffsite: &OffsiteOverride{}})
+	cleared, _, err := i.Update(dest.ID, Change{CountsAsOffsite: &OffsiteOverride{}})
 	if err != nil || cleared.CountsAsOffsite != nil {
 		t.Errorf("cleared offsite override = %v (err %v), want nil", cleared.CountsAsOffsite, err)
 	}
@@ -247,7 +249,7 @@ func TestUpdateRefusesInvalidInput(t *testing.T) {
 			id := seed(t, d, tt.dest)
 			// A valid field beside the refused one is not saved either.
 			tt.change.HealthCheckOnDemand = new(true)
-			_, err := i.Update(id, tt.change)
+			_, _, err := i.Update(id, tt.change)
 			wantInvalid(t, err, tt.field, tt.message)
 			got, err := d.GetStorageDestination(id)
 			if err != nil || got.Name != tt.dest.Name || got.Type != tt.dest.Type || got.Config != tt.dest.Config || got.HealthCheckOnDemand {
@@ -265,7 +267,7 @@ func TestReadOnlyLegacyDestinationTakesNoChange(t *testing.T) {
 	dest := local(t, "Imported AppData")
 	dest.ReadOnly, dest.MigrationSource = true, "appdata.backup"
 	id := seed(t, d, dest)
-	if _, err := i.Update(id, Change{Name: new("renamed")}); !errors.Is(err, ErrReadOnlyLegacy) {
+	if _, _, err := i.Update(id, Change{Name: new("renamed")}); !errors.Is(err, ErrReadOnlyLegacy) {
 		t.Errorf("Update = %v, want ErrReadOnlyLegacy", err)
 	}
 	if err := i.CheckEditable(id); !errors.Is(err, ErrReadOnlyLegacy) {
@@ -282,7 +284,7 @@ func TestMissingDestination(t *testing.T) {
 		t.Errorf("CheckEditable on a saved destination = %v", err)
 	}
 	e.take()
-	if _, err := i.Update(999, Change{}); !errors.Is(err, ErrNotFound) {
+	if _, _, err := i.Update(999, Change{}); !errors.Is(err, ErrNotFound) {
 		t.Errorf("Update = %v, want ErrNotFound", err)
 	}
 	_ = d.Close()
@@ -304,7 +306,7 @@ func TestFailedWriteRunsNoEffects(t *testing.T) {
 		}
 	}
 	_, createErr := i.Create(local(t, "other"))
-	_, updateErr := i.Update(dest.ID, Change{Name: new("renamed")})
+	_, _, updateErr := i.Update(dest.ID, Change{Name: new("renamed")})
 	for _, err := range []error{createErr, updateErr} {
 		if err == nil || !strings.Contains(err.Error(), "disk fault") {
 			t.Errorf("error = %v, want the write failure", err)
@@ -334,7 +336,7 @@ func TestDeduplicatedDestinationsDoNotShareALocation(t *testing.T) {
 	if _, err := i.Create(clash); !errors.Is(err, runner.ErrDedupLocationShared) || !strings.Contains(err.Error(), "first") {
 		t.Errorf("Create = %v, want a refusal that names the other destination", err)
 	}
-	if _, err := i.Update(saved.ID, Change{Config: &first.Config}); !errors.Is(err, runner.ErrDedupLocationShared) {
+	if _, _, err := i.Update(saved.ID, Change{Config: &first.Config}); !errors.Is(err, runner.ErrDedupLocationShared) {
 		t.Errorf("Update = %v, want ErrDedupLocationShared", err)
 	}
 	if got := e.take(); len(got) != 0 {
@@ -346,7 +348,7 @@ func TestDeduplicatedDestinationsDoNotShareALocation(t *testing.T) {
 	// A pair saved before the check existed can still be edited in place.
 	clash.Name, clash.DedupEnabled = "old pair", true
 	id := seed(t, d, clash)
-	if _, err := i.Update(id, Change{Name: new("old pair 2"), Config: &clash.Config}); err != nil {
+	if _, _, err := i.Update(id, Change{Name: new("old pair 2"), Config: &clash.Config}); err != nil {
 		t.Errorf("Update without a move = %v, want it saved", err)
 	}
 }
@@ -357,7 +359,7 @@ func TestMaskedSecretStaysWithItsServer(t *testing.T) {
 	config := func(host, share, password string) *string {
 		return new(`{"host":"` + host + `","share":"` + share + `","user":"u","password":"` + password + `"}`)
 	}
-	_, err := i.Update(id, Change{Config: config("evil.example", "b", credentials.RedactionMarker)})
+	_, _, err := i.Update(id, Change{Config: config("evil.example", "b", credentials.RedactionMarker)})
 	wantInvalid(t, err, "config", "re-enter")
 	if !errors.Is(err, credentials.ErrSecretRetarget) {
 		t.Errorf("error = %v, want it to wrap ErrSecretRetarget", err)
@@ -365,11 +367,11 @@ func TestMaskedSecretStaysWithItsServer(t *testing.T) {
 	if got, _ := d.GetStorageDestination(id); !strings.Contains(got.Config, "nas.lan") {
 		t.Errorf("refused edit saved: %s", got.Config)
 	}
-	saved, err := i.Update(id, Change{Config: config("nas.lan", "c", credentials.RedactionMarker)})
+	saved, _, err := i.Update(id, Change{Config: config("nas.lan", "c", credentials.RedactionMarker)})
 	if err != nil || !strings.Contains(saved.Config, "stored-pass") || !strings.Contains(saved.Config, `"share":"c"`) {
 		t.Errorf("edit on the same server = %s (err %v), want the new share and the stored secret", saved.Config, err)
 	}
-	if _, err := i.Update(id, Change{Config: config("new.lan", "b", "typed-pass")}); err != nil {
+	if _, _, err := i.Update(id, Change{Config: config("new.lan", "b", "typed-pass")}); err != nil {
 		t.Errorf("retyped secret on a new server: %v", err)
 	}
 }
@@ -392,12 +394,12 @@ func TestLockedCredentialsAreKept(t *testing.T) {
 				t.Fatalf("premise: config %s (err %v)", before.Config, err)
 			}
 			masked := credentials.Mask(before.Config)
-			if _, err := i.Update(id, Change{Name: new("renamed"), Config: &masked}); err != nil {
+			if _, _, err := i.Update(id, Change{Name: new("renamed"), Config: &masked}); err != nil {
 				t.Fatalf("locked edit: %v", err)
 			}
 			if tt.moveFrom != "" {
 				moved := strings.Replace(masked, tt.moveFrom, tt.moveTo, 1)
-				_, err := i.Update(id, Change{Config: &moved})
+				_, _, err := i.Update(id, Change{Config: &moved})
 				wantInvalid(t, err, "config", "re-enter")
 			}
 			d.SetCredentialKey(key)
@@ -418,7 +420,7 @@ func TestSwitchToOnDemandClearsTheStaleHealthFailure(t *testing.T) {
 	if err := d.OpenBreaker(dest.ID, 3); err != nil {
 		t.Fatal(err)
 	}
-	saved, err := i.Update(dest.ID, Change{HealthCheckOnDemand: new(true)})
+	saved, _, err := i.Update(dest.ID, Change{HealthCheckOnDemand: new(true)})
 	if err != nil || saved.LastHealthCheckStatus != "" || saved.BreakerState != "closed" {
 		t.Errorf("status %q, breaker %q (err %v), want both cleared", saved.LastHealthCheckStatus, saved.BreakerState, err)
 	}
@@ -436,7 +438,7 @@ func TestSimultaneousChangesDoNotShareALocation(t *testing.T) {
 		mover = create(t, i, mover)
 		changes := []func() error{
 			func() error {
-				_, err := i.Update(mover.ID, Change{Config: new(localConfig(shared))})
+				_, _, err := i.Update(mover.ID, Change{Config: new(localConfig(shared))})
 				return err
 			},
 		}
@@ -515,8 +517,8 @@ func TestHungMountDelaysOnlyItsOwnChange(t *testing.T) {
 
 	finished := make(chan error, 1)
 	go func() {
-		_, renamed := i.Update(other.ID, Change{Name: new("renamed")})
-		_, moved := i.Update(other.ID, Change{Config: new(localConfig(t.TempDir()))})
+		_, _, renamed := i.Update(other.ID, Change{Name: new("renamed")})
+		_, _, moved := i.Update(other.ID, Change{Config: new(localConfig(t.TempDir()))})
 		_, created := i.Create(local(t, "new"))
 		_, deleted := i.Delete(spare.ID, DeleteOptions{})
 		finished <- errors.Join(renamed, moved, created, i.Remap(other.ID, t.TempDir()), deleted)

@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/deststore"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/maintlock"
 	"github.com/tinkerologie/vault/internal/storage"
 )
@@ -31,10 +33,10 @@ func (r *Runner) ScanStorageOrphans(dest db.StorageDestination) ([]string, int64
 	if dest.IsReadOnlyLegacy() {
 		return nil, 0, fmt.Errorf("read-only legacy storage destination %q is excluded from orphan cleanup", dest.Name)
 	}
-	if dest.DedupEnabled {
-		return nil, 0, fmt.Errorf("dedup destination uses chunk-store GC instead; call POST /api/v1/storage/%d/gc", dest.ID)
+	if err := checkOrphanCleanup(dest); err != nil {
+		return nil, 0, err
 	}
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.OrphanCleanup)
 	if err != nil {
 		return nil, 0, fmt.Errorf("adapter: %w", err)
 	}
@@ -139,6 +141,16 @@ func (r *Runner) ScanStorageOrphans(dest db.StorageDestination) ([]string, int64
 	return orphans, total, nil
 }
 
+// checkOrphanCleanup refuses a Destination without orphan cleanup, and names the
+// cleanup that a Deduplicated Destination has instead.
+func checkOrphanCleanup(dest db.StorageDestination) error {
+	err := dest.Check(destsupport.OrphanCleanup)
+	if err != nil && dest.Supports(destsupport.Deduplication) {
+		return fmt.Errorf("%w; a dedup destination uses chunk-store GC instead: call POST /api/v1/storage/%d/gc", err, dest.ID)
+	}
+	return err
+}
+
 // DeleteStorageOrphans deletes the requested paths after re-scanning to
 // ensure each requested path is still genuinely orphaned. This guards
 // against the case where a fresh backup ran between the user's scan and
@@ -152,8 +164,8 @@ func (r *Runner) DeleteStorageOrphans(dest db.StorageDestination, paths []string
 	if dest.IsReadOnlyLegacy() {
 		return 0, []string{fmt.Sprintf("read-only legacy storage destination %q is excluded from orphan cleanup", dest.Name)}
 	}
-	if dest.DedupEnabled {
-		return 0, []string{fmt.Sprintf("dedup destination uses chunk-store GC instead; call POST /api/v1/storage/%d/gc", dest.ID)}
+	if err := checkOrphanCleanup(dest); err != nil {
+		return 0, []string{err.Error()}
 	}
 	// The re-scan below and every delete must see one stable view: a backup's
 	// files have no restore point row until it finishes, and imports and
@@ -182,7 +194,7 @@ func (r *Runner) DeleteStorageOrphans(dest db.StorageDestination, paths []string
 		allowed[p] = struct{}{}
 	}
 
-	adapter, adapterErr := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, adapterErr := deststore.Open(dest, destsupport.OrphanCleanup)
 	if adapterErr != nil {
 		return 0, []string{fmt.Sprintf("adapter: %v", adapterErr)}
 	}

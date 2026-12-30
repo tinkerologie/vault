@@ -52,6 +52,24 @@ describe('ConvertToVaultJobModal', () => {
     api.listStorage.mockResolvedValue(destinations)
   })
 
+  // A Destination that the daemon refuses as a Primary is not in the list.
+  it('does not select a created Destination that cannot be a Primary', async () => {
+    api.createStorage.mockResolvedValue({ id: 43, name: 'Backup Server', type: 'pbs', config: '{}', supports: { primary: false } })
+    render(ConvertToVaultJobModal, { props: { show: true, session: folderSession, scheduleKey: 'main', onconverted: vi.fn(), onclose: vi.fn() } })
+    const destSelect = screen.getByLabelText(/Storage Destination/i)
+    const before = destSelect.value
+    await fireEvent.click(screen.getByRole('button', { name: /Create new destination/i }))
+    const dialog = await screen.findByRole('dialog', { name: /Create Storage Destination/i })
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Proxmox Backup Server' }))
+    for (const [label, value] of [['Name', 'Backup Server'], ['Host', 'pbs.example.com'], ['Datastore', 'store'], ['API token ID', 'vault@pbs!unraid'], ['API token secret', 'typed']]) {
+      await fireEvent.input(within(dialog).getByLabelText(label), { target: { value } })
+    }
+    await fireEvent.click(within(dialog).getByRole('button', { name: /Create Destination/i }))
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: /Create Storage Destination/i })).toBeNull())
+    expect(api.createStorage).toHaveBeenCalled()
+    expect(destSelect.value).toBe(before)
+  })
+
   it('requires explicit writable Destination, supports inline StorageForm creation with overlap guard, and submits selected checklist items', async () => {
     const onconverted = vi.fn()
     const onclose = vi.fn()

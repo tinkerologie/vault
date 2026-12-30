@@ -23,6 +23,7 @@ type itemProgress struct {
 	bytes      atomic.Int64
 	files      atomic.Int64
 	lastReport atomic.Int64 // unix nanos of the last byte-driven report
+	specials   []string     // see recordSpecialFiles; only the archive walk uses it
 }
 
 // byteReportInterval coalesces byte reports from tight copy loops (every
@@ -84,6 +85,13 @@ func (p *itemProgress) addFile() {
 	}
 	p.files.Add(1)
 	p.report()
+}
+
+// addSpecial notes a socket, pipe or device that the archive leaves out.
+func (p *itemProgress) addSpecial(rel string) {
+	if p != nil {
+		p.specials = append(p.specials, rel)
+	}
 }
 
 func (p *itemProgress) report() {

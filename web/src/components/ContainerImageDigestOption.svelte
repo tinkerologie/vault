@@ -6,6 +6,7 @@
    * - enabled (bindable): Job toggle (`container_image_digest_only`), off by default
    * - hasClassicDestination: true when at least one selected Destination is Classic
    * - allDedupDestinations: true when at least one Destination is selected and all are Deduplicated
+   * - hasPBSDestination: true when a selected Destination is a Proxmox Backup Server
    */
   import Switch from './Switch.svelte'
 
@@ -13,6 +14,7 @@
     enabled = $bindable(false),
     hasClassicDestination = false,
     allDedupDestinations = false,
+    hasPBSDestination = false,
   } = $props()
 
   const uid = $props.id()
@@ -43,6 +45,14 @@
     <p class="text-xs text-text-dim" role="note">
       Deduplicated Destinations always store container image digests without saving
       <code class="font-mono text-2xs">image.tar</code> archives.
+    </p>
+  </div>
+{/if}
+{#if hasPBSDestination}
+  <div class="flex items-start gap-3" data-testid="container-image-digest-pbs-note">
+    <p class="text-xs text-text-dim" role="note">
+      Proxmox Backup Server gets the digest of each container image, not the image. A restore downloads the image from
+      its registry. An image that was built locally has no digest, so Vault stores the image too.
     </p>
   </div>
 {/if}

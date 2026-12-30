@@ -1,5 +1,6 @@
 <script>
   import { ICONS } from '../lib/icons.js'
+  import { appliesRetention, targetRefusal } from '../lib/supports.js'
   import {
     availableSecondaryDestinations,
     emptySecondaryDestination,
@@ -12,6 +13,7 @@
     writableStorageList = [],
     secondaryDestinations = $bindable([]),
     jobRetentionDefaults = { retention_count: 5, retention_days: 30 },
+    job = {}, // what the Job stores, to say which Destinations cannot take it
   } = $props()
 
   const uid = $props.id()
@@ -118,17 +120,21 @@
             </button>
           </div>
 
-          <label class="inline-flex items-center gap-2 text-xs text-text-muted cursor-pointer">
-            <input
-              type="checkbox"
-              checked={entry.inherit_retention}
-              onchange={(e) => setInherit(idx, e.currentTarget.checked)}
-              class="size-4 accent-vault rounded"
-            />
-            <span>Inherit Job retention</span>
-          </label>
+          {#if appliesRetention(info)}
+            <label class="inline-flex items-center gap-2 text-xs text-text-muted cursor-pointer">
+              <input
+                type="checkbox"
+                checked={entry.inherit_retention}
+                onchange={(e) => setInherit(idx, e.currentTarget.checked)}
+                class="size-4 accent-vault rounded"
+              />
+              <span>Inherit Job retention</span>
+            </label>
+          {:else}
+            <p class="text-xs text-text-dim">Retention is managed there, not by Vault.</p>
+          {/if}
 
-          {#if !entry.inherit_retention}
+          {#if !entry.inherit_retention && appliesRetention(info)}
             <div class="space-y-3 pt-2 border-t border-border/70">
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
@@ -247,7 +253,8 @@
       >
         <option value={0}>– Select an additional destination –</option>
         {#each available as s (s.id)}
-          <option value={s.id}>{s.name} ({s.type}){s.dedup_enabled ? ' · Dedup' : ''}</option>
+          {@const refusal = targetRefusal(s, 'secondary', job)}
+          <option value={s.id} disabled={!!refusal}>{s.name} ({s.type}){s.dedup_enabled ? ' · Dedup' : ''}{refusal ? ` – ${refusal}` : ''}</option>
         {/each}
       </select>
       <button

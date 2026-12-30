@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestMergeContainerChainStagingOverlaysVolumes is the regression test for the
@@ -761,6 +762,24 @@ func TestMergeContainerChainStagingKeepsVolumeRoots(t *testing.T) {
 	want := map[string]string{"/a": "2775 99:100", "/b": "755 99:100", "/c": "0 0:0", "/legacy": "0 0:100", "/new": "0 0:0", "/d": "711 5:100", "/shared": "770 7:100"}
 	if !maps.Equal(got, want) {
 		t.Errorf("merged roots = %v, want %v", got, want)
+	}
+}
+
+// Only the time of a volume root changed: the step that left the volume out has
+// the new time, and the merge keeps it (#1093).
+func TestMergedVolumeRootHasTheNewestTime(t *testing.T) {
+	old, touched := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 2, 2, 0, 0, 0, 0, time.UTC)
+	first, _ := json.Marshal([]VolumeManifestEntry{{Source: "/a", BackedUp: true, RootMode: 0o755, RootModTime: old}})
+	for want, recorded := range map[time.Time]time.Time{touched: touched, old: {}} {
+		newest, _ := json.Marshal([]VolumeManifestEntry{{Source: "/a", SkipReason: SkipReasonUnchanged, RootModTime: recorded}})
+		merged, err := completeVolumeRoots(newest, [][]byte{first})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []VolumeManifestEntry
+		if err := json.Unmarshal(merged, &got); err != nil || !got[0].RootModTime.Equal(want) || got[0].RootMode != 0o755 {
+			t.Errorf("root = %+v, %v, want the time %s", got, err, want)
+		}
 	}
 }
 

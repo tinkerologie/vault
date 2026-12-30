@@ -13,6 +13,8 @@ import (
 
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/deststore"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/storage"
 )
@@ -50,13 +52,13 @@ func (r *Runner) checkContainerNetworks(ctx context.Context, dest db.StorageDest
 	}
 	c := PreflightCheck{ID: "networks", Label: "Docker networks"}
 
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	saved, err := r.openSavedContainers(ctx, dest, rp, opts.Passphrase)
 	if err != nil {
 		log.Printf("runner: preflight: networks: %v", err)
 		c.Status, c.Detail = "skip", "Vault could not open the Destination, so this was not checked."
 		return c, true
 	}
-	needs, unread := r.savedNetworkNeeds(ctx, adapter, dest, rp, names, opts.Passphrase)
+	needs, unread := savedNetworkNeeds(ctx, saved, names)
 	var warnings []string
 	if len(needs) > 0 {
 		dockerCtx, cancel := context.WithTimeout(ctx, networkDockerBudget)
@@ -118,20 +120,46 @@ func selectedContainers(rp db.RestorePoint, opts PreflightRestoreOptions) []stri
 	return slices.Compact(names)
 }
 
+// savedContainers reads the saved configuration of containers in a Restore Point.
+type savedContainers struct {
+	needs func(ctx context.Context, name string) (engine.ContainerNetworkNeeds, error)
+	close func()
+}
+
+func (r *Runner) openSavedContainers(ctx context.Context, dest db.StorageDestination, rp db.RestorePoint, passphrase string) (savedContainers, error) {
+	if isPBS(dest) {
+		return openSavedPBSContainers(ctx, dest, rp)
+	}
+	adapter, err := deststore.Open(dest, destsupport.Restore)
+	if err != nil {
+		return savedContainers{}, err
+	}
+	// The first read opens the repository, within its own time limit.
+	var once sync.Once
+	var repo *dedup.Repo
+	var repoErr error
+	return savedContainers{
+		needs: func(ctx context.Context, name string) (engine.ContainerNetworkNeeds, error) {
+			return r.savedContainerNeeds(ctx, adapter, func() (*dedup.Repo, error) {
+				once.Do(func() { repo, repoErr = r.openExistingDedupRepoContext(ctx, adapter, dest, passphrase) })
+				return repo, repoErr
+			}, rp, name, passphrase)
+		},
+		close: func() { storage.CloseAdapter(adapter) },
+	}, nil
+}
+
 // savedNetworkNeeds reads what each container needs. It leaves out containers
 // that need nothing, and returns the names it could not read in time
 // separately. A read that ignores ctx is left to end by itself, so this
-// takes over adapter and closes it after the last read.
+// takes over saved and closes it after the last read.
 //
 // Reading a deduplicated configuration needs the chunk index. On a new server
 // the first read fills the local cache, as the wizard's write targets do; an
 // index too large for the budget leaves the check undone, never wrong.
-func (r *Runner) savedNetworkNeeds(ctx context.Context, adapter storage.Adapter, dest db.StorageDestination, rp db.RestorePoint, names []string, passphrase string) (map[string]engine.ContainerNetworkNeeds, []string) {
+func savedNetworkNeeds(ctx context.Context, saved savedContainers, names []string) (map[string]engine.ContainerNetworkNeeds, []string) {
 	ctx, cancel := context.WithTimeout(ctx, networkReadBudget)
 	defer cancel()
-	openRepo := sync.OnceValues(func() (*dedup.Repo, error) {
-		return r.openExistingDedupRepoContext(ctx, adapter, dest, passphrase)
-	})
 	type read struct {
 		name string
 		need engine.ContainerNetworkNeeds
@@ -144,13 +172,13 @@ func (r *Runner) savedNetworkNeeds(ctx context.Context, adapter storage.Adapter,
 		readers.Go(func() {
 			slots <- struct{}{}
 			defer func() { <-slots }()
-			need, err := r.savedContainerNeeds(ctx, adapter, openRepo, rp, name, passphrase)
+			need, err := saved.needs(ctx, name)
 			results <- read{name, need, err}
 		})
 	}
 	go func() {
 		readers.Wait()
-		storage.CloseAdapter(adapter)
+		saved.close()
 	}()
 	needs := make(map[string]engine.ContainerNetworkNeeds)
 	unread := slices.Clone(names)

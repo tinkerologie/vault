@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/deststore"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/diagnostics"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/format"
@@ -63,6 +65,10 @@ func diagEventMessage(e storage.DiagEvent) (string, map[string]any) {
 // urlInText matches a URL in free text, capturing its scheme, optional
 // userinfo, and host; the path, query, and fragment are matched to be dropped.
 var urlInText = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*)://(?:([^@/\s"'<>]*)@)?([^/?#\s"'<>]+)[^\s"'<>]*`)
+
+// RedactStorageError is the text of an error of a storage server, without what
+// must not leave this process.
+func RedactStorageError(err error) string { return redactStorageError(err.Error()) }
 
 // redactStorageError masks credentials in storage error text and trims every
 // URL to its scheme and host, so neither secrets nor remote object paths
@@ -123,10 +129,10 @@ func (p *runPhase) end(err error, extra map[string]any) {
 		fmt.Sprintf("Phase %s completed for %s in %s", p.name, p.item, format.Duration(elapsed)), data)
 }
 
-// newRunAdapter opens dest with the run's storage collector (from ctx)
+// newRunAdapter opens dest for action with the run's storage collector (from ctx)
 // attached, so retries inside the storage chain are counted for this run.
-func newRunAdapter(ctx context.Context, dest db.StorageDestination) (storage.Adapter, error) {
-	return storage.NewAdapterWithOptions(dest.Type, dest.Config, storage.Options{
+func newRunAdapter(ctx context.Context, dest db.StorageDestination, action destsupport.Action) (storage.Adapter, error) {
+	return deststore.OpenWith(dest, action, storage.Options{
 		DestLabel: dest.Name,
 		Diag:      storage.DiagStatsFrom(ctx),
 	})

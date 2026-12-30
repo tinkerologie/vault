@@ -48,6 +48,13 @@ func TestRestorePointRecordMetadata(t *testing.T) {
 	if rp.BackupType != "incremental" || rp.SizeBytes != 60 || rp.ParentRestorePointID != 9 || len(rp.ManifestID) != 32 {
 		t.Errorf("row = %+v", rp)
 	}
+	// On PBS the keyfile protects the backup, or nothing does. Never the Backup Passphrase.
+	for fingerprint, want := range map[string]string{"": "none", "ab:cd": EncryptionKeyfile} {
+		rp := RestorePointRecord{BackupType: "full", Encrypted: true, PBS: &PBSSnapshot{KeyFingerprint: fingerprint}}.RestorePoint("J")
+		if !strings.Contains(rp.Metadata, `"encryption":"`+want+`"`) {
+			t.Errorf("metadata with the keyfile %q = %s", fingerprint, rp.Metadata)
+		}
+	}
 	// Without verification the row has no checksums, but manifest.json has.
 	unverified := RestorePointRecord{BackupType: "full", Checksums: map[string]map[string]string{"web": {"data.tar": "c1"}}}
 	if rp := unverified.RestorePoint("J"); strings.Contains(rp.Metadata, "checksums") {

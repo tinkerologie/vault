@@ -53,6 +53,8 @@
   import FlashEncryptionWarning from '../components/FlashEncryptionWarning.svelte'
   import SecondaryDestinationsSection from '../components/SecondaryDestinationsSection.svelte'
   import { flashUnencrypted, isFlashItem } from '../lib/flash.js'
+  import { hasKeyfile } from '../lib/keyfile.js'
+  import { anySupports, appliesRetention, encryptionRefusal, jobDestinations, jobRefusal, serverManagesRetention, supports, targetRefusal } from '../lib/supports.js'
   import {
     supportsSecondaryDestinations,
     hydrateSecondaryDestinations,
@@ -331,8 +333,10 @@
     } catch {
       // The new destination is still selectable once the list reloads.
     }
-    if (dest?.id) form.storage_dest_id = dest.id
-    showToast('Storage destination added', 'success')
+    const refusal = dest ? targetRefusal(dest, 'primary', form) : ''
+    if (dest?.id && !refusal) form.storage_dest_id = dest.id
+    if (refusal) showToast(`Storage destination added, but this job cannot use it: it ${refusal}`, 'warning')
+    else showToast('Storage destination added', 'success')
   }
 
   // Form state
@@ -773,7 +777,10 @@
         configReload = setTimeout(loadData, 250)
       } else if (msg.type === 'job_cleanup_complete') {
         // Outcome of the background backup-file sweep after delete-with-files (#111).
-        showToast(`Backup files for "${msg.job_name}" deleted`, 'success')
+        const left = [msg.kept && `${msg.kept} kept on Proxmox Backup Server`, msg.not_found && `${msg.not_found} not found there`].filter(Boolean)
+        showToast(left.length
+          ? `Cleanup for "${msg.job_name}" finished: ${left.join(', ')} (see Activity Log)`
+          : `Backup files for "${msg.job_name}" deleted`, left.length ? 'warning' : 'success')
       } else if (msg.type === 'job_cleanup_failed') {
         showToast(`Failed to delete backup files for "${msg.job_name}" – files may remain on storage (see Activity Log)`, 'error')
       }
@@ -870,7 +877,7 @@
     form = defaultForm()
     // Fresh session: let recommended exclusions auto-apply again for re-added items.
     autoAppliedRecommended.clear()
-    if (writableStorageList.length > 0) form.storage_dest_id = writableStorageList[0].id
+    form.storage_dest_id = writableStorageList.find((d) => supports(d, 'primary'))?.id ?? 0
     step = 1
     expressMode = readFormMode() === 'full'
     nameError = ''
@@ -1093,10 +1100,28 @@
 
   // Deleting the backup files too needs the typed word (#689).
   let deleteWord = $state('')
+  // Destinations that hold Restore Points of the Job, also former ones.
+  let deleteHeld = $state(/** @type {{ jobId: number, ids: number[] }} */ ({ jobId: 0, ids: [] }))
   async function deleteJob(id, name) {
     deleteWord = ''
+    deleteHeld = { jobId: id, ids: [] }
     confirmDelete = { show: true, id, name, deleteFiles: false }
+    try {
+      const data = await api.getJob(id)
+      if (deleteHeld.jobId === id) deleteHeld.ids = (data.restore_point_destinations || []).map((d) => d.storage_dest_id)
+    } catch { /* the dialog then knows only the current Destinations */ }
   }
+
+  let deleteDestinations = $derived.by(() => {
+    const current = jobDestinations(jobs.find((j) => j.id === confirmDelete.id), storageList)
+    return [...current, ...storageList.filter((d) => deleteHeld.ids.includes(d.id) && !current.includes(d))]
+  })
+  // Destinations where Proxmox Backup Server keeps the backups of a deleted Job.
+  let serverManagedDeletes = $derived(deleteDestinations.filter(serverManagesRetention))
+  let canDeleteJobFiles = $derived(
+    deleteDestinations.every((d) => supports(d, 'delete_backups')) &&
+    (deleteDestinations.length === 0 || serverManagedDeletes.length < deleteDestinations.length),
+  )
 
   async function doDeleteJob() {
     const { id, deleteFiles } = confirmDelete
@@ -1270,6 +1295,20 @@
     const key = Object.keys(scheduleErrors).find((k) => scheduleErrors[k])
     return key ? `${SCHEDULE_LABELS[key]}: ${scheduleErrors[key]}` : ''
   })
+  // What the selected Destinations do not support (#1123).
+  let formDestinations = $derived(jobDestinations(form, storageList))
+  // The Destinations of the form that encrypt with a PBS keyfile of their own (#1126).
+  const keyfileNames = $derived(formDestinations.filter(hasKeyfile).map((d) => d.name).join(', '))
+  const usesPassphrase = $derived(formDestinations.length === 0 || formDestinations.some((d) => supports(d, 'encryption')))
+  const noEncryption = $derived(formDestinations.map((d) => [d.name, encryptionRefusal(d)]).find(([, why]) => why)?.join(' '))
+  // The Destinations of the form that lack an action, to say so.
+  const namesWithout = (action) => formDestinations.filter((d) => !supports(d, action)).map((d) => d.name).join(', ')
+  let noRetentionNames = $derived(formDestinations.filter((d) => !appliesRetention(d)).map((d) => d.name).join(', '))
+  let unverifiedNames = $derived(namesWithout('verification'))
+  let nothingToVerify = $derived(!anySupports(formDestinations, 'verification'))
+  let alwaysFullNames = $derived(namesWithout('incremental'))
+  let undrilledNames = $derived(namesWithout('restore_drills'))
+  let destinationProblem = $derived(jobRefusal(form, storageList))
   let numberProblems = $derived(numberErrors(form))
   let settingProblem = $derived(scheduleProblem || Object.values(numberProblems)[0] || '')
 
@@ -1279,7 +1318,7 @@
   // 4 Name & review (name/description + summary).
   let canNext = $derived.by(() => {
     if (step === 1) return form.selectedTypes.length > 0 && form.items.length > 0
-    if (step === 2) return form.storage_dest_id > 0 && !scheduleErrors.backup
+    if (step === 2) return form.storage_dest_id > 0 && !destinationProblem && !scheduleErrors.backup
     if (step === 3) return vmRestoreVerifyErrors.length === 0 && !settingProblem
     return true
   })
@@ -1288,6 +1327,7 @@
     if (step === 1 && form.selectedTypes.length === 0) return 'Select at least one backup type'
     if (step === 1 && form.items.length === 0) return 'Select at least one item to back up'
     if (step === 2 && form.storage_dest_id === 0) return 'Select a storage destination'
+    if (step === 2 && destinationProblem) return destinationProblem
     if (step === 3 && vmRestoreVerifyErrors.length > 0) return vmRestoreVerifyErrors[0]
     if (step === 2 && scheduleErrors.backup) return scheduleProblem
     if (step === 3 && settingProblem) return settingProblem
@@ -1297,6 +1337,7 @@
       if (form.selectedTypes.length === 0) return 'Select at least one backup type'
       if (form.items.length === 0) return 'Select at least one item to back up'
       if (form.storage_dest_id === 0) return 'Select a storage destination'
+      if (destinationProblem) return destinationProblem
       if (vmRestoreVerifyErrors.length > 0) return vmRestoreVerifyErrors[0]
       if (!form.name.trim()) return 'Enter a job name to continue'
     }
@@ -1308,6 +1349,7 @@
     if (form.selectedTypes.length === 0) return 'Select at least one backup type'
     if (form.items.length === 0) return 'Select at least one item to back up'
     if (form.storage_dest_id === 0) return 'Select a storage destination'
+    if (destinationProblem) return destinationProblem
     if (vmRestoreVerifyErrors.length > 0) return vmRestoreVerifyErrors[0]
     if (drillImageError) return drillImageError
     if (settingProblem) return settingProblem
@@ -1322,6 +1364,7 @@
     form.selectedTypes.length > 0 &&
     form.items.length > 0 &&
     form.storage_dest_id > 0 &&
+    !destinationProblem &&
     form.name.trim().length > 0 &&
     vmRestoreVerifyErrors.length === 0 &&
     !drillImageError &&
@@ -1451,9 +1494,10 @@
   )
 
   // Coerce away an unavailable backup type when the selection only supports full
-  // (e.g. a raw-disk VM was just added while incremental was selected).
+  // (e.g. a raw-disk VM or a Destination without Backup Chains was just chosen
+  // while incremental was selected).
   $effect(() => {
-    if (vmDiskFormatRestriction && form.backup_type_chain !== 'full') {
+    if ((vmDiskFormatRestriction || !anySupports(formDestinations, 'incremental')) && form.backup_type_chain !== 'full') {
       form.backup_type_chain = 'full'
     }
   })
@@ -2161,9 +2205,13 @@
             class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text">
             <option value={0}>– Select –</option>
             {#each writableStorageList as s (s.id)}
-              <option value={s.id}>{s.name} ({s.type})</option>
+              {@const refusal = targetRefusal(s, 'primary', form)}
+              <option value={s.id} disabled={!!refusal}>{s.name} ({s.type}){refusal ? ` – ${refusal}` : ''}</option>
             {/each}
           </select>
+          {#if destinationProblem}
+            <p class="text-xs text-danger mt-1" role="alert">{destinationProblem}.</p>
+          {/if}
           {#if writableStorageList.length === 0}
             <div class="mt-2 bg-vault/5 border border-vault/30 rounded-lg p-4">
               <div class="flex items-start gap-3">
@@ -2189,6 +2237,7 @@
           <SecondaryDestinationsSection
             primaryDestId={form.storage_dest_id}
             {writableStorageList}
+            job={form}
             bind:secondaryDestinations={form.secondary_destinations}
             jobRetentionDefaults={{ retention_count: form.retention_count, retention_days: form.retention_days }}
           />
@@ -2243,6 +2292,7 @@
             bind:enabled={form.container_image_digest_only}
             hasClassicDestination={jobDestinationModes.hasClassic}
             allDedupDestinations={jobDestinationModes.allDedup}
+            hasPBSDestination={jobDestinationModes.hasPBS}
           />
         {/if}
 
@@ -2253,8 +2303,9 @@
               class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text">
               <option value="full">Full</option>
               {#if !vmDiskFormatRestriction}
-                <option value="incremental">Incremental</option>
-                <option value="differential">Differential</option>
+                {@const noChains = !anySupports(formDestinations, 'incremental')}
+                <option value="incremental" disabled={noChains}>Incremental{noChains ? ' – not supported by this Destination' : ''}</option>
+                <option value="differential" disabled={noChains}>Differential{noChains ? ' – not supported by this Destination' : ''}</option>
               {/if}
             </select>
             <p class="text-xs text-text-dim mt-1">
@@ -2262,6 +2313,9 @@
                form.backup_type_chain === 'incremental' ? 'Only backs up changes since last backup. Fastest and smallest. The first run is automatically a full backup.' :
                form.backup_type_chain === 'differential' ? 'Backs up changes since last full backup. Balance of speed and safety. The first run is automatically a full backup.' : ''}
             </p>
+            {#if alwaysFullNames && form.backup_type_chain !== 'full'}
+              <p class="text-xs text-text-dim mt-1">{alwaysFullNames} always gets a full backup, so every item is staged in full. The other Destinations store only the changes.</p>
+            {/if}
             {#if vmDiskFormatRestriction}
               <p class="text-xs text-warning mt-1">Incremental and differential backups require qcow2 disks. {incrementalBlockedSummary} don't, so only Full is available.</p>
             {/if}
@@ -2299,10 +2353,15 @@
             <select id="encryption" bind:value={form.encryption}
               class="w-full px-3 py-2 max-lg:min-h-11 bg-surface-3 border border-border rounded-lg text-sm text-text">
               <option value="none">None</option>
-              <option value="age">Age Encryption</option>
+              <option value="age" disabled={!!noEncryption}>{usesPassphrase ? 'Age Encryption' : 'PBS keyfile'}{noEncryption ? ' – not available' : ''}</option>
             </select>
-            {#if form.encryption === 'age'}
+            {#if noEncryption}
+              <p class="text-xs text-text-dim mt-1">{noEncryption}.{noEncryption.includes('PBS keyfile') ? ' Import one under Storage to encrypt this Job.' : ''}</p>
+            {:else if form.encryption === 'age' && usesPassphrase}
               <p class="text-xs text-text-dim mt-1">Requires a global encryption passphrase in Settings.</p>
+            {/if}
+            {#if keyfileNames}
+              <p class="text-xs text-text-dim mt-1">{keyfileNames} encrypts all backups with its own PBS keyfile, not with the Backup Passphrase{form.encryption === 'age' ? '' : ', also when this is set to None'}.</p>
             {/if}
             {#if formFlashUnencrypted}
               <FlashEncryptionWarning id="{uid}-flash-unencrypted" />
@@ -2328,6 +2387,7 @@
             {@render summaryTip("Retention Policy", "'Keep Last N' retains only the most recent N backups. 'Keep For N Days' removes backups older than N days. Both limits apply – whichever triggers first will prune old backups. Leave a field empty or at 0 for no limit.")}
             <details class="group">
               {@render sectionSummary('retention', 'Retention Policy')}
+              {@render noRetentionNote()}
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 mt-3 pl-6">
                 <div>
                   <label for="retention_count" class="block text-xs font-medium text-text-muted mb-1">Keep Last</label>
@@ -2355,6 +2415,7 @@
             {@render summaryTip("Long-Term Retention (LTR)", "Keep N latest, plus the most recent backup per day/week/month/year. A single backup can fill multiple buckets. If any of these is > 0, the simple Retention Policy above is ignored for this job.")}
             <details class="group">
               {@render sectionSummary('ltr', 'Long-Term Retention (LTR)')}
+              {@render noRetentionNote()}
               <div class="grid grid-cols-2 sm:grid-cols-5 gap-3 mt-3 pl-6">
                 <div>
                   <label for="keep_latest" class="block text-xs font-medium text-text-muted mb-1">Latest</label>
@@ -2397,6 +2458,11 @@
                         <p class="text-text-muted mt-1">
                           {retentionPreview.would_delete.length} would be pruned · {retentionPreview.kept_directly.length} kept directly · {retentionPreview.kept_with_ancestors.length - retentionPreview.kept_directly.length} kept as chain ancestors
                         </p>
+                        {#if retentionPreview.server_managed?.length > 0}
+                          <p class="text-text-muted mt-1">
+                            {retentionPreview.server_managed.length} of the kept ones {retentionPreview.server_managed.length === 1 ? 'is' : 'are'} on Proxmox Backup Server, which manages the retention there. Its prune jobs can delete them.
+                          </p>
+                        {/if}
                       </div>
                     {:else if retentionPreviewError}
                       <span class="text-danger">Preview unavailable: {retentionPreviewError}</span>
@@ -2418,7 +2484,8 @@
                 <div class="flex items-start gap-3">
                   <Switch
                     native
-                    bind:checked={form.verify_backup}
+                    bind:checked={() => form.verify_backup && !nothingToVerify, (on) => (form.verify_backup = on)}
+                    disabled={nothingToVerify}
                     id="job-verify-backup"
                     aria-labelledby="verify-backup-label"
                     aria-describedby={verifyCost ? 'verify-backup-help verify-backup-warning' : 'verify-backup-help'}
@@ -2426,7 +2493,7 @@
                   />
                   <div>
                     <label for="job-verify-backup" id="verify-backup-label" class="block text-sm text-text">Verify backups after writing</label>
-                    <p id="verify-backup-help" class="text-xs text-text-dim mt-0.5">Reads each file back from storage and validates SHA-256 checksums. Adds a small amount of time but ensures backup integrity.</p>
+                    <p id="verify-backup-help" class="text-xs text-text-dim mt-0.5">Reads each file back from storage and validates SHA-256 checksums. Adds a small amount of time but ensures backup integrity.{#if nothingToVerify} Vault cannot verify backups on {unverifiedNames}: set up a verify job on Proxmox Backup Server instead.{:else if unverifiedNames} This does not apply to {unverifiedNames}: run a verify job there instead.{/if}</p>
                   </div>
                 </div>
                 {#if verifyCost}
@@ -2443,9 +2510,15 @@
               {@render sectionSummary('verifySchedule', 'Scheduled verification')}
               <div class="mt-3 pl-6 space-y-3">
                 <label class="flex items-center gap-2 min-h-6 text-sm text-text-muted">
-                  <input type="checkbox" checked={verifyEnabled} onchange={toggleVerifyEnabled} class="accent-vault" />
+                  <input type="checkbox" checked={verifyEnabled} onchange={toggleVerifyEnabled}
+                    disabled={!verifyEnabled && !anySupports(formDestinations, 'verification')} class="accent-vault" />
                   Run verification on a schedule
                 </label>
+                {#if !anySupports(formDestinations, 'verification')}
+                  <p class="text-xs text-text-dim">This Destination does not support Verification by Vault.</p>
+                {:else if unverifiedNames}
+                  <p class="text-xs text-text-dim">Vault skips {unverifiedNames}: run a verify job there instead.</p>
+                {/if}
                 {#if verifyEnabled}
                   <div class="bg-surface-3/50 border border-border rounded-lg p-3">
                     <ScheduleBuilder bind:value={form.verify_schedule} onerror={(msg) => (scheduleErrors.verify = msg)} />
@@ -2469,7 +2542,13 @@
             <details class="group">
               {@render sectionSummary('drillSchedule', 'Scheduled Restore Drills')}
               <div class="mt-3 pl-6">
-                <DrillScheduleOptions bind:value={form.drill_schedule} onerror={(msg) => (scheduleErrors.drill = msg)} />
+                {#if !anySupports(formDestinations, 'restore_drills')}
+                  <p class="text-xs text-text-dim mb-2">This Destination does not support Restore Drills.</p>
+                {:else if undrilledNames}
+                  <p class="text-xs text-text-dim mb-2">Restore Drills skip {undrilledNames} and test the backup on another Destination.</p>
+                {/if}
+                <DrillScheduleOptions bind:value={form.drill_schedule}
+                  disabled={!form.drill_schedule && !anySupports(formDestinations, 'restore_drills')} onerror={(msg) => (scheduleErrors.drill = msg)} />
               </div>
             </details>
           </div>
@@ -3086,14 +3165,16 @@
           </div>
           <div class="flex justify-between">
             <span class="text-text-muted">Encryption</span>
-            <span class="text-text capitalize">{form.encryption === 'age' ? 'Age (encrypted)' : 'None'}</span>
+            <span class="text-text capitalize">{form.encryption === 'age' && usesPassphrase ? 'Age (encrypted)' : keyfileNames ? 'PBS keyfile' : 'None'}</span>
           </div>
           {#if formFlashUnencrypted}
             <FlashEncryptionWarning compact />
           {/if}
           <div class="flex justify-between">
             <span class="text-text-muted">Retention</span>
-            {#if (form.keep_latest || 0) + (form.keep_daily || 0) + (form.keep_weekly || 0) + (form.keep_monthly || 0) + (form.keep_yearly || 0) > 0}
+            {#if formDestinations.length > 0 && !formDestinations.some(appliesRetention)}
+              <span class="text-text">Managed by {noRetentionNames}</span>
+            {:else if (form.keep_latest || 0) + (form.keep_daily || 0) + (form.keep_weekly || 0) + (form.keep_monthly || 0) + (form.keep_yearly || 0) > 0}
               <span class="text-text">
                 LTR: {form.keep_latest || 0} latest / {form.keep_daily || 0} daily / {form.keep_weekly || 0} weekly / {form.keep_monthly || 0} monthly / {form.keep_yearly || 0} yearly
               </span>
@@ -3103,7 +3184,7 @@
           </div>
           <div class="flex justify-between">
             <span class="text-text-muted">Verification</span>
-            <span class="text-text">{form.verify_backup ? 'Enabled' : 'Disabled'}</span>
+            <span class="text-text">{form.verify_backup && anySupports(formDestinations, 'verification') ? 'Enabled' : 'Disabled'}</span>
           </div>
           {#if form.pre_script || form.post_script}
             <div class="flex justify-between">
@@ -3273,11 +3354,17 @@
       </label>
       <label class="flex items-start gap-3 p-3 rounded-lg border cursor-pointer transition-colors {confirmDelete.deleteFiles ? 'border-danger bg-danger/5' : 'border-border hover:border-danger/30'}">
         <input type="radio" name="deleteMode" checked={confirmDelete.deleteFiles}
+          disabled={!canDeleteJobFiles}
           onchange={() => confirmDelete.deleteFiles = true}
           class="mt-0.5 accent-[var(--color-danger)]" />
         <div>
           <p class="text-sm font-medium text-text">Delete backup files</p>
           <p class="text-xs text-text-dim mt-0.5">Remove the job <strong class="text-danger">and permanently delete all backup files</strong> from storage. This cannot be undone.</p>
+          {#if serverManagedDeletes.length > 0}
+            <p class="text-xs text-warning mt-0.5">Proxmox Backup Server manages the retention on {serverManagedDeletes.map((d) => d.name).join(', ')}. Vault removes only its records and leaves the backups there. Delete them in Proxmox Backup Server.</p>
+          {:else if !canDeleteJobFiles}
+            <p class="text-xs text-warning mt-0.5">A Destination of this Job does not support deleting its backup files from Vault.</p>
+          {/if}
         </div>
       </label>
     </fieldset>
@@ -3291,6 +3378,12 @@
   {@const problems = fields.map((f) => numberProblems[f]).filter(Boolean)}
   {#if problems.length > 0}
     <p id="{uid}-number-{id}" class="mt-2 pl-6 text-xs text-danger" role="alert">{problems.join('. ')}</p>
+  {/if}
+{/snippet}
+
+{#snippet noRetentionNote()}
+  {#if noRetentionNames}
+    <p class="mt-3 pl-6 text-xs text-text-muted">Vault does not delete backups on {noRetentionNames}, so this policy does not apply there. Proxmox Backup Server manages the retention: add a prune job there, or change <strong>Retention</strong> in the Destination.</p>
   {/if}
 {/snippet}
 

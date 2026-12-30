@@ -13,9 +13,11 @@ import (
 
 	"github.com/tinkerologie/vault/internal/credentials"
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/deststore"
+	"github.com/tinkerologie/vault/internal/destsupport"
+	"github.com/tinkerologie/vault/internal/maintlock"
 	"github.com/tinkerologie/vault/internal/runner"
 	"github.com/tinkerologie/vault/internal/safepath"
-	"github.com/tinkerologie/vault/internal/storage"
 )
 
 // ScheduleReloader reloads the scheduler, which never reloads on its own.
@@ -92,16 +94,19 @@ func (i *Intake) Create(dest db.StorageDestination) (db.StorageDestination, erro
 	if dest.Type == "" {
 		return db.StorageDestination{}, invalid("type", "type is required")
 	}
-	if err := checkStaging(dest); err != nil {
+	if err := checkFeatures(dest); err != nil {
 		return db.StorageDestination{}, err
 	}
-	// Building the adapter catches an unknown type, a malformed config and an
-	// unsafe local root (#514) before the Destination is saved.
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	// Opening it catches an unknown type, a malformed config and an unsafe local
+	// root (#514) before the Destination is saved.
+	conn, err := deststore.Connect(dest)
 	if err != nil {
 		return db.StorageDestination{}, invalidCause("config", err)
 	}
-	storage.CloseAdapter(adapter)
+	deststore.Close(conn)
+	if dest.Config, err = deststore.CheckConfig(dest, ""); err != nil {
+		return db.StorageDestination{}, invalidCause("config", err)
+	}
 	var id int64
 	err = i.locked(func(p *probes) error {
 		if err := i.checkLocation(p, dest); err != nil {
@@ -125,23 +130,68 @@ func (i *Intake) CheckEditable(id int64) error {
 }
 
 // Update applies change to the Destination at id, runs the effects and returns
-// it as saved.
-func (i *Intake) Update(id int64, change Change) (db.StorageDestination, error) {
-	err := i.locked(func(p *probes) error {
+// it as saved. warnings tells the operator what else to do.
+func (i *Intake) Update(id int64, change Change) (saved db.StorageDestination, warnings []string, err error) {
+	err = i.locked(func(p *probes) error {
+		warnings = nil
 		dest, err := i.editable(id)
 		if err != nil {
 			return err
 		}
+		before := dest
 		if err := i.apply(p, &dest, change); err != nil {
 			return err
 		}
-		return i.db.UpdateStorageDestination(dest)
+		if from, to, moved := deststore.OwnerChange(before, dest); moved {
+			// When the count fails, a warning too many is the safe side.
+			if count, err := i.db.CountRestorePointsByStorageDestID(id); err != nil || count > 0 {
+				warnings = append(warnings, fmt.Sprintf("The Restore Points of this Destination were made with the login %s. Proxmox Backup Server keeps it as the owner of the backup groups, so %s cannot use them. Select Change Owner for these groups in Proxmox Backup Server (Datastore, Content), or the next backup fails and the Restore Points cannot be restored.", from, to))
+			}
+		}
+		return i.save(before, dest)
 	})
 	if err != nil {
-		return db.StorageDestination{}, err
+		return db.StorageDestination{}, nil, err
 	}
 	i.applyEffects()
-	return i.db.GetStorageDestination(id)
+	saved, err = i.db.GetStorageDestination(id)
+	return saved, warnings, err
+}
+
+// save writes a changed Destination. A PBS keyfile that something still needs
+// stays: without it, encrypted Jobs would store readable backups, and encrypted
+// Restore Points could not be restored.
+func (i *Intake) save(before, after db.StorageDestination) error {
+	had, has := deststore.KeyFingerprint(before), deststore.KeyFingerprint(after)
+	hadKey := deststore.HasKeyfile(before)
+	if hadKey == deststore.HasKeyfile(after) && had == has {
+		return i.db.UpdateStorageDestination(after)
+	}
+	if hadKey {
+		// A Backup Run that works with the old keyfile records its Restore Point
+		// at the end. The claim keeps the change out until then, and a run that
+		// starts later reads the Destination again.
+		release, claimed := maintlock.TryExclusiveDestination(i.db, before.ID)
+		if !claimed {
+			return ErrBusy
+		}
+		defer release()
+	}
+	return i.db.UpdateStorageDestinationIf(after, func(use db.KeyfileUse) error {
+		refusal := &KeyfileInUseError{}
+		if hadKey {
+			refusal.Jobs = use.EncryptedJobs
+		}
+		for key, count := range use.RestorePoints {
+			if key != has {
+				refusal.RestorePoints += count
+			}
+		}
+		if len(refusal.Jobs) > 0 || refusal.RestorePoints > 0 {
+			return refusal
+		}
+		return nil
+	})
 }
 
 // Remap points a local Destination at newPath, for a server whose disks differ
@@ -201,8 +251,13 @@ var locate = runner.StorageLocation
 // ask about it.
 type probes struct {
 	locations map[string]string
-	faults    map[string]error
+	configs   map[string]checkedConfig
 	pending   []func()
+}
+
+type checkedConfig struct {
+	config string
+	err    error
 }
 
 // errProbe stops a change that needs an answer from probes. It never leaves
@@ -226,21 +281,24 @@ func (p *probes) location(dest db.StorageDestination) string {
 // waiting reports whether an answer is missing.
 func (p *probes) waiting() bool { return len(p.pending) > 0 }
 
-// validate is storage.ValidateConfig, or errProbe.
-func (p *probes) validate(dest db.StorageDestination) error {
-	key := settingsKey(dest)
-	fault, known := p.faults[key]
+// checkConfig is deststore.CheckConfig, or errProbe.
+func (p *probes) checkConfig(dest db.StorageDestination, saved string) (string, error) {
+	key := settingsKey(dest) + "\x00" + saved
+	checked, known := p.configs[key]
 	if !known {
-		p.pending = append(p.pending, func() { p.faults[key] = storage.ValidateConfig(dest.Type, dest.Config) })
-		return errProbe
+		p.pending = append(p.pending, func() {
+			config, err := deststore.CheckConfig(dest, saved)
+			p.configs[key] = checkedConfig{config, err}
+		})
+		return "", errProbe
 	}
-	return fault
+	return checked.config, checked.err
 }
 
 // locked runs change with mu held, and again each time it needed an answer from
 // probes. So change must read what it checks itself, and write last.
 func (i *Intake) locked(change func(p *probes) error) error {
-	p := &probes{locations: map[string]string{}, faults: map[string]error{}}
+	p := &probes{locations: map[string]string{}, configs: map[string]checkedConfig{}}
 	for {
 		err := func() error {
 			i.mu.Lock()
@@ -302,10 +360,13 @@ func (i *Intake) apply(p *probes, dest *db.StorageDestination, change Change) er
 	}
 	if change.BackupDatabaseEnabled != nil {
 		dest.BackupDatabaseEnabled = *change.BackupDatabaseEnabled
+		if err := checkFeatures(*dest); err != nil {
+			return err
+		}
 	}
 	if change.StageBesideDestination != nil {
 		dest.StageBesideDestination = *change.StageBesideDestination
-		if err := checkStaging(*dest); err != nil {
+		if err := checkFeatures(*dest); err != nil {
 			return err
 		}
 	}
@@ -333,7 +394,7 @@ func (i *Intake) applyConfig(p *probes, dest *db.StorageDestination, config stri
 	before := *dest
 	dest.Config = merged
 	// Secrets that stay locked don't block saving the other fields.
-	if err := p.validate(*dest); errors.Is(err, errProbe) {
+	if dest.Config, err = p.checkConfig(*dest, before.Config); errors.Is(err, errProbe) {
 		return err
 	} else if err != nil {
 		return invalidCause("config", err)
@@ -388,8 +449,19 @@ func (i *Intake) checkLocation(p *probes, dest db.StorageDestination) error {
 	return nil
 }
 
-func checkStaging(dest db.StorageDestination) error {
-	if dest.StageBesideDestination && dest.Type != "local" {
+// checkFeatures refuses a feature that the Destination type does not support.
+func checkFeatures(dest db.StorageDestination) error {
+	if dest.DedupEnabled {
+		if err := dest.Check(destsupport.Deduplication); err != nil {
+			return invalidCause("dedup_enabled", err)
+		}
+	}
+	if dest.BackupDatabaseEnabled {
+		if err := dest.Check(destsupport.DatabaseBackup); err != nil {
+			return invalidCause("backup_database_enabled", err)
+		}
+	}
+	if dest.StageBesideDestination && !dest.Supports(destsupport.StageBeside) {
 		return invalid("stage_beside_destination", "stage_beside_destination is only supported for local storage destinations")
 	}
 	return nil

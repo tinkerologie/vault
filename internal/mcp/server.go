@@ -16,6 +16,8 @@ import (
 	"github.com/tinkerologie/vault/internal/credentials"
 	"github.com/tinkerologie/vault/internal/db"
 	destintake "github.com/tinkerologie/vault/internal/destinations"
+	"github.com/tinkerologie/vault/internal/deststore"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/health"
 	jobintake "github.com/tinkerologie/vault/internal/jobs"
@@ -399,7 +401,7 @@ type deleteJobInput struct {
 func (s *MCPServer) addDeleteJobTool() {
 	mcp.AddTool(s.server, &mcp.Tool{
 		Name:        "delete_job",
-		Description: "Delete a backup job and all its items. Set delete_files to also erase its backup data.",
+		Description: "Delete a backup job and all its items. Set delete_files to also erase its backup data. On a Proxmox Backup Server destination, that needs retention_mode vault in its config. Otherwise the server manages the retention, only the records of Vault are removed, and the backups stay there.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, input deleteJobInput) (*mcp.CallToolResult, any, error) {
 		// Job Intake supplies the guards this tool used to skip entirely: it
 		// refuses while a restore for the job is mid-write, cancels a running
@@ -424,18 +426,31 @@ type listStorageInput struct{}
 func (s *MCPServer) addListStorageTool() {
 	mcp.AddTool(s.server, &mcp.Tool{
 		Name:        "list_storage",
-		Description: "List all configured storage destinations",
+		Description: "List all configured storage destinations. supports says what each one can be used for.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, _ listStorageInput) (*mcp.CallToolResult, any, error) {
 		dests, err := s.db.ListStorageDestinations()
 		if err != nil {
 			return nil, nil, fmt.Errorf("listing storage: %w", err)
 		}
-		for i := range dests {
-			dests[i].Config = credentials.Mask(dests[i].Config)
+		views := make([]storageView, 0, len(dests))
+		for _, dest := range dests {
+			views = append(views, newStorageView(dest))
 		}
-		r, _ := textResult(dests)
+		r, _ := textResult(views)
 		return r, nil, nil
 	})
+}
+
+// storageView is a Destination as the tools show it: secrets masked, and with
+// what it supports, as in the REST API.
+type storageView struct {
+	db.StorageDestination
+	Supports map[destsupport.Action]bool `json:"supports"`
+}
+
+func newStorageView(dest db.StorageDestination) storageView {
+	dest.Config = credentials.Mask(dest.Config)
+	return storageView{StorageDestination: dest, Supports: dest.Support()}
 }
 
 type getStorageInput struct {
@@ -445,14 +460,13 @@ type getStorageInput struct {
 func (s *MCPServer) addGetStorageTool() {
 	mcp.AddTool(s.server, &mcp.Tool{
 		Name:        "get_storage",
-		Description: "Get details of a specific storage destination",
+		Description: "Get details of a specific storage destination. supports says what it can be used for.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, input getStorageInput) (*mcp.CallToolResult, any, error) {
 		dest, err := s.db.GetStorageDestination(input.ID)
 		if err != nil {
 			return nil, nil, fmt.Errorf("getting storage %d: %w", input.ID, err)
 		}
-		dest.Config = credentials.Mask(dest.Config)
-		r, _ := textResult(dest)
+		r, _ := textResult(newStorageView(dest))
 		return r, nil, nil
 	})
 }
@@ -470,13 +484,13 @@ func (s *MCPServer) addTestStorageTool() {
 		if err != nil {
 			return nil, nil, fmt.Errorf("getting storage %d: %w", input.ID, err)
 		}
-		adapter, err := newStorageAdapter(dest.Type, dest.Config)
+		conn, err := connectStorage(dest)
 		if err != nil {
 			r, _ := textResult(map[string]any{"success": false, "error": err.Error()})
 			return r, nil, nil
 		}
-		defer storage.CloseAdapter(adapter)
-		if err := adapter.TestConnection(); err != nil {
+		defer deststore.Close(conn)
+		if err := conn.TestConnection(); err != nil {
 			r, _ := textResult(map[string]any{"success": false, "error": err.Error()})
 			return r, nil, nil
 		}
@@ -596,7 +610,7 @@ type listRestorePointsInput struct {
 func (s *MCPServer) addListRestorePointsTool() {
 	mcp.AddTool(s.server, &mcp.Tool{
 		Name:        "list_restore_points",
-		Description: "List available restore points for a backup job",
+		Description: "List the restore points of a backup job. unavailable_reason is set when Proxmox Backup Server did not show the backup the last time Vault looked, and says why.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, input listRestorePointsInput) (*mcp.CallToolResult, any, error) {
 		job, err := s.db.GetJob(input.JobID)
 		if err != nil {
@@ -793,8 +807,11 @@ func (s *MCPServer) addGetJobHistoryTool() {
 
 // --- Storage CRUD Tools ---
 
-// newStorageAdapter is a variable so tests can observe an adapter's lifecycle.
-var newStorageAdapter = storage.NewAdapter
+// These are variables so tests can observe when a Destination is closed.
+var (
+	newStorageAdapter = deststore.Open
+	connectStorage    = deststore.Connect
+)
 
 type createStorageInput struct {
 	Name            string `json:"name"`
@@ -808,7 +825,7 @@ type createStorageInput struct {
 func (s *MCPServer) addCreateStorageTool() {
 	mcp.AddTool(s.server, &mcp.Tool{
 		Name:        "create_storage",
-		Description: "Create a new storage destination. Type is one of: local, smb, nfs, sftp, webdav, s3. Google Drive needs a sign-in, so add it in the Vault UI. Config is a JSON string with the backend-specific configuration.",
+		Description: "Create a new storage destination. Type is one of: local, smb, nfs, sftp, webdav, s3, pbs. Google Drive needs a sign-in, so add it in the Vault UI. Config is a JSON string with the backend-specific configuration. For pbs (Proxmox Backup Server) it has host, port (default 8007), datastore, namespace (optional, must exist), token_id (user@realm!token) and token_secret, or username (user@realm) and password; prefer a token, and a user with two-factor authentication needs one. If the certificate is not from a trusted authority, add one of fingerprint (SHA-256 of the certificate), ca_cert (PEM of the authority) or insecure_skip_verify (true accepts every certificate; use it only when the user asks for it). bandwidth_limit_mbps limits backups and restores. retention_mode is pbs (default: prune jobs on the server delete old backups, and Vault deletes none) or vault (Vault deletes the snapshots that the retention policy of each job does not keep). To encrypt what Vault stores on pbs, add encryption_key (the content of a PBS keyfile) and encryption_key_passphrase (if it has one); a Job with encryption needs this. The keyfile cannot be removed or replaced while an encrypted Job or Restore Point needs it: add a second pbs destination for another keyfile. Tell the user to keep a copy of the keyfile outside the server. Only Jobs with folder items (the flash drive too), container items and plugin items can use a pbs destination, as Primary or Secondary Destination. After a change of the login, the owner of the backup groups must be changed in Proxmox Backup Server.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, input createStorageInput) (*mcp.CallToolResult, any, error) {
 		dest := db.StorageDestination{
 			Name:                input.Name,
@@ -839,7 +856,7 @@ type updateStorageInput struct {
 func (s *MCPServer) addUpdateStorageTool() {
 	mcp.AddTool(s.server, &mcp.Tool{
 		Name:        "update_storage",
-		Description: "Update an existing storage destination. Only provided fields are changed. The type cannot be changed, and read-only legacy destinations cannot be updated.",
+		Description: "Update an existing storage destination. Only provided fields are changed. The type cannot be changed, and read-only legacy destinations cannot be updated. Tell the user about each entry of warnings in the answer.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, input updateStorageInput) (*mcp.CallToolResult, any, error) {
 		if input.ResetCountsAsOffsite && input.CountsAsOffsite != nil {
 			return nil, nil, fmt.Errorf("cannot specify both counts_as_offsite and reset_counts_as_offsite")
@@ -857,10 +874,15 @@ func (s *MCPServer) addUpdateStorageTool() {
 		if input.ResetCountsAsOffsite || input.CountsAsOffsite != nil {
 			change.CountsAsOffsite = &destintake.OffsiteOverride{Value: input.CountsAsOffsite}
 		}
-		if _, err := s.destinations.Update(input.ID, change); err != nil {
+		_, warnings, err := s.destinations.Update(input.ID, change)
+		if err != nil {
 			return nil, nil, fmt.Errorf("updating storage %d: %w", input.ID, err)
 		}
-		r, _ := textResult(map[string]any{"message": "storage updated", "id": input.ID})
+		resp := map[string]any{"message": "storage updated", "id": input.ID}
+		if len(warnings) > 0 {
+			resp["warnings"] = warnings
+		}
+		r, _ := textResult(resp)
 		return r, nil, nil
 	})
 }
@@ -901,7 +923,7 @@ func (s *MCPServer) addListStorageFilesTool() {
 		if err != nil {
 			return nil, nil, fmt.Errorf("getting storage %d: %w", input.ID, err)
 		}
-		adapter, err := newStorageAdapter(dest.Type, dest.Config)
+		adapter, err := newStorageAdapter(dest, destsupport.FileStorage)
 		if err != nil {
 			return nil, nil, fmt.Errorf("creating adapter: %w", err)
 		}

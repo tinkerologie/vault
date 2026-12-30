@@ -210,7 +210,7 @@ var FieldDocs = map[string]string{ // #nosec G101 -- values are human-readable d
 	// db.StorageDestination
 	"StorageDestination.ID":                     "Unique identifier for the storage destination.",
 	"StorageDestination.Name":                   "Name of the storage destination.",
-	"StorageDestination.Type":                   "Storage backend type (local, sftp, smb, nfs, webdav, s3, gdrive).",
+	"StorageDestination.Type":                   "Storage backend type (local, sftp, smb, nfs, webdav, s3, gdrive, pbs).",
 	"StorageDestination.Config":                 "Backend-specific configuration stored as a JSON blob.",
 	"StorageDestination.DedupEnabled":           "Whether content-addressed deduplication is enabled for this destination.",
 	"StorageDestination.LastHealthCheckAt":      "Timestamp of the most recent health check.",
@@ -222,7 +222,7 @@ var FieldDocs = map[string]string{ // #nosec G101 -- values are human-readable d
 	"StorageDestination.BackupDatabaseEnabled":  "If true, Vault sends a database backup here after jobs that use other destinations. Vault always sends a database backup to the destination for the job.",
 	"StorageDestination.StageBesideDestination": "If true, a Job whose Primary Destination is this local destination stages its captures next to it. The setting is not used when the destination is a Secondary Destination.",
 	"StorageDestination.HealthCheckOnDemand":    "If true, Vault skips the periodic background health check of this destination and checks it only when a Backup Run starts or you select Test on the Storage page. Use it for storage that is powered off between backup windows.",
-	"StorageDestination.CountsAsOffsite":        "Whether Restore Points on this destination count as an offsite copy. Null uses the default for the backend: local is not offsite; s3, sftp, webdav, smb, nfs, and gdrive are offsite.",
+	"StorageDestination.CountsAsOffsite":        "Whether Restore Points on this destination count as an offsite copy. Null uses the default for the backend: local is not offsite; s3, sftp, webdav, smb, nfs, gdrive, and pbs are offsite.",
 	"StorageDestination.CapacityTotalBytes":     "Total capacity of the destination in bytes, if probed.",
 	"StorageDestination.CapacityUsedBytes":      "Used capacity of the destination in bytes, if probed.",
 	"StorageDestination.CapacityFreeBytes":      "Free capacity of the destination in bytes, if probed.",
@@ -261,6 +261,24 @@ var FieldDocs = map[string]string{ // #nosec G101 -- values are human-readable d
 	"NFSConfig.BasePath": "Directory in the export for the backups.",
 	"NFSConfig.Version":  "NFS protocol version (3 or 4). The default is 4.",
 	"NFSConfig.Options":  "Additional mount options (for example, nolock,soft).",
+
+	// pbsdest.PBSConfig
+	"PBSConfig.Host":                     "Host name or IP address of the Proxmox Backup Server.",
+	"PBSConfig.Port":                     "Port of the server. The default is 8007.",
+	"PBSConfig.Datastore":                "Name of the datastore.",
+	"PBSConfig.Namespace":                "Optional. An existing namespace in the datastore, such as `unraid/tower`. Empty uses the root. Vault does not create it.",
+	"PBSConfig.Username":                 "User with its realm, such as `vault@pbs`, to log in with a password instead of an API token. A user with two-factor authentication needs a token.",
+	"PBSConfig.Password":                 "Password of the user. Vault stores it encrypted and never shows it.",
+	"PBSConfig.CACert":                   "Certificate of the authority that signed the server certificate, in PEM format. Vault then trusts only this authority. Use at most one of this, the fingerprint and `insecure_skip_verify`.",
+	"PBSConfig.InsecureSkipVerify":       "If true, Vault accepts every server certificate. Whoever controls the network can then read the login and the backups. The default is false.",
+	"PBSConfig.TokenID":                  "API token with its user, such as `vault@pbs!unraid`. The token and its user need the role DatastorePowerUser.",
+	"PBSConfig.TokenSecret":              "Secret of the API token. Vault stores it encrypted and never shows it.",
+	"PBSConfig.Fingerprint":              "SHA-256 fingerprint of the server certificate. Leave it empty if the certificate comes from a trusted authority.",
+	"PBSConfig.EncryptionKey":            "Optional. Content of a PBS keyfile, the JSON file that `proxmox-backup-client key create` makes. With it, Vault encrypts everything it stores here, and an encrypted Job can use the Destination. Vault stores it encrypted and never shows it. Keep a copy outside this server.",
+	"PBSConfig.EncryptionKeyPassphrase":  "Passphrase of the keyfile, if it has one. Vault stores it encrypted and never shows it.",
+	"PBSConfig.EncryptionKeyFingerprint": "Fingerprint of the key in the keyfile. Read-only: Vault works it out when you save.",
+	"PBSConfig.BandwidthLimitMbps":       "Speed limit for backups and restores in megabits per second. 0 means no limit.",
+	"PBSConfig.RetentionMode":            "Who deletes old backups: `pbs` (default), the prune jobs of Proxmox Backup Server, or `vault`, the Retention Policy of each Job.",
 
 	// storage.GDriveConfig
 	"GDriveConfig.ClientID":     "Optional. Client ID of your own Google OAuth client, of the type TVs and Limited Input devices. Empty uses the client of Vault.",

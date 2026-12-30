@@ -621,7 +621,7 @@ func TestFanoutContainerPerContainerStopFailCaptureFailAndHealthRecovery(t *test
 		SecondaryDestinations: []db.JobDestination{
 			{StorageDestID: 88882, StorageDestName: ""},
 		},
-	})
+	}, nil)
 	if len(missingTargets) != 2 || missingTargets[0].healthy() || missingTargets[1].healthy() {
 		t.Fatalf("expected both missing targets unhealthy: %+v", missingTargets)
 	}
@@ -786,7 +786,7 @@ func TestFanoutProbeItemMatchesStreaming(t *testing.T) {
 		"item_manifests": map[string]string{"app": hex.EncodeToString(bytes.Repeat([]byte{0x11}, 32))},
 	})
 	healthy := []*fanoutTarget{{
-		dest: db.StorageDestination{ID: 1, Name: "dedup", DedupEnabled: true},
+		dest: db.StorageDestination{ID: 1, Name: "dedup", Type: "local", DedupEnabled: true},
 		bt:   backupTypeResult{BackupType: "incremental", ParentRP: &db.RestorePoint{ID: 11, CreatedAt: time.Now(), Metadata: string(meta)}},
 	}}
 	item := db.JobItem{ItemName: "app", ItemType: "container", ItemID: "cid", Settings: `{}`}

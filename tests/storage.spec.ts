@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { setupVaultMockApi } from './mocks/vault-api';
+import { createInitialMockStorage, MOCK_KEY_FINGERPRINT, MOCK_KEYFILE, MOCK_PBS_FINGERPRINT, mockCapacity, setupVaultMockApi } from './mocks/vault-api';
 
 test.describe('Storage Management & Target Setup Wizard', () => {
   test.beforeEach(async ({ page }) => {
@@ -294,4 +294,177 @@ test('Google Drive connects with a code and saves (#1091)', async ({ page }) => 
   await expect.poll(() => created.length).toBe(1);
   expect(created[0].type).toBe('gdrive');
   expect(JSON.parse(String(created[0].config))).toMatchObject({ refresh_token: 'mock-refresh-token', base_path: 'Vault' });
+});
+
+test.describe('Proxmox Backup Server (#1118)', () => {
+  const server = {
+    id: 9,
+    name: 'Backup Server',
+    type: 'pbs',
+    config: JSON.stringify({ host: 'pbs.example.com', port: 8007, datastore: 'store', namespace: 'unraid', token_id: 'vault@pbs!unraid', token_secret: 'mock', fingerprint: MOCK_PBS_FINGERPRINT }),
+    capacity: mockCapacity(0, 0, { source: 'pbs-status' }),
+  };
+
+  for (const width of [375, 1280]) {
+    test(`is added after the operator checks the fingerprint, at ${width}px`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 900 });
+      await setupVaultMockApi(page);
+      await page.goto('/#/storage');
+      await page.getByRole('button', { name: /add storage/i }).click();
+      const dialog = page.getByRole('dialog');
+      await dialog.getByLabel('Name', { exact: true }).fill('Backup Server');
+      await dialog.getByRole('button', { name: 'Proxmox Backup Server', exact: true }).click();
+      await expect(dialog.getByRole('checkbox', { name: 'Enable deduplication' })).toHaveCount(0);
+      await dialog.getByLabel('Host', { exact: true }).fill('pbs.example.com');
+      await dialog.getByLabel('Datastore', { exact: true }).fill('store');
+      await dialog.getByLabel('API token ID').fill('vault@pbs!unraid');
+      await dialog.getByLabel('API token secret', { exact: true }).fill('mock');
+      await dialog.getByRole('button', { name: /test connection/i }).click();
+      const failure = dialog.getByTestId('storage-test-result').getByText(/^Connection failed: /);
+      await expect(failure).toContainText(MOCK_PBS_FINGERPRINT);
+      const overflow = await dialog.evaluate((el) => el.scrollWidth - el.clientWidth);
+      expect(overflow).toBeLessThanOrEqual(0);
+      const toast = page.locator('[data-toast="error"]');
+      await toast.evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)));
+      expect((await toast.boundingBox())?.x).toBeGreaterThanOrEqual(0);
+
+      await dialog.getByLabel('Certificate fingerprint (optional)').fill(MOCK_PBS_FINGERPRINT);
+      await dialog.getByRole('button', { name: /test connection/i }).click();
+      await expect(failure).toHaveCount(0);
+      await dialog.locator('button[type="submit"]').click();
+      await expect(dialog).toHaveCount(0);
+      await expect(page.getByText('Server: pbs.example.com:8007')).toBeVisible();
+      await expect(page.getByText('Datastore: store')).toBeVisible();
+    });
+  }
+
+  for (const width of [375, 1280]) {
+    test(`a keyfile is imported, and stays while an encrypted Job needs it, at ${width}px (#1126)`, async ({ page }) => {
+      const job = {
+        id: 1, name: 'Documents', schedule: '0 2 * * *', storage_dest_id: 9, encryption: 'age',
+        items: [{ item_type: 'folder', item_name: 'docs', item_id: '/mnt/user/docs', settings: '{"path":"/mnt/user/docs"}' }],
+      };
+      await page.setViewportSize({ width, height: 900 });
+      await setupVaultMockApi(page, { storage: [...createInitialMockStorage(), { ...server }], jobs: [job] });
+      await page.goto('/#/storage');
+      await expect(page.getByText('Encryption: none')).toBeVisible();
+      const edit = page.getByRole('button', { name: 'Edit storage: Backup Server' });
+      await edit.click();
+      const dialog = page.getByRole('dialog');
+      await dialog.getByLabel('Import keyfile').setInputFiles({ name: 'encryption-key.json', mimeType: 'application/json', buffer: Buffer.from(MOCK_KEYFILE) });
+      await expect(dialog.getByTestId('keyfile-fingerprint')).toHaveText(MOCK_KEY_FINGERPRINT);
+      await expect(dialog.getByText('Keep a copy of the keyfile')).toBeVisible();
+      expect(await dialog.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
+      await dialog.locator('button[type="submit"]').click();
+      await expect(dialog).toHaveCount(0);
+      await expect(page.getByText(`Encryption: PBS keyfile ${MOCK_KEY_FINGERPRINT.slice(0, 23)}`)).toBeVisible();
+
+      await edit.click();
+      await dialog.getByRole('button', { name: 'Remove keyfile' }).click();
+      await dialog.locator('button[type="submit"]').click();
+      await expect(page.getByText(/cannot be removed or replaced.*"Documents".*add a second/)).toBeVisible();
+    });
+  }
+
+  for (const width of [375, 1280]) {
+    test(`takes a password and a CA, and warns about no check and the owner, at ${width}px (#1130)`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 900 });
+      await setupVaultMockApi(page, { storage: [...createInitialMockStorage(), { ...server }] });
+      await page.route('**/storage/9/jobs', (route) => route.fulfill({ json: { jobs: [], restore_point_count: 2 } }));
+      await page.goto('/#/storage');
+      const edit = page.getByRole('button', { name: 'Edit storage: Backup Server' });
+      await edit.click();
+      const dialog = page.getByRole('dialog');
+      await dialog.getByLabel('Certificate check').selectOption('none');
+      await expect(dialog.getByText(/accepts every certificate/)).toBeVisible();
+      await dialog.getByLabel('Certificate check').selectOption('ca');
+      await dialog.getByLabel('CA certificate', { exact: true }).fill('-----BEGIN CERTIFICATE-----\nbW9jaw==\n-----END CERTIFICATE-----\n');
+      await dialog.getByLabel('Log in with').selectOption('password');
+      await dialog.getByLabel('User name').fill('other@pbs');
+      await dialog.getByLabel('Password', { exact: true }).fill('mock');
+      await expect(dialog.getByTestId('owner-changed')).toContainText('2 Restore Points were made with the login vault@pbs!unraid');
+      expect(await dialog.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
+      await dialog.locator('button[type="submit"]').click();
+      await expect(dialog).toHaveCount(0);
+
+      await edit.click();
+      await expect(dialog.getByLabel('User name')).toHaveValue('other@pbs');
+      await expect(dialog.getByLabel('CA certificate', { exact: true })).toHaveValue(/BEGIN CERTIFICATE/);
+      await expect(dialog.getByLabel('Password', { exact: true })).toHaveAttribute('placeholder', 'Saved');
+    });
+  }
+
+  for (const width of [375, 1280]) {
+    test(`backups of another server are imported once, at ${width}px (#1129)`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 900 });
+      await setupVaultMockApi(page, { storage: [...createInitialMockStorage(), { ...server }] });
+      await page.goto('/#/storage');
+      const open = page.getByRole('button', { name: 'Import backups: Backup Server' });
+      await open.click();
+      const dialog = page.getByRole('dialog', { name: /Import Backups/ });
+      await expect(dialog.getByText('From "Tower" (tower-1a2b3c4d), Job 7: docs')).toBeVisible();
+      await expect(dialog.getByText(/retention never deletes an imported backup/)).toBeVisible();
+      expect(await dialog.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
+      await dialog.getByRole('button', { name: 'Import 1 Backup' }).click();
+      await expect(dialog).toHaveCount(0);
+      await open.click();
+      await expect(dialog.getByText(/Vault already has every backup/)).toBeVisible();
+    });
+  }
+
+  test('the card shows hidden space as unavailable and cannot delete files', async ({ page }) => {
+    await setupVaultMockApi(page, { storage: [...createInitialMockStorage(), server] });
+    await page.goto('/#/storage');
+    await expect(page.getByText('Namespace: unraid')).toBeVisible();
+    await expect(page.getByText('The server hides it from a login that is limited to a namespace')).toBeVisible();
+    await page.getByRole('button', { name: 'Delete storage: Backup Server' }).click();
+    await expect(page.getByRole('dialog').getByRole('radio', { name: /Delete Vault backup files/ })).toBeDisabled();
+  });
+
+  test('a VM Job cannot select it, and the editor says why', async ({ page }) => {
+    await setupVaultMockApi(page, { storage: [...createInitialMockStorage(), server] });
+    await page.goto('/#/jobs');
+    await page.getByRole('button', { name: /(create|new|add) job/i }).first().click();
+    await page.getByRole('button', { name: /Virtual Machines/i }).first().click();
+    await page.getByRole('button', { name: /ubuntu-vm/i }).first().click();
+    await page.getByRole('button', { name: 'Next', exact: true }).click();
+    const option = page.locator('#storage option', { hasText: 'Backup Server' });
+    await expect(option).toBeDisabled();
+    await expect(option).toContainText('does not support VM backups');
+  });
+
+  test('a folder Job can use it, and the editor says who manages retention (#1119)', async ({ page }) => {
+    const job = {
+      id: 1, name: 'Documents', schedule: '0 2 * * *', storage_dest_id: 1, retention_count: 7,
+      items: [{ item_type: 'folder', item_name: 'docs', item_id: '/mnt/user/docs', settings: '{"path":"/mnt/user/docs"}' }],
+    };
+    await setupVaultMockApi(page, { storage: [...createInitialMockStorage(), server], jobs: [job] });
+    await page.goto('/#/jobs');
+    await page.getByRole('button', { name: 'Edit job: Documents' }).click();
+    await expect(page.locator('#storage option', { hasText: 'Backup Server' })).toBeEnabled();
+    await page.locator('#storage').selectOption('9');
+    await page.locator('summary', { hasText: 'Retention Policy' }).click();
+    await expect(page.getByText(/Vault does not delete backups on Backup Server/).first()).toBeVisible();
+    await expect(page.getByText('Managed by Backup Server')).toBeVisible();
+  });
+
+  test('adding it as the first destination of a new Job says that the Job cannot use it', async ({ page }) => {
+    await setupVaultMockApi(page, { storage: [] });
+    await page.goto('/#/jobs');
+    await page.getByRole('button', { name: /(create|new|add) job/i }).first().click();
+    await page.getByRole('button', { name: /Virtual Machines/i }).first().click();
+    await page.getByRole('button', { name: /ubuntu-vm/i }).first().click();
+    await page.getByRole('button', { name: 'Next', exact: true }).click();
+    await page.getByRole('button', { name: 'Add storage', exact: true }).click();
+    const dialog = page.getByRole('dialog').last();
+    await dialog.getByLabel('Name', { exact: true }).fill('Backup Server');
+    await dialog.getByRole('button', { name: 'Proxmox Backup Server', exact: true }).click();
+    await dialog.getByLabel('Host', { exact: true }).fill('pbs.example.com');
+    await dialog.getByLabel('Datastore', { exact: true }).fill('store');
+    await dialog.getByLabel('API token ID').fill('vault@pbs!unraid');
+    await dialog.getByLabel('API token secret', { exact: true }).fill('mock');
+    await dialog.locator('button[type="submit"]').click();
+    await expect(page.getByText(/this job cannot use it: it does not support VM backups/)).toBeVisible();
+    await expect(page.locator('#storage')).toHaveValue('0');
+  });
 });

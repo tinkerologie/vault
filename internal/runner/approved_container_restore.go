@@ -12,6 +12,8 @@ import (
 	"github.com/tinkerologie/vault/internal/bounded"
 	"github.com/tinkerologie/vault/internal/crypto"
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/deststore"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/docsmeta"
 	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/safepath"
@@ -49,13 +51,17 @@ func (r *Runner) ReviewContainerRestore(ctx context.Context, plan ApprovedRestor
 }
 
 func (r *Runner) reviewContainerRestore(ctx context.Context, plan ApprovedRestorePlan, destination, passphrase string, clean bool) (ContainerRestoreWork, error) {
-	adapter, err := storage.NewAdapterWithOptions(plan.Destination.Type, plan.Destination.Config, storage.Options{MetadataProbeContext: ctx})
-	if err != nil {
-		return ContainerRestoreWork{}, ErrApprovedStorageUnavailable
+	var adapter storage.Adapter // nil for PBS, which does not store files by path
+	if !isPBS(plan.Destination) {
+		var err error
+		adapter, err = deststore.OpenWith(plan.Destination, destsupport.Restore, storage.Options{MetadataProbeContext: ctx})
+		if err != nil {
+			return ContainerRestoreWork{}, ErrApprovedStorageUnavailable
+		}
+		defer storage.CloseAdapter(adapter)
+		stop := context.AfterFunc(ctx, func() { storage.CloseAdapter(adapter) })
+		defer stop()
 	}
-	defer storage.CloseAdapter(adapter)
-	stop := context.AfterFunc(ctx, func() { storage.CloseAdapter(adapter) })
-	defer stop()
 	handler, err := engine.NewContainerHandler()
 	if err != nil {
 		return ContainerRestoreWork{}, ErrApprovedStorageUnavailable
@@ -71,6 +77,9 @@ func (r *Runner) reviewContainerRestore(ctx context.Context, plan ApprovedRestor
 		return ContainerRestoreWork{}, fmt.Errorf("reading container item manifest: %w", err)
 	}
 	if chunked {
+		if adapter == nil {
+			return work, ErrReviewedRestoreChanged
+		}
 		repo, err := dedup.OpenRepoWithFallbackContext(ctx, r.db, adapter, plan.Destination.ID, r.serverKey)
 		if errors.Is(err, dedup.ErrServerKeyMismatch) {
 			work.NeedsPassphrase = true
@@ -102,6 +111,14 @@ func (r *Runner) reviewContainerRestore(ctx context.Context, plan ApprovedRestor
 	remaining := 16 << 20
 	var steps []engine.ContainerBackupMetadata
 	for _, step := range plan.Steps {
+		if adapter == nil {
+			metadata, err := reviewPBSContainer(ctx, plan.Destination, step, plan.Item.ItemName)
+			if err != nil {
+				return work, err
+			}
+			steps = append(steps, metadata)
+			continue
+		}
 		var metadata engine.ContainerBackupMetadata
 		for _, object := range step.Objects {
 			if err := ctx.Err(); err != nil {
@@ -239,8 +256,10 @@ func (work ContainerRestoreWork) restore(ctx context.Context, r *Runner, approve
 		if len(step.Objects) == 0 {
 			return ErrReviewedRestoreChanged
 		}
-		if err := r.stageRestorePointItemFrom(ctx, plan.Job, plan.Destination, step.Point, plan.Item.ItemName,
-			dir, passphrase, i*40/len(plan.Steps), (i+1)*40/len(plan.Steps), reporter, step.Objects); err != nil {
+		start, end := i*40/len(plan.Steps), (i+1)*40/len(plan.Steps)
+		reporter.ItemType = plan.Item.ItemType
+		err = r.stageRestorePointItemFrom(ctx, plan.Job, plan.Destination, step.Point, plan.Item.ItemName, dir, passphrase, start, end, reporter, step.Objects)
+		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -297,7 +316,7 @@ func (repo *stagedContainerRepository) GetManifest(id dedup.ID) (dedup.Manifest,
 
 func (r *Runner) stageApprovedContainerChunks(ctx context.Context, plan ApprovedRestorePlan, id dedup.ID, passphrase, stage string, reporter restoreProgressReporter) (*stagedContainerRepository, error) {
 	r.reportRestoreProgress(reporter, 0, "Staging required backup chunks")
-	adapter, err := newRunAdapter(ctx, plan.Destination)
+	adapter, err := newRunAdapter(ctx, plan.Destination, destsupport.Restore)
 	if err != nil {
 		return nil, approvedRestoreStorageError(ctx, err)
 	}

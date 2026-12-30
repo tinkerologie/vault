@@ -196,14 +196,15 @@ export const api = {
   // breaker is otherwise managed automatically by the runner / pre-flight
   // check. Returns 204 on success and resets consecutive_failures to 0.
   closeBreaker: (id) => request('POST', `/storage/${id}/breaker/close`),
-  scanStorage: (id, path = '', passphrase = '') => {
+  // after is the `next` of an earlier scan, for Proxmox Backup Server only.
+  scanStorage: (id, path = '', passphrase = '', after = '') => {
     const params = new URLSearchParams()
     if (path) params.set('path', path)
     const qs = params.toString()
-    return request('POST', `/storage/${id}/scan${qs ? '?' + qs : ''}`, passphrase ? { path, passphrase } : null)
+    return request('POST', `/storage/${id}/scan${qs ? '?' + qs : ''}`, after ? { after } : passphrase ? { path, passphrase } : null, { timeoutMs: LONG_REQUEST_TIMEOUT_MS })
   },
   importBackups: (id, backups, passphrase = '') =>
-    request('POST', `/storage/${id}/import`, { backups, ...(passphrase ? { passphrase } : {}) }),
+    request('POST', `/storage/${id}/import`, { backups, ...(passphrase ? { passphrase } : {}) }, { timeoutMs: LONG_REQUEST_TIMEOUT_MS }),
   // Restore the Vault database from a backup on this destination. With
   // verifyOnly the server only checks the file (and passphrase, when
   // encrypted) without touching the live DB.

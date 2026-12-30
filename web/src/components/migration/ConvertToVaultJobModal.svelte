@@ -1,5 +1,6 @@
 <script>
   import { api } from '../../lib/api.js'
+  import { targetRefusal } from '../../lib/supports.js'
   import { isReadOnlyLegacyDestination } from '../../lib/imported-history.js'
   import {
     buildChecklistItems,
@@ -46,7 +47,7 @@
   })
 
   const writableDestinations = $derived(
-    loadedDestinations.filter((d) => !isReadOnlyLegacyDestination(d)),
+    loadedDestinations.filter((d) => !isReadOnlyLegacyDestination(d) && !targetRefusal(d, 'primary', { items: [{ item_type: 'container' }] })),
   )
 
   const usableTargetSchedules = $derived(
@@ -137,7 +138,8 @@
       loadedDestinations = exists
         ? loadedDestinations.map((d) => (d.id === created.id ? created : d))
         : [...loadedDestinations, created]
-      if (createDestScheduleKey) {
+      // A Destination that cannot hold this Job is not in the list (#1118).
+      if (createDestScheduleKey && writableDestinations.some((d) => d.id === created.id)) {
         updateConfig(createDestScheduleKey, { destinationChoice: String(created.id) })
       }
     }

@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"strings"
 	"time"
+
+	"github.com/tinkerologie/vault/internal/destsupport"
 )
 
 // Job kind constants distinguishing standard jobs from Imported History Jobs.
@@ -442,6 +444,12 @@ type RestorePoint struct {
 	LegacySetID          int64     `json:"legacy_set_id,omitempty"`
 	LegacyAvailable      bool      `json:"legacy_available"`
 	CreatedAt            time.Time `json:"created_at"`
+	// UnavailableReason says why the snapshot of a point on a PBS Destination
+	// was not found the last time Vault looked. Empty means nothing is known to
+	// be wrong. The record stays, because the snapshot can come back (#1128).
+	UnavailableReason string `json:"unavailable_reason,omitempty"`
+	// PBSSeenOn is the server and datastore that last listed the snapshot.
+	PBSSeenOn string `json:"-"`
 }
 
 // EffectiveStorageDestID returns the Storage Destination ID that holds rp,
@@ -457,6 +465,26 @@ func EffectiveStorageDestID(rp RestorePoint, job Job) int64 {
 // migration history rather than created by a native Vault backup run (ADR 0011).
 func (rp RestorePoint) IsLegacy() bool {
 	return rp.LegacySource != "" || rp.LegacySetID != 0
+}
+
+// Available reports whether nothing is known to be wrong with the backup of this
+// Restore Point. Whoever picks the newest Restore Point to restore or to show as
+// the latest one skips those that are not.
+func (rp RestorePoint) Available() bool { return rp.UnavailableReason == "" }
+
+// CountsAsBackup reports whether the Restore Point is a sign of life of its Job.
+// One imported from PBS is not: its time comes from another server.
+func (rp RestorePoint) CountsAsBackup() bool { return rp.Available() && !rp.ImportedFromPBS() }
+
+// NewestAvailable returns the first available Restore Point of a list that has
+// the newest first, or nil.
+func NewestAvailable(points []RestorePoint) *RestorePoint {
+	for i := range points {
+		if points[i].Available() {
+			return &points[i]
+		}
+	}
+	return nil
 }
 
 type StorageDestination struct {
@@ -507,6 +535,22 @@ type StorageDestination struct {
 	UpdatedAt           time.Time `json:"updated_at"`
 }
 
+// Check returns a *destsupport.UnsupportedError when the Destination does not
+// support action.
+func (d StorageDestination) Check(action destsupport.Action) error {
+	return destsupport.Check(d.Type, d.DedupEnabled, action)
+}
+
+// Supports reports whether the Destination supports action.
+func (d StorageDestination) Supports(action destsupport.Action) bool {
+	return destsupport.Supports(d.Type, d.DedupEnabled, action)
+}
+
+// Support returns what the Destination supports, as the API reports it.
+func (d StorageDestination) Support() map[destsupport.Action]bool {
+	return destsupport.All(d.Type, d.DedupEnabled)
+}
+
 // offsiteBackendTypes are the backends that default to an offsite copy: they
 // write to another machine. A local path is on this server unless the
 // operator says otherwise (an Unassigned Devices drive taken off-site).
@@ -517,6 +561,7 @@ var offsiteBackendTypes = map[string]bool{
 	"smb":    true,
 	"nfs":    true,
 	"gdrive": true,
+	"pbs":    true,
 }
 
 // IsOffsite reports whether Restore Points on this destination count as an

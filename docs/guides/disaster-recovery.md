@@ -13,11 +13,13 @@ Use this guide to recover Vault after a server failure, an array rebuild, or an 
 7. Change any folder paths that are different on the new server.
 8. Restore your data from **Restore**.
 
+If your backups are only on a Proxmox Backup Server, there is no Vault database backup. Follow [Recovering from Proxmox Backup Server](#recovering-from-proxmox-backup-server) instead of steps 3 to 8.
+
 Make sure that you can connect to the backup storage. For a classic backup with age encryption, the Backup Passphrase is necessary. For a deduplicated backup, use the original `vault.key`, or the Backup Passphrase if a backup saved a recovery copy of the key on the destination.
 
 <!-- prettier-ignore -->
 !!! note "Digest-Only Container Backups and offline recovery"
-    If you opted classic container Jobs into **Digest-Only Container Backups** (`container_image_digest_only`), Vault omitted `image.tar` and stored each container's immutable `sha256:` digest in `image_ref.json` instead. Restoring those containers on a rebuilt server requires container registry access (or a local image cache containing the recorded digest), unless you explicitly enable **Use the image's current tag** (`allow_unpinned_image`) in the manual Restore wizard. Digest-only Backup Runs write storage manifest `version: 3`, so install a Vault release that supports Digest-Only Container Backups when recovering them (archive-only runs continue writing `version: 2` for downgrade compatibility). If you require completely air-gapped container restores, keep `container_image_digest_only` disabled so `image.tar` is saved.
+    If you opted classic container Jobs into **Digest-Only Container Backups** (`container_image_digest_only`), Vault omitted `image.tar` and stored each container's immutable `sha256:` digest in `image_ref.json` instead. Restoring those containers on a rebuilt server requires container registry access (or a local image cache containing the recorded digest), unless you explicitly enable **Use the image's current tag** (`allow_unpinned_image`) in the manual Restore wizard. Digest-only Backup Runs write storage manifest `version: 3`, so install a Vault release that supports Digest-Only Container Backups when recovering them (archive-only runs continue writing `version: 2` for downgrade compatibility). Container backups on Proxmox Backup Server always work this way, except for images without a digest. If you require completely air-gapped container restores, keep `container_image_digest_only` disabled so `image.tar` is saved.
 
 ---
 
@@ -57,9 +59,9 @@ The `logs/` folder is left out unless the item includes it. The Job Editor
 shows this list as **Always excluded for safety**.
 
 `/boot/config` holds server secrets. Vault warns, without blocking, when a
-Flash Drive Backup goes to a Destination without encryption. Turn on age
-encryption or use a Deduplicated Destination, unless the Destination is
-already encrypted or kept offline.
+Flash Drive Backup goes to a Destination without encryption. Encrypt the Job,
+or use a Destination that encrypts what it stores, such as a Deduplicated
+Destination, unless the Destination is already encrypted or kept offline.
 
 ### Restoring a Flash Drive Backup
 
@@ -151,11 +153,38 @@ The wizard shows the restored jobs and storage destinations. Open **Restore** to
 
 ---
 
+## Recovering from Proxmox Backup Server
+
+A Proxmox Backup Server (PBS) destination holds no copy of the Vault database, so the wizard cannot use it. If another destination has a database backup, recover that with the wizard first: it brings back the PBS destination, the Jobs and the Restore Points. Otherwise, import the backups into the new Vault.
+
+**You need:**
+
+- The host, datastore, namespace and certificate fingerprint of the PBS destination. The Disaster Recovery Kit lists them.
+- The API token with its secret, or the user name and password. The login of the old server is the easiest. If you do not have it, create a new token.
+- For encrypted backups: the PBS keyfile, and its passphrase if it has one.
+
+**Steps:**
+
+1. Install the Vault plugin on the new server and open it.
+2. If you made a new token, let it read the backups of the old one. PBS shows a token only its own backups, and does not say that it hides others. Under **Configuration** → **Access Control** in PBS, give the token **and** its user the role `DatastoreReader` on the datastore or the namespace. New backups need `DatastorePowerUser` as well.
+3. In Vault, open **Storage**, click **Add Storage** and select **Proxmox Backup Server**. Enter the same datastore and namespace as before. For encrypted backups, click **Import keyfile**. Click **Test connection**, then save. See [Proxmox Backup Server](storage-destinations.md#proxmox-backup-server).
+4. Click **Import** on the card of the destination. Vault lists the backups with the server and the Job that made them. It starts with the newest ones, and one scan ends after 1000 backups or 90 seconds. Click **Look for older backups** to see the rest.
+5. Select the backups and click **Import**. For each old Job, Vault adds a Job with the same name. It is disabled.
+6. Open **Restore**. Select the items, then a Restore Point, then where to restore them. To restore only some files, browse the contents in the last step. Click **Run checks**, then **Start Restore**. Restore a Flash Drive Backup as in [Restoring a Flash Drive Backup](#restoring-a-flash-drive-backup).
+7. Open each Job in **Jobs**. Check its items and paths, set a schedule, then enable it. An imported Job has no schedule, no scripts and one destination, and a Job without a schedule never runs on its own. A Job that was encrypted needs the keyfile in the destination before it can run.
+
+A container with access to the host, such as privileged mode, a device or the Docker socket, needs your approval in the Restore wizard, because the backup comes from another server.
+
+The Jobs of the new server write to backup groups of their own. The first run reads everything, but PBS still stores data that it already has only once. Vault's retention never deletes the imported backups. See [Importing backups from Proxmox Backup Server](storage-destinations.md#importing-backups-from-proxmox-backup-server) for this, and for a scan that finds nothing.
+
+---
+
 ## Prepare before disaster strikes
 
 Export a **Disaster Recovery Kit** from **Disaster Recovery** → **Export Disaster Recovery Kit** and keep it off the server. The ZIP holds a printable `recovery-guide.html`, a `recovery-manifest.json`, a `README.txt` and `vault recover` templates for each Destination: server facts, non-secret Destination details, your Jobs and Backup Items with their latest Restore Points, non-secret Notification Channel settings, Global and per-Job Dead Man's Switch configurations, and step-by-step recovery instructions. Secret and secret-equivalent fields — storage passwords, S3 keys, API keys, webhook URLs, tokens, notification passwords, ntfy topics, Dead Man's Switch push URLs, and your Backup Passphrase — never appear in the kit; the kit marks fields to re-enter as `<ENTER_SECRET>`, so keep the real values in a password manager. From the Unraid web UI (not over an API key) you can tick **Include vault.key** to add the Server Key and a `SECURITY-WARNING.txt`; that kit then counts as your saved copy of `vault.key`, so keep it encrypted or offline. Export a new kit after you add or change Destinations, Jobs, Notification Channels, or Dead Man's Switch settings.
 
 - Keep the Backup Passphrase outside the server. The passphrase is necessary to decrypt classic backups with age encryption and encrypted database backups.
+- Keep a copy of each PBS keyfile and its passphrase outside the server. Encrypted backups on [Proxmox Backup Server](storage-destinations.md#encryption-on-proxmox-backup-server) cannot be restored without it. The kit shows the fingerprint of the key that you need.
 - Keep a copy of `vault.key` outside the server. To download the key, open **Settings** → **Security** → **Server key**. For a deduplicated destination, use the original key if the destination has no recovery copy. Vault also encrypts storage passwords and replication API keys with this key. See [Stored credentials and vault.key](#stored-credentials-and-vaultkey).
 - On at least one storage destination, enable **Include in DB backup**. Vault then writes your settings to that destination after a successful backup.
 - Keep at least one storage destination outside the server. The backups stay available if the server fails.
@@ -349,6 +378,7 @@ Linux the `vault` binary from the plugin package works the same way.
 - **Access to the backup storage.** A local disk, a mounted network share, or
   the connection details of an SFTP, SMB, WebDAV, S3 or Google Drive destination. NFS
   exports are not mounted for you: mount the export and point `--path` at it.
+  `vault recover` does not support Proxmox Backup Server.
 - **Deduplicated backups.** The original server key protects the deduplication master key. Copy `/boot/config/plugins/vault/vault.key` from the Unraid flash drive or its backup. Specify the file with `--key`. If the destination has a recovery copy of the key, you can use the Backup Passphrase instead. Use `--passphrase-file` or `VAULT_PASSPHRASE`.
 - **The Backup Passphrase, for classic backups with age encryption.** Put it in a file
   and pass `--passphrase-file`, or set `VAULT_PASSPHRASE`. Passphrases and

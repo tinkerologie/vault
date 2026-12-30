@@ -5,6 +5,7 @@ package runner
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -33,6 +34,8 @@ import (
 	"github.com/tinkerologie/vault/internal/crypto"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/deststore"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/dms"
 	"github.com/tinkerologie/vault/internal/docsmeta"
 	"github.com/tinkerologie/vault/internal/engine"
@@ -170,7 +173,8 @@ type anomalyEnqueuer interface {
 type Runner struct {
 	db            *db.DB
 	hub           *ws.Hub
-	serverKey     []byte // AES-256 key for unsealing secrets.
+	serverKey     []byte     // AES-256 key for unsealing secrets.
+	pbsImport     sync.Mutex // one import from Proxmox Backup Server at a time
 	vmRestoreHost func() (VMRestoreHost, error)
 	// escrowed remembers, per dedup destination, the backup passphrase whose
 	// escrow has been confirmed, so the scrypt check runs once per passphrase
@@ -200,6 +204,9 @@ type Runner struct {
 	// inspect the run asynchronously. Nil means anomaly detection is disabled
 	// for this Runner (e.g. in unit tests that don't need it).
 	evaluator anomalyEnqueuer
+
+	// filesDeleted holds the IDs of the Jobs that were deleted with their backups.
+	filesDeleted sync.Map
 
 	// containerLister optionally overrides container discovery for tests.
 	// When nil, engine.NewContainerHandler().ListItems() is used.
@@ -304,6 +311,7 @@ const (
 	finalizeDBBackupTimeout  = 5 * time.Minute
 	finalizeSnapshotTimeout  = 5 * time.Minute
 	finalizeRetentionTimeout = 10 * time.Minute
+	finalizePBSCheckTimeout  = 5 * time.Minute
 	finalizeNotifyTimeout    = 2 * time.Minute
 
 	// defaultAutoPruneGracePeriod is the duration a deleted container must remain absent
@@ -395,6 +403,13 @@ func (r *Runner) IsDraining() bool {
 	r.activeMu.Lock()
 	defer r.activeMu.Unlock()
 	return r.draining
+}
+
+// drained reports whether Drain has been called and no active task is left.
+func (r *Runner) drained() bool {
+	r.activeMu.Lock()
+	defer r.activeMu.Unlock()
+	return r.draining && r.activeCount == 0
 }
 
 // tryMarkStart counts a task as active unless the daemon is draining, and
@@ -1366,7 +1381,7 @@ func (r *Runner) RewrapDedupKeysContext(ctx context.Context, passphrase string) 
 	}
 	var results []DedupKeyResult
 	for _, dest := range dests {
-		if !dest.DedupEnabled {
+		if !dest.Supports(destsupport.Deduplication) {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
@@ -1383,7 +1398,7 @@ func (r *Runner) RewrapDedupKeysContext(ctx context.Context, passphrase string) 
 }
 
 func (r *Runner) rewrapDedupKey(ctx context.Context, dest db.StorageDestination, passphrase string) (string, error) {
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.Deduplication)
 	if err != nil {
 		return "error", fmt.Errorf("connect: %w", err)
 	}
@@ -1502,13 +1517,13 @@ func (r *Runner) GetDedupStats(dest db.StorageDestination) (dedup.Stats, error) 
 
 // GetDedupStatsContext is the context-aware form of GetDedupStats.
 func (r *Runner) GetDedupStatsContext(ctx context.Context, dest db.StorageDestination) (dedup.Stats, error) {
-	if !dest.DedupEnabled {
-		return dedup.Stats{}, fmt.Errorf("destination %q is not dedup-enabled", dest.Name)
+	if err := dest.Check(destsupport.Deduplication); err != nil {
+		return dedup.Stats{}, fmt.Errorf("destination %q is not dedup-enabled: %w", dest.Name, err)
 	}
 	if err := ctx.Err(); err != nil {
 		return dedup.Stats{}, err
 	}
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.Deduplication)
 	if err != nil {
 		return dedup.Stats{}, fmt.Errorf("adapter: %w", err)
 	}
@@ -1555,13 +1570,13 @@ func (r *Runner) OpenDedupManifests(dest db.StorageDestination) (func(dedup.ID) 
 
 // OpenDedupManifestsContext is the context-aware form of OpenDedupManifests.
 func (r *Runner) OpenDedupManifestsContext(ctx context.Context, dest db.StorageDestination) (func(dedup.ID) (dedup.Manifest, error), func(), error) {
-	if !dest.DedupEnabled {
-		return nil, nil, fmt.Errorf("destination %q is not dedup-enabled", dest.Name)
+	if err := dest.Check(destsupport.Deduplication); err != nil {
+		return nil, nil, fmt.Errorf("destination %q is not dedup-enabled: %w", dest.Name, err)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.Deduplication)
 	if err != nil {
 		return nil, nil, fmt.Errorf("adapter: %w", err)
 	}
@@ -1613,6 +1628,25 @@ func markSkippedFiles(resEntry map[string]any, result *engine.BackupResult) []st
 	}
 	resEntry["skipped_files"] = skipped
 	return skipped
+}
+
+// noteSpecialFiles names the sockets, pipes and devices that a backup left out.
+// The run stays completed: a program makes them again when it starts.
+func (r *Runner) noteSpecialFiles(runID int64, item db.JobItem, result *engine.BackupResult) {
+	if result == nil {
+		return
+	}
+	paths := skippedFilePaths(result.Meta[engine.MetaSpecialFiles])
+	if len(paths) == 0 {
+		return
+	}
+	shown := strings.Join(paths[:min(len(paths), 5)], ", ")
+	if len(paths) > 5 {
+		shown += fmt.Sprintf(" and %d more", len(paths)-5)
+	}
+	r.runLog(runID, runLogLevelInfo,
+		fmt.Sprintf("%s: not stored, because a backup cannot hold sockets, pipes and devices: %s", item.ItemName, shown),
+		map[string]any{"item_name": item.ItemName, "item_type": item.ItemType, "special_files": len(paths)})
 }
 
 // skippedFilePaths reads the MetaSkippedFiles value in both the form the
@@ -1698,14 +1732,14 @@ func (r *Runner) runAdmittedDedupGC(dest db.StorageDestination, runID string) {
 		})
 		return
 	}
-	if !dest.DedupEnabled {
-		log.Printf("gc: refusing to run on non-dedup destination %d (%q)", dest.ID, dest.Name)
+	if err := dest.Check(destsupport.Deduplication); err != nil {
+		log.Printf("gc: refusing to run on destination %d (%q): %v", dest.ID, dest.Name, err)
 		r.Broadcast(map[string]any{
 			"type":        "dedup_gc_complete",
 			"gc_run_id":   runID,
 			"destination": dest.ID,
 			"status":      "failed",
-			"error":       "destination is not dedup-enabled",
+			"error":       "destination is not dedup-enabled: " + err.Error(),
 		})
 		return
 	}
@@ -1729,7 +1763,7 @@ func (r *Runner) runAdmittedDedupGC(dest db.StorageDestination, runID string) {
 	}
 	defer releaseDest()
 
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.Deduplication)
 	if err != nil {
 		log.Printf("gc: adapter for %q: %v", dest.Name, err)
 		r.Broadcast(map[string]any{
@@ -1930,7 +1964,7 @@ func CollectLiveManifestIDs(repo *dedup.Repo, d *db.DB, destID int64) ([]dedup.I
 // are read back and re-hashed before the item is reported successful, which
 // is the dedup equivalent of the classic path's post-upload checksum pass (issue #382).
 func (r *Runner) backupItemChunked(ctx context.Context, runID int64, item engine.BackupItem, dest db.StorageDestination, parentRP *db.RestorePoint, handler engine.ChunkedHandler, verify bool) (*engine.BackupResult, map[string]string, error) {
-	adapter, err := newRunAdapter(ctx, dest)
+	adapter, err := newRunAdapter(ctx, dest, destsupport.FileStorage)
 	if err != nil {
 		return nil, nil, fmt.Errorf("adapter: %w", err)
 	}
@@ -2318,7 +2352,7 @@ func (r *Runner) uploadStagedFilesN(ctx context.Context, runID int64, tmpDir str
 		log.Printf("runner: reading storage_verbose_logging setting: %v", vErr)
 	}
 	open := func() (storage.Adapter, error) {
-		return storage.NewAdapterWithOptions(dest.Type, dest.Config, storage.Options{
+		return deststore.OpenWith(dest, destsupport.FileStorage, storage.Options{
 			VerboseLogging: verbose,
 			DestLabel:      dest.Name,
 			Diag:           storage.DiagStatsFrom(ctx),
@@ -3823,7 +3857,8 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 		}
 		return nil
 	}
-	if !chunked {
+	// A PBS snapshot is complete or it is gone. Opening it tells.
+	if _, onPBS, _ := restorePoint.PBSSnapshot(); !chunked && !onPBS {
 		found, err := r.checkStoredFiles(ctx, []db.RestorePoint{restorePoint}, itemName, itemType, passphrase, filePaths)
 		if err != nil {
 			return err
@@ -3845,7 +3880,7 @@ func (r *Runner) chainListing(newest db.RestorePoint, itemName, passphrase strin
 	if err != nil {
 		return nil
 	}
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.Restore)
 	if err != nil {
 		return nil
 	}
@@ -3873,7 +3908,7 @@ func (r *Runner) pruneChainResurrected(ctx context.Context, chain []db.RestorePo
 	if err != nil {
 		return
 	}
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.Restore)
 	if err != nil {
 		return
 	}
@@ -4324,7 +4359,7 @@ func (r *Runner) openStoredItem(adapter storage.Adapter, rp db.RestorePoint, ite
 // or a read failure); the caller then clears changed_since to degrade to a
 // full archive (see applyClassicDiffListing).
 func (r *Runner) loadParentListingPaths(parentRP *db.RestorePoint, dest db.StorageDestination, itemName, passphrase string) []string {
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.IncrementalBackups)
 	if err != nil {
 		return nil
 	}
@@ -4352,7 +4387,7 @@ func (r *Runner) loadParentListingPaths(parentRP *db.RestorePoint, dest db.Stora
 // A volume the parent left out as unchanged has its listing in the earlier
 // step that last archived it, so that one is used.
 func (r *Runner) loadParentVolumeListingPaths(parentRP *db.RestorePoint, dest db.StorageDestination, itemName, passphrase string) (map[string][]string, map[string]string) {
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.IncrementalBackups)
 	if err != nil {
 		return nil, nil
 	}
@@ -4727,9 +4762,9 @@ func (r *Runner) restoreSinglePoint(ctx context.Context, restorePoint db.Restore
 
 	download := r.beginPhase(reporter.RunID, itemName, "download")
 	readBefore := storage.DiagStatsFrom(ctx).Snapshot().BytesRead
-	stageCtx := ctx
+	stageCtx := withPBSSelection(ctx, filePaths)
 	if itemType == "container" && engine.IsIsolatedDrill(ctx) {
-		stageCtx = withDrillContainer(ctx)
+		stageCtx = withDrillContainer(stageCtx)
 	}
 	err = r.stageRestorePointItem(stageCtx, restorePoint, itemName, tmpDir, passphrase, 0, 40, reporter)
 	download.end(err, map[string]any{"bytes_read": storage.DiagStatsFrom(ctx).Snapshot().BytesRead - readBefore})
@@ -4743,6 +4778,9 @@ func (r *Runner) restoreSinglePoint(ctx context.Context, restorePoint db.Restore
 	storedFilesFrom(ctx).unneededIn(tmpDir, restorePoint.ID, missing)
 	ctx = engine.WithUnneededArchives(ctx, missing)
 	digestOnly := itemType == "container" && restorePoint.ItemImageFormats()[itemName] == db.ImageFormatDigest
+	if restorePoint.ImportedFromPBS() {
+		ctx = engine.WithPathFromOtherServer(ctx)
+	}
 	err = r.restoreStagedItem(ctx, restorePoint.JobID, itemName, itemType, destination, tmpDir, filePaths, cleanDestination, digestOnly, reporter, 40, 100)
 	tally := engine.RestoreTallyFrom(ctx)
 	extract.end(err, map[string]any{"files_restored": tally.Files(), "bytes_restored": tally.Bytes()})
@@ -4765,7 +4803,7 @@ func (r *Runner) restoreSinglePointChunked(ctx context.Context, rp db.RestorePoi
 	if err != nil {
 		return fmt.Errorf("getting storage destination: %w", err)
 	}
-	adapter, err := newRunAdapter(ctx, dest)
+	adapter, err := newRunAdapter(ctx, dest, destsupport.Restore)
 	if err != nil {
 		return fmt.Errorf("creating storage adapter: %w", err)
 	}
@@ -4873,7 +4911,10 @@ func (r *Runner) stageRestorePointItem(ctx context.Context, restorePoint db.Rest
 }
 
 func (r *Runner) stageRestorePointItemFrom(ctx context.Context, job db.Job, dest db.StorageDestination, restorePoint db.RestorePoint, itemName, tmpDir, passphrase string, phaseStart, phaseEnd int, reporter restoreProgressReporter, files []storage.FileInfo) error {
-	adapter, err := newRunAdapter(ctx, dest)
+	if isPBS(dest) {
+		return r.stagePBSItem(ctx, dest, restorePoint, itemName, tmpDir, phaseStart, phaseEnd, reporter, files)
+	}
+	adapter, err := newRunAdapter(ctx, dest, destsupport.Restore)
 	if err != nil {
 		return fmt.Errorf("creating storage adapter: %w", err)
 	}
@@ -5506,7 +5547,7 @@ func (r *Runner) writeManifest(ctx context.Context, dest db.StorageDestination, 
 		return
 	}
 
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.FileStorage)
 	if err != nil {
 		log.Printf("runner: failed to create adapter for manifest: %v", err)
 		return
@@ -5563,10 +5604,18 @@ func (r *Runner) writeManifest(ctx context.Context, dest db.StorageDestination, 
 
 // enforceRetention deletes the Restore Points on dest that the Retention Policy
 // for that Destination expires, with their storage files. job is the Job as the
-// Backup Run started with it.
-func (r *Runner) enforceRetention(ctx context.Context, dest db.StorageDestination, job db.Job) {
+// Backup Run started with it. runID is where a sweep of a PBS Destination reports.
+func (r *Runner) enforceRetention(ctx context.Context, dest db.StorageDestination, job db.Job, runID int64) {
 	if dest.IsReadOnlyLegacy() {
 		log.Printf("runner: skipping retention for read-only legacy destination %d (%q)", dest.ID, dest.Name)
+		return
+	}
+	if err := dest.Check(destsupport.DeleteBackups); err != nil {
+		log.Printf("runner: skipping retention on destination %d (%q): %v", dest.ID, dest.Name, err)
+		return
+	}
+	if !deststore.AppliesRetention(dest) {
+		log.Printf("runner: skipping retention on destination %d (%q): the server manages it", dest.ID, dest.Name)
 		return
 	}
 	if stored, err := r.db.GetJob(job.ID); err == nil && stored.IsLegacyHistory() {
@@ -5594,7 +5643,10 @@ func (r *Runner) enforceRetention(ctx context.Context, dest db.StorageDestinatio
 	if len(expired) == 0 {
 		return
 	}
-	r.deleteRestorePointsHeld(ctx, dest, job.ID, "retention", expired, heldDeleteOptions{})
+	res := r.deleteRestorePointsHeld(ctx, dest, job.ID, "retention", expired, heldDeleteOptions{})
+	if isPBS(dest) {
+		r.reportPBSSweep(runID, dest, res)
+	}
 }
 
 // heldDeleteOptions tunes deleteRestorePointsHeld. The zero value is the
@@ -5614,16 +5666,26 @@ type heldDeleteResult struct {
 	deleted int  // records deleted
 	kept    int  // records kept because their files could not be deleted
 	stopped bool // proceed stopped the sweep
+
+	// Only for a PBS Destination.
+	protected int   // records kept because the snapshot is protected there
+	err       error // the last reason for kept
 }
 
 // deleteRestorePointsHeld deletes expired points, files first, while the
 // caller holds dest's exclusive maintenance lock. It reads each point in full
 // just before it deletes it, so expired needs only IDs.
 func (r *Runner) deleteRestorePointsHeld(ctx context.Context, dest db.StorageDestination, jobID int64, label string, expired []db.RestorePoint, opts heldDeleteOptions) (res heldDeleteResult) {
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	if isPBS(dest) {
+		return r.forgetExpiredHeld(ctx, dest, label, expired, opts)
+	}
+	adapter, err := deststore.Open(dest, destsupport.DeleteBackups)
 	if err != nil {
 		log.Printf("runner: failed to create adapter for %s cleanup: %v", label, err)
-		if opts.keepRecordOnFileError {
+		// Without its record, a backup that Vault may not delete could no
+		// longer be found or restored.
+		_, unsupported := errors.AsType[*destsupport.UnsupportedError](err)
+		if opts.keepRecordOnFileError || unsupported {
 			res.kept = len(expired)
 			return res
 		}
@@ -5810,7 +5872,7 @@ func (r *Runner) CleanupJobStorage(jobID int64) error {
 		if dest.IsReadOnlyLegacy() {
 			return fmt.Errorf("%w: read-only legacy destination %q cannot be cleaned", ErrCleanupRefused, dest.Name)
 		}
-		adapter, aErr := storage.NewAdapter(dest.Type, dest.Config)
+		adapter, aErr := deststore.Open(dest, destsupport.DeleteBackups)
 		if aErr != nil {
 			return fmt.Errorf("creating storage adapter for destination %d: %w", destID, aErr)
 		}
@@ -5826,6 +5888,28 @@ func (r *Runner) CleanupJobStorage(jobID int64) error {
 	return nil
 }
 
+// trackCleanup shows a background deletion in the queue until done is called.
+func (r *Runner) trackCleanup(jobID int64, jobName string) (done func()) {
+	entry := QueueEntry{
+		ID:       newQueueID(),
+		JobID:    jobID,
+		JobName:  jobName,
+		Kind:     QueueKindDelete,
+		Status:   QueueStatusRunning,
+		QueuedAt: time.Now().Format(time.RFC3339),
+	}
+	r.queueMu.Lock()
+	r.queue = append(r.queue, entry)
+	r.queueMu.Unlock()
+	r.broadcastQueueUpdate()
+	return func() {
+		r.queueMu.Lock()
+		r.queue = slices.DeleteFunc(r.queue, func(e QueueEntry) bool { return e.ID == entry.ID })
+		r.queueMu.Unlock()
+		r.broadcastQueueUpdate()
+	}
+}
+
 // CleanupJobStorageAsync deletes a job's backup files on remote storage in a
 // background goroutine, then broadcasts a job_cleanup_complete (or
 // job_cleanup_failed) WebSocket event. Cleanup of a large backup on a slow
@@ -5839,31 +5923,9 @@ func (r *Runner) CleanupJobStorageAsync(jobID int64, jobName string, dest db.Sto
 		log.Printf("runner: refusing async job cleanup for read-only legacy destination %d (%q)", dest.ID, dest.Name)
 		return
 	}
-	entry := QueueEntry{
-		ID:       newQueueID(),
-		JobID:    jobID,
-		JobName:  jobName,
-		Kind:     QueueKindDelete,
-		Status:   QueueStatusRunning,
-		QueuedAt: time.Now().Format(time.RFC3339),
-	}
-	r.queueMu.Lock()
-	r.queue = append(r.queue, entry)
-	r.queueMu.Unlock()
-	r.broadcastQueueUpdate()
-
+	done := r.trackCleanup(jobID, jobName)
 	r.backgroundWork.Go(func() {
-		defer func() {
-			r.queueMu.Lock()
-			for i, e := range r.queue {
-				if e.ID == entry.ID {
-					r.queue = append(r.queue[:i], r.queue[i+1:]...)
-					break
-				}
-			}
-			r.queueMu.Unlock()
-			r.broadcastQueueUpdate()
-		}()
+		defer done()
 
 		// A cleanup panic must stay observable: the job row is already gone,
 		// so a silent partial sweep would orphan remote data with no record.
@@ -5878,7 +5940,7 @@ func (r *Runner) CleanupJobStorageAsync(jobID int64, jobName string, dest db.Sto
 				})
 			}
 		}()
-		adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+		adapter, err := deststore.Open(dest, destsupport.DeleteBackups)
 		if err != nil {
 			log.Printf("runner: async cleanup for job %d: creating storage adapter: %v", jobID, err)
 			r.broadcast(map[string]any{
@@ -6039,31 +6101,9 @@ func (r *Runner) CleanupRestorePointStorageAsync(jobID, rpID int64, dest db.Stor
 			jobName = job.Name
 		}
 	}
-	entry := QueueEntry{
-		ID:       newQueueID(),
-		JobID:    jobID,
-		JobName:  jobName,
-		Kind:     QueueKindDelete,
-		Status:   QueueStatusRunning,
-		QueuedAt: time.Now().Format(time.RFC3339),
-	}
-	r.queueMu.Lock()
-	r.queue = append(r.queue, entry)
-	r.queueMu.Unlock()
-	r.broadcastQueueUpdate()
-
+	done := r.trackCleanup(jobID, jobName)
 	r.backgroundWork.Go(func() {
-		defer func() {
-			r.queueMu.Lock()
-			for i, e := range r.queue {
-				if e.ID == entry.ID {
-					r.queue = append(r.queue[:i], r.queue[i+1:]...)
-					break
-				}
-			}
-			r.queueMu.Unlock()
-			r.broadcastQueueUpdate()
-		}()
+		defer done()
 
 		defer func() {
 			if rec := recover(); rec != nil {
@@ -6076,7 +6116,7 @@ func (r *Runner) CleanupRestorePointStorageAsync(jobID, rpID int64, dest db.Stor
 				})
 			}
 		}()
-		adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+		adapter, err := deststore.Open(dest, destsupport.DeleteBackups)
 		if err != nil {
 			log.Printf("runner: async cleanup for restore point %d: creating storage adapter: %v", rpID, err)
 			r.broadcast(map[string]any{
@@ -6139,6 +6179,9 @@ func (r *Runner) CleanupStorageDestinationHeld(dest db.StorageDestination) error
 	if dest.IsReadOnlyLegacy() {
 		return fmt.Errorf("%w: read-only legacy storage destination %q cannot have its files deleted", ErrCleanupUnavailable, dest.Name)
 	}
+	if err := dest.Check(destsupport.DeleteAllFiles); err != nil {
+		return fmt.Errorf("%w: %w", ErrCleanupUnavailable, err)
+	}
 	// Everything found on the storage is deleted, so it must be this
 	// Destination's own.
 	other, err := DestinationSharing(r.db, dest, func(db.StorageDestination) bool { return true })
@@ -6148,7 +6191,7 @@ func (r *Runner) CleanupStorageDestinationHeld(dest db.StorageDestination) error
 	if other != "" {
 		return fmt.Errorf("%w: destination %q stores its backups in the same place", ErrCleanupUnavailable, other)
 	}
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.DeleteAllFiles)
 	if err != nil {
 		return fmt.Errorf("%w: creating storage adapter: %w", ErrCleanupUnavailable, err)
 	}
@@ -6238,8 +6281,11 @@ func (r *Runner) ScanStorageManifestsContext(ctx context.Context, dest db.Storag
 	if len(passphrase) > 0 {
 		pass = passphrase[0]
 	}
+	if isPBS(dest) {
+		return r.ScanPBSAfter(ctx, dest, "")
+	}
 
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.Import)
 	if err != nil {
 		return ManifestScan{}, fmt.Errorf("creating storage adapter: %w", err)
 	}
@@ -6447,7 +6493,7 @@ func (r *Runner) ScanAppdataBackups(dest db.StorageDestination, basePath string)
 // users to the guided AppData Backup migration workflow without exposing
 // incompatible raw archives for native-container import (#765).
 func (r *Runner) CountAppdataBackupSets(dest db.StorageDestination, basePath string) (int, error) {
-	adapter, err := storage.NewAdapter(dest.Type, dest.Config)
+	adapter, err := deststore.Open(dest, destsupport.Import)
 	if err != nil {
 		return 0, fmt.Errorf("creating storage adapter: %w", err)
 	}
@@ -6483,6 +6529,12 @@ func (r *Runner) CountAppdataBackupSets(dest db.StorageDestination, basePath str
 // The result has one outcome per submitted backup (#1014). An error means the
 // request was refused and nothing was imported.
 func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, passphrase ...string) (ImportResult, error) {
+	return r.ImportBackupsContext(context.Background(), storageDestID, backups, passphrase...)
+}
+
+// ImportBackupsContext is ImportBackups for a caller that can go away. Only an
+// import from Proxmox Backup Server stops then; what it has imported stays.
+func (r *Runner) ImportBackupsContext(ctx context.Context, storageDestID int64, backups []map[string]any, passphrase ...string) (ImportResult, error) {
 	// Refuse any AppData Backup archives up front (#765): they must go through
 	// the guided migration workflow (/api/v1/migrations/appdata) rather than
 	// the incompatible native-container importer.
@@ -6491,6 +6543,16 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		rawPath, _ := b["storage_path"].(string)
 		if strings.EqualFold(strings.TrimSpace(source), "appdata.backup") || isAppdataArchivePath(rawPath) {
 			return ImportResult{}, fmt.Errorf("%w: %s", ErrAppdataMigrationRequired, rawPath)
+		}
+	}
+
+	// A Destination that cannot be read is reported per backup below.
+	if dest, err := r.db.GetStorageDestination(storageDestID); err == nil {
+		if err := dest.Check(destsupport.Import); err != nil {
+			return ImportResult{}, err
+		}
+		if isPBS(dest) {
+			return r.importFromPBS(ctx, dest.ID, backups)
 		}
 	}
 
@@ -6531,7 +6593,7 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		if adapterErr != nil {
 			return nil, adapterErr
 		}
-		importAdapter, adapterErr = storage.NewAdapter(importDest.Type, importDest.Config)
+		importAdapter, adapterErr = deststore.Open(importDest, destsupport.Import)
 		return importAdapter, adapterErr
 	}
 	openDedup := func() (*dedup.Repo, error) {
@@ -6564,8 +6626,6 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		storagePath       string
 		backupType        string
 		sizeBytes         float64
-		compression       string
-		encryption        string
 		runTime           time.Time
 		parentStoragePath string
 	}
@@ -6613,8 +6673,6 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		storagePath := validPath
 		backupType, _ := b["backup_type"].(string)
 		sizeBytes, _ := b["size_bytes"].(float64)
-		compression, _ := b["compression"].(string)
-		encryption, _ := b["encryption"].(string)
 
 		if jobName == "" {
 			log.Printf("runner: import: skipping %q: the entry has no job name", storagePath)
@@ -6683,8 +6741,6 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			storagePath:       storagePath,
 			backupType:        backupType,
 			sizeBytes:         sizeBytes,
-			compression:       compression,
-			encryption:        encryption,
 			runTime:           runTime,
 			parentStoragePath: parentStoragePath,
 		})
@@ -6744,8 +6800,6 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 		storagePath := cand.storagePath
 		backupType := cand.backupType
 		sizeBytes := cand.sizeBytes
-		compression := cand.compression
-		encryption := cand.encryption
 
 		// Find or create the job.
 		job, err := r.db.GetJobByName(jobName)
@@ -6759,48 +6813,7 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 			// Job doesn't exist — populate from the manifest where
 			// possible so retention, container/VM modes, and verify
 			// settings survive across installations.
-			chain, _ := b["backup_type_chain"].(string)
-			if chain == "" {
-				chain = "full"
-			}
-			retentionCount := 7
-			if v, ok := b["retention_count"].(float64); ok && v > 0 {
-				retentionCount = int(v)
-			}
-			retentionDays := 30
-			if v, ok := b["retention_days"].(float64); ok && v >= 0 {
-				retentionDays = int(v)
-			}
-			containerMode, _ := b["container_mode"].(string)
-			if containerMode == "" {
-				containerMode = "one_by_one"
-			}
-			vmMode, _ := b["vm_mode"].(string)
-			notifyOn, _ := b["notify_on"].(string)
-			if notifyOn == "" {
-				notifyOn = "failure"
-			}
-			verifyBackup := true
-			if v, ok := b["verify_backup"].(bool); ok {
-				verifyBackup = v
-			}
-			containerImageDigestOnly, _ := b["container_image_digest_only"].(bool)
-
-			job = db.Job{
-				Name:                     jobName,
-				Enabled:                  false,
-				BackupTypeChain:          chain,
-				RetentionCount:           retentionCount,
-				RetentionDays:            retentionDays,
-				Compression:              compression,
-				Encryption:               encryption,
-				ContainerMode:            containerMode,
-				ContainerImageDigestOnly: containerImageDigestOnly,
-				VMMode:                   vmMode,
-				NotifyOn:                 notifyOn,
-				VerifyBackup:             verifyBackup,
-				StorageDestID:            storageDestID,
-			}
+			job = importedJob(b, jobName, storageDestID)
 			job.ID, err = r.db.CreateJob(job)
 			if err != nil {
 				log.Printf("runner: import: failed to create job %q: %v", jobName, err)
@@ -7006,6 +7019,40 @@ func (r *Runner) ImportBackups(storageDestID int64, backups []map[string]any, pa
 	}
 
 	return result, nil
+}
+
+// importedJob returns the disabled Job that an import creates for a manifest, with
+// the settings that the manifest has.
+func importedJob(b map[string]any, name string, destID int64) db.Job {
+	text := func(key, fallback string) string {
+		v, _ := b[key].(string)
+		return cmp.Or(v, fallback)
+	}
+	job := db.Job{
+		Name:            name,
+		Enabled:         false,
+		BackupTypeChain: text("backup_type_chain", "full"),
+		RetentionCount:  7,
+		RetentionDays:   30,
+		Compression:     text("compression", ""),
+		Encryption:      text("encryption", ""),
+		ContainerMode:   text("container_mode", "one_by_one"),
+		VMMode:          text("vm_mode", ""),
+		NotifyOn:        text("notify_on", "failure"),
+		VerifyBackup:    true,
+		StorageDestID:   destID,
+	}
+	if v, ok := b["retention_count"].(float64); ok && v > 0 {
+		job.RetentionCount = int(v)
+	}
+	if v, ok := b["retention_days"].(float64); ok && v >= 0 {
+		job.RetentionDays = int(v)
+	}
+	if v, ok := b["verify_backup"].(bool); ok {
+		job.VerifyBackup = v
+	}
+	job.ContainerImageDigestOnly, _ = b["container_image_digest_only"].(bool)
+	return job
 }
 
 // buildImportJobItems extracts JobItem rows from an import manifest. It
