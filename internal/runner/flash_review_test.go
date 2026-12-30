@@ -117,10 +117,10 @@ func TestOlderFlashPointWithoutItsJobItemNeverReachesTheBootDrive(t *testing.T) 
 					t.Errorf("in-place restore = %v, want a refusal", err)
 				}
 				if name == "replaced by a plain folder at /boot" {
-					if err := f.r.CheckFlashRestoreTarget(f.point, "Flash Drive", "folder", ""); !refusedForTheBootDrive(err) {
+					if err := f.r.CheckFlashRestoreTarget(t.Context(), f.point, "Flash Drive", "folder", ""); !refusedForTheBootDrive(err) {
 						t.Errorf("CheckFlashRestoreTarget in place = %v, want a boot-drive refusal", err)
 					}
-					if err := f.r.CheckFlashRestoreTarget(f.point, "Flash Drive", "folder", plugin); !refusedForTheBootDrive(err) {
+					if err := f.r.CheckFlashRestoreTarget(t.Context(), f.point, "Flash Drive", "folder", plugin); !refusedForTheBootDrive(err) {
 						t.Errorf("CheckFlashRestoreTarget to a plugin folder = %v, want a boot-drive refusal", err)
 					}
 				}
@@ -252,7 +252,7 @@ func TestRestoreItemRefusesAPlainFolderOverTheBootDriveRoot(t *testing.T) {
 	// folder_meta.json still says /boot, so make it a plain archive too.
 	plain := f.point
 	for _, dest := range []string{"/boot/config", "/"} {
-		if err := f.r.CheckFlashRestoreTarget(plain, "other", "folder", dest); !errors.Is(err, flash.ErrBootDriveRoot) {
+		if err := f.r.CheckFlashRestoreTarget(t.Context(), plain, "other", "folder", dest); !errors.Is(err, flash.ErrBootDriveRoot) {
 			t.Errorf("CheckFlashRestoreTarget to %s = %v, want ErrBootDriveRoot", dest, err)
 		}
 		if err := f.r.RestoreItem(plain, "other", "folder", dest, ""); !errors.Is(err, flash.ErrBootDriveRoot) {

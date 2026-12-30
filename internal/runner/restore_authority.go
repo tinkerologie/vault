@@ -55,7 +55,7 @@ func localRestoreName(name string) string {
 // itself. Imported rows take their metadata, checksums included, from the backup's
 // own manifest, and replicas from a peer, so neither can vouch for anything.
 func (r *Runner) restorePointProvenanceLocal(rp db.RestorePoint) bool {
-	if imported, known := rp.Imported(); imported || !known || rp.SourceID != 0 {
+	if _, known := rp.Imported(); !known || rp.MadeElsewhere() {
 		return false
 	}
 	job, err := r.db.GetJob(rp.JobID)

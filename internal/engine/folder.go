@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -734,6 +735,13 @@ func (h *FolderHandler) RestoreChunked(ctx context.Context, item BackupItem, rep
 		}
 	} else if destPath != "" {
 		if _, err := safepath.CheckFolderLocation(destPath); err != nil {
+			return err
+		}
+	}
+	if ctx.Value(pathFromOtherServerKey{}) != nil {
+		custom, _ := item.Settings["restore_destination"].(string)
+		path, _ := item.Settings["path"].(string)
+		if err := CheckOtherServerFolderTarget(cmp.Or(destPath, custom, path)); err != nil {
 			return err
 		}
 	}

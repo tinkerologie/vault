@@ -44,6 +44,10 @@ func TestCaptureTargetRefusesTwoFoldersWithOneName(t *testing.T) {
 		if op := capture(); !slices.Contains(op.Reasons, "original_target_disallowed") {
 			t.Errorf("%s of an imported Job: %v", path, op.Reasons)
 		}
+		f.point.Metadata, f.point.StoragePath = `{"imported":true,"item_types":{"data":"folder"}}`, "points/full"
+		if op := capture(); !slices.Contains(op.Reasons, "original_target_disallowed") {
+			t.Errorf("%s of a Job imported from a folder: %v", path, op.Reasons)
+		}
 		f.point.Metadata = `{"item_types":{"data":"folder"}}`
 	}
 	add(t.TempDir())

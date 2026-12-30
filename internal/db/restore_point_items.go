@@ -479,6 +479,14 @@ func (rp RestorePoint) Imported() (imported, known bool) {
 	return err == nil && meta.Imported, err == nil
 }
 
+// MadeElsewhere reports whether the Restore Point came from an import or from a
+// Replication Source. What it and its Job say, such as the path of a folder, is
+// then a claim of the backup.
+func (rp RestorePoint) MadeElsewhere() bool {
+	imported, _ := rp.Imported()
+	return imported || rp.SourceID != 0
+}
+
 // ImportNote is what an import noted on a Restore Point for later imports of
 // the same Job, which may complete it (#1014).
 type ImportNote struct {

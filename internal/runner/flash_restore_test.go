@@ -92,7 +92,7 @@ func TestFlashRestoreRefusesInPlaceAndBootTargets(t *testing.T) {
 		if !errors.Is(err, flash.ErrBootOverwrite) {
 			t.Errorf("RestoreItem to %q = %v, want ErrBootOverwrite", dest, err)
 		}
-		if err := f.r.CheckFlashRestoreTarget(f.point, "Flash Drive", "folder", dest); !errors.Is(err, flash.ErrBootOverwrite) {
+		if err := f.r.CheckFlashRestoreTarget(t.Context(), f.point, "Flash Drive", "folder", dest); !errors.Is(err, flash.ErrBootOverwrite) {
 			t.Errorf("CheckFlashRestoreTarget(%q) = %v, want ErrBootOverwrite", dest, err)
 		}
 	}
@@ -188,15 +188,15 @@ func TestNonFlashFolderIsNotGuarded(t *testing.T) {
 	}
 	rp := db.RestorePoint{JobID: jobID}
 	// A custom folder deeper on the boot drive restores in place as before.
-	if err := r.CheckFlashRestoreTarget(rp, "plugin-custom", "folder", ""); err != nil {
+	if err := r.CheckFlashRestoreTarget(t.Context(), rp, "plugin-custom", "folder", ""); err != nil {
 		t.Errorf("custom plugin folder = %v, want nil", err)
 	}
 	// A custom folder of the whole boot drive is treated as one (review
 	// finding 1: it may have replaced a Flash Drive item).
-	if err := r.CheckFlashRestoreTarget(rp, "boot-custom", "folder", ""); !errors.Is(err, flash.ErrBootOverwrite) {
+	if err := r.CheckFlashRestoreTarget(t.Context(), rp, "boot-custom", "folder", ""); !errors.Is(err, flash.ErrBootOverwrite) {
 		t.Errorf("custom /boot folder = %v, want ErrBootOverwrite", err)
 	}
-	if err := r.CheckFlashRestoreTarget(rp, "anything", "container", ""); err != nil {
+	if err := r.CheckFlashRestoreTarget(t.Context(), rp, "anything", "container", ""); err != nil {
 		t.Errorf("container = %v, want nil", err)
 	}
 }

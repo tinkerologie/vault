@@ -1744,7 +1744,7 @@ func (h *JobHandler) Restore(w http.ResponseWriter, r *http.Request) {
 			respondInternalError(w, err)
 			return
 		}
-		if err := h.runner.CheckFlashRestoreTarget(*found, t.Name, t.Type, destinations[t.Name]); err != nil {
+		if err := h.runner.CheckFlashRestoreTarget(r.Context(), *found, t.Name, t.Type, destinations[t.Name]); err != nil {
 			respondFlashRestoreError(w, err)
 			return
 		}

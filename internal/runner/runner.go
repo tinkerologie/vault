@@ -3741,7 +3741,7 @@ func (r *Runner) restoreItemChain(ctx context.Context, restorePoint db.RestorePo
 			return r.restoreItemChainTo(ctx, restorePoint, itemName, itemType, dest, passphrase, filePaths, cleanDestination, reporter)
 		})
 	}
-	if err := r.checkBootDriveRoot(restorePoint, itemName, itemType, destination); err != nil {
+	if err := r.checkBootDriveRoot(ctx, restorePoint, itemName, itemType, destination); err != nil {
 		return err
 	}
 	return r.restoreItemChainTo(ctx, restorePoint, itemName, itemType, destination, passphrase, filePaths, cleanDestination, reporter)
@@ -3753,6 +3753,9 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 	trust := engine.RestoreTrustFrom(ctx)
 	trust.ArtifactTrusted = r.restorePointVouched(restorePoint, itemName)
 	ctx = engine.WithRestoreTrust(ctx, trust)
+	if restorePoint.MadeElsewhere() {
+		ctx = engine.WithPathFromOtherServer(ctx)
+	}
 
 	_, chunked, err := restorePoint.ItemManifest(itemName)
 	if err != nil {
@@ -3794,6 +3797,9 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 					return fmt.Errorf("restore point %d: %w", step.ID, err)
 				}
 			}
+		}
+		if chainMadeElsewhere(chain, itemName) {
+			ctx = engine.WithPathFromOtherServer(ctx)
 		}
 		// A chain replay can take its config from any step, so every step has
 		// to be this server's own, not just the one selected.
@@ -3867,6 +3873,30 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 	}
 	settleApprovalsIfNoneApply(ctx, itemType)
 	return r.restoreSinglePoint(ctx, restorePoint, itemName, itemType, destination, passphrase, filePaths, cleanDestination, reporter)
+}
+
+// chainMadeElsewhere reports whether a step of chain that has the item was not made
+// by this server. The other steps give the restore nothing.
+func chainMadeElsewhere(chain []db.RestorePoint, itemName string) bool {
+	return slices.ContainsFunc(chain, func(step db.RestorePoint) bool {
+		return step.MadeElsewhere() && rpContainsItem(step, itemName)
+	})
+}
+
+// itemMadeElsewhere is chainMadeElsewhere for the steps that a restore of the item
+// from rp uses. A chain that is broken is reported by the restore itself.
+func (r *Runner) itemMadeElsewhere(ctx context.Context, rp db.RestorePoint, itemName string) bool {
+	if rp.MadeElsewhere() {
+		return true
+	}
+	if rp.BackupType != "incremental" && rp.BackupType != "differential" {
+		return false
+	}
+	if _, chunked, err := rp.ItemManifest(itemName); err != nil || chunked {
+		return false // a complete manifest needs no other step
+	}
+	chain, failure := walkRestoreChain(ctx, r.db, rp, 0)
+	return failure == nil && chainMadeElsewhere(chain, itemName)
 }
 
 // chainListing reads the effective listing of a chain's newest point, or nil
@@ -4778,9 +4808,6 @@ func (r *Runner) restoreSinglePoint(ctx context.Context, restorePoint db.Restore
 	storedFilesFrom(ctx).unneededIn(tmpDir, restorePoint.ID, missing)
 	ctx = engine.WithUnneededArchives(ctx, missing)
 	digestOnly := itemType == "container" && restorePoint.ItemImageFormats()[itemName] == db.ImageFormatDigest
-	if restorePoint.ImportedFromPBS() {
-		ctx = engine.WithPathFromOtherServer(ctx)
-	}
 	err = r.restoreStagedItem(ctx, restorePoint.JobID, itemName, itemType, destination, tmpDir, filePaths, cleanDestination, digestOnly, reporter, 40, 100)
 	tally := engine.RestoreTallyFrom(ctx)
 	extract.end(err, map[string]any{"files_restored": tally.Files(), "bytes_restored": tally.Bytes()})
