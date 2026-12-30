@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	"github.com/tinkerologie/vault/internal/crypto"
@@ -25,6 +26,12 @@ type ApprovedRestorePlan struct {
 	Steps       []ApprovedRestoreStep
 	Item        ItemSelection
 	Work        ApprovedRestoreWork
+}
+
+// MadeElsewhere reports whether this server did not make a backup that the
+// restore writes, see db.RestorePoint.MadeElsewhere.
+func (plan ApprovedRestorePlan) MadeElsewhere() bool {
+	return plan.Point.MadeElsewhere() || slices.ContainsFunc(plan.Steps, func(step ApprovedRestoreStep) bool { return step.Point.MadeElsewhere() })
 }
 
 type ApprovedRestoreStep struct {

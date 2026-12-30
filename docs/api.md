@@ -227,6 +227,15 @@ that contains them, such as `/`. `POST /jobs/{id}/restore` answers with HTTP
 check, and a Restore Request for the original location is ineligible with
 reason `boot_drive_target`. Deeper folders such as
 `/boot/config/plugins/<name>` stay allowed for other items.
+
+The original location of a folder comes from the backup when this server did not
+make it (an imported or replicated Restore Point). Such a folder is restored only
+to a location under `/mnt` or a temporary folder, never to the boot drive, also
+when `destination` names it. The answers are the same, with the code
+`flash_boot_overwrite` for the boot drive. A Restore Request is ineligible with
+reason `original_target_disallowed`. Restore to a staging folder and copy the
+files from there.
+
 `vault recover extract` also checks each item's folder under `--to`, and
 refuses `/proc`, `/sys` and `/dev`.
 

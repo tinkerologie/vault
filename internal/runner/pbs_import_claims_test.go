@@ -359,8 +359,8 @@ func TestPBSImportedFolderAvoidsTheBootDrive(t *testing.T) {
 		if err == nil || strings.HasPrefix(target, "/boot") != errors.Is(err, flash.ErrBootOverwrite) || strings.Contains(err.Error(), "mkdir") {
 			t.Errorf("a restore to %s gave %v", target, err)
 		}
-		if err := engine.CheckOtherServerFolderTarget(target); (err == nil) != strings.HasPrefix(target, "/opt") {
-			t.Errorf("%s: %v", target, err)
+		if engine.CheckOtherServerFolderTarget(target) == nil {
+			t.Errorf("%s is allowed", target)
 		}
 	}
 	if !slices.ContainsFunc(f.imported(), db.RestorePoint.ImportedFromPBS) {

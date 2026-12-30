@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/engine"
 	"github.com/tinkerologie/vault/internal/flash"
 )
 
@@ -48,7 +49,9 @@ func (r *Runner) CheckFlashRestoreTarget(rp db.RestorePoint, itemName, itemType,
 }
 
 // checkBootDriveRoot applies flash.CheckBootRootTarget to where a restore
-// writes: destination when set, otherwise a folder item's original path.
+// writes: destination when set, otherwise a folder item's original path. A
+// folder that this server did not back up also gets
+// engine.CheckOtherServerFolderTarget.
 func (r *Runner) checkBootDriveRoot(rp db.RestorePoint, itemName, itemType, destination string) error {
 	target := destination
 	if strings.TrimSpace(target) == "" {
@@ -57,7 +60,13 @@ func (r *Runner) checkBootDriveRoot(rp db.RestorePoint, itemName, itemType, dest
 		}
 		target = r.folderOriginalPath(rp.JobID, itemName)
 	}
-	return flash.CheckBootRootTarget(target)
+	if err := flash.CheckBootRootTarget(target); err != nil {
+		return err
+	}
+	if rp.MadeElsewhere() && target != "" && (itemType == "folder" || destination == "") {
+		return engine.CheckOtherServerFolderTarget(target)
+	}
+	return nil
 }
 
 // folderOriginalPath is the configured path of the Job's folder item named

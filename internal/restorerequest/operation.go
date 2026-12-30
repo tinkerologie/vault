@@ -299,7 +299,7 @@ func (op *Operation) captureTarget(ctx context.Context, database *db.DB) error {
 	}
 	// The path of an imported Job is a claim of the backup, see
 	// engine.WithPathFromOtherServer.
-	imported := op.plan.Point.ImportedFromPBS()
+	imported := op.plan.MadeElsewhere()
 	trusted := original && !imported
 	if target == "" {
 		op.Reasons = append(op.Reasons, "original_target_unknown")

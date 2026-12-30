@@ -273,6 +273,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Security
 
+- A folder of an imported or replicated backup is restored only under `/mnt` or to a temporary folder, whatever original location the backup names. This rule was there for Proxmox Backup Server and now holds for every Destination type, for Backup Chains and Deduplicated Destinations, and for Restore Requests. The pre-flight check says so before the restore starts. If you imported your own backup of a folder on the boot drive, restore it to a staging folder and copy the files from there. Backups that this server made are not affected.
 - Requests relayed by a proxy on the server need the API key, other sites cannot frame Vault, and the folder browser stays inside the allowed folders.
 - The request log no longer keeps an API key that was put in a URL. ([#1065](https://github.com/tinkerologie/vault/issues/1065))
 - Clients that use the API key must send `current_passphrase` to remove or replace the Backup Passphrase with `POST /api/v1/settings/encryption`; otherwise Vault answers `403`. Update remote scripts that do this. The Unraid web UI, an SSH tunnel and setting the first passphrase work as before. ([#1068](https://github.com/tinkerologie/vault/issues/1068))

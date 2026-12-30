@@ -18,18 +18,21 @@ var _ = normalizeVMRestorePlan
 
 type pathFromOtherServerKey struct{}
 
-// WithPathFromOtherServer marks the restore of a backup whose Job was imported
-// from backup storage. The folder path of that Job is a claim of the backup, so
-// it gets the policy of a typed destination and never the boot drive.
+// WithPathFromOtherServer marks the restore of a backup that this server did not
+// make (db.RestorePoint.MadeElsewhere). The folder path of its Job is a claim of
+// the backup, so it gets the policy of CheckOtherServerFolderTarget.
 func WithPathFromOtherServer(ctx context.Context) context.Context {
 	return context.WithValue(ctx, pathFromOtherServerKey{}, true)
 }
 
-// CheckOtherServerFolderTarget refuses the boot drive for the folder of an
-// imported backup: a file such as /boot/config/go runs as root at the next start.
+// CheckOtherServerFolderTarget allows only what a typed destination may be, and
+// never the boot drive, which holds files that run as root at the next start.
 func CheckOtherServerFolderTarget(target string) error {
 	if err := flash.CheckRestoreTarget(target); err != nil {
-		return fmt.Errorf("a folder of an imported backup is never restored to the boot drive: choose a folder under /mnt: %w", err)
+		return fmt.Errorf("a folder of an imported or replicated backup is never restored to the boot drive: choose a folder under /mnt: %w", err)
+	}
+	if _, err := safepath.CheckCustomRestoreDestination(target); err != nil {
+		return fmt.Errorf("a folder of an imported or replicated backup: %w", err)
 	}
 	return nil
 }

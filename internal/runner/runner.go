@@ -3753,6 +3753,9 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 	trust := engine.RestoreTrustFrom(ctx)
 	trust.ArtifactTrusted = r.restorePointVouched(restorePoint, itemName)
 	ctx = engine.WithRestoreTrust(ctx, trust)
+	if restorePoint.MadeElsewhere() {
+		ctx = engine.WithPathFromOtherServer(ctx)
+	}
 
 	_, chunked, err := restorePoint.ItemManifest(itemName)
 	if err != nil {
@@ -3794,6 +3797,9 @@ func (r *Runner) restoreItemChainTo(ctx context.Context, restorePoint db.Restore
 					return fmt.Errorf("restore point %d: %w", step.ID, err)
 				}
 			}
+		}
+		if slices.ContainsFunc(chain, db.RestorePoint.MadeElsewhere) {
+			ctx = engine.WithPathFromOtherServer(ctx)
 		}
 		// A chain replay can take its config from any step, so every step has
 		// to be this server's own, not just the one selected.
@@ -4778,9 +4784,6 @@ func (r *Runner) restoreSinglePoint(ctx context.Context, restorePoint db.Restore
 	storedFilesFrom(ctx).unneededIn(tmpDir, restorePoint.ID, missing)
 	ctx = engine.WithUnneededArchives(ctx, missing)
 	digestOnly := itemType == "container" && restorePoint.ItemImageFormats()[itemName] == db.ImageFormatDigest
-	if restorePoint.ImportedFromPBS() {
-		ctx = engine.WithPathFromOtherServer(ctx)
-	}
 	err = r.restoreStagedItem(ctx, restorePoint.JobID, itemName, itemType, destination, tmpDir, filePaths, cleanDestination, digestOnly, reporter, 40, 100)
 	tally := engine.RestoreTallyFrom(ctx)
 	extract.end(err, map[string]any{"files_restored": tally.Files(), "bytes_restored": tally.Bytes()})
