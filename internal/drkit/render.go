@@ -193,7 +193,7 @@ func readme(kit Kit) string {
 		if j.LatestRestorePoint != nil {
 			line("    Latest Restore Point: %s, %s%s", j.LatestRestorePoint.CreatedAt.Format(time.RFC3339), format.Bytes(float64(j.LatestRestorePoint.SizeBytes)), onDestination(t(j.LatestRestorePoint.Destination)))
 		} else {
-			line("    Latest Restore Point: none")
+			line("    Latest Restore Point: %s", noRestorePoint(j))
 		}
 		if len(j.RestorePointDestinations) > 0 {
 			line("    Restore Points stored on: %s", t(strings.Join(j.RestorePointDestinations, ", ")))
@@ -262,6 +262,14 @@ func readme(kit Kit) string {
 	return b.String()
 }
 
+// noRestorePoint says why a Job has no latest Restore Point.
+func noRestorePoint(j Job) string {
+	if j.BackupsNotFound {
+		return "none, because Vault did not find the backups the last time it looked"
+	}
+	return "none"
+}
+
 func orNone(s string) string {
 	if s == "" {
 		return "none"
@@ -300,16 +308,17 @@ func sortedStringKeys(m map[string]string) []string {
 }
 
 var guideTemplate = template.Must(template.New("guide").Funcs(template.FuncMap{
-	"rfc3339":    func(t time.Time) string { return t.Format(time.RFC3339) },
-	"bytes":      func(n int64) string { return format.Bytes(float64(n)) },
-	"yesNo":      yesNo,
-	"enabled":    enabled,
-	"orNone":     orNone,
-	"join":       strings.Join,
-	"keys":       sortedKeys,
-	"stringKeys": sortedStringKeys,
-	"inc":        func(i int) int { return i + 1 },
-	"keyPath":    func() string { return ServerKeyPath },
+	"rfc3339":        func(t time.Time) string { return t.Format(time.RFC3339) },
+	"bytes":          func(n int64) string { return format.Bytes(float64(n)) },
+	"yesNo":          yesNo,
+	"enabled":        enabled,
+	"orNone":         orNone,
+	"noRestorePoint": noRestorePoint,
+	"join":           strings.Join,
+	"keys":           sortedKeys,
+	"stringKeys":     sortedStringKeys,
+	"inc":            func(i int) int { return i + 1 },
+	"keyPath":        func() string { return ServerKeyPath },
 	"json": func(v any) string {
 		b, _ := json.MarshalIndent(v, "", "  ")
 		return string(b)
@@ -387,7 +396,7 @@ const guideHTML = `<!DOCTYPE html>
 <table>
 <tr><th scope="row">Destination</th><td>{{orNone .Destination}}</td></tr>
 <tr><th scope="row">Schedule</th><td><code>{{orNone .Schedule}}</code> ({{enabled .Enabled}})</td></tr>
-<tr><th scope="row">Latest Restore Point</th><td>{{with .LatestRestorePoint}}{{rfc3339 .CreatedAt}}, {{bytes .SizeBytes}} ({{.BackupType}}){{with .Destination}} on {{.}}{{end}}{{else}}none{{end}}</td></tr>
+<tr><th scope="row">Latest Restore Point</th><td>{{with .LatestRestorePoint}}{{rfc3339 .CreatedAt}}, {{bytes .SizeBytes}} ({{.BackupType}}){{with .Destination}} on {{.}}{{end}}{{else}}{{noRestorePoint .}}{{end}}</td></tr>
 {{with .RestorePointDestinations}}<tr><th scope="row">Restore Points stored on</th><td>{{join . ", "}}</td></tr>{{end}}
 <tr><th scope="row">Backup Items</th><td>{{if .Items}}<ul>{{range .Items}}<li>{{.Name}} ({{.Type}})</li>{{end}}</ul>{{else}}none{{end}}</td></tr>
 </table>

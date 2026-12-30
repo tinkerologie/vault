@@ -50,6 +50,9 @@ var (
 	ErrKeyfile = errors.New("the PBS keyfile is not valid")
 	// ErrKeyPassphrase means the passphrase does not fit the keyfile.
 	ErrKeyPassphrase = errors.New("wrong passphrase for the PBS keyfile")
+	// ErrCommitUnclear means that the connection failed before PBS confirmed a
+	// commit, so the snapshot may exist.
+	ErrCommitUnclear = errors.New("Proxmox Backup Server did not confirm the snapshot") //nolint:staticcheck // a name
 	// ErrNoArchive means a session had nothing to commit.
 	ErrNoArchive = errors.New("no archive was delivered")
 )

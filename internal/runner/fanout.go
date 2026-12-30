@@ -969,10 +969,18 @@ func (r *Runner) prepareFanoutTargets(ctx context.Context, job db.Job, items []d
 	}
 
 	// Job Intake refuses such a Job, but the Job may be older than the check or
-	// come from a restored database.
+	// come from a restored database, or a Destination was changed later.
+	var usable []db.StorageDestination
 	for i := range targets {
-		if t := &targets[i]; t.preflightErr == nil {
+		t := &targets[i]
+		if t.preflightErr == nil {
 			t.preflightErr = deststore.CheckTarget(t.dest, t.role == db.JobRunDestRoleSecondary, job, items)
+		}
+		if t.preflightErr == nil {
+			t.preflightErr = deststore.CheckTogether(usable, t.dest)
+		}
+		if t.preflightErr == nil {
+			usable = append(usable, t.dest)
 		}
 	}
 
@@ -2075,6 +2083,13 @@ func noteItemDelivered(t *fanoutTarget, c capturedItemEntry, itemSize int64, che
 		}
 	}
 	if c.dbItem.ItemType == "container" && !t.dest.DedupEnabled && c.result != nil {
+		if ref := pbsImageRef(c.result); ref != nil && isPBS(t.dest) {
+			if parsed, err := engine.ParseContainerImageRef(ref); err == nil {
+				d.itemImageFormats[c.dbItem.ItemName] = db.ImageFormatDigest
+				d.itemImageDigests[c.dbItem.ItemName] = parsed.Digest
+			}
+			return
+		}
 		if fmtStr, ok := c.result.Meta[engine.MetaContainerImageFormat].(string); ok && fmtStr != "" {
 			d.itemImageFormats[c.dbItem.ItemName] = fmtStr
 		}
@@ -2146,6 +2161,7 @@ func (p *fanoutRun) finishDelivery(ctx context.Context, t *fanoutTarget, timesta
 			record.PBS = &t.pbs.snap
 			if err := r.commitPBSSnapshot(ctx, job, manifestItems, runID, record, timestamp, t); err != nil {
 				t.undoDelivery(err)
+				r.runLog(runID, runLogLevelError, fmt.Sprintf("%q: %s", t.dest.Name, t.errMsg), map[string]any{"storage_dest_id": t.dest.ID, "snapshot": t.pbs.ref.String()})
 				if ctx.Err() == nil {
 					t.status = "failed"
 				}
@@ -2153,6 +2169,9 @@ func (p *fanoutRun) finishDelivery(ctx context.Context, t *fanoutTarget, timesta
 		}
 		if t.itemsDone > 0 {
 			p.recordRestorePoint(t, record, manifestItems, timestamp)
+			if t.pbs != nil {
+				r.notePBSJobName(ctx, job, runID, t.pbs)
+			}
 		}
 	}
 	t.pbs.close() // without a commit, PBS drops the snapshot now
@@ -2194,11 +2213,18 @@ func (p *fanoutRun) recordRestorePoint(t *fanoutTarget, record db.RestorePointRe
 	r, job, runID := p.r, p.job, p.runID
 	rp := record.RestorePoint(job.Name)
 	rp.JobRunID, rp.JobID, rp.StorageDestID, rp.StoragePath = runID, job.ID, t.dest.ID, t.basePath
-	rpID, err := r.db.CreateRestorePoint(rp)
+	create := r.db.CreateRestorePoint
+	if t.pbs != nil {
+		create = func(rp db.RestorePoint) (int64, error) { return r.db.CreatePBSRestorePoint(context.Background(), rp) }
+	}
+	rpID, err := create(rp)
 	if err != nil {
 		log.Printf("runner: failed to create restore point for run %d dest %d: %v", runID, t.dest.ID, err)
 		t.status = "failed"
 		t.errMsg = redactStorageError(fmt.Sprintf("recording restore point: %v", err))
+		if t.pbs != nil {
+			t.errMsg += fmt.Sprintf(". The snapshot %s is complete on Proxmox Backup Server: import it on the Storage page, or delete it there", t.pbs.ref)
+		}
 		return
 	}
 	t.restorePointID = rpID

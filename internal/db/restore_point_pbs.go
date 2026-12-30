@@ -53,6 +53,8 @@ var ErrPBSSnapshotTooNew = errors.New("a newer Vault made this record")
 // pbsName is what PBS accepts as a group or archive name.
 var pbsName = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]*$`)
 
+func validPBSName(name string) bool { return len(name) <= 255 && pbsName.MatchString(name) }
+
 // keyFingerprint is the form in which PBS shows the fingerprint of a keyfile.
 var keyFingerprint = regexp.MustCompile(`^[0-9a-f]{2}(:[0-9a-f]{2}){31}$`)
 
@@ -92,7 +94,9 @@ func (s PBSSnapshot) check() error {
 		return errors.New("it has no version")
 	case s.BackupType != "host":
 		return fmt.Errorf("%q is not a backup type that Vault uses", s.BackupType)
-	case !pbsName.MatchString(s.BackupID):
+	case s.ServerID != "" && !validPBSName(s.ServerID):
+		return errors.New("the server ID is not valid")
+	case !validPBSName(s.BackupID):
 		return errors.New("the group name is not valid")
 	case s.BackupTime <= 0:
 		return errors.New("the backup time is not valid")
@@ -102,7 +106,7 @@ func (s PBSSnapshot) check() error {
 	archives, names := map[string]bool{}, map[[2]string]bool{}
 	for _, it := range s.Items {
 		key := [2]string{it.Type, it.Name}
-		if it.Name == "" || it.Type == "" || it.Size < 0 || !pbsName.MatchString(it.Archive) || archives[it.Archive] || names[key] {
+		if it.Name == "" || it.Type == "" || it.Size < 0 || !validPBSName(it.Archive) || archives[it.Archive] || names[key] {
 			return fmt.Errorf("the entry of item %q is not valid", it.Name)
 		}
 		archives[it.Archive], names[key] = true, true
@@ -124,8 +128,8 @@ func (s PBSSnapshot) Item(name, itemType string) (PBSItem, bool) {
 
 // NewestPBSBackupTime returns the time of the newest snapshot of a group that
 // this database has a Restore Point for, or 0.
-func (d *DB) NewestPBSBackupTime(jobID int64, namespace, backupID string) (int64, error) {
-	points, err := d.ListRestorePoints(jobID)
+func (d *DB) NewestPBSBackupTime(ctx context.Context, jobID int64, namespace, backupID string) (int64, error) {
+	points, err := d.listPBSPoints(ctx, `rp.job_id = ?`, jobID)
 	if err != nil {
 		return 0, err
 	}
@@ -140,8 +144,8 @@ func (d *DB) NewestPBSBackupTime(jobID int64, namespace, backupID string) (int64
 
 // SetPBSAvailability records what Vault saw when it looked for the snapshot of a
 // Restore Point: why it was not found, or an empty reason and where it was.
-func (d *DB) SetPBSAvailability(id int64, reason, seenOn string) error {
-	_, err := d.Exec("UPDATE restore_points SET unavailable_reason = ?, pbs_seen_on = ? WHERE id = ?", reason, seenOn, id)
+func (d *DB) SetPBSAvailability(ctx context.Context, id int64, reason, seenOn string) error {
+	_, err := d.ExecContext(ctx, "UPDATE restore_points SET unavailable_reason = ?, pbs_seen_on = ? WHERE id = ?", reason, seenOn, id)
 	if err != nil {
 		return fmt.Errorf("recording the availability of restore point %d: %w", id, err)
 	}
@@ -151,28 +155,34 @@ func (d *DB) SetPBSAvailability(id int64, reason, seenOn string) error {
 // ListPBSRestorePointsNaming returns every Restore Point, of any Job and on any
 // Destination, whose record names the snapshot of snap.
 func (d *DB) ListPBSRestorePointsNaming(ctx context.Context, snap PBSSnapshot) ([]RestorePoint, error) {
-	rows, err := d.QueryContext(ctx, selectRestorePoint+` WHERE instr(rp.metadata, ?) > 0`, snap.BackupID)
-	if err != nil {
-		return nil, fmt.Errorf("listing the restore points of a snapshot: %w", err)
-	}
-	defer rows.Close()
-	var points []RestorePoint
-	for rows.Next() {
-		rp, err := scanRestorePoint(rows)
-		if err != nil {
-			return nil, fmt.Errorf("listing the restore points of a snapshot: %w", err)
-		}
-		if other, found, err := rp.PBSSnapshot(); found && err == nil && other.SameSnapshot(snap) {
-			points = append(points, rp)
-		}
-	}
-	return points, rows.Err()
+	points, err := d.listPBSPoints(ctx, `instr(rp.metadata, ?) > 0`, snap.BackupID)
+	return slices.DeleteFunc(points, func(rp RestorePoint) bool {
+		other, _, _ := rp.PBSSnapshot()
+		return !other.SameSnapshot(snap)
+	}), err
 }
 
 // ListPBSRestorePoints returns the Restore Points of every Job whose record names
 // a PBS snapshot, on any Destination.
 func (d *DB) ListPBSRestorePoints(ctx context.Context) ([]RestorePoint, error) {
-	rows, err := d.QueryContext(ctx, selectRestorePoint+` WHERE rp.storage_path = '' AND instr(rp.metadata, '"pbs"') > 0`)
+	return d.listPBSPoints(ctx, `instr(rp.metadata, '"pbs"') > 0`)
+}
+
+// listPBSPoints returns the Restore Points that where selects and whose record
+// names a PBS snapshot, with only that part of their metadata and without the
+// items. Such a point has no storage path.
+func (d *DB) listPBSPoints(ctx context.Context, where string, args ...any) ([]RestorePoint, error) {
+	return queryPBSPoints(ctx, d, where, args...)
+}
+
+// pbsFacts is the part of the metadata that says where a snapshot is and whether
+// it was imported. The rest can be a megabyte.
+const pbsFacts = `CASE WHEN json_valid(rp.metadata) AND json_type(rp.metadata, '$.pbs') IS NOT NULL
+	THEN json_object('pbs', json_remove(rp.metadata->'$.pbs', '$.items'), 'imported', rp.metadata->'$.imported', 'import_created_job', rp.metadata->'$.import_created_job')
+	ELSE '' END`
+
+func queryPBSPoints(ctx context.Context, q jobSQL, where string, args ...any) ([]RestorePoint, error) {
+	rows, err := q.QueryContext(ctx, selectRestorePointID+pbsFacts+selectRestorePointRest+` WHERE rp.storage_path = '' AND `+where, args...)
 	if err != nil {
 		return nil, fmt.Errorf("listing the restore points on Proxmox Backup Server: %w", err)
 	}
@@ -203,22 +213,176 @@ func (rp RestorePoint) ImportedFromPBS() bool {
 	return found && imported
 }
 
-// CreateImportedPBSPoint records an imported Restore Point with the run that made
-// it, both at the time of the backup. seenOn is where the snapshot was found.
-func (d *DB) CreateImportedPBSPoint(run JobRun, rp RestorePoint, at time.Time, seenOn string) (int64, error) {
-	runID, err := d.CreateImportedJobRun(run, at)
-	if err != nil {
-		return 0, fmt.Errorf("recording the run of an imported backup: %w", err)
+// ErrPBSPointExists refuses a second Restore Point for one snapshot.
+var ErrPBSPointExists = errors.New("the snapshot has a restore point already")
+
+// ImportedPBSBackup is one imported backup, and the Job it belongs to.
+type ImportedPBSBackup struct {
+	Job   Job       // created when it has no ID
+	Items []JobItem // added to the Job
+	Run   JobRun
+	Point RestorePoint
+	At    time.Time // of the backup
+	// SeenOn is where the snapshot was found.
+	SeenOn string
+	// SameStore are the Destinations on that datastore. The caller knows their
+	// Restore Points up to the ID KnownUpTo.
+	SameStore  []int64
+	KnownUpTo  int64
+	Coordinate PBSSnapshot
+}
+
+// CreateImportedPBSPoint records an imported backup completely, or nothing of it.
+// It returns the IDs of the Job and the Restore Point.
+func (d *DB) CreateImportedPBSPoint(ctx context.Context, in ImportedPBSBackup) (jobID, id int64, err error) {
+	fail := func(err error) (int64, int64, error) {
+		return 0, 0, fmt.Errorf("recording an imported backup: %w", err)
 	}
-	rp.JobRunID = runID
-	id, err := d.CreateRestorePoint(rp)
-	if err == nil {
-		_, err = d.Exec("UPDATE restore_points SET created_at = ?, pbs_seen_on = ? WHERE id = ?", at.UTC().Format(time.DateTime), seenOn, id)
-	}
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
-		return id, fmt.Errorf("recording an imported backup: %w", err)
+		return fail(err)
+	}
+	defer tx.Rollback() //nolint:errcheck // rollback after a successful Commit is a no-op
+	// A Backup Run can have recorded its snapshot since the caller looked.
+	there, err := pbsPointsOf(ctx, tx, in.Coordinate, in.SameStore, in.KnownUpTo)
+	if err != nil {
+		return fail(err)
+	}
+	if len(there) > 0 {
+		return fail(ErrPBSPointExists)
+	}
+	jobID = in.Job.ID
+	if jobID == 0 {
+		if jobID, err = insertJob(ctx, tx, in.Job); err != nil {
+			return fail(err)
+		}
+		if err := markJobUnsaved(ctx, tx, jobID); err != nil {
+			return fail(err)
+		}
+	}
+	for _, item := range in.Items {
+		item.JobID = jobID
+		if _, err := insertJobItem(ctx, tx, item); err != nil {
+			return fail(fmt.Errorf("item %q: %w", item.ItemName, err))
+		}
+	}
+	in.Run.JobID, in.Point.JobID = jobID, jobID
+	if in.Point.JobRunID, err = insertImportedJobRun(ctx, tx, in.Run, in.At); err != nil {
+		return fail(err)
+	}
+	if id, err = insertRestorePoint(ctx, tx, in.Point); err != nil {
+		return fail(err)
+	}
+	if _, err = tx.ExecContext(ctx, "UPDATE restore_points SET created_at = ?, pbs_seen_on = ? WHERE id = ?", in.At.UTC().Format(time.DateTime), in.SeenOn, id); err != nil {
+		return fail(err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fail(err)
+	}
+	return jobID, id, nil
+}
+
+// pbsPointsOf returns the Restore Points of one snapshot on some Destinations,
+// with an ID above after.
+func pbsPointsOf(ctx context.Context, q jobSQL, snap PBSSnapshot, destIDs []int64, after int64) ([]RestorePoint, error) {
+	points, err := queryPBSPoints(ctx, q, `rp.id > ? AND instr(rp.metadata, ?) > 0`, after, snap.BackupID)
+	return slices.DeleteFunc(points, func(rp RestorePoint) bool {
+		other, _, _ := rp.PBSSnapshot()
+		return !other.SameSnapshot(snap) || !slices.Contains(destIDs, rp.StorageDestID)
+	}), err
+}
+
+// CreatePBSRestorePoint records the snapshot that a Backup Run made. An import
+// can have recorded it already, between the commit of the snapshot and this call.
+// The point of the run then takes its place, because retention would never delete
+// an imported one.
+func (d *DB) CreatePBSRestorePoint(ctx context.Context, rp RestorePoint) (id int64, err error) {
+	fail := func(err error) (int64, error) { return 0, fmt.Errorf("recording the snapshot: %w", err) }
+	snap, _, err := rp.PBSSnapshot()
+	if err != nil {
+		return fail(err)
+	}
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return fail(err)
+	}
+	defer tx.Rollback() //nolint:errcheck // rollback after a successful Commit is a no-op
+	imported, err := pbsPointsOf(ctx, tx, snap, []int64{rp.StorageDestID}, 0)
+	if err != nil {
+		return fail(err)
+	}
+	for _, old := range imported {
+		if !old.ImportedFromPBS() {
+			continue
+		}
+		// The run of an imported point has no other one.
+		if _, err := tx.ExecContext(ctx, "DELETE FROM job_runs WHERE id = ? AND status = ?", old.JobRunID, JobRunStatusImported); err != nil {
+			return fail(err)
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM restore_points WHERE id = ?", old.ID); err != nil {
+			return fail(err)
+		}
+	}
+	if id, err = insertRestorePoint(ctx, tx, rp); err != nil {
+		return fail(err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fail(err)
 	}
 	return id, nil
+}
+
+// ImportedPBSItems returns the type and name of each item that imports from PBS
+// brought to a Job. createdJob is true when an import made the Job.
+func (d *DB) ImportedPBSItems(ctx context.Context, jobID int64) (items [][2]string, createdJob bool, err error) {
+	fail := func(err error) ([][2]string, bool, error) {
+		return nil, false, fmt.Errorf("listing the imported items of job %d: %w", jobID, err)
+	}
+	rows, err := d.QueryContext(ctx, `SELECT DISTINCT COALESCE(rp.metadata->>'$.import_created_job', 0),
+			COALESCE(item.value->>'$.type', ''), COALESCE(item.value->>'$.name', '')
+		FROM (SELECT CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END AS metadata
+			FROM restore_points WHERE job_id = ? AND storage_path = '') rp,
+			json_each(rp.metadata, '$.manifest_items') item
+		WHERE rp.metadata->>'$.imported' = 1`, jobID)
+	if err != nil {
+		return fail(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var created bool
+		var item [2]string
+		if err := rows.Scan(&created, &item[0], &item[1]); err != nil {
+			return fail(err)
+		}
+		createdJob = createdJob || created
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return fail(err)
+	}
+	return items, createdJob, nil
+}
+
+// ReattachPBSJob gives a Job whose Destination was deleted to destID, with its
+// Restore Points that were last seen on location, where destID is too.
+func (d *DB) ReattachPBSJob(ctx context.Context, jobID, destID int64, location string) error {
+	fail := func(err error) error { return fmt.Errorf("attaching job %d to destination %d: %w", jobID, destID, err) }
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return fail(err)
+	}
+	defer tx.Rollback() //nolint:errcheck // rollback after a successful Commit is a no-op
+	if _, err := tx.ExecContext(ctx, "UPDATE jobs SET storage_dest_id = ? WHERE id = ? AND storage_dest_id IS NULL", destID, jobID); err != nil {
+		return fail(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE restore_points SET storage_dest_id = ?
+		WHERE job_id = ? AND storage_path = '' AND pbs_seen_on = ? AND storage_dest_id NOT IN (SELECT id FROM storage_destinations)`, destID, jobID, location); err != nil {
+		return fail(err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fail(err)
+	}
+	return nil
 }
 
 // ListJobsWithRestorePointsOn returns the Jobs that have Restore Points on a

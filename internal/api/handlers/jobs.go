@@ -892,7 +892,7 @@ func (h *JobHandler) serverManagedPoints(job db.Job, points []db.RestorePoint) (
 			if err != nil && !errors.Is(err, db.ErrNotFound) {
 				return nil, err
 			}
-			on = err == nil && dest.Type == pbsdest.Type && !deststore.AppliesRetention(dest)
+			on = err == nil && deststore.ServerManagesRetention(dest)
 			managed[destID] = on
 		}
 		if on {

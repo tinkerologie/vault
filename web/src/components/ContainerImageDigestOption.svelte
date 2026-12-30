@@ -47,7 +47,8 @@
       <code class="font-mono text-2xs">image.tar</code> archives.
     </p>
   </div>
-{:else if hasPBSDestination}
+{/if}
+{#if hasPBSDestination}
   <div class="flex items-start gap-3" data-testid="container-image-digest-pbs-note">
     <p class="text-xs text-text-dim" role="note">
       Proxmox Backup Server gets the digest of each container image, not the image. A restore downloads the image from

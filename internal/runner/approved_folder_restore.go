@@ -85,12 +85,8 @@ func (work FolderRestoreWork) restore(ctx context.Context, r *Runner, approved *
 			return ErrReviewedRestoreChanged
 		}
 		start, end := i*40/len(plan.Steps), (i+1)*40/len(plan.Steps)
-		if isPBS(plan.Destination) {
-			reporter.ItemType = plan.Item.ItemType
-			err = r.stagePBSItem(ctx, plan.Destination, step.Point, plan.Item.ItemName, dir, start, end, reporter, step.Objects)
-		} else {
-			err = r.stageRestorePointItemFrom(ctx, plan.Job, plan.Destination, step.Point, plan.Item.ItemName, dir, passphrase, start, end, reporter, step.Objects)
-		}
+		reporter.ItemType = plan.Item.ItemType
+		err = r.stageRestorePointItemFrom(ctx, plan.Job, plan.Destination, step.Point, plan.Item.ItemName, dir, passphrase, start, end, reporter, step.Objects)
 		if err != nil {
 			return approvedRestoreStorageError(ctx, err)
 		}
@@ -160,6 +156,11 @@ func (r *Runner) checkApprovedFlashTarget(plan ApprovedRestorePlan, work FolderR
 	_, isFlash, err := r.FlashRestorePoint(plan.Point, plan.Item.ItemName, "folder")
 	if err != nil {
 		return err
+	}
+	if plan.Point.ImportedFromPBS() {
+		if err := engine.CheckOtherServerFolderTarget(work.Target.Resolved); err != nil {
+			return err
+		}
 	}
 	if !isFlash && !work.Flash {
 		return flash.CheckBootRootTarget(work.Target.Resolved)

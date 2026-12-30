@@ -141,7 +141,7 @@ func EvaluateCheckIn(ctx context.Context, database *db.DB, now time.Time, opts C
 			return p, fmt.Errorf("listing restore points for job %d: %w", job.ID, err)
 		} else {
 			for i := range rps {
-				if newest == nil || rps[i].CreatedAt.After(*newest) {
+				if rps[i].CountsAsBackup() && (newest == nil || rps[i].CreatedAt.After(*newest)) {
 					newest = &rps[i].CreatedAt
 				}
 			}

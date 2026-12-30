@@ -1,6 +1,7 @@
 package health
 
 import (
+	"slices"
 	"sort"
 	"time"
 
@@ -46,6 +47,10 @@ func (c *ProtectionClassifier) AddJob(job db.Job, items []db.JobItem, rps []db.R
 		return
 	}
 	newest := NewestRestorePoints(items, rps)
+	own := newest
+	if slices.ContainsFunc(rps, db.RestorePoint.ImportedFromPBS) {
+		own = NewestRestorePoints(items, slices.DeleteFunc(slices.Clone(rps), db.RestorePoint.ImportedFromPBS))
+	}
 	for _, item := range items {
 		key := ItemKey(item.ItemType, item.ItemName)
 		c.all[key] = struct{}{}
@@ -53,13 +58,19 @@ func (c *ProtectionClassifier) AddJob(job db.Job, items []db.JobItem, rps []db.R
 		if !ok {
 			continue
 		}
+		// An imported backup can be restored, but its time says nothing about
+		// whether this Job still runs.
+		made, current := own[key]
+		if current {
+			rp = made
+		}
 		at := rp.CreatedAt
 		c.backed[key] = struct{}{}
 		if prev, seen := c.newest[key]; !seen || at.After(prev) {
 			c.newest[key] = at
 		}
 		// A replicated job runs on its source, so its age here says nothing.
-		if job.SourceID != 0 || !jobIsStale(job, at, c.now) {
+		if current && (job.SourceID != 0 || !jobIsStale(job, at, c.now)) {
 			c.current[key] = struct{}{}
 		}
 	}
@@ -71,13 +82,13 @@ func ItemKey(itemType, name string) string { return itemType + ":" + name }
 
 // NewestRestorePoints maps the ItemKey of each of a Job's items to the newest
 // of the Job's Restore Points that holds it. Legacy imported points and
-// points whose backup was not found are skipped. A point recorded before per-item membership counts for every item
-// in the Job, and a point that recorded a different type for the name does
-// not count for the item.
+// points whose backup was not found are skipped. A point recorded before per-item
+// membership counts for every item in the Job, and a point that recorded a
+// different type for the name does not count for the item.
 func NewestRestorePoints(items []db.JobItem, rps []db.RestorePoint) map[string]db.RestorePoint {
 	newest := make(map[string]db.RestorePoint, len(items))
 	for _, rp := range rps {
-		if rp.IsLegacy() || rp.UnavailableReason != "" {
+		if rp.IsLegacy() || !rp.Available() {
 			continue
 		}
 		lacks, types := rp.Lacks(), rp.RecordedItemTypes()

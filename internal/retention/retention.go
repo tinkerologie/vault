@@ -192,7 +192,7 @@ func (e Evaluation) judge(destID int64, gone []bool, verdicts []Verdict) (direct
 	for i := range e.points {
 		// A backup that was not found must not take the place of one that exists,
 		// nor an imported one, which stays anyway, that of one made here.
-		if gone[i] || e.apart[i] || e.points[i].UnavailableReason != "" {
+		if gone[i] || e.apart[i] || !e.points[i].Available() {
 			continue
 		}
 		if newest < 0 {
@@ -209,7 +209,7 @@ func (e Evaluation) judge(destID int64, gone []bool, verdicts []Verdict) (direct
 	}
 
 	exempt := func(i int) bool {
-		return e.untouched[destID] || e.apart[i] || e.job.IsLegacyHistory() || e.points[i].IsLegacy() || e.points[i].UnavailableReason != ""
+		return e.untouched[destID] || e.apart[i] || e.job.IsLegacyHistory() || e.points[i].IsLegacy() || !e.points[i].Available()
 	}
 	needed := make([]bool, len(e.points))
 	for i := range e.points {

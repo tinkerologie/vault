@@ -47,5 +47,4 @@ const (
 	StorageWebDAV StorageType = "webdav"
 	StorageS3     StorageType = "s3"
 	StorageGDrive StorageType = "gdrive"
-	StoragePBS    StorageType = "pbs"
 )

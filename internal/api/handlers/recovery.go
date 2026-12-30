@@ -116,7 +116,8 @@ func (h *RecoveryHandler) GetPlan(w http.ResponseWriter, r *http.Request) {
 	// duplicate entries in the recovery UI (#314). The key format matches the
 	// dedup the RestoreWizard already applies on the frontend.
 	merged := make(map[string]*stepItem)
-	var order []string // first-seen order keeps step output deterministic
+	notFound := make(map[string]bool) // items whose backups Vault could not find
+	var order []string                // first-seen order keeps step output deterministic
 	settingsWarned := make(map[string]bool)
 	// Protection is decided per item from Restore Point membership, shared with
 	// the health summary so Dashboard and Disaster Recovery agree (#708).
@@ -143,10 +144,7 @@ func (h *RecoveryHandler) GetPlan(w http.ResponseWriter, r *http.Request) {
 
 		classes.AddJob(job, items, rps)
 
-		var latestRP *db.RestorePoint
-		if len(rps) > 0 {
-			latestRP = &rps[0]
-		}
+		latestRP := db.NewestAvailable(rps)
 
 		storageName := storageNames[job.StorageDestID]
 		if latestRP != nil {
@@ -156,6 +154,9 @@ func (h *RecoveryHandler) GetPlan(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, item := range items {
 			key := health.ItemKey(item.ItemType, item.ItemName)
+			if latestRP == nil && len(rps) > 0 {
+				notFound[key] = true
+			}
 			si := stepItem{
 				Name:            item.ItemName,
 				Type:            item.ItemType,
@@ -215,6 +216,8 @@ func (h *RecoveryHandler) GetPlan(w http.ResponseWriter, r *http.Request) {
 			si.LastBackup = nil
 		}
 		switch {
+		case !si.HasRestorePoint && notFound[key]:
+			warnings = append(warnings, "The backups of "+si.Name+" were not found the last time Vault looked. Its Restore Points say why.")
 		case !si.HasRestorePoint:
 			warnings = append(warnings, si.Name+" has no restore points")
 		case si.OutOfDate:

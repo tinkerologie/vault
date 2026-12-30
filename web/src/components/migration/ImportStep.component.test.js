@@ -232,8 +232,8 @@ describe('ImportStep', () => {
     })
   })
 
-  // Vault Jobs cannot use the type yet, so it is not in the list to select (#1118).
-  it('does not select a created Proxmox Backup Server', async () => {
+  // A Destination that the daemon refuses as a Primary is not in the list.
+  it('does not select a created Destination that cannot be a Primary', async () => {
     api.createStorage.mockResolvedValue({ id: 43, name: 'Backup Server', type: 'pbs', config: '{}', supports: { primary: false } })
     render(ImportStep, { props: { session: configSession, onImport: vi.fn(), onReconstruct: vi.fn() } })
     const destSelect = screen.getByLabelText(/Storage Destination/i)

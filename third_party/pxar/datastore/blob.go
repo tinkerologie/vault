@@ -1,8 +1,11 @@
 package datastore
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"sync"
 
 	"github.com/klauspost/compress/zstd"
@@ -27,6 +30,81 @@ var zstdDecoderPool = sync.Pool{
 		}
 		return dec
 	},
+}
+
+// zstdSizedPool has decoders that never grow the buffer they get (Vault patch).
+var zstdSizedPool = sync.Pool{
+	New: func() any {
+		dec, err := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(MaxBlobSize), zstd.WithDecodeAllCapLimit(true))
+		if err != nil {
+			panic(fmt.Sprintf("zstd decoder init: %v", err))
+		}
+		return dec
+	},
+}
+
+// decompressor appends the expanded data to dst[:0].
+type decompressor func(data, dst []byte) ([]byte, error)
+
+func poolDecompressor(pool *sync.Pool) decompressor {
+	return func(data, dst []byte) ([]byte, error) {
+		dec := pool.Get().(*zstd.Decoder)
+		defer pool.Put(dec)
+		return dec.DecodeAll(data, dst[:0])
+	}
+}
+
+// ErrBlobTooLarge refuses a blob in DecodeBlobMax (Vault patch).
+var ErrBlobTooLarge = errors.New("the blob holds more than expected")
+
+// minBlobWindow is the window that the official client uses for a small blob.
+const minBlobWindow = 1 << 20
+
+// DecodeBlobMax decodes a blob of an unknown size that is at most max bytes
+// (Vault patch). It uses memory for what the blob holds, and stops at the limit.
+// cc is nil for a blob that is not encrypted.
+func DecodeBlobMax(raw []byte, cc *CryptConfig, max int) ([]byte, error) {
+	expand := func(data, _ []byte) ([]byte, error) {
+		dec, err := zstd.NewReader(bytes.NewReader(data), zstd.WithDecoderConcurrency(1),
+			zstd.WithDecoderLowmem(true), zstd.WithDecoderMaxWindow(uint64(min(minBlobWindow+max, MaxBlobSize))))
+		if err != nil {
+			return nil, err
+		}
+		defer dec.Close()
+		out, err := io.ReadAll(io.LimitReader(dec, int64(max)+1))
+		if len(out) > max || errors.Is(err, zstd.ErrWindowSizeExceeded) || errors.Is(err, zstd.ErrDecoderSizeExceeded) {
+			return nil, ErrBlobTooLarge
+		}
+		return out, err
+	}
+	var data []byte
+	var err error
+	if cc == nil {
+		data, err = decodeBlob(nil, raw, expand)
+	} else {
+		data, err = decodeEncryptedBlob(nil, raw, cc, expand)
+	}
+	if err == nil && len(data) > max {
+		return nil, ErrBlobTooLarge
+	}
+	return data, err
+}
+
+// DecodeSizedBlob decodes a blob that must hold exactly size bytes (Vault
+// patch). A blob that expands to more is refused before it uses more memory. cc
+// is nil for a blob that is not encrypted.
+func DecodeSizedBlob(raw []byte, cc *CryptConfig, size int) ([]byte, error) {
+	var data []byte
+	var err error
+	if cc == nil {
+		data, err = decodeBlob(make([]byte, 0, size), raw, poolDecompressor(&zstdSizedPool))
+	} else {
+		data, err = decodeEncryptedBlob(make([]byte, 0, size), raw, cc, poolDecompressor(&zstdSizedPool))
+	}
+	if err == nil && len(data) != size {
+		err = fmt.Errorf("the blob holds %d bytes, expected %d", len(data), size)
+	}
+	return data, err
 }
 
 // EncodeBlob encodes data into dst as an uncompressed blob.
@@ -84,6 +162,10 @@ func EncodeCompressedBlob(dst []byte, data []byte) ([]byte, error) {
 // For uncompressed blobs, returns a slice into raw (zero allocation).
 // For encrypted blobs, use DecodeEncryptedBlob with a CryptConfig.
 func DecodeBlob(dst []byte, raw []byte) ([]byte, error) {
+	return decodeBlob(dst, raw, poolDecompressor(&zstdDecoderPool))
+}
+
+func decodeBlob(dst, raw []byte, expand decompressor) ([]byte, error) {
 	if len(raw) < BlobHeaderSize {
 		return nil, fmt.Errorf("blob too short: %d bytes", len(raw))
 	}
@@ -115,9 +197,7 @@ func DecodeBlob(dst []byte, raw []byte) ([]byte, error) {
 	}
 
 	if IsCompressedMagic(magic) {
-		dec := zstdDecoderPool.Get().(*zstd.Decoder)
-		defer zstdDecoderPool.Put(dec)
-		result, err := dec.DecodeAll(data, dst[:0])
+		result, err := expand(data, dst)
 		if err != nil {
 			return nil, fmt.Errorf("zstd decompress: %w", err)
 		}
@@ -211,6 +291,10 @@ func EncodeEncryptedBlob(dst []byte, data []byte, cc *CryptConfig, compress bool
 
 // DecodeEncryptedBlob decrypts a blob, reusing dst when possible.
 func DecodeEncryptedBlob(dst []byte, raw []byte, cc *CryptConfig) ([]byte, error) {
+	return decodeEncryptedBlob(dst, raw, cc, poolDecompressor(&zstdDecoderPool))
+}
+
+func decodeEncryptedBlob(dst, raw []byte, cc *CryptConfig, expand decompressor) ([]byte, error) {
 	if cc == nil {
 		return nil, fmt.Errorf("CryptConfig required for encrypted blob")
 	}
@@ -234,9 +318,7 @@ func DecodeEncryptedBlob(dst []byte, raw []byte, cc *CryptConfig) ([]byte, error
 			return nil, fmt.Errorf("decrypt blob: %w", err)
 		}
 
-		dec := zstdDecoderPool.Get().(*zstd.Decoder)
-		decompressed, err := dec.DecodeAll(decrypted, dst[:0])
-		zstdDecoderPool.Put(dec)
+		decompressed, err := expand(decrypted, dst)
 		if err != nil {
 			return nil, fmt.Errorf("zstd decompress: %w", err)
 		}

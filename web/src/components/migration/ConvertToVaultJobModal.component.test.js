@@ -52,8 +52,8 @@ describe('ConvertToVaultJobModal', () => {
     api.listStorage.mockResolvedValue(destinations)
   })
 
-  // Vault Jobs cannot use the type yet, so it is not in the list to select (#1118).
-  it('does not select a created Proxmox Backup Server', async () => {
+  // A Destination that the daemon refuses as a Primary is not in the list.
+  it('does not select a created Destination that cannot be a Primary', async () => {
     api.createStorage.mockResolvedValue({ id: 43, name: 'Backup Server', type: 'pbs', config: '{}', supports: { primary: false } })
     render(ConvertToVaultJobModal, { props: { show: true, session: folderSession, scheduleKey: 'main', onconverted: vi.fn(), onclose: vi.fn() } })
     const destSelect = screen.getByLabelText(/Storage Destination/i)

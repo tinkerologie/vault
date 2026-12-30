@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"slices"
 	"strings"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/engine"
+	"github.com/tinkerologie/vault/internal/format"
 	"github.com/tinkerologie/vault/internal/pbs"
 	"github.com/tinkerologie/vault/internal/pbsdest"
 	"github.com/tinkerologie/vault/internal/storage"
@@ -105,6 +107,25 @@ func (it *pbsItem) objects() ([]storage.FileInfo, error) {
 	return out, nil
 }
 
+// checkSize compares the archive with the size that the Restore Point recorded.
+// An encrypted or signed snapshot cannot differ. Any other can be replaced by
+// somebody who can write to the datastore, and could then fill the disk.
+func (it *pbsItem) checkSize() error {
+	files, err := it.snapshot.ArchiveFiles(it.Archive)
+	if err != nil {
+		return it.explain("reading", err)
+	}
+	var stored int64
+	for _, f := range files {
+		stored += min(f.Size, math.MaxInt64-stored)
+	}
+	if stored != it.Size {
+		return fmt.Errorf("the snapshot is not the one that Vault recorded: its archive of %q has %s, and the Restore Point says %s. Nothing was restored",
+			it.Name, format.Bytes(float64(stored)), format.Bytes(float64(it.Size)))
+	}
+	return nil
+}
+
 // pbsEvidence is what a Restore Request learns about an item. It reads the
 // manifest of the snapshot and nothing of the backup itself.
 func pbsEvidence(ctx context.Context, dest db.StorageDestination, rp db.RestorePoint, item ItemSelection) (Status, []storage.FileInfo) {
@@ -162,6 +183,9 @@ func readPBSItem(ctx context.Context, dest db.StorageDestination, rp db.RestoreP
 // pbsListingLimit bounds the memory for one listing: some millions of files.
 const pbsListingLimit = bounded.IndexBytes / 4
 
+// pbsEntryCost is about what an entry of a listing takes beside its path.
+const pbsEntryCost = 200
+
 // listArchive lists an archive. It reads only metadata, and a container's
 // volumes.json when volumes is set.
 func listArchive(ctx context.Context, archive *pbs.Archive, volumes bool, limit int64) (*contents.Item, error) {
@@ -169,8 +193,7 @@ func listArchive(ctx context.Context, archive *pbs.Archive, volumes bool, limit 
 	var volumesJSON []byte
 	trees := map[string]engine.TarIndex{}
 	err := archive.WalkSome(ctx, func(e pbs.Entry, content io.Reader) error {
-		const entrySize = 200 // about what an entry takes beside its path
-		if limit -= entrySize + int64(len(e.Path)); limit < 0 {
+		if limit -= pbsEntryCost + int64(len(e.Path)); limit < 0 {
 			return errors.New("it has too many files to show them. Restore the whole item instead")
 		}
 		folder, name, below := strings.Cut(e.Path, "/")
@@ -224,39 +247,66 @@ func (it *pbsItem) pickFiles(ctx context.Context, archive *pbs.Archive) (pick fu
 	if len(paths) == 0 {
 		return nil, it.Size, nil
 	}
-	var selected func(folder, name string) bool
-	if it.Type == "container" {
-		if selected, err = pickVolumeFiles(ctx, archive, paths); err != nil {
-			return nil, 0, err
-		}
-	} else {
+	if it.Type != "container" {
 		matches := engine.SelectedEntries(paths)
-		selected = func(_, name string) bool { return matches(name) }
+		pick = func(p string) bool {
+			_, name, below := strings.Cut(p, "/")
+			return !below || matches(name)
+		}
+		err = archive.WalkSome(ctx, func(e pbs.Entry, _ io.Reader) error {
+			if e.Mode.IsRegular() && pick(e.Path) {
+				size += e.Size
+			}
+			return nil
+		})
+		return pick, size, err
 	}
-	pick = func(p string) bool {
-		folder, name, below := strings.Cut(p, "/")
-		return !below || selected(folder, name)
+
+	// What a container needs depends on volumes.json, which comes after most of
+	// the files. Remembering them saves reading the whole list again.
+	type file struct {
+		path string
+		size int64
 	}
-	err = archive.WalkSome(ctx, func(e pbs.Entry, _ io.Reader) error {
-		if e.Mode.IsRegular() && pick(e.Path) {
-			size += e.Size
+	var files []file
+	var volumesJSON []byte
+	left := pbsListingLimit
+	err = archive.WalkSome(ctx, func(e pbs.Entry, content io.Reader) (err error) {
+		if !e.Mode.IsRegular() {
+			return nil
+		}
+		if left -= pbsEntryCost + int64(len(e.Path)); left < 0 {
+			return errors.New("it has too many files to pick some of them. Restore the whole item instead")
+		}
+		files = append(files, file{e.Path, e.Size})
+		if e.Path == "volumes.json" && content != nil {
+			if volumesJSON, err = bounded.ReadAll(content, engine.ContainerReviewMetadataLimit); err != nil {
+				return fmt.Errorf("reading volumes.json: %w", err)
+			}
 		}
 		return nil
 	})
-	return pick, size, err
+	if err != nil {
+		return nil, 0, err
+	}
+	if pick, err = pickVolumeFiles(volumesJSON, paths); err != nil {
+		return nil, 0, err
+	}
+	for _, f := range files {
+		if pick(f.path) {
+			size += f.size
+		}
+	}
+	return pick, size, nil
 }
 
 // pickVolumeFiles returns the rule for a container, whose paths are those inside
 // the container. The files of a folder that volumes.json does not name are all
 // needed, because the engine decides what they are.
-func pickVolumeFiles(ctx context.Context, archive *pbs.Archive, paths []string) (func(folder, name string) bool, error) {
-	files, err := readPBSRootFiles(ctx, archive, map[string]int64{"volumes.json": engine.ContainerReviewMetadataLimit})
-	if err != nil {
-		return nil, err
-	}
+func pickVolumeFiles(volumesJSON []byte, paths []string) (func(string) bool, error) {
 	var volumes []engine.VolumeManifestEntry
-	if raw := files.content["volumes.json"]; raw != nil {
-		if err := json.Unmarshal(raw, &volumes); err != nil {
+	if volumesJSON != nil {
+		if err := json.Unmarshal(volumesJSON, &volumes); err != nil {
 			return nil, fmt.Errorf("reading volumes.json: %w", err)
 		}
 	}
@@ -277,9 +327,10 @@ func pickVolumeFiles(ctx context.Context, archive *pbs.Archive, paths []string) 
 		}
 		rules[folder] = append(rules[folder], rule)
 	}
-	return func(folder, name string) bool {
+	return func(p string) bool {
+		folder, name, below := strings.Cut(p, "/")
 		known, ok := rules[folder]
-		return !ok || slices.ContainsFunc(known, func(rule func(string) bool) bool { return rule(name) })
+		return !below || !ok || slices.ContainsFunc(known, func(rule func(string) bool) bool { return rule(name) })
 	}, nil
 }
 
@@ -294,9 +345,13 @@ type pbsRootFiles struct {
 // largest size of each.
 func readPBSRootFiles(ctx context.Context, archive *pbs.Archive, limits map[string]int64) (pbsRootFiles, error) {
 	out := pbsRootFiles{content: map[string][]byte{}}
+	left := engine.ContainerReviewMetadataLimit // for the names
 	err := archive.WalkSome(ctx, func(e pbs.Entry, content io.Reader) error {
 		if e.Path == "." || strings.Contains(e.Path, "/") {
 			return nil
+		}
+		if left -= pbsEntryCost + int64(len(e.Path)); left < 0 {
+			return errors.New("it has too many files beside the folders")
 		}
 		if e.Mode.IsDir() {
 			out.names = append(out.names, e.Path+".tar")

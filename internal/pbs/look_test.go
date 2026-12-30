@@ -31,10 +31,10 @@ func TestLook(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if raw, err := s.ReadBlob(t.Context(), "note"); err != nil || string(raw) != "hello" {
+	if raw, err := s.ReadBlob(t.Context(), "note", 1<<20); err != nil || string(raw) != "hello" {
 		t.Errorf("blob = %q, %v", raw, err)
 	}
-	if _, err := s.ReadBlob(t.Context(), "other"); !errors.Is(err, fs.ErrNotExist) {
+	if _, err := s.ReadBlob(t.Context(), "other", 1<<20); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("a blob that is not there: %v", err)
 	}
 	archive, err := s.OpenArchive(t.Context(), "docs")

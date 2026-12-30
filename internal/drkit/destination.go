@@ -89,7 +89,7 @@ func describeDestination(d db.StorageDestination, passphrase bool) Destination {
 	typ := strings.ToLower(d.Type)
 	cfg := parseConfig(d.Config)
 	out := Destination{
-		Name: d.Name, Type: typ, Deduplicated: d.DedupEnabled, DatabaseBackup: d.BackupDatabaseEnabled,
+		Name: d.Name, Type: typ, Deduplicated: d.DedupEnabled, DatabaseBackup: d.BackupDatabaseEnabled && d.Supports(destsupport.DatabaseBackup),
 		Details: map[string]any{}, SecretsNeeded: []string{},
 	}
 	// A URL with a login in it is sealed whole at rest. Opened, its login is

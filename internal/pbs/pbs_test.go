@@ -3,16 +3,24 @@ package pbs_test
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	crand "crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
 	"io/fs"
+	"math/big"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -551,7 +559,7 @@ func TestDamagedSnapshot(t *testing.T) {
 				}
 				defer s.Close()
 				if tc.file == "b.blob" {
-					_, err = s.ReadBlob(t.Context(), "b")
+					_, err = s.ReadBlob(t.Context(), "b", 1<<20)
 					return err
 				}
 				a, err := s.OpenArchive(t.Context(), "data")
@@ -571,6 +579,14 @@ func TestDamagedSnapshot(t *testing.T) {
 // hostileArchive stores an archive with one file named "evil", and serves edit's
 // version of its metadata with a correct index and manifest.
 func hostileArchive(t *testing.T, edit func([]byte) []byte) *pbs.Archive {
+	t.Helper()
+	a, err := hostileSnapshot(t, 16<<20, edit).OpenArchive(t.Context(), "data")
+	must(t, err)
+	return a
+}
+
+// hostileSnapshot is hostileArchive with chunks of chunkSize.
+func hostileSnapshot(t *testing.T, chunkSize int, edit func([]byte) []byte) *pbs.Snapshot {
 	t.Helper()
 	srv, tgt := newFake(t)
 	c, ref := connect(t, tgt.cfg), newRef(t)
@@ -604,12 +620,18 @@ func hostileArchive(t *testing.T, edit func([]byte) []byte) *pbs.Archive {
 	if bytes.Equal(hostile, meta) {
 		t.Fatal("nothing changed")
 	}
-	sum := sha256.Sum256(hostile)
-	entry := append(binary.LittleEndian.AppendUint64(nil, uint64(len(hostile))), sum[:]...)
-	csum := sha256.Sum256(entry)
+	var entries []byte
+	chunks, end := map[string][]byte{}, 0
+	for part := range slices.Chunk(hostile, chunkSize) {
+		sum := sha256.Sum256(part)
+		chunks[hex.EncodeToString(sum[:])] = part
+		end += len(part)
+		entries = append(binary.LittleEndian.AppendUint64(entries, uint64(end)), sum[:]...)
+	}
+	csum := sha256.Sum256(entries)
 	index := append([]byte{28, 145, 78, 165, 25, 186, 179, 205}, make([]byte, 4088)...)
 	copy(index[32:], csum[:])
-	index = append(index, entry...)
+	index = append(index, entries...)
 	for _, f := range manifest["files"].([]any) {
 		if f := f.(map[string]any); f["filename"] == "data.mpxar.didx" {
 			f["csum"], f["size"] = hex.EncodeToString(csum[:]), len(hostile)
@@ -624,16 +646,22 @@ func hostileArchive(t *testing.T, edit func([]byte) []byte) *pbs.Archive {
 			_, _ = w.Write(blob(listing))
 		case q.Get("file-name") == "data.mpxar.didx":
 			_, _ = w.Write(index)
-		case q.Get("digest") == hex.EncodeToString(sum[:]):
-			_, _ = w.Write(blob(hostile))
+		case chunks[q.Get("digest")] != nil:
+			_, _ = w.Write(blob(chunks[q.Get("digest")]))
 		default:
 			return false
 		}
 		return true
 	})
-	a, err := open(t, c, ref).OpenArchive(t.Context(), "data")
-	must(t, err)
-	return a
+	return open(t, c, ref)
+}
+
+// A chunk that is larger than PBS allows would take that much memory.
+func TestOversizedChunk(t *testing.T) {
+	s := hostileSnapshot(t, 32<<20, func([]byte) []byte { return make([]byte, 16<<20+1) })
+	if _, err := s.OpenArchive(t.Context(), "data"); err == nil || !strings.Contains(err.Error(), "damaged") {
+		t.Errorf("error = %v", err)
+	}
 }
 
 // A stream that lies about its names or offsets must not reach the disk.
@@ -790,4 +818,133 @@ func TestLibraryStaysInside(t *testing.T) {
 		}
 		return err
 	}))
+}
+
+// PBS commits, and the answer is lost. Only then is a commit unclear.
+func TestUnclearCommit(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		path            string
+		stored, unclear bool
+	}{
+		{"answer to the finish", "/finish", true, true},
+		{"finish", "/finish", false, true},
+		{"manifest", "/blob", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, tgt := newFake(t)
+			c, ref := connect(t, tgt.cfg), newRef(t)
+			b := begin(t, c, ref)
+			_, err := b.AddArchive(t.Context(), "a", small)
+			must(t, err)
+			if tc.stored {
+				srv.LoseFinish()
+			} else {
+				srv.SetHook(func(_ http.ResponseWriter, r *http.Request) bool {
+					if r.URL.Path == tc.path {
+						srv.DropSessions()
+						return true
+					}
+					return false
+				})
+			}
+			err = b.Commit(t.Context())
+			if err == nil || errors.Is(err, pbs.ErrCommitUnclear) != tc.unclear {
+				t.Errorf("commit: %v", err)
+			}
+			got, err := c.Committed(t.Context(), ref)
+			must(t, err)
+			if got != tc.stored {
+				t.Errorf("committed %v", got)
+			}
+		})
+	}
+}
+
+// The server has not noticed yet that the session ended.
+func TestCommittedWaitsForTheSession(t *testing.T) {
+	_, tgt := newFake(t)
+	c, ref := connect(t, tgt.cfg), newRef(t)
+	b := begin(t, c, ref)
+	ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
+	defer cancel()
+	if got, err := c.Committed(ctx, ref); err == nil {
+		t.Errorf("a running session: %v without an error", got)
+	}
+	time.AfterFunc(500*time.Millisecond, b.Close)
+	got, err := c.Committed(t.Context(), ref)
+	must(t, err)
+	if got {
+		t.Error("a snapshot that was never finished")
+	}
+}
+
+// A group takes one session at a time.
+func TestGroupIsLocked(t *testing.T) {
+	_, tgt := newFake(t)
+	c, ref := connect(t, tgt.cfg), newRef(t)
+	begin(t, c, ref)
+	ref.Time++
+	if _, err := c.StartBackup(t.Context(), ref); err == nil || !strings.Contains(err.Error(), "lock") {
+		t.Errorf("a second session: %v", err)
+	}
+}
+
+// The first answer of a session comes before anything is known about the server.
+func TestEndlessUpgradeAnswer(t *testing.T) {
+	_, tgt := newFake(t)
+	cert, err := tls.X509KeyPair(selfSigned(t))
+	must(t, err)
+	l, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}}) // #nosec G402 -- a test server
+	must(t, err)
+	defer func() { _ = l.Close() }()
+	sent := make(chan int, 1)
+	go func() {
+		conn, err := l.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		n, _ := io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nX: ")
+		part := bytes.Repeat([]byte("x"), 64<<10)
+		for n < 64<<20 {
+			m, err := conn.Write(part)
+			if n += m; err != nil {
+				break
+			}
+		}
+		sent <- n
+	}()
+	addr := l.Addr().(*net.TCPAddr)
+	tgt.cfg.Host, tgt.cfg.Port, tgt.cfg.Fingerprint, tgt.cfg.SkipVerify = addr.IP.String(), addr.Port, "", true
+	if _, err := connect(t, tgt.cfg).StartBackup(t.Context(), newRef(t)); err == nil {
+		t.Error("the session started")
+	}
+	if n := <-sent; n > 32<<20 {
+		t.Errorf("the client read %d MiB of headers", n>>20)
+	}
+}
+
+func selfSigned(t *testing.T) (certPEM, keyPEM []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), crand.Reader)
+	must(t, err)
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), NotAfter: time.Now().Add(time.Hour)}
+	der, err := x509.CreateCertificate(crand.Reader, template, template, &key.PublicKey, key)
+	must(t, err)
+	raw, err := x509.MarshalPKCS8PrivateKey(key)
+	must(t, err)
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: raw})
+}
+
+// A cut stream is refused, also where the next item would begin and where only
+// its header arrived.
+func TestCutArchive(t *testing.T) {
+	name := []byte("evil\x00")
+	for _, beyond := range []int{0, 16} {
+		a := hostileArchive(t, func(raw []byte) []byte { return raw[:bytes.Index(raw, name)+len(name)+beyond] })
+		if err := a.Walk(t.Context(), func(pbs.Entry, io.Reader) error { return nil }); err == nil {
+			t.Errorf("cut %d bytes after the name: read as a whole archive", beyond)
+		}
+	}
 }

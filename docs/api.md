@@ -1055,11 +1055,11 @@ Vault answers `502` when Google refuses the request or cannot be reached.
 
 `vault_db` is the newest copy of the Vault database under `_vault/`, or `null`. Send its `path` to `/storage/{id}/restore-db` as `storage_path`, with the `passphrase` when `encrypted` is true.
 
-`already_imported` counts the backups on a `pbs` Destination that Vault has already, which `backups` leaves out. `notice` is text for people: it explains a scan of a `pbs` Destination that found nothing new, such as missing rights, or one that did not read everything. Other Destinations have `0` and an empty `notice`.
+`already_imported` counts the backups on a `pbs` Destination that Vault has already, which `backups` leaves out. `notice` is text for people: it explains a scan of a `pbs` Destination that found nothing new, such as missing rights, or one that did not read everything. `next` is then the name of the last backup that it read. Send it as `after` in the body of the next scan to go on with the older ones (`400` for a name that is not valid). Other Destinations have `0`, an empty `notice` and an empty `next`.
 
-An entry from a `pbs` Destination has `storage_path` (the name of the snapshot, such as `host/<group>/2026-12-01T02:00:00Z`), `job_name`, `job_id`, `server_id`, `server_name`, `this_server`, `created_at`, `size_bytes`, `encryption` (`none` or `keyfile`), the first 20 `items`, `items_total`, and `items_missing`, the number of items that are not in the snapshot. The request body has no effect.
+An entry from a `pbs` Destination has `storage_path` (the name of the snapshot, such as `host/<group>/2026-12-01T02:00:00Z`), `job_name`, `job_id`, `server_id`, `server_name`, `this_server`, `signed`, `unsigned`, `backup_type` (always `full`), `created_at`, `size_bytes`, `encryption` (`none` or `keyfile`), the first 20 `items`, `items_total`, and `items_missing`, the number of items that are not in the snapshot. `signed` is `true` when the keyfile of the Destination proves who made the snapshot. Otherwise, names, IDs and `this_server` are claims. `unsigned` is `true` for a snapshot without encryption when the Destination has a keyfile: anyone who can write to the datastore could have made it. The rest of the request body has no effect.
 
-A scan of a `pbs` Destination stops after 90 seconds. The answer is `503` with the reason when Proxmox Backup Server cannot be reached or refuses the login.
+A scan of a `pbs` Destination starts with the newest backups, and stops after 1000 backups or 90 seconds. The answer is `503` with the reason when Proxmox Backup Server cannot be reached or refuses the login.
 
 ### Import results (`/storage/{id}/import`)
 
@@ -1094,7 +1094,8 @@ For a `pbs` Destination, Vault uses only the `storage_path` of an entry and read
 | `storage_unreadable` | Vault could not read the Destination, or could not open its deduplicated repository                                |
 | `internal_error`     | Vault could not save the records. The Vault log has the details                                                    |
 | `changed`            | `pbs` only. The manifest is damaged or was changed: it does not match the snapshot it is in                        |
-| `not_reached`        | `pbs` only. The 90 seconds of one import were over before this backup. Import it again                             |
+| `future_time`        | `pbs` only. The time of the backup is more than 24 hours in the future                                             |
+| `not_reached`        | `pbs` only. One import takes 90 seconds at most, and stores a limited amount. Import this backup again             |
 
 If the list contains an AppData Backup archive, Vault refuses the whole request with `400`. Use the [guided migration](#appdata-backup-guided-migration).
 

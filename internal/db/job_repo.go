@@ -30,7 +30,11 @@ func (d *DB) CreateJob(job Job) (int64, error) {
 // update time to the current time, so it always clears the note. Comparing for
 // equality would miss a save within the same second.
 func (d *DB) MarkJobUnsaved(id int64) error {
-	_, err := d.Exec(`UPDATE jobs SET updated_at = datetime(created_at, '-1 second') WHERE id = ?`, id)
+	return markJobUnsaved(context.Background(), d, id)
+}
+
+func markJobUnsaved(ctx context.Context, q jobSQL, id int64) error {
+	_, err := q.ExecContext(ctx, `UPDATE jobs SET updated_at = datetime(created_at, '-1 second') WHERE id = ?`, id)
 	return err
 }
 
@@ -639,6 +643,10 @@ const JobRunStatusImported = "imported"
 // (items_total/done/failed and size_bytes) are populated from the
 // manifest in a single statement so the run never appears in-progress.
 func (d *DB) CreateImportedJobRun(run JobRun, ts time.Time) (int64, error) {
+	return insertImportedJobRun(context.Background(), d, run, ts)
+}
+
+func insertImportedJobRun(ctx context.Context, q jobSQL, run JobRun, ts time.Time) (int64, error) {
 	runType := run.RunType
 	if runType == "" {
 		runType = "backup"
@@ -646,7 +654,7 @@ func (d *DB) CreateImportedJobRun(run JobRun, ts time.Time) (int64, error) {
 	if ts.IsZero() {
 		ts = time.Now().UTC()
 	}
-	res, err := d.Exec(
+	res, err := q.ExecContext(ctx,
 		`INSERT INTO job_runs (job_id, status, backup_type, run_type, items_total,
 			items_done, items_failed, size_bytes, started_at, completed_at,
 			retry_of_run_id, retry_attempt)
@@ -1090,7 +1098,11 @@ func (d *DB) GetLastSuccessfulBackupAt(jobID int64) (*time.Time, error) {
 
 // Restore Points
 
-const selectRestorePoint = `SELECT rp.id, rp.job_run_id, rp.job_id, rp.backup_type, rp.storage_path, rp.metadata, rp.size_bytes,
+const selectRestorePoint = selectRestorePointID + `rp.metadata` + selectRestorePointRest
+
+const selectRestorePointID = `SELECT rp.id, rp.job_run_id, rp.job_id, rp.backup_type, rp.storage_path, `
+
+const selectRestorePointRest = `, rp.size_bytes,
 			COALESCE(rp.parent_restore_point_id, 0), COALESCE(rp.source_id, 0), rp.manifest_id,
 			COALESCE(rp.legacy_source, ''), COALESCE(rp.legacy_set_id, 0), COALESCE(rp.legacy_available, 1),
 			rp.unavailable_reason, rp.pbs_seen_on,
@@ -1114,11 +1126,15 @@ func scanRestorePoint(row interface{ Scan(...any) error }) (RestorePoint, error)
 }
 
 func (d *DB) CreateRestorePoint(rp RestorePoint) (int64, error) {
+	return insertRestorePoint(context.Background(), d, rp)
+}
+
+func insertRestorePoint(ctx context.Context, q jobSQL, rp RestorePoint) (int64, error) {
 	legacyAvailable := true
 	if rp.LegacySource != "" || rp.LegacySetID != 0 {
 		legacyAvailable = rp.LegacyAvailable
 	}
-	res, err := d.Exec(
+	res, err := q.ExecContext(ctx,
 		`INSERT INTO restore_points (job_run_id, job_id, storage_dest_id, backup_type, storage_path, metadata, size_bytes, parent_restore_point_id, source_id, legacy_source, legacy_set_id, legacy_available)
 		VALUES (?, ?, CASE WHEN ? > 0 THEN ? ELSE COALESCE((SELECT storage_dest_id FROM jobs WHERE id = ?), 0) END, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		rp.JobRunID, rp.JobID, rp.StorageDestID, rp.StorageDestID, rp.JobID, rp.BackupType, rp.StoragePath, rp.Metadata, rp.SizeBytes, rp.ParentRestorePointID, rp.SourceID, rp.LegacySource, rp.LegacySetID, legacyAvailable,
@@ -1184,7 +1200,7 @@ func (d *DB) ListRestorePointsForRetention(ctx context.Context, jobID int64) ([]
 	rows, err := d.QueryContext(ctx, `SELECT rp.id, rp.job_id, COALESCE(rp.parent_restore_point_id, 0),
 			COALESCE(rp.legacy_source, ''), COALESCE(rp.legacy_set_id, 0), rp.unavailable_reason,
 			COALESCE(NULLIF(rp.storage_dest_id, 0), j.storage_dest_id, 0), rp.created_at,
-			CASE WHEN rp.storage_path = '' THEN rp.metadata ELSE '' END
+			CASE WHEN rp.storage_path = '' THEN `+pbsFacts+` ELSE '' END
 		FROM restore_points rp
 		LEFT JOIN jobs j ON j.id = rp.job_id
 		WHERE rp.job_id = ?`, jobID)
@@ -1314,6 +1330,14 @@ func (d *DB) GetLastRestorePointByType(jobID int64, backupType string) (RestoreP
 func (d *DB) GetLastRestorePoint(jobID int64) (RestorePoint, error) {
 	return scanRestorePoint(d.QueryRow(
 		selectRestorePoint+` WHERE rp.job_id = ?`+restorePointRunOrder+` LIMIT 1`, jobID,
+	))
+}
+
+// GetLastAvailableRestorePoint is GetLastRestorePoint without the points whose
+// backup was not found.
+func (d *DB) GetLastAvailableRestorePoint(ctx context.Context, jobID int64) (RestorePoint, error) {
+	return scanRestorePoint(d.QueryRowContext(ctx,
+		selectRestorePoint+` WHERE rp.job_id = ? AND rp.unavailable_reason = ''`+restorePointRunOrder+` LIMIT 1`, jobID,
 	))
 }
 

@@ -24,10 +24,19 @@ import (
 	"github.com/pbs-plus/pxar/datastore"
 	"github.com/pbs-plus/pxar/decoder"
 	"github.com/pbs-plus/pxar/format"
+
+	"github.com/tinkerologie/vault/internal/bounded"
 )
 
-// maxEncodedBlob is the largest blob with the largest header.
-const maxEncodedBlob = datastore.MaxBlobSize + datastore.EncryptedBlobHeaderSize
+// The limits of index.json, which can come from anybody who may write to the
+// datastore. A snapshot of 5,000 items stays below them.
+const (
+	maxIndex       = 4 << 20
+	maxIndexValues = 100_000
+)
+
+// maxChunk is the largest chunk that PBS accepts.
+const maxChunk = 16 << 20
 
 // maxPath bounds a path in an archive. Linux programs open paths up to 4096 bytes.
 // Folders nested without end would make each path longer than the one before.
@@ -74,12 +83,15 @@ func (c *Client) OpenSnapshot(ctx context.Context, ref Ref) (*Snapshot, error) {
 }
 
 func (s *Snapshot) loadManifest(ctx context.Context, ref Ref, k *key) error {
-	raw, err := s.download(ctx, manifestName, maxEncodedBlob)
+	raw, err := s.download(ctx, manifestName, maxIndex+datastore.EncryptedBlobHeaderSize)
 	if err != nil {
 		return err
 	}
-	data, err := (*key)(nil).decode(raw)
+	data, err := (*key)(nil).decode(raw, maxIndex)
 	if err != nil {
+		return err
+	}
+	if err := bounded.CheckJSON(data, maxIndexValues); err != nil {
 		return err
 	}
 	manifest, err := datastore.UnmarshalManifest(data)
@@ -188,20 +200,20 @@ func (s *Snapshot) lookup(file string) (info datastore.BackupFileInfo, k *key, e
 }
 
 // ReadBlob returns a file that was stored with [Backup.AddBlob]. A missing file
-// is fs.ErrNotExist.
-func (s *Snapshot) ReadBlob(ctx context.Context, name string) ([]byte, error) {
+// is fs.ErrNotExist, and one that holds more than max bytes is [bounded.ErrTooLarge].
+func (s *Snapshot) ReadBlob(ctx context.Context, name string, max int) ([]byte, error) {
 	info, k, err := s.lookup(name + blobSuffix)
 	if err != nil {
 		return nil, err
 	}
-	raw, err := s.download(ctx, info.Filename, maxEncodedBlob)
+	raw, err := s.download(ctx, info.Filename, int64(max)+datastore.EncryptedBlobHeaderSize)
 	if err != nil {
 		return nil, err
 	}
 	if sum := sha256.Sum256(raw); hex.EncodeToString(sum[:]) != info.CSum {
 		return nil, fmt.Errorf("%w: %s does not match the PBS manifest", ErrDamaged, info.Filename)
 	}
-	data, err := k.decode(raw)
+	data, err := k.decode(raw, max)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s: %w", ErrDamaged, info.Filename, err)
 	}
@@ -232,7 +244,7 @@ func (s *Snapshot) openIndex(ctx context.Context, file string) (*index, error) {
 		return nil, fmt.Errorf("%s does not match the PBS manifest", file)
 	}
 	for i := range idx.Count() {
-		if c, _ := idx.ChunkInfo(i); c.End <= c.Start || c.End-c.Start > datastore.MaxBlobSize {
+		if c, _ := idx.ChunkInfo(i); c.End <= c.Start || c.End-c.Start > maxChunk {
 			return nil, fmt.Errorf("%s is damaged", file)
 		}
 	}
@@ -334,7 +346,7 @@ func (a *Archive) walk(ctx context.Context, some bool, fn func(e Entry, content 
 	payload := &payloadStream{open: func() (*chunkReader, error) { return a.contents(ctx) }, some: some}
 	for {
 		raw, err := dec.Next()
-		if errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		if err == io.EOF { //nolint:errorlint // only the end of the root folder gives it unwrapped; a cut stream does not
 			return nil
 		}
 		if cause := context.Cause(ctx); cause != nil {
@@ -565,6 +577,12 @@ func (r *chunkReader) use(i int) *fetchedChunk {
 	r.recent = append(r.recent, c)
 	go func() {
 		defer close(c.done)
+		// A panic here would end the daemon, and the content is untrusted.
+		defer func() {
+			if rec := recover(); rec != nil {
+				c.data, c.err = nil, fmt.Errorf("reading a chunk crashed: %v", rec)
+			}
+		}()
 		info, _ := r.idx.ChunkInfo(i)
 		c.data, c.err = r.s.fetchChunk(r.ctx, info, r.idx.key)
 	}()
@@ -574,15 +592,15 @@ func (r *chunkReader) use(i int) *fetchedChunk {
 // fetchChunk downloads one chunk and proves that it is the right one.
 func (s *Snapshot) fetchChunk(ctx context.Context, info datastore.ChunkInfo, k *key) ([]byte, error) {
 	name := hex.EncodeToString(info.Digest[:])
-	raw, err := s.conn.get(ctx, "chunk", url.Values{"digest": {name}}, maxEncodedBlob, nil)
+	raw, err := s.conn.get(ctx, "chunk", url.Values{"digest": {name}}, maxChunk+datastore.EncryptedBlobHeaderSize, nil)
 	if err != nil {
 		return nil, fmt.Errorf("chunk %s: %w", name, err)
 	}
-	data, err := k.decode(raw)
+	data, err := k.decodeChunk(raw, int(info.End-info.Start)) // openIndex has checked the size
 	if err != nil {
 		return nil, fmt.Errorf("chunk %s: %w", name, err)
 	}
-	if k.digest(data) != info.Digest || uint64(len(data)) != info.End-info.Start {
+	if k.digest(data) != info.Digest {
 		return nil, fmt.Errorf("chunk %s is damaged", name)
 	}
 	return data, nil

@@ -32,6 +32,10 @@ const pbsManifestBlob = "vault-manifest.json"
 // hostname is a variable for the tests.
 var hostname = os.Hostname
 
+// pbsUnclearWait is how long a run looks for a snapshot after the answer to its
+// commit was lost. It is a variable for the tests.
+var pbsUnclearWait = time.Minute
+
 // pbsNow is the clock that names snapshots. It is a variable for the tests.
 var pbsNow = time.Now
 
@@ -51,19 +55,30 @@ func openPBS(dest db.StorageDestination, action destsupport.Action) (*pbsdest.De
 	return pbsdest.Open(dest.Config)
 }
 
-// digestOnlyForPBS reports whether a container is captured without its image
-// when a registry has it, although the Job does not ask for that. That is so for
-// PBS, as it is for a Deduplicated Destination. A Classic Destination in the same
-// run needs the image, and then PBS stores it too.
-func digestOnlyForPBS(targets []*fanoutTarget) bool {
-	found := false
-	for _, t := range targets {
-		if !isPBS(t.dest) && !t.dest.DedupEnabled {
-			return false
-		}
-		found = found || isPBS(t.dest)
+// imageForPBS asks the capture of a container for what a PBS Destination stores
+// of its image: the digest, and the image itself only when no registry has it.
+// A Classic Destination in the same run needs the image, and then PBS gets only
+// the digest of the two.
+func imageForPBS(targets []*fanoutTarget, settings map[string]any) {
+	if !slices.ContainsFunc(targets, func(t *fanoutTarget) bool { return isPBS(t.dest) }) {
+		return
 	}
-	return found
+	classic := slices.ContainsFunc(targets, func(t *fanoutTarget) bool { return !isPBS(t.dest) && !t.dest.DedupEnabled })
+	if classic {
+		settings[engine.SettingContainerImageRefToo] = true
+	} else {
+		settings[engine.SettingContainerImageDigestOnly] = true
+	}
+}
+
+// pbsImageRef is the image_ref.json that PBS gets instead of the staged image,
+// or nil when the staged files are right as they are.
+func pbsImageRef(result *engine.BackupResult) []byte {
+	if result == nil {
+		return nil
+	}
+	ref, _ := result.Meta[engine.MetaContainerImageRef].([]byte)
+	return ref
 }
 
 // pbsDelivery is the snapshot that a run makes on one PBS Destination.
@@ -104,7 +119,8 @@ func (r *Runner) deliverItemToPBS(ctx context.Context, job db.Job, runID int64, 
 	}
 	name, itemType := c.dbItem.ItemName, c.dbItem.ItemType
 	archive := pbsArchiveName(itemType, name)
-	total := stagedSize(c.tmpDir)
+	staged := stagedFiles{dir: c.tmpDir, imageRef: pbsImageRef(c.result)}
+	total := staged.size()
 	r.runLog(runID, runLogLevelInfo, fmt.Sprintf("Uploading %s (%s): archive=%s", name, itemType, archive),
 		map[string]any{"item_name": name, "item_type": itemType, "archive": archive})
 
@@ -123,7 +139,7 @@ func (r *Runner) deliverItemToPBS(ctx context.Context, job db.Job, runID int64, 
 	}
 	report(0)
 	upload := r.beginPhase(runID, name, "upload")
-	stats, err := p.backup.AddArchive(ctx, archive, stagedTree(c.tmpDir, report))
+	stats, err := p.backup.AddArchive(ctx, archive, staged.tree(report))
 	if err != nil {
 		err = p.dest.Explain(err)
 	}
@@ -222,8 +238,8 @@ func (r *Runner) nextPBSBackupTime(ctx context.Context, job db.Job, runID int64,
 		warn(fmt.Sprintf("The newest snapshot of this Job on Proxmox Backup Server is from the future (%s). The clock of this server went back, or was wrong before. Vault names the new snapshot one second later, so its time is not the time of the backup.",
 			time.Unix(newest, 0).UTC().Format(time.RFC3339)))
 	}
-	if known, err := r.db.NewestPBSBackupTime(job.ID, group.Namespace, group.ID); err == nil && newest > known {
-		warn("Proxmox Backup Server has a newer snapshot of this Job than Vault knows. That is normal after a Database Backup was restored, or after its Restore Point was deleted in Vault only. If another server runs with a copy of this database, both write into the same Backup Group: set up that server without the copy.")
+	if known, err := r.db.NewestPBSBackupTime(ctx, job.ID, group.Namespace, group.ID); err == nil && newest > known {
+		warn("Proxmox Backup Server has a newer snapshot of this Job than Vault knows. That is normal after a Database Backup was restored, after its Restore Point was deleted in Vault only, or after Vault stopped before it could record a finished backup. If another server runs with a copy of this database, both write into the same Backup Group: set up that server without the copy.")
 	}
 	return max(now, newest+1), nil
 }
@@ -242,14 +258,34 @@ func (r *Runner) commitPBSSnapshot(ctx context.Context, job db.Job, items []db.J
 	if err == nil {
 		err = p.backup.Commit(ctx)
 	}
+	if errors.Is(err, pbs.ErrCommitUnclear) {
+		look, cancel := context.WithTimeout(context.WithoutCancel(ctx), pbsUnclearWait)
+		defer cancel()
+		committed, lookErr := p.dest.Client.Committed(look, p.ref)
+		switch {
+		case lookErr != nil:
+			return fmt.Errorf("the connection was lost before Proxmox Backup Server confirmed the snapshot %s, and it is not known whether the snapshot exists. Vault recorded no Restore Point. If Proxmox Backup Server lists the snapshot, it is complete: import it on the Storage page, or delete it there: %w",
+				p.ref, errors.Join(p.dest.Explain(err), p.dest.Explain(lookErr)))
+		case committed:
+			r.runLog(runID, runLogLevelWarn, fmt.Sprintf("The connection was lost before Proxmox Backup Server confirmed the snapshot %s. Vault looked for it, and it is complete.", p.ref),
+				map[string]any{"snapshot": p.ref.String(), "error": redactStorageError(err.Error())})
+			return nil
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("the snapshot %s was not completed, so nothing of this run is stored: %w", p.ref, p.dest.Explain(err))
 	}
-	// The notes only help people in PBS. The backup is complete without them.
+	return nil
+}
+
+// notePBSJobName writes the Job name to the notes of a snapshot. It only helps
+// people in PBS, so it comes after the Restore Point is recorded.
+func (r *Runner) notePBSJobName(ctx context.Context, job db.Job, runID int64, p *pbsDelivery) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finalizeManifestTimeout)
+	defer cancel()
 	if err := p.dest.Client.SetNotes(ctx, p.ref, oneLine(job.Name)); err != nil {
 		r.runLog(runID, runLogLevelWarn, fmt.Sprintf("The Job name could not be written to the notes of %s: %s", p.ref, redactStorageError(p.dest.Explain(err).Error())), nil)
 	}
-	return nil
 }
 
 func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }

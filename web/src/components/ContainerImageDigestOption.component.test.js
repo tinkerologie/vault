@@ -36,6 +36,12 @@ describe('ContainerImageDigestOption', () => {
     expect(screen.getByRole('note').textContent).toMatch(/Proxmox Backup Server.*digest.*built locally/s)
   })
 
+  it('says it beside the toggle for a Classic Destination too (#1093)', () => {
+    render(ContainerImageDigestOption, { hasClassicDestination: true, hasPBSDestination: true })
+    expect(screen.getByRole('checkbox', { name: 'Digest-only container images' })).toBeTruthy()
+    expect(screen.getByRole('note').textContent).toMatch(/Proxmox Backup Server gets the digest/)
+  })
+
   it('renders nothing when no Destination is selected yet', () => {
     const { container } = render(ContainerImageDigestOption, { hasClassicDestination: false, allDedupDestinations: false })
     expect(screen.queryByRole('checkbox')).toBeNull()

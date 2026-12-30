@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/rand"
@@ -66,9 +67,11 @@ func newPBSFixture(t *testing.T, srv *pbstest.Server, items ...string) *pbsFixtu
 	f.client = server.Client
 	t.Cleanup(func() { // a real server keeps them
 		id, _ := d.GetSetting(db.PBSServerIDSetting, "")
-		list, _ := f.client.ListSnapshots(context.Background(), pbs.Group{ID: fmt.Sprintf("%s-job-%d", id, f.jobID)})
+		list, _ := f.client.ListSnapshots(context.Background(), pbs.Group{})
 		for _, s := range list {
-			_ = f.client.Forget(context.Background(), s.Ref)
+			if id != "" && strings.HasPrefix(s.Ref.ID, id+"-job-") {
+				_ = f.client.Forget(context.Background(), s.Ref)
+			}
 		}
 	})
 	return f
@@ -272,7 +275,7 @@ func TestPBSFolderBackupAndRestore(t *testing.T) {
 	if err := walkFor(t, opened, "folder-docs", "data/a/b/deep.txt"); err != nil {
 		t.Error(err)
 	}
-	raw, err := opened.ReadBlob(t.Context(), "vault-manifest.json")
+	raw, err := opened.ReadBlob(t.Context(), "vault-manifest.json", 1<<20)
 	var manifest struct {
 		Version int            `json:"version"`
 		JobName string         `json:"job_name"`
@@ -682,6 +685,8 @@ func TestPBSStagingRefusesOddArchives(t *testing.T) {
 		"same staged file twice": {[]pbs.Entry{folder("data"), file("data/a"), file("data.tar")}, "two entries"},
 		"link at the top":        {[]pbs.Entry{file("a"), link("b", "a")}, "unexpected"},
 		"symlink at the top":     {[]pbs.Entry{{Path: "a", Mode: fs.ModeSymlink | 0o777, LinkTarget: "/etc/passwd"}}, "unexpected"},
+		"more than was recorded": {[]pbs.Entry{{Path: "a", Mode: 0o644, Size: 700_000}, {Path: "b", Mode: 0o644, Size: 700_000}}, "more data than"},
+		"more in a folder":       {[]pbs.Entry{folder("data"), {Path: "data/a", Mode: 0o644, Size: 1 << 21}}, "more data than"},
 		"link in a folder":       {[]pbs.Entry{folder("data"), file("data/a"), link("data/b", "data/a")}, "unexpected hard link"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -693,7 +698,7 @@ func TestPBSStagingRefusesOddArchives(t *testing.T) {
 			}
 			_, err = b.AddArchive(t.Context(), "folder-odd", func(_ context.Context, w *pbs.TreeWriter) error {
 				for _, e := range append([]pbs.Entry{folder(".")}, tc.entries...) {
-					if err := w.Add(e, strings.NewReader("")); err != nil {
+					if err := w.Add(e, bytes.NewReader(make([]byte, e.Size))); err != nil {
 						return err
 					}
 				}
@@ -714,7 +719,7 @@ func TestPBSStagingRefusesOddArchives(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := stageArchive(t.Context(), archive, t.TempDir(), nil, func(int64) {}); err == nil || !strings.Contains(err.Error(), tc.want) {
+			if err := stageArchive(t.Context(), archive, t.TempDir(), nil, 1<<20, func(int64) {}); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("error = %v, want %q", err, tc.want)
 			}
 		})
@@ -735,5 +740,117 @@ func TestPBSRestorePointsStayWhenTheJobMovesAway(t *testing.T) {
 	}
 	if list, _ := f.group(); len(list) != 1 || len(f.points()) != 2 {
 		t.Errorf("%d snapshots and %d Restore Points, want 1 and 2", len(list), len(f.points()))
+	}
+}
+
+// The connection drops while PBS commits (#1093). The snapshot may exist, so
+// Vault looks for it.
+func TestPBSUnclearCommit(t *testing.T) {
+	wait := pbsUnclearWait
+	pbsUnclearWait = 2 * time.Second
+	t.Cleanup(func() { pbsUnclearWait = wait })
+	hook := func(f *pbsFixture, path string, do func(http.ResponseWriter)) {
+		f.srv.SetHook(func(w http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Path == path {
+				do(w)
+				return true
+			}
+			return false
+		})
+	}
+	t.Run("stored", func(t *testing.T) {
+		f := newPBSFixture(t, pbstest.New(t), "docs")
+		f.managedByVault()
+		f.keep(1)
+		f.srv.LoseFinish()
+		run := f.run()
+		if run.Status != "completed" || len(f.points()) != 1 {
+			t.Fatalf("run = %+v\n%s", run, f.runLog(run.ID))
+		}
+		mustContain(t, f.runLog(run.ID), "The connection was lost before", "it is complete")
+		if list, _ := f.group(); len(list) != 1 || list[0].Notes != "My documents" {
+			t.Errorf("snapshots = %+v", list)
+		}
+		f.run()
+		if list, _ := f.group(); len(list) != 1 || len(f.points()) != 1 {
+			t.Errorf("%d snapshots and %d Restore Points after retention", len(list), len(f.points()))
+		}
+	})
+	t.Run("not stored", func(t *testing.T) {
+		f := newPBSFixture(t, pbstest.New(t), "docs")
+		hook(f, "/finish", func(http.ResponseWriter) { f.srv.DropSessions() })
+		run := f.run()
+		if run.Status != "failed" || len(f.points()) != 0 {
+			t.Errorf("run = %+v", run)
+		}
+		mustContain(t, f.runLog(run.ID), "nothing of this run is stored")
+	})
+	t.Run("unknown", func(t *testing.T) {
+		f := newPBSFixture(t, pbstest.New(t), "docs")
+		f.srv.LoseFinish()
+		hook(f, "/api2/json/reader", func(w http.ResponseWriter) { w.WriteHeader(http.StatusBadGateway) })
+		run := f.run()
+		if run.Status != "failed" || len(f.points()) != 0 {
+			t.Errorf("run = %+v", run)
+		}
+		text := f.runLog(run.ID)
+		mustContain(t, text, "not known whether the snapshot exists", "import it on the Storage page")
+		if strings.Contains(text, "nothing of this run is stored") {
+			t.Errorf("a claim that Vault cannot make:\n%s", text)
+		}
+	})
+}
+
+// The Restore Point is there before Vault writes the notes, which can take long.
+func TestPBSRestorePointComesBeforeTheNotes(t *testing.T) {
+	f := newPBSFixture(t, pbstest.New(t), "docs")
+	points := -1
+	f.srv.SetHook(func(_ http.ResponseWriter, r *http.Request) bool {
+		if strings.HasSuffix(r.URL.Path, "/notes") {
+			points = len(f.points())
+		}
+		return false
+	})
+	f.run()
+	if points != 1 {
+		t.Errorf("%d Restore Points when the notes were written", points)
+	}
+}
+
+// Two Destinations that were changed to be the same place after the Job was
+// saved: the second one fails with the reason, and the first one works.
+func TestPBSTwiceInOneGroup(t *testing.T) {
+	f := newPBSFixture(t, pbstest.New(t), "docs")
+	second := f.dest
+	second.Name = "The same again"
+	second.ID = f.id(f.d.CreateStorageDestination(second))
+	if err := f.d.SetJobDestinations(t.Context(), f.jobID, []db.JobDestination{{StorageDestID: second.ID, InheritRetention: true}}); err != nil {
+		t.Fatal(err)
+	}
+	run := f.run()
+	if run.Status != "partial" || outcome(run, f.dest).Status != "completed" {
+		t.Errorf("run = %+v\n%s", run, f.runLog(run.ID))
+	}
+	mustContain(t, outcome(run, second).Error, "same datastore and namespace")
+}
+
+// Somebody who can write to the datastore put a larger archive in the place of
+// an unencrypted one: nothing of it reaches the disk (#1093).
+func TestPBSStagingComparesTheSize(t *testing.T) {
+	f := newPBSFixture(t, pbstest.New(t), "docs")
+	f.run()
+	rp := f.points()[0]
+	snap, _, err := rp.PBSSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rp.Metadata = strings.ReplaceAll(rp.Metadata, fmt.Sprintf(`"size":%d`, snap.Items[0].Size), fmt.Sprintf(`"size":%d`, snap.Items[0].Size-1))
+	dir := t.TempDir()
+	err = f.r.stagePBSItem(t.Context(), f.dest, rp, "docs", dir, 0, 100, restoreProgressReporter{ItemType: "folder"}, nil)
+	if err == nil || !strings.Contains(err.Error(), "not the one that Vault recorded") {
+		t.Errorf("error = %v", err)
+	}
+	if list, _ := os.ReadDir(dir); len(list) != 0 {
+		t.Errorf("staged %v", list)
 	}
 }

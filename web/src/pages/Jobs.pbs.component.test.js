@@ -6,8 +6,9 @@ vi.mock('../lib/router.svelte.js', () => ({
   navigate: vi.fn(),
 }))
 
+const ws = vi.hoisted(() => ({ send: () => {} }))
 vi.mock('../lib/ws.svelte.js', () => ({
-  onWsMessage: () => () => {},
+  onWsMessage: (fn) => { ws.send = fn; return () => {} },
 }))
 
 vi.mock('../lib/anomalies.svelte.js', () => ({
@@ -90,10 +91,19 @@ describe('Jobs page with a PBS Destination (#1119)', () => {
     await waitFor(() => expect(screen.getAllByText(/Vault does not delete backups on Backup Server.*Proxmox Backup Server manages the retention/)).toHaveLength(2))
     expect(review('Retention')).toBe('Managed by Backup Server')
     expect(review('Verification')).toBe('Disabled')
-    expect(screen.getByText(/does not apply to Backup Server/)).toBeTruthy()
+    expect(screen.getByText(/Vault cannot verify backups on Backup Server: set up a verify job on Proxmox Backup Server instead/)).toBeTruthy()
+    const verify = document.getElementById('job-verify-backup')
+    expect([verify.disabled, verify.checked]).toEqual([true, false])
     await fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
     await waitFor(() => expect(api.updateJob).toHaveBeenCalled())
-    expect(api.updateJob.mock.calls[0][1]).toMatchObject({ storage_dest_id: 11, backup_type_chain: 'full' })
+    expect(api.updateJob.mock.calls[0][1]).toMatchObject({ storage_dest_id: 11, backup_type_chain: 'full', verify_backup: true })
+  })
+
+  it('says what a cleanup left on the server (#1093)', async () => {
+    render(Jobs)
+    await screen.findByRole('button', { name: 'Edit job: Documents' })
+    ws.send({ type: 'job_cleanup_complete', job_id: 9, job_name: 'Old', kept: 2, not_found: 1 })
+    expect(await screen.findByText('Cleanup for "Old" finished: 2 kept on Proxmox Backup Server, 1 not found there (see Activity Log)')).toBeTruthy()
   })
 
   it('accepts containers, and says how their images are stored (#1124)', async () => {

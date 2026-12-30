@@ -67,11 +67,13 @@ gigabytes. The decoder now stops at the largest legal blob, 128 MiB.
 
 - **Vault issue:** tinkerologie/vault#1120
 - **File:** `decoder/decoder.go`
-- **Test:** `decoder/vault_patches_test.go` (`TestEntryContentIsLimited`)
+- **Tests:** `decoder/vault_patches_test.go` (`TestEntryContentIsLimited`,
+  `TestTinyAttributesAreLimited`)
 
 An archive can give one entry attributes without end, or announce a prelude of
 any size, and the decoder keeps both in memory. It now stops at 64 MiB for one
-entry.
+entry. Each attribute counts 64 bytes more than its content, because an attribute
+of one byte takes about 40 bytes of memory.
 
 ## Patch 4: signature of the downloaded manifest
 
@@ -88,6 +90,27 @@ does not break the check, and the result holds nothing that was not signed.
 `GenerateKeyFile`, `LoadKeyFile` and `LoadKeyFileNoPassword` have no limit for the
 work that a keyfile asks for. Vault does not call them: `internal/pbs/key.go` opens
 keyfiles.
+
+## Patch 5: the size of a chunk is known
+
+- **Vault issue:** tinkerologie/vault#1093
+- **File:** `datastore/blob.go` (`DecodeSizedBlob`)
+- **Test:** `datastore/vault_patches_test.go` (`TestDecodeSizedBlob`)
+
+The index says how many bytes a chunk holds. `DecodeSizedBlob` allocates exactly
+that, and refuses a chunk that expands to more or holds less. `DecodeBlob` allows
+128 MiB for each. `DecodeBlobMax` is for a blob of unknown size that comes from
+another server: it stops at the limit of the caller, and uses memory only for
+what the blob holds.
+
+## Patch 6: a cut archive is not a clean end
+
+- **Vault issue:** tinkerologie/vault#1093
+- **File:** `decoder/decoder.go` (`handleFilename`)
+- **Test:** `decoder/vault_patches_test.go` (`TestCutArchiveIsNoCleanEnd`)
+
+A stream that ended after the name of an entry gave a plain `io.EOF`, as the end
+of the root folder does. A caller took it for a complete archive.
 
 ## Go and dependency baseline (not a code patch)
 

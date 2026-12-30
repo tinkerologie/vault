@@ -37,7 +37,7 @@
   import ItemIcon from './ItemIcon.svelte'
   import FlashRestorePanel from './FlashRestorePanel.svelte'
   import { flashScopeOfPoint } from '../lib/flash.js'
-  import { pointSupports } from '../lib/supports.js'
+  import { newestAvailable, pointSupports } from '../lib/supports.js'
   import { DrillTracker } from '../lib/drill-tracker.svelte.js'
 
   let { jobs = [], onrestore = () => {}, initialJobId = null, initialType = null, initialName = null, onmount = null } = $props()
@@ -1261,7 +1261,7 @@
     !allUnitsPreflightPassing
   )
 
-  let recommendedRpId = $derived(filteredRestorePoints.find((rp) => !rp.unavailable_reason)?.id ?? null)
+  let recommendedRpId = $derived(newestAvailable(filteredRestorePoints)?.id ?? null)
 
   function chainDependencies(rp) {
     return Math.max(0, (rp?.chain_depth || 1) - 1)

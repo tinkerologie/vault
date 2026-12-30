@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -180,5 +181,58 @@ func TestReadVersion1(t *testing.T) {
 	check(err)
 	if raw, _ := os.ReadFile(filepath.Join(out, "file")); string(raw) != "version one" || !info.ModTime().Equal(now) {
 		t.Errorf("file %q, %v", raw, info.ModTime())
+	}
+}
+
+// PBS can be slow, for example during a garbage collection. Only after a cancel
+// does Vault wait less than IdleTimeout for the answer to an index request.
+func TestSlowIndexRequests(t *testing.T) {
+	defer func(d time.Duration) { settleTimeout = d }(settleTimeout)
+	settleTimeout = 50 * time.Millisecond
+	srv := pbstest.New(t)
+	b, err := newTestClient(t, srv).StartBackup(t.Context(), Ref{Group: Group{ID: "x"}, Time: 1_700_000_000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	srv.SetHook(func(_ http.ResponseWriter, r *http.Request) bool {
+		if strings.HasPrefix(r.URL.Path, "/dynamic_") {
+			time.Sleep(4 * settleTimeout)
+		}
+		return false
+	})
+	_, err = b.AddArchive(t.Context(), "a", func(_ context.Context, w *TreeWriter) error {
+		return w.Add(Entry{Path: ".", Mode: fs.ModeDir}, nil)
+	})
+	if err != nil {
+		t.Errorf("archive: %v", err)
+	}
+	if err := b.Commit(t.Context()); err != nil {
+		t.Errorf("commit: %v", err)
+	}
+}
+
+// The index says how much a chunk holds, so a small answer cannot become a lot
+// of memory.
+func TestChunkSizeIsChecked(t *testing.T) {
+	zeros := make([]byte, 100<<20)
+	raw, err := (*key)(nil).encode(nil, zeros)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	if _, err := (*key)(nil).decodeChunk(raw, 1000); err == nil {
+		t.Error("100 MiB were accepted for a chunk of 1000 bytes")
+	}
+	runtime.ReadMemStats(&after)
+	if used := after.TotalAlloc - before.TotalAlloc; used > 32<<20 {
+		t.Errorf("it used %d MiB", used>>20)
+	}
+	if _, err := (*key)(nil).decodeChunk(raw, len(zeros)+1); err == nil {
+		t.Error("a chunk with fewer bytes than the index says was accepted")
+	}
+	if data, err := (*key)(nil).decodeChunk(raw, len(zeros)); err != nil || len(data) != len(zeros) {
+		t.Errorf("%d bytes, %v", len(data), err)
 	}
 }

@@ -35,12 +35,21 @@ describe('SecondaryDestinationsSection retention override (#899)', () => {
 })
 
 describe('SecondaryDestinationsSection with a Destination that manages its own retention (#1127)', () => {
+  const show = (mode) => render(SecondaryDestinationsSection, {
+    primaryDestId: 1,
+    writableStorageList: [...storage, { id: 3, name: 'Backup Server', type: 'pbs', config: JSON.stringify({ retention_mode: mode }), supports: { secondary: true, delete_backups: true } }],
+    secondaryDestinations: [{ ...emptySecondaryDestination(3), inherit_retention: false }],
+  })
+
+  it('offers retention when Vault deletes the old backups (#1128)', () => {
+    show('vault')
+    expect(screen.queryByText('Retention is managed there, not by Vault.')).toBeNull()
+    expect(screen.getByRole('checkbox', { name: 'Inherit Job retention' })).toBeTruthy()
+    expect(screen.getByLabelText('Keep Last')).toBeTruthy()
+  })
+
   it('offers no retention there', () => {
-    render(SecondaryDestinationsSection, {
-      primaryDestId: 1,
-      writableStorageList: [...storage, { id: 3, name: 'Backup Server', type: 'pbs', supports: { secondary: true, delete_backups: false } }],
-      secondaryDestinations: [{ ...emptySecondaryDestination(3), inherit_retention: false }],
-    })
+    show('pbs')
     expect(screen.getByText('Retention is managed there, not by Vault.')).toBeTruthy()
     expect(screen.queryByRole('checkbox', { name: 'Inherit Job retention' })).toBeNull()
     expect(screen.queryByLabelText('Keep Last')).toBeNull()

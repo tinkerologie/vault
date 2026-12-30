@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
@@ -193,6 +196,55 @@ func TestPBSContainerWithALocalImage(t *testing.T) {
 	}
 }
 
+// A Classic Destination in the same run needs the image. PBS gets the digest, and
+// the container comes back from PBS alone (#1093).
+func TestPBSContainerBesideAClassicDestination(t *testing.T) {
+	volume := t.TempDir()
+	digest := "docker.io/library/nginx@" + runnerTestDigestA
+	docker := newFakeDockerDigestServer("web", volume, "nginx:1.27", "sha256:img-v1", []string{"nginx@" + runnerTestDigestA})
+	docker.remote[digest], docker.remoteDigests[digest] = "sha256:img-v1", []string{"nginx@" + runnerTestDigestA}
+	f := containerOnPBS(t, docker)
+	classic := f.addDest("Classic", false, false)
+	if run := f.run(); run.Status != "completed" {
+		t.Fatalf("run = %+v\n%s", run, f.runLog(run.ID))
+	}
+	files := f.archiveFiles()
+	if _, ok := files["image_ref.json"]; !ok || files["image.tar"].Path != "" || files["image_meta.json"].Path != "" {
+		t.Errorf("files on PBS = %v", slices.Sorted(maps.Keys(files)))
+	}
+	var onPBS db.RestorePoint
+	for _, rp := range f.points() {
+		format, recorded := rp.ItemImageFormats()["web"], rp.ItemImageDigests()["web"]
+		if rp.StorageDestID != classic.ID {
+			onPBS = rp
+			if format != db.ImageFormatDigest || recorded != digest {
+				t.Errorf("PBS records %q %q", format, recorded)
+			}
+			continue
+		}
+		if format != db.ImageFormatArchive || recorded != "" {
+			t.Errorf("Classic records %q %q", format, recorded)
+		}
+		var cfg struct{ Path string }
+		if err := json.Unmarshal([]byte(classic.Config), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		names := tree(t, filepath.Join(cfg.Path, rp.StoragePath))
+		if !strings.Contains(names, "image.tar") || !strings.Contains(names, "image_meta.json") || strings.Contains(names, "image_ref.json") {
+			t.Errorf("files on Classic = %s", names)
+		}
+	}
+	docker.mu.Lock()
+	docker.tags, docker.repoDigests = map[string]string{}, map[string][]string{}
+	docker.mu.Unlock()
+	if err := f.r.RestoreItem(onPBS, "web", "container", t.TempDir(), ""); err != nil {
+		t.Fatalf("restore from PBS: %v", err)
+	}
+	if len(docker.loaded) != 0 || len(docker.createdImages) != 1 {
+		t.Errorf("loaded %d bytes, created %v", len(docker.loaded), docker.createdImages)
+	}
+}
+
 // Mounts with similar names stay apart, a mounted file comes back as a file, and
 // what the backup leaves out is left out, or named in the run log.
 func TestPBSContainerMounts(t *testing.T) {
@@ -266,10 +318,10 @@ func TestPBSContainerMounts(t *testing.T) {
 	}
 }
 
-// stagedFiles is a container backup with the given staged files.
-type stagedFiles struct{ files map[string][]byte }
+// stagedContainer is a container backup with the given staged files.
+type stagedContainer struct{ files map[string][]byte }
 
-func (h stagedFiles) Backup(_ context.Context, item engine.BackupItem, dest string, _ engine.ProgressFunc) (*engine.BackupResult, error) {
+func (h stagedContainer) Backup(_ context.Context, item engine.BackupItem, dest string, _ engine.ProgressFunc) (*engine.BackupResult, error) {
 	for name, content := range h.files {
 		if err := os.WriteFile(filepath.Join(dest, name), content, 0o600); err != nil {
 			return nil, err
@@ -277,10 +329,10 @@ func (h stagedFiles) Backup(_ context.Context, item engine.BackupItem, dest stri
 	}
 	return &engine.BackupResult{ItemName: item.Name, Success: true}, nil
 }
-func (stagedFiles) Restore(context.Context, engine.BackupItem, string, engine.ProgressFunc) error {
+func (stagedContainer) Restore(context.Context, engine.BackupItem, string, engine.ProgressFunc) error {
 	return errors.New("not used")
 }
-func (stagedFiles) ListItems() ([]engine.BackupItem, error) { return nil, nil }
+func (stagedContainer) ListItems() ([]engine.BackupItem, error) { return nil, nil }
 
 func gzipped(t *testing.T, content string) []byte {
 	t.Helper()
@@ -300,7 +352,7 @@ func gzipped(t *testing.T, content string) []byte {
 func TestPBSUnpacksDumpsAndImages(t *testing.T) {
 	f := newPBSFixture(t, pbsServer(t))
 	f.id(f.d.AddJobItem(db.JobItem{JobID: f.jobID, ItemType: "container", ItemName: "db", Settings: `{}`}))
-	handler := stagedFiles{map[string][]byte{
+	handler := stagedContainer{map[string][]byte{
 		"config.json":                   []byte(`{}`),
 		engine.DatabaseDumpFile + ".gz": gzipped(t, "CREATE TABLE a;"),
 		"image.tar.gz":                  gzipped(t, "an image"),
@@ -598,5 +650,13 @@ func TestPBSUnusableVolumeList(t *testing.T) {
 	files, err := readPBSRootFiles(t.Context(), archiveOf(t, [2]string{"config.json", ""}), map[string]int64{"config.json": 10})
 	if err != nil || files.content["config.json"] == nil || !slices.Equal(files.names, []string{"config.json"}) {
 		t.Errorf("files = %+v, %v", files, err)
+	}
+	// Names cost memory too.
+	var many [][2]string
+	for i := range engine.ContainerReviewMetadataLimit/(pbsEntryCost+240) + 1 {
+		many = append(many, [2]string{fmt.Sprintf("%0240d", i), ""})
+	}
+	if _, err := readPBSRootFiles(t.Context(), archiveOf(t, many...), nil); err == nil || !strings.Contains(err.Error(), "too many files") {
+		t.Errorf("endless names: %v", err)
 	}
 }

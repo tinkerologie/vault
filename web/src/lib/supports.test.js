@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { anySupports, jobRefusal, pointSupports, supports, targetRefusal, appliesRetention } from './supports.js'
+import { newestAvailable, serverManagesRetention, anySupports, jobRefusal, pointSupports, supports, targetRefusal, appliesRetention } from './supports.js'
 
 const nothing = { id: 2, name: 'Bare', supports: { primary: false, secondary: false, mount: false } }
 const foldersOnly = {
@@ -80,5 +80,34 @@ describe('appliesRetention (#1128)', () => {
     expect(appliesRetention({ type: 'local', config: '{}', supports: { delete_backups: true } })).toBe(true)
     expect(appliesRetention({ type: 'local', supports: { delete_backups: false } })).toBe(false)
     expect(appliesRetention(older)).toBe(true)
+  })
+})
+
+describe('serverManagesRetention and newestAvailable (#1128)', () => {
+  it('needs a Destination that Vault could delete from', () => {
+    const pbs = (mode, del = true) => ({ type: 'pbs', config: JSON.stringify({ retention_mode: mode }), supports: { delete_backups: del } })
+    expect(serverManagesRetention(pbs('pbs'))).toBe(true)
+    expect(serverManagesRetention(pbs('vault'))).toBe(false)
+    expect(serverManagesRetention(pbs('pbs', false))).toBe(false)
+    expect(serverManagesRetention(older)).toBe(false)
+  })
+
+  it('skips backups that were not found', () => {
+    expect(newestAvailable([{ id: 2, unavailable_reason: 'gone' }, { id: 1 }])).toEqual({ id: 1 })
+    expect(newestAvailable([{ id: 2, unavailable_reason: 'gone' }])).toBeUndefined()
+    expect(newestAvailable(null)).toBeUndefined()
+  })
+})
+
+describe('jobRefusal with two PBS Destinations (#1093)', () => {
+  const pbs = (id, name, config) => ({ id, name, type: 'pbs', config: JSON.stringify(config) })
+  const place = { host: 'pbs.example.com', port: 8007, datastore: 'store', namespace: 'unraid' }
+  const refusal = (other) => jobRefusal({ storage_dest_id: 1, secondary_destinations: [{ storage_dest_id: 2 }] }, [pbs(1, 'One', place), other])
+
+  it('refuses the same place twice, and nothing else', () => {
+    expect(refusal(pbs(2, 'Two', { ...place, host: 'PBS.example.com', port: 0, namespace: '/unraid/' }))).toBe('Two is the same datastore and namespace as One. Use only one of them')
+    expect(refusal(pbs(2, 'Two', { ...place, namespace: 'other' }))).toBe('')
+    expect(refusal(pbs(2, 'Two', { ...place, datastore: 'other' }))).toBe('')
+    expect(refusal({ id: 2, name: 'Local', type: 'local', config: '{}' })).toBe('')
   })
 })

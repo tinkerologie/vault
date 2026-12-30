@@ -351,3 +351,32 @@ func TestDeleteJobWithBackupsOnPBS(t *testing.T) {
 		}
 	}
 }
+
+// PBS lets one session at a time write to a Backup Group, so two Destinations of
+// one Job cannot share the server, datastore and namespace (#1093).
+func TestIntakeRefusesOnePBSGroupTwice(t *testing.T) {
+	d, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	dest := func(name, namespace string) int64 {
+		t.Helper()
+		id, err := d.CreateStorageDestination(db.StorageDestination{Name: name, Type: "pbs", Config: `{"host":"pbs.example","datastore":"store","namespace":"` + namespace + `"}`})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	first, same, other := dest("first", "a"), dest("same", "/a/"), dest("other", "b")
+	intake := jobs.New(d, nil, nil, nil, nil)
+	for second, refused := range map[int64]bool{same: true, other: false} {
+		_, _, err := intake.Create(db.Job{
+			Name: fmt.Sprint("job ", second), StorageDestID: first, BackupTypeChain: "full",
+			SecondaryDestinations: []db.JobDestination{{StorageDestID: second, InheritRetention: true}},
+		}, []db.JobItem{{ItemType: "folder", ItemName: "docs", Settings: `{"path":"/mnt/user/docs"}`}})
+		if (err != nil) != refused || refused && !strings.Contains(err.Error(), "same") {
+			t.Errorf("destination %d: %v", second, err)
+		}
+	}
+}

@@ -69,7 +69,7 @@ func (r *Runner) reduceToChanges(ctx context.Context, runID int64, c capturedIte
 		})
 		if err == nil {
 			r.runLog(runID, runLogLevelInfo, fmt.Sprintf("Storing what changed in %s since Restore Point #%d on %q: %s of %s",
-				c.dbItem.ItemName, t.bt.ParentRP.ID, t.dest.Name, format.Bytes(float64(stagedSize(dir))), format.Bytes(float64(stagedSize(c.tmpDir)))), details)
+				c.dbItem.ItemName, t.bt.ParentRP.ID, t.dest.Name, format.Bytes(float64(stagedFiles{dir: dir}.size())), format.Bytes(float64(stagedFiles{dir: c.tmpDir}.size()))), details)
 			c.engineItem, c.result, c.tmpDir, c.fullCapture = item, result, dir, false
 			return c, cleanup
 		}

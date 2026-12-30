@@ -16,8 +16,7 @@ import (
 // Destination type that supports nothing (#1123). The answer names what the
 // type does not support, and the Restore Point, Job and Destination are kept.
 func TestUnsupportedDestinationIsRefusedByEveryEndpoint(t *testing.T) {
-	// A PBS Destination is refused the same (#1118). The tickets of #1093 that
-	// switch an action on take its row out for pbs.
+	// A PBS Destination is refused the same for what it does not support.
 	for _, typ := range []string{"nothing", "pbs"} {
 		t.Run(typ, func(t *testing.T) { refusedByEveryEndpoint(t, typ) })
 	}

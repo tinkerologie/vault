@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,8 +15,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tinkerologie/vault/internal/bounded"
 	"github.com/tinkerologie/vault/internal/db"
 	"github.com/tinkerologie/vault/internal/destsupport"
+	"github.com/tinkerologie/vault/internal/engine"
+	"github.com/tinkerologie/vault/internal/flash"
 	"github.com/tinkerologie/vault/internal/maintlock"
 	"github.com/tinkerologie/vault/internal/pbs"
 	"github.com/tinkerologie/vault/internal/pbsdest"
@@ -33,12 +37,23 @@ import (
 const (
 	// pbsReads is how many manifests are read, and held in memory, at a time.
 	pbsReads = 16
-	// maxPBSScan is how many snapshots one scan reads, the newest first.
-	maxPBSScan = 5000
-	// The limits of one manifest. Vault stays far below them.
-	maxPBSManifest      = 8 << 20
-	maxPBSManifestItems = 5000
-	maxPBSName          = 1024
+	// maxPBSScan is how many snapshots one scan reads. The next scan can go on
+	// from there.
+	maxPBSScan = 1000
+	// The limits of one manifest. Vault stays far below them. Only one manifest
+	// above smallPBSManifest is read at a time.
+	maxPBSManifest       = 8 << 20
+	smallPBSManifest     = 1 << 20
+	maxPBSManifestValues = 100_000
+	maxPBSManifestItems  = 5000
+	maxPBSName           = 1024
+	// The limits of what the database keeps: the settings of one item, one
+	// Restore Point, and everything from one import.
+	maxPBSSettings = 64 << 10
+	maxPBSPoint    = 1 << 20
+	maxPBSImport   = 64 << 20
+	// maxPBSClock is how far the clock of another server may be ahead.
+	maxPBSClock = 24 * time.Hour
 	// maxPBSScanItems is how many items of a backup a scan names.
 	maxPBSScanItems = 20
 )
@@ -59,6 +74,7 @@ func (e *ImportSourceError) Error() string { return e.text }
 
 const (
 	pbsChanged  = "The manifest of this backup does not match its snapshot, or is not valid. It was changed or is damaged, so Vault does not import it."
+	pbsFuture   = "This backup says that it is from the future (%s). The clock of the server that made it was wrong, or somebody changed the time. Vault does not import it, because it would count as the newest backup until then."
 	pbsNoRights = "Proxmox Backup Server lists this backup, but does not let this login read it. Give the login the role DatastoreReader on the datastore or namespace. For an API token, its user needs the role too."
 	// pbsHidden explains an empty listing, which PBS also gives without an error
 	// to a login that may not see what is there.
@@ -75,7 +91,11 @@ type pbsBackup struct {
 	unread  bool // the time ran out
 	record  *db.PBSSnapshot
 
-	manifest map[string]any // reduced to the items in record
+	manifest map[string]any // reduced to the items in record, see reduced
+	stored   int            // the size of what the database would keep
+	// unsigned is true when the Destination has a keyfile and the snapshot was
+	// made without one. Anybody who can write to the datastore could have made it.
+	unsigned bool
 	jobName  string
 	jobID    int64 // on the server that made it
 	missing  int   // items that the manifest names and the snapshot does not hold
@@ -125,7 +145,16 @@ func readPBSBackups(ctx context.Context, server *pbsdest.Destination, dest db.St
 		wg.Go(func() {
 			b := &backups[i]
 			b.info = info
-			err := b.read(ctx, server, dest)
+			err := func() (err error) {
+				// A panic here would end the daemon, and the content is untrusted.
+				defer func() {
+					if rec := recover(); rec != nil {
+						log.Printf("runner: PANIC while reading the manifest of %s (recovered): %v", info.Ref, rec)
+						err = fmt.Errorf("%w: reading it crashed", errManifestInvalid)
+					}
+				}()
+				return b.read(ctx, server, dest)
+			}()
 			if err == nil {
 				return
 			}
@@ -139,7 +168,8 @@ func readPBSBackups(ctx context.Context, server *pbsdest.Destination, dest db.St
 				return
 			}
 			b.refused = b.refusal(server, err)
-			log.Printf("runner: import: %s is left out: %s", info.Ref, redactStorageError(err.Error()))
+			// Quoted and cut, because the text can come from the snapshot.
+			log.Printf("runner: import: %s is left out: %.500q", info.Ref, redactStorageError(err.Error()))
 		})
 	}
 	wg.Wait()
@@ -162,7 +192,9 @@ func (b *pbsBackup) refusal(server *pbsdest.Destination, err error) *ImportOutco
 		o.fail(ImportReasonLocked, server.Explain(err).Error())
 	case errors.Is(err, errManifestUnsupported):
 		o.failUnsupported()
-	case errors.Is(err, pbs.ErrTampered), errors.Is(err, pbs.ErrDamaged), errors.Is(err, errManifestInvalid):
+	case errors.Is(err, errPBSFuture):
+		o.fail(ImportReasonFuture, fmt.Sprintf(pbsFuture, time.Unix(b.info.Ref.Time, 0).UTC().Format(time.DateTime)+" UTC"))
+	case errors.Is(err, pbs.ErrTampered), errors.Is(err, pbs.ErrDamaged), errors.Is(err, errManifestInvalid), errors.Is(err, bounded.ErrTooLarge):
 		o.fail(ImportReasonChanged, pbsChanged)
 	case errors.Is(err, pbs.ErrOwner), errors.Is(err, pbs.ErrPermission):
 		o.fail(ImportReasonStorageUnreadable, pbsNoRights)
@@ -172,46 +204,95 @@ func (b *pbsBackup) refusal(server *pbsdest.Destination, err error) *ImportOutco
 	return o
 }
 
+var errPBSFuture = errors.New("its time is in the future")
+
+// bigPBSManifest lets one manifest above smallPBSManifest be in memory at a time.
+var bigPBSManifest sync.Mutex
+
+// pbsManifest is what an import reads of vault-manifest.json.
+type pbsManifest struct {
+	Version any     `json:"version"`
+	JobID   float64 `json:"job_id"`
+	JobName string  `json:"job_name"`
+
+	Encryption      string   `json:"encryption"`
+	Compression     string   `json:"compression"`
+	ContainerMode   string   `json:"container_mode"`
+	VMMode          string   `json:"vm_mode"`
+	NotifyOn        string   `json:"notify_on"`
+	RetentionCount  *float64 `json:"retention_count"`
+	RetentionDays   *float64 `json:"retention_days"`
+	VerifyBackup    *bool    `json:"verify_backup"`
+	ImageDigestOnly bool     `json:"container_image_digest_only"`
+
+	Items []struct {
+		Name     string                     `json:"name"`
+		Type     string                     `json:"type"`
+		ID       string                     `json:"id"`
+		Settings map[string]json.RawMessage `json:"settings"`
+	} `json:"items"`
+	ImageFormats any                     `json:"item_image_formats"`
+	ImageDigests map[string]string       `json:"item_image_digests"`
+	FlashItems   map[string]db.FlashItem `json:"flash_items"`
+	PBS          json.RawMessage         `json:"pbs"`
+}
+
+// readPBSManifest downloads the manifest of a snapshot within the limits.
+func readPBSManifest(ctx context.Context, snapshot *pbs.Snapshot) (*pbsManifest, error) {
+	raw, err := snapshot.ReadBlob(ctx, pbsManifestBlob, smallPBSManifest)
+	if errors.Is(err, bounded.ErrTooLarge) {
+		bigPBSManifest.Lock()
+		defer bigPBSManifest.Unlock()
+		raw, err = snapshot.ReadBlob(ctx, pbsManifestBlob, maxPBSManifest)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := bounded.CheckJSON(raw, maxPBSManifestValues); err != nil {
+		return nil, err
+	}
+	m := new(pbsManifest)
+	err = json.Unmarshal(raw, m)
+	// A newer Vault can have changed the type of a field, so its version comes first.
+	if v, tooNew := db.ManifestVersionTooNew(map[string]any{"version": m.Version}); tooNew {
+		return nil, fmt.Errorf("%w: manifest version %d", errManifestUnsupported, v)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errManifestInvalid, err)
+	}
+	return m, nil
+}
+
 // read fills b from the snapshot, or returns why it cannot be imported.
 func (b *pbsBackup) read(ctx context.Context, server *pbsdest.Destination, dest db.StorageDestination) error {
 	invalid := func(format string, args ...any) error {
 		return fmt.Errorf("%w: "+format, append([]any{errManifestInvalid}, args...)...)
 	}
-	for _, f := range b.info.Files {
-		if f.Name == pbsManifestBlob+".blob" && f.Size > maxPBSManifest {
-			return invalid("it has %d bytes", f.Size)
-		}
+	ref := b.info.Ref
+	if time.Unix(ref.Time, 0).After(time.Now().Add(maxPBSClock)) {
+		return errPBSFuture
 	}
-	snapshot, err := server.Client.Look(ctx, b.info.Ref)
+	snapshot, err := server.Client.Look(ctx, ref)
 	if err != nil {
 		return err
 	}
 	defer snapshot.Close()
-	raw, err := snapshot.ReadBlob(ctx, pbsManifestBlob)
+	m, err := readPBSManifest(ctx, snapshot)
 	if err != nil {
 		return err
 	}
-	if len(raw) > maxPBSManifest {
-		return invalid("it has %d bytes", len(raw))
+	if goodPBSName(m.JobName) {
+		b.jobName = m.JobName
 	}
-	var m map[string]any
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return invalid("%w", err)
+	if len(m.PBS) == 0 {
+		return invalid("it names no snapshot")
 	}
-	if name, _ := m["job_name"].(string); goodPBSName(name) {
-		b.jobName = name
-	}
-	if v, tooNew := db.ManifestVersionTooNew(m); tooNew {
-		return fmt.Errorf("%w: manifest version %d", errManifestUnsupported, v)
-	}
-	record, found, err := db.RestorePoint{Metadata: string(raw)}.PBSSnapshot()
+	record, _, err := db.RestorePoint{Metadata: `{"pbs":` + string(m.PBS) + `}`}.PBSSnapshot()
 	switch {
 	case errors.Is(err, db.ErrPBSSnapshotTooNew):
 		return fmt.Errorf("%w: %w", errManifestUnsupported, err)
 	case err != nil:
 		return invalid("%w", err)
-	case !found:
-		return invalid("it names no snapshot")
 	case b.jobName == "":
 		return invalid("the Job name is not valid")
 	case len(record.Items) > maxPBSManifestItems:
@@ -219,20 +300,18 @@ func (b *pbsBackup) read(ctx context.Context, server *pbsdest.Destination, dest 
 	case record.ServerName != "" && !goodPBSName(record.ServerName):
 		return invalid("the server name is not valid")
 	}
-	if err := manifestUnsupportedImageFormat(m); err != nil {
+	if err := manifestUnsupportedImageFormat(map[string]any{"item_image_formats": m.ImageFormats}); err != nil {
 		return fmt.Errorf("%w: %w", errManifestUnsupported, err)
 	}
 
 	// The listing says where the snapshot is. A manifest that names another one
 	// was copied from there. Only the namespace can differ, after a sync job.
-	ref := b.info.Ref
-	jobID, _ := m["job_id"].(float64)
-	if jobID < 1 || jobID > math.MaxInt32 || jobID != math.Trunc(jobID) {
+	if m.JobID < 1 || m.JobID > math.MaxInt32 || m.JobID != math.Trunc(m.JobID) {
 		return invalid("the Job ID is not valid")
 	}
-	b.jobID = int64(jobID)
+	b.jobID = int64(m.JobID)
 	if record.BackupID != ref.ID || record.BackupTime != ref.Time || ref.ID != fmt.Sprintf("%s-job-%d", record.ServerID, b.jobID) {
-		return invalid("it is the manifest of another snapshot (%s, Job %d of %s)", pbsRef(record), b.jobID, record.ServerID)
+		return invalid("it is the manifest of another snapshot (%s, Job %d of %q)", pbsRef(record), b.jobID, record.ServerID)
 	}
 	record.Namespace, record.BackupType = ref.Namespace, ref.Type
 
@@ -240,6 +319,13 @@ func (b *pbsBackup) read(ctx context.Context, server *pbsdest.Destination, dest 
 	fingerprint := snapshot.KeyFingerprint()
 	if fingerprint != record.KeyFingerprint || fingerprint == "" && slices.ContainsFunc(b.info.Files, func(f pbs.File) bool { return f.CryptMode == "encrypt" }) {
 		return invalid("the snapshot is not encrypted as it says")
+	}
+	if fingerprint == "" {
+		key, err := server.Client.KeyFingerprint()
+		if err != nil {
+			return err
+		}
+		b.unsigned = key != ""
 	}
 
 	unsupported, named := false, len(record.Items)
@@ -264,12 +350,23 @@ func (b *pbsBackup) read(ctx context.Context, server *pbsdest.Destination, dest 
 	case len(record.Items) == 0:
 		return invalid("the snapshot holds none of its items")
 	}
-	b.record, b.manifest = &record, reducedPBSManifest(m, record)
+	b.record, b.manifest = &record, m.reduced(record)
+	b.stored = len(b.point(false).Metadata)
+	if b.stored > maxPBSPoint {
+		return invalid("its item list has %d bytes", b.stored)
+	}
 	return nil
 }
 
 func goodPBSName(name string) bool {
-	return strings.TrimSpace(name) != "" && len(name) <= maxPBSName && safepath.RejectControlChars(name) == nil
+	return strings.TrimSpace(name) != "" && len(name) <= maxPBSName && safepath.RejectControlChars(name) == nil &&
+		!strings.ContainsFunc(name, changesDirection)
+}
+
+// changesDirection finds the marks that make a text read as another one, such as
+// U+202E, which turns the rest around.
+func changesDirection(c rune) bool {
+	return c >= '\u202a' && c <= '\u202e' || c >= '\u2066' && c <= '\u2069'
 }
 
 // checkPBSItemName refuses a name that would lead out of a folder. The name of a
@@ -290,46 +387,64 @@ func checkPBSItemName(it db.PBSItem) error {
 	return nil
 }
 
-// reducedPBSManifest returns what an import uses of a manifest: the settings of
-// the Job, and what it says about the items that record has.
-func reducedPBSManifest(m map[string]any, record db.PBSSnapshot) map[string]any {
-	out := map[string]any{}
-	for _, key := range []string{
-		"job_name", "compression", "container_mode", "container_image_digest_only", "vm_mode", "notify_on", "verify_backup",
-	} {
-		if v, ok := m[key]; ok {
-			out[key] = v
-		}
-	}
-	for _, key := range []string{"retention_count", "retention_days"} {
-		if v, ok := m[key].(float64); ok {
-			out[key] = min(max(v, 0), 100_000)
-		}
-	}
+// pbsItemSettings are the settings that a restore, or the next backup of the
+// imported Job, needs. Others stay out: a manifest is only a claim, and must not
+// make Vault update a container or connect to an address.
+var pbsItemSettings = []string{
+	"path", "preset", flash.SettingScope, flash.SettingIncludeLogs, "exclude_paths",
+	"included_mounts", "excluded_mounts", "label_exclusions_enabled", "recommended_exclusions",
+	"database_dump", engine.SettingSQLiteOnlineBackup, "no_stop", "stop_timeout_seconds", "snapshot_resume",
+}
+
+// reduced returns what an import uses of a manifest: the settings of the Job, and
+// what it says about the items that record has. Its form is that of manifest.json.
+func (m *pbsManifest) reduced(record db.PBSSnapshot) map[string]any {
 	// A Job on Proxmox Backup Server only makes full backups. One that was
 	// encrypted stays so: without a keyfile, Vault refuses to run it.
-	out["backup_type_chain"], out["encryption"] = "full", "none"
-	if m["encryption"] == "age" {
+	out := map[string]any{
+		"job_name": m.JobName, "backup_type_chain": "full", "encryption": "none",
+		"container_image_digest_only": m.ImageDigestOnly, "verify_backup": m.VerifyBackup == nil || *m.VerifyBackup,
+	}
+	if m.Encryption == "age" {
 		out["encryption"] = "age"
 	}
-
-	listed, _ := m["items"].([]any)
-	entries := map[[2]string]map[string]any{}
-	for _, raw := range listed {
-		entry, _ := raw.(map[string]any)
-		name, _ := entry["name"].(string)
-		itemType, _ := entry["type"].(string)
-		entries[[2]string{itemType, name}] = entry
+	for key, value := range map[string]string{
+		"compression": m.Compression, "container_mode": m.ContainerMode, "vm_mode": m.VMMode, "notify_on": m.NotifyOn,
+	} {
+		if slices.Contains(db.JobValues[key], value) {
+			out[key] = value
+		}
 	}
-	var items []any
+	for key, v := range map[string]*float64{"retention_count": m.RetentionCount, "retention_days": m.RetentionDays} {
+		if v != nil {
+			out[key] = min(max(*v, 0), 100_000)
+		}
+	}
+
+	listed := make(map[[2]string]int, len(m.Items))
+	for i, it := range m.Items {
+		listed[[2]string{it.Type, it.Name}] = i
+	}
+	items := make([]any, 0, len(record.Items))
 	sizes, types := map[string]any{}, map[string]any{}
 	for _, it := range record.Items {
 		entry := map[string]any{"name": it.Name, "type": it.Type}
-		if source := entries[[2]string{it.Type, it.Name}]; source != nil {
-			entry["id"], _ = source["id"].(string)
-			if settings, ok := source["settings"].(map[string]any); ok {
-				entry["settings"] = settings
+		if i, ok := listed[[2]string{it.Type, it.Name}]; ok {
+			if id := m.Items[i].ID; len(id) <= maxPBSName {
+				entry["id"] = id
 			}
+			settings, left := map[string]any{}, maxPBSSettings
+			for _, key := range pbsItemSettings {
+				raw := m.Items[i].Settings[key]
+				if left -= len(raw); len(raw) == 0 || left < 0 {
+					continue
+				}
+				var v any
+				if json.Unmarshal(raw, &v) == nil {
+					settings[key] = v
+				}
+			}
+			entry["settings"] = settings
 		}
 		items = append(items, entry)
 		sizes[it.Name] = float64(it.Size)
@@ -341,11 +456,11 @@ func reducedPBSManifest(m map[string]any, record db.PBSSnapshot) map[string]any 
 		}
 	}
 	out["items"], out["item_sizes"], out["item_types"] = items, sizes, types
-	for _, key := range []string{"item_image_formats", "item_image_digests", "flash_items"} {
-		facts, _ := m[key].(map[string]any)
+	formats, _ := m.ImageFormats.(map[string]any)
+	keep := func(key string, fact func(name string) (any, bool)) {
 		kept := map[string]any{}
-		for name, v := range facts {
-			if _, ok := types[name]; ok {
+		for name := range types {
+			if v, ok := fact(name); ok {
 				kept[name] = v
 			}
 		}
@@ -353,6 +468,15 @@ func reducedPBSManifest(m map[string]any, record db.PBSSnapshot) map[string]any 
 			out[key] = kept
 		}
 	}
+	keep("item_image_formats", func(name string) (any, bool) { v, ok := formats[name]; return v, ok })
+	keep("item_image_digests", func(name string) (any, bool) {
+		v, ok := m.ImageDigests[name]
+		return v, ok && len(v) <= maxPBSName
+	})
+	keep("flash_items", func(name string) (any, bool) {
+		v, ok := m.FlashItems[name]
+		return v, ok && len(v.Scope) <= maxPBSName
+	})
 	return out
 }
 
@@ -374,17 +498,30 @@ func (b *pbsBackup) server() string {
 	return b.record.ServerID
 }
 
+// pbsSource is the Backup Group of a snapshot, and whether it is unsigned. A
+// snapshot that anybody could have made never shares a Job with one that only the
+// keyfile can make.
+type pbsSource struct {
+	group    pbs.Group
+	unsigned bool
+}
+
+func (b *pbsBackup) source() pbsSource { return pbsSource{b.info.Ref.Group, b.unsigned} }
+
 // pbsKnown is what Vault has recorded from one datastore.
 type pbsKnown struct {
 	snapshots map[pbs.Ref]bool
-	jobOf     map[pbs.Group]int64
-	notes     map[int64][]db.ImportNote // of imported points, by Job
+	jobOf     map[pbsSource]int64
+	// orphanOf has the Jobs whose Destination on this datastore was deleted.
+	orphanOf map[pbsSource]int64
+	stores   []int64 // the Destinations on this datastore
+	upTo     int64   // the newest Restore Point that was read
 }
 
 // knownPBSBackups reads which snapshots on the datastore of dest have a Restore
 // Point, also through another Destination.
-func (r *Runner) knownPBSBackups(ctx context.Context, dest db.StorageDestination) (pbsKnown, error) {
-	known := pbsKnown{map[pbs.Ref]bool{}, map[pbs.Group]int64{}, map[int64][]db.ImportNote{}}
+func (r *Runner) knownPBSBackups(ctx context.Context, dest db.StorageDestination, server *pbsdest.Destination) (pbsKnown, error) {
+	known := pbsKnown{snapshots: map[pbs.Ref]bool{}, jobOf: map[pbsSource]int64{}, orphanOf: map[pbsSource]int64{}}
 	points, err := r.db.ListPBSRestorePoints(ctx)
 	if err != nil {
 		return known, err
@@ -393,32 +530,64 @@ func (r *Runner) knownPBSBackups(ctx context.Context, dest db.StorageDestination
 	if err != nil {
 		return known, fmt.Errorf("listing the destinations: %w", err)
 	}
-	same := map[int64]bool{}
+	exists, encrypted := map[int64]bool{}, map[int64]bool{}
 	for _, d := range dests {
-		same[d.ID] = d.ID == dest.ID || isPBS(d) && pbsdest.SameStore(d.Config, dest.Config)
+		exists[d.ID] = true
+		if d.ID == dest.ID || isPBS(d) && pbsdest.SameStore(d.Config, dest.Config) {
+			known.stores = append(known.stores, d.ID)
+		}
 	}
 	for _, rp := range points {
-		snap, _, _ := rp.PBSSnapshot()
-		if !same[rp.StorageDestID] {
-			continue
+		if snap, _, _ := rp.PBSSnapshot(); snap.KeyFingerprint != "" {
+			encrypted[rp.JobID] = true
 		}
+	}
+	key, err := server.Client.KeyFingerprint()
+	if err != nil { // each encrypted snapshot is then refused with the reason
+		key = ""
+	}
+	for _, rp := range points {
+		known.upTo = max(known.upTo, rp.ID)
+		snap, _, _ := rp.PBSSnapshot()
 		ref := pbsRef(snap)
-		known.snapshots[ref], known.jobOf[ref.Group] = true, rp.JobID
-		if note := rp.ImportNote(); note.Imported {
-			known.notes[rp.JobID] = append(known.notes[rp.JobID], note)
+		note := rp.ImportNote()
+		source := pbsSource{ref.Group, note.Imported && key != "" && snap.KeyFingerprint == ""}
+		if source.unsigned && (encrypted[rp.JobID] || !note.CreatedJob) {
+			source = pbsSource{} // this Job gets no more of them
+		}
+		switch {
+		case slices.Contains(known.stores, rp.StorageDestID):
+			known.snapshots[ref], known.jobOf[source] = true, rp.JobID
+		case !exists[rp.StorageDestID] && rp.PBSSeenOn == server.Location():
+			known.orphanOf[source] = rp.JobID
 		}
 	}
 	return known, nil
 }
 
-// scanPBS is ScanStorageManifestsContext for a PBS Destination.
-func (r *Runner) scanPBS(ctx context.Context, dest db.StorageDestination) (ManifestScan, error) {
+// ErrScanPosition refuses a position that no scan returned.
+var ErrScanPosition = errors.New("the position to go on from is not valid: scan again from the start")
+
+// newestPBSFirst is the order of a scan.
+func newestPBSFirst(a, b pbs.Ref) int {
+	return cmp.Or(cmp.Compare(b.Time, a.Time), strings.Compare(a.ID, b.ID))
+}
+
+// ScanPBSAfter scans a PBS Destination as ScanStorageManifestsContext does. It
+// goes on after the backup that an earlier scan returned as Next.
+func (r *Runner) ScanPBSAfter(ctx context.Context, dest db.StorageDestination, after string) (ManifestScan, error) {
 	server, err := openPBSImport(dest)
 	if err != nil {
 		return ManifestScan{}, err
 	}
 	defer func() { _ = server.Close() }()
-	known, err := r.knownPBSBackups(ctx, dest)
+	var start pbs.Ref
+	if after != "" {
+		if start, err = pbs.ParseName(server.Namespace, after); err != nil {
+			return ManifestScan{}, ErrScanPosition
+		}
+	}
+	known, err := r.knownPBSBackups(ctx, dest, server)
 	if err != nil {
 		return ManifestScan{}, err
 	}
@@ -433,34 +602,44 @@ func (r *Runner) scanPBS(ctx context.Context, dest db.StorageDestination) (Manif
 		return ManifestScan{}, err
 	}
 
-	var scan ManifestScan
+	scan := ManifestScan{Next: after}
 	total := len(list)
 	list = slices.DeleteFunc(list, func(s pbs.SnapshotInfo) bool { return known.snapshots[s.Ref] })
 	scan.AlreadyImported = total - len(list)
-	slices.SortFunc(list, func(a, b pbs.SnapshotInfo) int {
-		return cmpOr(b.Ref.Time-a.Ref.Time, int64(strings.Compare(a.Ref.ID, b.Ref.ID)))
-	})
-	left := max(0, len(list)-maxPBSScan)
-	list = list[:len(list)-left]
-	for batch := range slices.Chunk(list, pbsReads) {
+	if after != "" {
+		list = slices.DeleteFunc(list, func(s pbs.SnapshotInfo) bool { return newestPBSFirst(s.Ref, start) <= 0 })
+	}
+	slices.SortFunc(list, func(a, b pbs.SnapshotInfo) int { return newestPBSFirst(a.Ref, b.Ref) })
+	left := len(list)
+read:
+	for batch := range slices.Chunk(list[:min(left, maxPBSScan)], pbsReads) {
 		for _, b := range readPBSBackups(limited, server, dest, batch) {
 			switch {
 			case b.unread:
-				left++
+				break read // the next scan goes on here
 			case b.refused != nil:
 				scan.Skipped = append(scan.Skipped, *b.refused)
 			case b.record != nil:
 				scan.Manifests = append(scan.Manifests, b.scanned(own))
 			}
-		}
-		if err := ctx.Err(); err != nil {
-			return ManifestScan{}, err
+			scan.Next = b.info.Ref.Name()
+			left--
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return ManifestScan{}, err
+	}
+	if left == 0 {
+		scan.Next = ""
+	}
 	switch {
+	case left > 0 && scan.Next == after:
+		scan.Notice = "Proxmox Backup Server is too slow: Vault could not read a backup in time. Try again."
 	case left > 0:
-		scan.Notice = fmt.Sprintf("Vault did not read %d more backup%s, because there are too many for one scan or the server is slow. Import these, then scan again: the next scan leaves out what Vault has.", left, plural(left))
+		scan.Notice = fmt.Sprintf("Vault looked at the newest backups first. It did not look at %d older one%s yet, because there are too many for one scan or the server is slow.", left, plural(left))
 	case len(scan.Manifests)+len(scan.Skipped) > 0:
+	case after != "":
+		scan.Notice = "There are no older backups."
 	case scan.AlreadyImported > 0:
 		scan.Notice = "Vault already has every backup that Proxmox Backup Server shows. If you miss some: " + pbsHidden
 	case others > 0:
@@ -469,15 +648,6 @@ func (r *Runner) scanPBS(ctx context.Context, dest db.StorageDestination) (Manif
 		scan.Notice = "Proxmox Backup Server shows no backup of Vault. " + pbsHidden
 	}
 	return scan, nil
-}
-
-func cmpOr(a, b int64) int {
-	for _, v := range []int64{a, b} {
-		if v != 0 {
-			return int(max(-1, min(1, v)))
-		}
-	}
-	return 0
 }
 
 // scanned is the entry of a backup in a scan. storage_path names it in an import.
@@ -496,7 +666,9 @@ func (b *pbsBackup) scanned(ownServerID string) map[string]any {
 		"job_id":        b.jobID,
 		"server_id":     b.record.ServerID,
 		"server_name":   b.server(),
-		"this_server":   b.record.ServerID == ownServerID,
+		"this_server":   b.record.ServerID == ownServerID && !b.unsigned,
+		"signed":        b.record.KeyFingerprint != "",
+		"unsigned":      b.unsigned,
 		"backup_type":   "full",
 		"encryption":    encryption,
 		"created_at":    time.Unix(b.info.Ref.Time, 0).UTC().Format(time.RFC3339),
@@ -531,7 +703,7 @@ func (r *Runner) importFromPBS(ctx context.Context, destID int64, entries []map[
 		return ImportResult{}, err
 	}
 	defer func() { _ = server.Close() }()
-	known, err := r.knownPBSBackups(ctx, dest)
+	known, err := r.knownPBSBackups(ctx, dest, server)
 	if err != nil {
 		return ImportResult{}, err
 	}
@@ -566,16 +738,16 @@ func (r *Runner) importFromPBS(ctx context.Context, destID int64, entries []map[
 	// The oldest first, so that the Restore Points get IDs in the order of their
 	// backups.
 	slices.SortFunc(infos, func(a, b pbs.SnapshotInfo) int {
-		return cmpOr(a.Ref.Time-b.Ref.Time, int64(strings.Compare(a.Ref.ID, b.Ref.ID)))
+		return cmp.Or(cmp.Compare(a.Ref.Time, b.Ref.Time), strings.Compare(a.Ref.ID, b.Ref.ID))
 	})
-	jobs := pbsImportJobs{r: r, dest: dest, known: known, items: map[int64]map[[2]string]bool{}}
+	jobs := pbsImportJobs{r: r, dest: dest, location: server.Location(), known: known, items: map[int64]map[[2]string]bool{}}
 	for batch := range slices.Chunk(infos, pbsReads) {
 		for _, b := range readPBSBackups(ctx, server, dest, batch) {
 			outcomes := wanted[b.info.Ref]
 			o := outcomes[0]
 			switch {
-			case b.unread:
-				o.fail(ImportReasonNotReached, "The time for one import ran out before this backup. Import again to go on.")
+			case b.unread, b.refused == nil && !b.gone && jobs.stored+b.stored > maxPBSImport:
+				o.fail(ImportReasonNotReached, "One import takes a limited time and number of backups, and ended before this one. Import again to go on.")
 			case b.gone:
 				o.fail(ImportReasonNotVaultBackup, "This backup no longer exists on Proxmox Backup Server.")
 			case b.refused != nil:
@@ -583,8 +755,8 @@ func (r *Runner) importFromPBS(ctx context.Context, destID int64, entries []map[
 				o.JobName = b.refused.JobName
 			default:
 				o.JobName = b.jobName
-				if err := jobs.record(&b, server.Location()); err != nil {
-					log.Printf("runner: import: %s: %v", b.info.Ref, err)
+				if err := jobs.record(ctx, &b); err != nil {
+					log.Printf("runner: import: %s: %.500q", b.info.Ref, err.Error())
 				} else {
 					o.succeed(ImportStatusImported)
 				}
@@ -608,50 +780,82 @@ func (r *Runner) importFromPBS(ctx context.Context, destID int64, entries []map[
 
 // pbsImportJobs finds or makes the Job of each imported backup.
 type pbsImportJobs struct {
-	r     *Runner
-	dest  db.StorageDestination
-	known pbsKnown
+	r        *Runner
+	dest     db.StorageDestination
+	location string
+	known    pbsKnown
+	stored   int // the size of what this import added to the database
 	// items holds, for each Job seen, the items that an import must not add. It is
 	// nil for a Job that an import may not change.
 	items map[int64]map[[2]string]bool
 }
 
-func (j *pbsImportJobs) record(b *pbsBackup, location string) error {
-	job, err := j.jobFor(b)
+// point is the Restore Point of the backup. createdJob is true when an import
+// made its Job.
+func (b *pbsBackup) point(createdJob bool) db.RestorePoint {
+	return db.ImportedRestorePoint(b.manifest, db.ImportedRun{
+		JobName: b.jobName, BackupType: "full", SizeBytes: b.size(), ItemsTotal: len(b.record.Items), ItemsFailed: b.missing,
+		CreatedJob: createdJob, PBS: b.record,
+	})
+}
+
+// record adds the backup, and its Job when there is none, completely or not at all.
+func (j *pbsImportJobs) record(ctx context.Context, b *pbsBackup) error {
+	job, err := j.jobFor(ctx, b)
 	if err != nil {
 		return err
 	}
-	if known := j.items[job.ID]; known != nil {
-		j.r.addImportedJobItems(job, b.manifest, known)
+	if j.known.snapshots[b.info.Ref] {
+		return nil // the Job came back with it
 	}
-	done, failed := len(b.record.Items), b.missing
-	at := time.Unix(b.info.Ref.Time, 0)
-	rp := db.ImportedRestorePoint(b.manifest, db.ImportedRun{
-		JobName: b.jobName, BackupType: "full", SizeBytes: b.size(), ItemsTotal: done, ItemsFailed: failed,
-		CreatedJob: j.items[job.ID] != nil, PBS: b.record,
-	})
-	rp.JobID, rp.StorageDestID = job.ID, j.dest.ID
-	_, err = j.r.db.CreateImportedPBSPoint(db.JobRun{
-		JobID: job.ID, Status: db.JobRunStatusImported, BackupType: "full",
-		ItemsTotal: done + failed, ItemsDone: done, ItemsFailed: failed, SizeBytes: b.size(),
-	}, rp, at, location)
-	return err
+	known := j.items[job.ID]
+	if job.ID == 0 {
+		known = map[[2]string]bool{}
+	}
+	in := db.ImportedPBSBackup{
+		Job: job, Point: b.point(known != nil), At: time.Unix(b.info.Ref.Time, 0), SeenOn: j.location,
+		Run: db.JobRun{
+			Status: db.JobRunStatusImported, BackupType: "full",
+			ItemsTotal: len(b.record.Items) + b.missing, ItemsDone: len(b.record.Items), ItemsFailed: b.missing, SizeBytes: b.size(),
+		},
+		SameStore: j.known.stores, KnownUpTo: j.known.upTo, Coordinate: *b.record,
+	}
+	in.Point.StorageDestID = j.dest.ID
+	if known != nil {
+		in.Items = slices.DeleteFunc(buildImportJobItems(b.manifest), func(it db.JobItem) bool { return known[jobItemKey(it)] })
+	}
+	jobID, pointID, err := j.r.db.CreateImportedPBSPoint(ctx, in)
+	if err != nil {
+		return err
+	}
+	for _, it := range in.Items {
+		known[jobItemKey(it)] = true
+	}
+	j.known.jobOf[b.source()], j.items[jobID] = jobID, known
+	j.known.upTo, j.known.snapshots[b.info.Ref] = pointID, true
+	j.stored += b.stored
+	return nil
 }
 
-// jobFor returns the Job for a backup. It goes by the Backup Group, which names
-// the server and its Job. A Job of this server that only has the same ID or the
-// same name never gets the backups of another one.
-func (j *pbsImportJobs) jobFor(b *pbsBackup) (db.Job, error) {
-	d, group := j.r.db, b.info.Ref.Group
-	if id, ok := j.known.jobOf[group]; ok {
+// jobFor returns the Job for a backup, without an ID when it is a new one. It
+// goes by the Backup Group, which names the server and its Job. A Job of this
+// server that only has the same ID or the same name never gets the backups of
+// another one.
+func (j *pbsImportJobs) jobFor(ctx context.Context, b *pbsBackup) (db.Job, error) {
+	d, source := j.r.db, b.source()
+	if _, there := j.known.jobOf[source]; !there {
+		if err := j.reattach(ctx, source); err != nil {
+			return db.Job{}, err
+		}
+	}
+	if id, ok := j.known.jobOf[source]; ok {
 		job, err := d.GetJob(id)
 		if err != nil {
 			return job, fmt.Errorf("reading job %d: %w", id, err)
 		}
 		if _, seen := j.items[id]; !seen {
-			j.items[id] = nil
-			if known, ok := j.r.importedJobItems(job, j.known.notes[id]); ok {
-				j.items[id] = known
+			if j.items[id], err = j.mayAdd(ctx, job); err != nil {
+				return job, err
 			}
 		}
 		return job, nil
@@ -660,10 +864,10 @@ func (j *pbsImportJobs) jobFor(b *pbsBackup) (db.Job, error) {
 	if err != nil {
 		return db.Job{}, fmt.Errorf("reading the server ID: %w", err)
 	}
-	if own != "" && own == b.record.ServerID {
+	if own != "" && own == b.record.ServerID && !b.unsigned {
 		job, err := d.GetJob(b.jobID)
 		if err == nil && job.Name == b.jobName && job.UsesStorageDestination(j.dest.ID) {
-			j.known.jobOf[group], j.items[job.ID] = job.ID, nil
+			j.known.jobOf[source], j.items[job.ID] = job.ID, nil
 			return job, nil
 		}
 		if err != nil && !errors.Is(err, db.ErrNotFound) {
@@ -675,27 +879,85 @@ func (j *pbsImportJobs) jobFor(b *pbsBackup) (db.Job, error) {
 		return db.Job{}, err
 	}
 	job := importedJob(b.manifest, name, j.dest.ID)
-	job.Description = fmt.Sprintf("Imported from Proxmox Backup Server: Job %q (ID %d) of the Vault server %s", b.jobName, b.jobID, b.server())
-	if job.ID, err = d.CreateJob(job); err != nil {
-		return job, fmt.Errorf("creating the job %q: %w", name, err)
+	job.Description = fmt.Sprintf("Imported from Proxmox Backup Server: Job %q (ID %d) of the Vault server %q (%s)", b.jobName, b.jobID, b.server(), b.record.ServerID)
+	if b.unsigned {
+		job.Description += ". Not encrypted: anyone who can write to the datastore could have made these backups"
 	}
-	if err := d.MarkJobUnsaved(job.ID); err != nil {
-		log.Printf("runner: import: failed to mark job %q as unsaved: %v", name, err) // later imports then add no items to it
-	}
-	j.known.jobOf[group], j.items[job.ID] = job.ID, map[[2]string]bool{}
 	return job, nil
+}
+
+// reattach gives a Job whose Destination was deleted, and added again, to the new
+// one. Its Restore Points come with it.
+func (j *pbsImportJobs) reattach(ctx context.Context, source pbsSource) error {
+	id, ok := j.known.orphanOf[source]
+	if !ok || source.unsigned {
+		return nil
+	}
+	delete(j.known.orphanOf, source)
+	job, err := j.r.db.GetJob(id)
+	if errors.Is(err, db.ErrNotFound) || err == nil && job.StorageDestID != 0 {
+		return nil // it is gone, or has another Destination now
+	}
+	if err != nil {
+		return fmt.Errorf("reading job %d: %w", id, err)
+	}
+	if err := j.r.db.ReattachPBSJob(ctx, id, j.dest.ID, j.location); err != nil {
+		return err
+	}
+	j.r.logActivity("info", "system", fmt.Sprintf("%s: attached to %q again, because its earlier Destination was the same datastore", j.r.jobLabel(id), j.dest.Name), "")
+	points, err := j.r.db.ListPBSRestorePoints(ctx)
+	if err != nil {
+		return err
+	}
+	for _, rp := range points {
+		if snap, _, _ := rp.PBSSnapshot(); rp.JobID == id && rp.StorageDestID == j.dest.ID {
+			j.known.snapshots[pbsRef(snap)] = true
+		}
+	}
+	j.known.jobOf[source] = id
+	return nil
+}
+
+// mayAdd returns the items that an import must not add to an existing Job: those
+// it has, and those that an earlier import brought, because a person has removed
+// them since. It is nil when an import may add nothing: no import made the Job, or
+// a person has saved it since.
+func (j *pbsImportJobs) mayAdd(ctx context.Context, job db.Job) (map[[2]string]bool, error) {
+	if !job.Unsaved() {
+		return nil, nil
+	}
+	imported, created, err := j.r.db.ImportedPBSItems(ctx, job.ID)
+	if err != nil || !created {
+		return nil, err
+	}
+	items, err := j.r.db.GetJobItems(job.ID)
+	if err != nil {
+		return nil, fmt.Errorf("listing the items of job %d: %w", job.ID, err)
+	}
+	known := map[[2]string]bool{}
+	for _, key := range imported {
+		known[key] = true
+	}
+	for _, it := range items {
+		known[jobItemKey(it)] = true
+	}
+	return known, nil
 }
 
 // freeName returns the name of the imported Job, with the server when a Job here
 // has the name already.
 func (j *pbsImportJobs) freeName(b *pbsBackup) (string, error) {
+	base := b.jobName
+	if b.unsigned {
+		base += " (not encrypted)"
+	}
 	for n := range 1000 {
-		name := b.jobName
+		name := base
 		switch {
 		case n == 1:
-			name = fmt.Sprintf("%s (%s)", b.jobName, b.server())
+			name = fmt.Sprintf("%s (%s)", base, b.server())
 		case n > 1:
-			name = fmt.Sprintf("%s (%s %d)", b.jobName, b.server(), n)
+			name = fmt.Sprintf("%s (%s %d)", base, b.server(), n)
 		}
 		if _, err := j.r.db.GetJobByName(name); errors.Is(err, db.ErrNotFound) {
 			return name, nil

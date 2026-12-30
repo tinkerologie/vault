@@ -14,6 +14,7 @@ import (
 	pxar "github.com/pbs-plus/pxar"
 	"github.com/pbs-plus/pxar/encoder"
 	"github.com/pbs-plus/pxar/format"
+	"github.com/tinkerologie/vault/internal/bounded"
 	"github.com/tinkerologie/vault/internal/bufpool"
 )
 
@@ -284,18 +285,5 @@ func addRegular(ctx context.Context, w *TreeWriter, dir *os.Root, name, p string
 		links[id] = p
 		e.Linked = true
 	}
-	return w.Add(e, &contextReader{ctx, f})
-}
-
-// contextReader stops a long copy when ctx ends.
-type contextReader struct {
-	ctx context.Context
-	r   io.Reader
-}
-
-func (c *contextReader) Read(p []byte) (int, error) {
-	if err := context.Cause(c.ctx); err != nil {
-		return 0, err
-	}
-	return c.r.Read(p)
+	return w.Add(e, bounded.WithContext(ctx, f))
 }

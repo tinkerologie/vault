@@ -321,12 +321,12 @@ func testRoundTrip(t *testing.T, tgt *target) {
 	}
 	sameTree(t, extract(t, s, "one"), one)
 	sameTree(t, extract(t, s, "two"), two)
-	blob, err := s.ReadBlob(t.Context(), "vault.json")
+	blob, err := s.ReadBlob(t.Context(), "vault.json", 1<<20)
 	must(t, err)
 	if string(blob) != `{"a":1}` {
 		t.Errorf("blob %q", blob)
 	}
-	_, err = s.ReadBlob(t.Context(), "nothing")
+	_, err = s.ReadBlob(t.Context(), "nothing", 1<<20)
 	wantErr(t, err, fs.ErrNotExist)
 	_, err = s.OpenArchive(t.Context(), "nothing")
 	wantErr(t, err, fs.ErrNotExist)

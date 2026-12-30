@@ -102,7 +102,7 @@ func TestNewestPBSBackupTime(t *testing.T) {
 	add("a", 10)
 	add("b", 30)
 	for ns, want := range map[string]int64{"a": 20, "b": 30, "c": 0} {
-		if got, err := d.NewestPBSBackupTime(job, ns, "g"); got != want || err != nil {
+		if got, err := d.NewestPBSBackupTime(t.Context(), job, ns, "g"); got != want || err != nil {
 			t.Errorf("namespace %q: %d, %v; want %d", ns, got, err, want)
 		}
 	}

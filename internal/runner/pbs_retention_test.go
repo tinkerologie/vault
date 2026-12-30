@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/destsupport"
 	"github.com/tinkerologie/vault/internal/health"
 	"github.com/tinkerologie/vault/internal/maintlock"
 	"github.com/tinkerologie/vault/internal/pbs"
@@ -536,7 +537,7 @@ func TestDeletePBSRestorePoint(t *testing.T) {
 	shared.JobID = f.id(f.d.CreateJob(db.Job{Name: "Imported", StorageDestID: f.dest.ID, BackupTypeChain: "full"}))
 	shared.JobRunID = f.id(f.d.CreateJobRun(db.JobRun{JobID: shared.JobID, Status: "completed"}))
 	f.id(f.d.CreateRestorePoint(shared))
-	remove(points[3], true, nil)
+	remove(points[3], false, nil)
 	if !f.exists(f.snapshot(points[3])) {
 		t.Error("the snapshot of another Restore Point was deleted")
 	}
@@ -568,8 +569,8 @@ func TestForgetJobSnapshots(t *testing.T) {
 		if len(logs) == 0 {
 			return ""
 		}
-		mustContain(t, logs[0].Message, `Not all backups of the deleted job "My documents" were deleted from "Backup Server"`)
-		return logs[0].Details
+		mustContain(t, logs[0].Message, `the deleted job "My documents"`, `"Backup Server"`)
+		return logs[0].Level + " " + logs[0].Message + logs[0].Details
 	}
 	nothing := func() {}
 	if err := f.d.DeleteJob(f.jobID); err != nil {
@@ -583,7 +584,7 @@ func TestForgetJobSnapshots(t *testing.T) {
 			t.Error("a snapshot was deleted while the Destination was held")
 		}
 		release()
-	}), "1 of 2 snapshots: The snapshot is protected")
+	}), `"protected":1`)
 	if f.exists(f.snapshot(points[0])) || !f.exists(protected) || !f.exists(unknown) {
 		t.Error("the cleanup did not delete exactly the unprotected snapshots of the Job")
 	}
@@ -591,6 +592,15 @@ func TestForgetJobSnapshots(t *testing.T) {
 	if text := forget(f.dest, nothing); text != "" || f.exists(protected) {
 		t.Errorf("the snapshot is still there: %s", text)
 	}
+	// Both are gone from the server where Vault saw them: nothing to say. On
+	// another server, nobody knows.
+	if text := forget(f.dest, nothing); text != "" {
+		t.Errorf("deleted there before: %s", text)
+	}
+	points[0].PBSSeenOn, points[1].UnavailableReason = "old:8007/store", "not found"
+	mustContain(t, forget(f.dest, nothing), "warn 2 snapshots", "were not found", `"not_found":2`)
+	points[0].Metadata = `{"pbs":{"version":99}}`
+	mustContain(t, forget(f.dest, nothing), "error Not all backups", "1 of 2 snapshots: ")
 
 	stale := f.dest
 	f.configure(func(c *pbsdest.PBSConfig) { c.RetentionMode = pbsdest.RetentionByPBS })
@@ -708,4 +718,48 @@ func TestVaultManagedRetentionWithAKeyfile(t *testing.T) {
 		t.Error("the expired snapshot is still there")
 	}
 	f.restores(f.points()[0], "docs")
+}
+
+func TestReportCrash(t *testing.T) {
+	var got error
+	func() {
+		defer reportCrash(func(err error) { got = err })
+		panic("a mistake")
+	}()
+	if got == nil || got.Error() != "the cleanup crashed: a mistake" {
+		t.Errorf("error = %v", got)
+	}
+}
+
+// An imported Restore Point can name a snapshot under another name of the server.
+func TestPBSSnapshotOfAnImportedPointStays(t *testing.T) {
+	f := newPBSFixture(t, pbstest.New(t), "docs")
+	f.managedByVault()
+	f.run()
+	point := f.points()[0]
+	other := f.dest
+	other.Name = "By another name"
+	other.Config = strings.Replace(strings.Replace(other.Config, f.srv.Host, "pbs.lan", 1), f.srv.Fingerprint, "", 1)
+	other.ID = f.id(f.d.CreateStorageDestination(other))
+	twin := point
+	twin.StorageDestID = other.ID
+	twin.JobID = f.id(f.d.CreateJob(db.Job{Name: "Imported", StorageDestID: other.ID, BackupTypeChain: "full"}))
+	forgets := func(metadata string, want bool) {
+		t.Helper()
+		twin.Metadata = metadata
+		twin.ID = f.id(f.d.CreateRestorePoint(twin))
+		server, err := openPBS(f.dest, destsupport.DeleteBackups)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = server.Close() }()
+		if deleted, err := f.r.forgetPBSPointHeld(t.Context(), server, f.dest, point); deleted != want || err != nil {
+			t.Errorf("deleted = %v, %v, want %v", deleted, err, want)
+		}
+		if err := f.d.DeleteRestorePoint(twin.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	forgets(strings.Replace(point.Metadata, "{", `{"imported":true,`, 1), false)
+	forgets(point.Metadata, true) // two backups of one run, on two servers
 }

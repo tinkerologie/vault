@@ -86,7 +86,7 @@ The archive of a container also has:
 | ----------------------------- | ----------------------------------------------------------------------------------------------- |
 | `config.json`, `template.xml` | The settings of the container, and its Unraid template                                          |
 | `image_ref.json`              | The digest of the image. Missing when the image has none                                        |
-| `image.tar`                   | The image, only when it has no digest or a Classic Destination in the same run needs it         |
+| `image.tar`                   | The image, only when it has no digest                                                           |
 | `volumes.json`                | Each mount: source, target, `archive` (name of its folder plus `.tar`), and why it was left out |
 | `volume_<16 hex digits>/`     | The files of one mount. A mounted single file is one file in that folder                        |
 

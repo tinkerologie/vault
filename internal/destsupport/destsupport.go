@@ -127,7 +127,9 @@ var table = map[string]entry{
 	// Proxmox Backup Server keeps snapshots, not files (ADR 0023).
 	"pbs": {
 		name: "Proxmox Backup Server",
-		// The tickets of #1093 add the rest.
+		// Not in the first version (ADR 0023): VMs, ZFS datasets, Verification,
+		// Restore Drills, mounts and Database Backups. The rest does not apply to
+		// snapshots.
 		classic: set{
 			Primary:          true,
 			Secondary:        true,

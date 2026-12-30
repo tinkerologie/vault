@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -9,10 +10,29 @@ import (
 	"strings"
 
 	"github.com/tinkerologie/vault/internal/dedup"
+	"github.com/tinkerologie/vault/internal/flash"
 	"github.com/tinkerologie/vault/internal/safepath"
 )
 
 var _ = normalizeVMRestorePlan
+
+type pathFromOtherServerKey struct{}
+
+// WithPathFromOtherServer marks the restore of a backup whose Job was imported
+// from backup storage. The folder path of that Job is a claim of the backup, so
+// it gets the policy of a typed destination and never the boot drive.
+func WithPathFromOtherServer(ctx context.Context) context.Context {
+	return context.WithValue(ctx, pathFromOtherServerKey{}, true)
+}
+
+// CheckOtherServerFolderTarget refuses the boot drive for the folder of an
+// imported backup: a file such as /boot/config/go runs as root at the next start.
+func CheckOtherServerFolderTarget(target string) error {
+	if err := flash.CheckRestoreTarget(target); err != nil {
+		return fmt.Errorf("a folder of an imported backup is never restored to the boot drive: choose a folder under /mnt: %w", err)
+	}
+	return nil
+}
 
 // ResolveFolderRestoreTarget checks the folder restore policy and resolves
 // the current location without creating any filesystem entries.

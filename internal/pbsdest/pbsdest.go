@@ -67,12 +67,13 @@ func VaultManaged(config string) bool {
 	return json.Unmarshal([]byte(config), &cfg) == nil && cfg.RetentionMode == RetentionByVault
 }
 
-// SameStore reports whether two configs can name the same datastore. A server
-// can have two names, so an equal fingerprint is enough too.
+// SameStore reports whether two configs name the same datastore, as far as they
+// can show it: with the same address, or with the same certificate, because a
+// server can have two names. When false must be certain, use CanBeSameStore.
 func SameStore(a, b string) bool {
 	var x, y PBSConfig
 	if json.Unmarshal([]byte(a), &x) != nil || json.Unmarshal([]byte(b), &y) != nil {
-		return true // the answer that deletes nothing
+		return false
 	}
 	pin := func(c PBSConfig) string {
 		return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(c.Fingerprint), ":", ""))
@@ -80,6 +81,26 @@ func SameStore(a, b string) bool {
 	return strings.TrimSpace(x.Datastore) == strings.TrimSpace(y.Datastore) &&
 		(x.addr() == y.addr() || pin(x) != "" && pin(x) == pin(y))
 }
+
+// CanBeSameStore reports whether two configs can name the same datastore. Two
+// hosts can be one server, and a fingerprint can be an old one, so only the name
+// of the datastore rules it out. Ask it before a snapshot is deleted.
+func CanBeSameStore(a, b string) bool {
+	var x, y PBSConfig
+	if json.Unmarshal([]byte(a), &x) != nil || json.Unmarshal([]byte(b), &y) != nil {
+		return true
+	}
+	return strings.TrimSpace(x.Datastore) == strings.TrimSpace(y.Datastore)
+}
+
+// SameGroups reports whether the backups of one Job would go to the same Backup
+// Group in both configs. PBS lets only one session at a time write to a group.
+func SameGroups(a, b string) bool {
+	var x, y PBSConfig
+	return SameStore(a, b) && json.Unmarshal([]byte(a), &x) == nil && json.Unmarshal([]byte(b), &y) == nil && x.namespace() == y.namespace()
+}
+
+func (c PBSConfig) namespace() string { return strings.Trim(strings.TrimSpace(c.Namespace), "/") }
 
 func (c PBSConfig) addr() string {
 	return fmt.Sprintf("%s:%d", strings.ToLower(strings.TrimSpace(c.Host)), cmp.Or(c.Port, pbs.DefaultPort))
@@ -124,7 +145,7 @@ func openConfig(cfg PBSConfig) (*Destination, error) {
 	d := &Destination{
 		SkipsVerify: cfg.InsecureSkipVerify,
 		user:        strings.TrimSpace(cfg.Username),
-		Namespace:   strings.Trim(strings.TrimSpace(cfg.Namespace), "/"),
+		Namespace:   cfg.namespace(),
 		datastore:   strings.TrimSpace(cfg.Datastore),
 		addr:        cfg.addr(),
 	}
@@ -204,14 +225,27 @@ func (e *connectionError) Unwrap() error { return e.cause }
 // Explain is explain for a backup or a restore, where an error can also come from
 // the files themselves. What it has no text for, it returns as it is.
 func (d *Destination) Explain(err error) error {
-	if _, cert := errors.AsType[*pbs.CertificateError](err); cert || d.known(err) {
-		return d.explain(err)
+	if text := d.remedy(err); text != nil {
+		return text
 	}
 	return err
 }
 
-// explain adds the remedy to an error of the client. It returns nil for nil.
+// explain adds the remedy to an error of the client, or says that the server
+// cannot be reached. It returns nil for nil.
 func (d *Destination) explain(err error) error {
+	if text := d.remedy(err); text != nil {
+		return text
+	}
+	if _, answered := errors.AsType[*pbs.ServerError](err); err == nil || answered {
+		return err
+	}
+	return &connectionError{text: fmt.Sprintf("Could not connect to %s. Check the host and port, and that Proxmox Backup Server is running: %v", d.addr, err), cause: err}
+}
+
+// remedy returns the cause of err in the words of the operator, or nil when it has
+// no text for it.
+func (d *Destination) remedy(err error) error {
 	say := func(format string, args ...any) error {
 		return &connectionError{text: fmt.Sprintf(format, args...), cause: err}
 	}
@@ -225,9 +259,6 @@ func (d *Destination) explain(err error) error {
 		}
 		return say("%s The server presented %s. Enter this fingerprint only if Proxmox Backup Server shows the same one under Dashboard, Show Fingerprint.",
 			problem, cert.Presented)
-	}
-	if _, answered := errors.AsType[*pbs.ServerError](err); err == nil || answered && !d.known(err) {
-		return err
 	}
 	switch {
 	case errors.Is(err, pbs.ErrTwoFactor):
@@ -252,19 +283,8 @@ func (d *Destination) explain(err error) error {
 		return say("%s", d.keyProblem(err))
 	case errors.Is(err, pbs.ErrSnapshotMissing):
 		return say("The snapshot no longer exists on Proxmox Backup Server. It was pruned or deleted there, or the Destination now names another server, datastore or namespace.")
-	default:
-		return say("Could not connect to %s. Check the host and port, and that Proxmox Backup Server is running: %v", d.addr, err)
 	}
-}
-
-// known reports whether explain has a text for the refusal err.
-func (d *Destination) known(err error) bool {
-	for _, cause := range []error{pbs.ErrLogin, pbs.ErrTwoFactor, pbs.ErrDatastoreMissing, pbs.ErrNamespaceMissing, pbs.ErrPermission, pbs.ErrOwner, pbs.ErrProtected, pbs.ErrSnapshotMissing} {
-		if errors.Is(err, cause) {
-			return true
-		}
-	}
-	return d.keyProblem(err) != ""
+	return nil
 }
 
 func (d *Destination) place() string {
