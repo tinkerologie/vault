@@ -375,16 +375,16 @@ test.describe('Proxmox Backup Server (#1118)', () => {
     await expect(page.getByRole('dialog').getByRole('radio', { name: /Delete Vault backup files/ })).toBeDisabled();
   });
 
-  test('a container Job cannot select it, and the editor says why', async ({ page }) => {
+  test('a VM Job cannot select it, and the editor says why', async ({ page }) => {
     await setupVaultMockApi(page, { storage: [...createInitialMockStorage(), server] });
     await page.goto('/#/jobs');
     await page.getByRole('button', { name: /(create|new|add) job/i }).first().click();
-    await page.getByRole('button', { name: /Containers/i }).first().click();
-    await page.getByRole('button', { name: /plex/i }).first().click();
+    await page.getByRole('button', { name: /Virtual Machines/i }).first().click();
+    await page.getByRole('button', { name: /ubuntu-vm/i }).first().click();
     await page.getByRole('button', { name: 'Next', exact: true }).click();
     const option = page.locator('#storage option', { hasText: 'Backup Server' });
     await expect(option).toBeDisabled();
-    await expect(option).toContainText('does not support container backups');
+    await expect(option).toContainText('does not support VM backups');
   });
 
   test('a folder Job can use it, and the editor says who manages retention (#1119)', async ({ page }) => {
@@ -406,8 +406,8 @@ test.describe('Proxmox Backup Server (#1118)', () => {
     await setupVaultMockApi(page, { storage: [] });
     await page.goto('/#/jobs');
     await page.getByRole('button', { name: /(create|new|add) job/i }).first().click();
-    await page.getByRole('button', { name: /Containers/i }).first().click();
-    await page.getByRole('button', { name: /plex/i }).first().click();
+    await page.getByRole('button', { name: /Virtual Machines/i }).first().click();
+    await page.getByRole('button', { name: /ubuntu-vm/i }).first().click();
     await page.getByRole('button', { name: 'Next', exact: true }).click();
     await page.getByRole('button', { name: 'Add storage', exact: true }).click();
     const dialog = page.getByRole('dialog').last();
@@ -418,7 +418,7 @@ test.describe('Proxmox Backup Server (#1118)', () => {
     await dialog.getByLabel('API token ID').fill('vault@pbs!unraid');
     await dialog.getByLabel('API token secret', { exact: true }).fill('mock');
     await dialog.locator('button[type="submit"]').click();
-    await expect(page.getByText(/this job cannot use it: it does not support container backups/)).toBeVisible();
+    await expect(page.getByText(/this job cannot use it: it does not support VM backups/)).toBeVisible();
     await expect(page.locator('#storage')).toHaveValue('0');
   });
 });

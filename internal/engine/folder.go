@@ -197,6 +197,7 @@ func (h *FolderHandler) Backup(ctx context.Context, item BackupItem, destDir str
 		}
 	}
 	recordSkippedFiles(result, skippedFiles)
+	recordSpecialFiles(ctx, result, srcPath)
 	result.Files = append(result.Files, backupFileInfo(archivePath))
 
 	// Best-effort sidecar index for partial restore. Failures here are

@@ -2,10 +2,12 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"slices"
 	"strings"
 
 	"github.com/tinkerologie/vault/internal/bounded"
@@ -109,9 +111,6 @@ func pbsEvidence(ctx context.Context, dest db.StorageDestination, rp db.RestoreP
 	if _, found, err := rp.PBSSnapshot(); err != nil || !found {
 		return Broken, nil
 	}
-	if item.ItemType == "container" {
-		return Unknown, nil // its review reads files that this does not offer yet (#1124)
-	}
 	it, err := openPBSItem(ctx, dest, rp, item.ItemName, item.ItemType)
 	var objects []storage.FileInfo
 	if err == nil {
@@ -123,6 +122,8 @@ func pbsEvidence(ctx context.Context, dest db.StorageDestination, rp db.RestoreP
 		return Missing, nil
 	case err != nil:
 		return Unknown, nil
+	case item.ItemType == "container":
+		return Unknown, objects // confirmed by the review of its saved configuration
 	}
 	return Confirmed, objects
 }
@@ -220,13 +221,21 @@ func withPBSSelection(ctx context.Context, paths []string) context.Context {
 // describe the item, are always needed. Without paths the rule is nil.
 func (it *pbsItem) pickFiles(ctx context.Context, archive *pbs.Archive) (pick func(string) bool, size int64, err error) {
 	paths, _ := ctx.Value(pbsSelectionKey{}).([]string)
-	if len(paths) == 0 || it.Type == "container" { // its paths are those of its volumes (#1124)
+	if len(paths) == 0 {
 		return nil, it.Size, nil
 	}
-	selected := engine.SelectedEntries(paths)
+	var selected func(folder, name string) bool
+	if it.Type == "container" {
+		if selected, err = pickVolumeFiles(ctx, archive, paths); err != nil {
+			return nil, 0, err
+		}
+	} else {
+		matches := engine.SelectedEntries(paths)
+		selected = func(_, name string) bool { return matches(name) }
+	}
 	pick = func(p string) bool {
-		_, name, below := strings.Cut(p, "/")
-		return !below || selected(name)
+		folder, name, below := strings.Cut(p, "/")
+		return !below || selected(folder, name)
 	}
 	err = archive.WalkSome(ctx, func(e pbs.Entry, _ io.Reader) error {
 		if e.Mode.IsRegular() && pick(e.Path) {
@@ -235,4 +244,78 @@ func (it *pbsItem) pickFiles(ctx context.Context, archive *pbs.Archive) (pick fu
 		return nil
 	})
 	return pick, size, err
+}
+
+// pickVolumeFiles returns the rule for a container, whose paths are those inside
+// the container. The files of a folder that volumes.json does not name are all
+// needed, because the engine decides what they are.
+func pickVolumeFiles(ctx context.Context, archive *pbs.Archive, paths []string) (func(folder, name string) bool, error) {
+	files, err := readPBSRootFiles(ctx, archive, map[string]int64{"volumes.json": engine.ContainerReviewMetadataLimit})
+	if err != nil {
+		return nil, err
+	}
+	var volumes []engine.VolumeManifestEntry
+	if raw := files.content["volumes.json"]; raw != nil {
+		if err := json.Unmarshal(raw, &volumes); err != nil {
+			return nil, fmt.Errorf("reading volumes.json: %w", err)
+		}
+	}
+	destinations := make([]string, len(volumes))
+	for i, v := range volumes {
+		destinations[i] = v.Destination
+	}
+	selection := engine.NewVolumeSelection(paths, destinations)
+	rules := map[string][]func(string) bool{} // more than one when two mounts show one folder
+	for _, v := range volumes {
+		folder, ok := treeTarFolder(v.Archive)
+		if !ok {
+			continue
+		}
+		rule := func(string) bool { return false }
+		if inside, wanted := selection.In(v.Destination); wanted {
+			rule = engine.SelectedEntries(inside) // everything when inside is empty
+		}
+		rules[folder] = append(rules[folder], rule)
+	}
+	return func(folder, name string) bool {
+		known, ok := rules[folder]
+		return !ok || slices.ContainsFunc(known, func(rule func(string) bool) bool { return rule(name) })
+	}, nil
+}
+
+// pbsRootFiles is what the root of an archive holds: the names of its staged
+// files, and the content of those that were asked for.
+type pbsRootFiles struct {
+	names   []string
+	content map[string][]byte
+}
+
+// readPBSRootFiles reads small files in the root of an archive. limits has the
+// largest size of each.
+func readPBSRootFiles(ctx context.Context, archive *pbs.Archive, limits map[string]int64) (pbsRootFiles, error) {
+	out := pbsRootFiles{content: map[string][]byte{}}
+	err := archive.WalkSome(ctx, func(e pbs.Entry, content io.Reader) error {
+		if e.Path == "." || strings.Contains(e.Path, "/") {
+			return nil
+		}
+		if e.Mode.IsDir() {
+			out.names = append(out.names, e.Path+".tar")
+			return nil
+		}
+		out.names = append(out.names, e.Path)
+		limit, wanted := limits[e.Path]
+		if !wanted || content == nil {
+			return nil
+		}
+		data, err := bounded.ReadAll(content, limit)
+		if err != nil {
+			return fmt.Errorf("reading %s: %w", e.Path, err)
+		}
+		if data == nil {
+			data = []byte{} // there, but empty
+		}
+		out.content[e.Path] = data
+		return nil
+	})
+	return out, err
 }
