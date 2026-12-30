@@ -3,6 +3,7 @@
 
 import { isFlashItem, settingsOf } from './flash.js'
 import { resolveRestorePointDestId } from './multi-dest.js'
+import { parseConfig } from './utils.js'
 
 const ITEM_NEEDS = {
   container: ['backup_container', 'container backups'],
@@ -24,6 +25,23 @@ export function supports(dest, action) {
   return dest?.supports?.[action] !== false
 }
 
+/**
+ * True when Vault deletes old backups on the Destination by each Job's Retention
+ * Policy. On Proxmox Backup Server that is a setting of the Destination (#1128).
+ * It mirrors deststore.AppliesRetention.
+ *
+ * @param {{ type?: string, config?: any, supports?: Record<string, boolean> } | null | undefined} dest
+ */
+export function appliesRetention(dest) {
+  return supports(dest, 'delete_backups') && (dest?.type !== 'pbs' || parseConfig(dest.config)?.retention_mode === 'vault')
+}
+
+/** The Restore Point's Destination, when it is known. */
+export function pointDestination(point, storageList, jobs) {
+  const id = resolveRestorePointDestId(point, jobs)
+  return (storageList || []).find((d) => d.id === id)
+}
+
 /** True when at least one Destination supports the action, or none is known. */
 export function anySupports(dests, action) {
   return dests.length === 0 || dests.some((d) => supports(d, action))
@@ -31,8 +49,7 @@ export function anySupports(dests, action) {
 
 /** True when the Restore Point's Destination supports the action. */
 export function pointSupports(point, action, storageList, jobs) {
-  const id = resolveRestorePointDestId(point, jobs)
-  return supports((storageList || []).find((d) => d.id === id), action)
+  return supports(pointDestination(point, storageList, jobs), action)
 }
 
 /** A Job's known Destinations, the Primary first. */

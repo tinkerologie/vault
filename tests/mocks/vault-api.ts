@@ -1256,6 +1256,7 @@ export async function setupVaultMockApi(page: Page, options: VaultMockOptions = 
           kept_directly: [1, 2, 3, 4],
           kept_with_ancestors: [1, 2, 3, 4, 5],
           would_delete: [6, 7, 8, 9, 10],
+          server_managed: [],
         }),
       });
     }

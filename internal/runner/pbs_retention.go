@@ -22,8 +22,9 @@ import (
 // after each Backup Run and with each health check. It deletes a snapshot only
 // through the record of a Restore Point that names it.
 
-// pbsLookTimeout bounds one look at one Destination.
-const pbsLookTimeout = time.Minute
+// pbsLookTimeout bounds one look at one Destination. With the test and the space
+// check, "Check now" stays below handlers.StorageHealthCheckWriteTimeout.
+const pbsLookTimeout = 25 * time.Second
 
 // pbsCleanupWait is how long the cleanup of a deleted Job waits for another
 // operation to release the Destination. A variable for the tests.

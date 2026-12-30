@@ -45,8 +45,8 @@ docker rm -f zz-pbs
 the Destination itself with the same variables. They write nothing to PBS, so you
 can run them from any machine that reaches the server.
 
-`TestLivePBSBackupThroughTheAPI` and `TestLiveRestoreRequestForPBS` in `internal/api`, and some of the `TestPBS…` tests in
-`internal/runner` back up and restore a small folder. The runner tests use the live
+`TestLivePBSBackupThroughTheAPI` and `TestLiveRestoreRequestForPBS` in `internal/api`, and some of the `TestPBS…` and `TestVaultManaged…` tests in
+`internal/runner`, back up, restore, protect and prune a small folder. The runner tests use the live
 server when `ADDR` is set, and the fake one without it. They delete their
 snapshots at the end.
 
@@ -71,6 +71,10 @@ These answers of PBS 4.2 are easy to misread. The live tests check them.
 - **An empty snapshot list with HTTP 200 is not proof that nothing is there.** A
   token with `DatastoreBackup` or `DatastorePowerUser` sees only its own groups.
   PBS leaves out the groups of other logins without a message.
+- **A snapshot is listed while its backup runs**, without `index.json.blob`. PBS
+  refuses to delete it (`unable to acquire snapshot lock`).
+- **A group is gone after its last snapshot was deleted.** The list is then empty,
+  as for a token that does not see the group.
 - **A token without any right gets HTTP 403**, for the status, the list and both
   sessions.
 - **A datastore that does not exist also gets HTTP 403**, unless the token has

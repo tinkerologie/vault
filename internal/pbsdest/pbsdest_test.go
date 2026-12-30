@@ -181,6 +181,7 @@ func TestOpenRefusesABadConfig(t *testing.T) {
 		"fingerprint": {map[string]any{"fingerprint": "ab:cd"}, "SHA-256"},
 		"namespace":   {map[string]any{"namespace": "a//b"}, "namespace"},
 		"deep":        {map[string]any{"namespace": "1/2/3/4/5/6/7/8"}, "7 levels"},
+		"retention":   {map[string]any{"retention_mode": "both"}, "retention_mode"},
 		"wrong type":  {map[string]any{"token_secret": 12345}, "parse pbs config"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -251,4 +252,30 @@ func TestLive(t *testing.T) {
 	}
 	checkFailures(t, func(changes map[string]any) string { return config(t, live, changes) },
 		live.TokenSecret, live.Fingerprint, env("NONE_TOKEN"), env("NONE_SECRET"))
+}
+
+func TestRetentionMode(t *testing.T) {
+	for config, want := range map[string]bool{
+		`{"retention_mode":"vault"}`: true, `{"retention_mode":"pbs"}`: false, `{}`: false, ``: false, `broken`: false,
+	} {
+		if got := pbsdest.VaultManaged(config); got != want {
+			t.Errorf("VaultManaged(%q) = %v", config, got)
+		}
+	}
+}
+
+func TestSameStore(t *testing.T) {
+	const here = `{"host":"PBS.example","datastore":"store","fingerprint":"AB:CD"}`
+	for other, want := range map[string]bool{
+		`{"host":"pbs.example","port":8007,"datastore":"store"}`:           true,
+		`{"host":"192.0.2.1","datastore":"store","fingerprint":"abcd"}`:    true, // the same certificate
+		`{"host":"192.0.2.1","datastore":"store"}`:                         false,
+		`{"host":"pbs.example","port":9007,"datastore":"store"}`:           false,
+		`{"host":"pbs.example","datastore":"other","fingerprint":"AB:CD"}`: false,
+		`broken`: true, // the answer that deletes nothing
+	} {
+		if got := pbsdest.SameStore(here, other); got != want {
+			t.Errorf("SameStore with %s = %v", other, got)
+		}
+	}
 }

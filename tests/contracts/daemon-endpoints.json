@@ -864,7 +864,8 @@
         "[].retention_preserved_for",
         "[].base_full_restore_point_id",
         "[].base_full_created_at",
-        "[].base_full_size_bytes"
+        "[].base_full_size_bytes",
+        "[].unavailable_reason"
       ],
       "shape": [
         {
@@ -885,7 +886,8 @@
           "source_id": "number",
           "storage_dest_id": "number",
           "storage_dest_name": "string",
-          "storage_path": "string"
+          "storage_path": "string",
+          "unavailable_reason": "string"
         }
       ],
       "status": 200,
@@ -897,6 +899,7 @@
         "kept_directly": ["number"],
         "kept_with_ancestors": ["number"],
         "policy_active": "boolean",
+        "server_managed": [],
         "total_restore_points": "number",
         "would_delete": ["number"]
       },

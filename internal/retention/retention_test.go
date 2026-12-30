@@ -437,6 +437,28 @@ func TestNewExemptsReadOnlyAndMissingDestinations(t *testing.T) {
 	}
 }
 
+// Where Vault manages the retention on PBS, a backup that was not found takes no
+// place in the policy and is never expired.
+func TestVaultManagedPBSAndMissingBackups(t *testing.T) {
+	t.Parallel()
+	points := []db.RestorePoint{
+		point(1, "2020-05-01 03:00", primary, 0), point(2, "2020-05-02 03:00", primary, 0),
+		point(3, "2020-05-03 03:00", primary, 0), point(4, "2020-05-04 03:00", primary, 0),
+	}
+	points[0].UnavailableReason, points[3].UnavailableReason = "not found", "not found"
+	for mode, want := range map[string]map[Outcome][]int64{
+		"vault": {KeptDirectly: {3}, Expired: {2}, Exempt: {1, 4}},
+		"pbs":   {KeptDirectly: {3}, Exempt: {1, 2, 4}},
+	} {
+		dests := lookup{primary: {ID: primary, Type: "pbs", Config: `{"retention_mode":"` + mode + `"}`}}
+		e, err := New(t.Context(), dests, jobWith(Policy{Count: 1}), points)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertOutcomes(t, e.Preview(), points, want)
+	}
+}
+
 type lookup map[int64]db.StorageDestination
 
 func (l lookup) GetStorageDestinationContext(ctx context.Context, id int64) (db.StorageDestination, error) {

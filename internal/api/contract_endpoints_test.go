@@ -162,11 +162,13 @@ func seedEndpointDB(t *testing.T, d *db.DB) {
 	must("finish former run", d.UpdateJobRun(db.JobRun{ID: formerRun, Status: "success", ItemsDone: 1, SizeBytes: 1 << 20}))
 	_, err = d.Exec(`UPDATE job_runs SET started_at = ? WHERE id = ?`, now.Add(-72*time.Hour).Format("2006-01-02 15:04:05"), formerRun)
 	must("age former run", err)
-	_, err = d.CreateRestorePoint(db.RestorePoint{
+	formerPoint, err := d.CreateRestorePoint(db.RestorePoint{
 		JobRunID: formerRun, JobID: jobID, StorageDestID: formerID, BackupType: "full", StoragePath: "contract-job/former",
 		Metadata: `{"item_sizes":{"plex":1024}}`, SizeBytes: 1 << 20,
 	})
 	must("former restore point", err)
+	// As after a check that did not find the backup on Proxmox Backup Server.
+	must("unavailable restore point", d.SetPBSAvailability(formerPoint, "Proxmox Backup Server shows no backup of this Job.", ""))
 	verifyID, err := d.CreateVerifyRun(lastRP, "quick")
 	must("verify run", err)
 	_ = verifyID
@@ -223,7 +225,7 @@ var (
 	restorePointOptional = []string{
 		"[].storage_dest_name", "[].manifest_id", "[].legacy_source", "[].legacy_set_id", "[].chain_warning",
 		"[].missing_parent_restore_point_id", "[].retention_preserved", "[].retention_preserved_for",
-		"[].base_full_restore_point_id", "[].base_full_created_at", "[].base_full_size_bytes",
+		"[].base_full_restore_point_id", "[].base_full_created_at", "[].base_full_size_bytes", "[].unavailable_reason",
 	}
 	requestOptional = []string{
 		"terminal_at", "terminal_reason", "review_digest", "configured_path", "run_id", "approval", "run", "resolved_path",

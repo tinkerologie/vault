@@ -113,10 +113,7 @@ func (f *pbsFixture) managedByVault() {
 // keep sets the Job's Retention Policy to the latest n.
 func (f *pbsFixture) keep(n int) {
 	f.t.Helper()
-	job, err := f.d.GetJob(f.jobID)
-	if err != nil {
-		f.t.Fatal(err)
-	}
+	job := f.job()
 	job.RetentionCount = n
 	if err := f.d.UpdateJob(job); err != nil {
 		f.t.Fatal(err)
@@ -458,10 +455,7 @@ func (f *pbsFixture) pbsPoints() []db.RestorePoint {
 func (f *pbsFixture) moveToLocal() {
 	f.t.Helper()
 	local := f.id(f.d.CreateStorageDestination(db.StorageDestination{Name: "Local", Type: "local", Config: fmt.Sprintf(`{"path":%q}`, f.t.TempDir())}))
-	job, err := f.d.GetJob(f.jobID)
-	if err != nil {
-		f.t.Fatal(err)
-	}
+	job := f.job()
 	job.StorageDestID, job.BackupTypeChain = local, "full"
 	if err := f.d.UpdateJob(job); err != nil {
 		f.t.Fatal(err)
@@ -476,10 +470,7 @@ func TestVaultManagedSweepFails(t *testing.T) {
 	f.managedByVault()
 	f.run()
 	f.run()
-	job, err := f.d.GetJob(f.jobID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	job := f.job()
 	job.RetentionCount = 1
 	onDelete := func(do func(http.ResponseWriter) bool) {
 		srv.SetHook(func(w http.ResponseWriter, r *http.Request) bool { return r.Method == "DELETE" && do(w) })
@@ -610,4 +601,93 @@ func TestForgetJobSnapshots(t *testing.T) {
 	t.Cleanup(func() { pbsCleanupWait = wait })
 	defer maintlock.HoldDestination(f.d, f.dest.ID)()
 	mustContain(t, forget(stale, nothing), "did not release the Destination in time")
+}
+
+// A classic Primary and a PBS Secondary, each with its own Retention Policy.
+func TestPBSSecondaryWithItsOwnRetention(t *testing.T) {
+	for _, tc := range []struct {
+		mode string
+		want int // snapshots after five runs
+	}{{pbsdest.RetentionByVault, 1}, {pbsdest.RetentionByPBS, 5}} {
+		t.Run(tc.mode, func(t *testing.T) {
+			f := newPBSFixture(t, pbsServer(t), "docs")
+			f.configure(func(c *pbsdest.PBSConfig) { c.RetentionMode = tc.mode })
+			classic := f.addDest("Local", false, true)
+			f.keep(3)
+			job := f.job()
+			job.BackupTypeChain = "full" // a Backup Chain would keep its older steps
+			if err := f.d.UpdateJob(job); err != nil {
+				t.Fatal(err)
+			}
+			own := []db.JobDestination{{StorageDestID: f.dest.ID, RetentionCount: 1}}
+			if err := f.d.SetJobDestinations(t.Context(), f.jobID, own); err != nil {
+				t.Fatal(err)
+			}
+			for range 5 {
+				f.completed()
+			}
+			onClassic := slices.DeleteFunc(f.points(), func(rp db.RestorePoint) bool { return rp.StorageDestID != classic.ID })
+			list, _ := f.group()
+			if len(onClassic) != 3 || len(f.pbsPoints()) != tc.want || len(list) != tc.want {
+				t.Errorf("%d points on the classic Primary and %d on PBS with %d snapshots, want 3, %d and %d", len(onClassic), len(f.pbsPoints()), len(list), tc.want, tc.want)
+			}
+			f.restores(f.last(f.dest), "docs")
+			f.restores(onClassic[len(onClassic)-1], "docs")
+		})
+	}
+}
+
+// The Backup Chain on the classic Destination stays whole when PBS loses points.
+func TestPBSPruneLeavesTheClassicBackupChain(t *testing.T) {
+	f := newPBSFixture(t, pbstest.New(t), "docs")
+	classic := f.addDest("Local", false, true)
+	f.completed()
+	f.write("docs/second.txt", "two")
+	f.completed()
+	f.prune(f.pbsPoints()[1])
+	f.write("docs/third.txt", "three")
+	f.completed()
+	if n := len(f.pbsPoints()); n != 2 {
+		t.Errorf("%d points on PBS, want 2", n)
+	}
+	if rp := f.last(classic); rp.BackupType != "incremental" {
+		t.Errorf("newest classic point = %s, want incremental", rp.BackupType)
+	}
+	f.restores(f.last(classic), "docs")
+	f.restores(f.last(f.dest), "docs")
+}
+
+func TestUnavailablePointInTheCatalog(t *testing.T) {
+	status, _, warning := RestorePointChainHealth(db.RestorePoint{UnavailableReason: "not found"}, nil, false)
+	if status != "unavailable" || warning != "not found" {
+		t.Errorf("status = %q, warning = %q", status, warning)
+	}
+}
+
+// Nothing is checked, and nothing is deleted, on a Destination that cannot be
+// opened or has another type.
+func TestPBSCheckLeavesOtherDestinationsAlone(t *testing.T) {
+	f := newPBSFixture(t, pbstest.New(t), "docs")
+	f.managedByVault()
+	f.run()
+	f.run()
+	point := f.points()[1]
+	f.configure(func(c *pbsdest.PBSConfig) { c.TokenSecret = "" })
+	f.r.checkPBSPointsOn(t.Context(), f.dest.ID)
+	if deleted, err := f.r.DeletePBSRestorePoint(t.Context(), f.dest.ID, point); deleted || err == nil {
+		t.Errorf("deleted = %v, %v", deleted, err)
+	}
+	if res := f.r.deleteRestorePointsHeld(t.Context(), f.dest, f.jobID, "retention", f.points(), heldDeleteOptions{}); res.kept != 2 || res.err == nil {
+		t.Errorf("sweep = %+v", res)
+	}
+	f.r.ForgetJobSnapshotsAsync(f.jobID, "My documents", f.dest, f.points())
+	f.r.WaitForBackgroundWork()
+	f.want("without a secret", []int64{1, 2}, nil)
+	f.r.checkPBSPointsOn(t.Context(), 9999)
+
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	f.r.checkPBSPointsOfJob(cancelled, f.jobID, 2)
+	f.r.checkPBSPointsOn(cancelled, f.dest.ID)
+	f.want("cancelled", []int64{1, 2}, nil)
 }

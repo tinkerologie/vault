@@ -63,11 +63,11 @@ func SameStore(a, b string) bool {
 	if json.Unmarshal([]byte(a), &x) != nil || json.Unmarshal([]byte(b), &y) != nil {
 		return true // the answer that deletes nothing
 	}
-	print := func(c PBSConfig) string {
+	pin := func(c PBSConfig) string {
 		return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(c.Fingerprint), ":", ""))
 	}
 	return strings.TrimSpace(x.Datastore) == strings.TrimSpace(y.Datastore) &&
-		(x.addr() == y.addr() || print(x) != "" && print(x) == print(y))
+		(x.addr() == y.addr() || pin(x) != "" && pin(x) == pin(y))
 }
 
 func (c PBSConfig) addr() string {

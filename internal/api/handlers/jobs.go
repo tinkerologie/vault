@@ -1134,7 +1134,7 @@ func (h *JobHandler) deletePBSRestorePoint(w http.ResponseWriter, r *http.Reques
 	forgotten, err := h.runner.DeletePBSRestorePoint(context.WithoutCancel(r.Context()), dest.ID, rp)
 	if err != nil {
 		// Not 502: the UI reads that as a daemon that does not answer.
-		status := http.StatusFailedDependency
+		status := http.StatusServiceUnavailable
 		if errors.Is(err, runner.ErrRestorePointBusy) || errors.Is(err, pbs.ErrProtected) {
 			status = http.StatusConflict
 		}

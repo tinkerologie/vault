@@ -6,7 +6,9 @@ import (
 	"slices"
 
 	"github.com/tinkerologie/vault/internal/db"
+	"github.com/tinkerologie/vault/internal/deststore"
 	"github.com/tinkerologie/vault/internal/flash"
+	"github.com/tinkerologie/vault/internal/pbsdest"
 	"github.com/tinkerologie/vault/internal/runner"
 )
 
@@ -66,6 +68,10 @@ func formerDestinationAdvisories(database *db.DB, job db.Job) []JobAdvisory {
 		if slices.Contains(current, rd.StorageDestID) {
 			continue
 		}
+		note := fate
+		if dest, err := database.GetStorageDestination(rd.StorageDestID); err == nil && dest.Type == pbsdest.Type && !deststore.AppliesRetention(dest) {
+			note = "Vault can still restore from them. Proxmox Backup Server manages the retention there, so Vault deletes none of them."
+		}
 		name := rd.StorageDestName
 		if name == "" {
 			name = fmt.Sprintf("Destination %d", rd.StorageDestID)
@@ -77,7 +83,7 @@ func formerDestinationAdvisories(database *db.DB, job db.Job) []JobAdvisory {
 		out = append(out, JobAdvisory{
 			Code:     advisoryRestorePointsOnFormerDestination,
 			Severity: "warning",
-			Message:  fmt.Sprintf("%s still stored on %s, which this Job no longer backs up to. %s", what, name, fate),
+			Message:  fmt.Sprintf("%s still stored on %s, which this Job no longer backs up to. %s", what, name, note),
 		})
 	}
 	return out

@@ -309,3 +309,45 @@ func TestIntakeSecondaryDestinationsValidationAndLifecycle(t *testing.T) {
 		t.Fatalf("expected Update replicated secondary rejection, got %v", err)
 	}
 }
+
+// A Job on PBS Destinations has its snapshots deleted only where Vault manages
+// the retention, also on a former Destination (#1128).
+func TestDeleteJobWithBackupsOnPBS(t *testing.T) {
+	d, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	id := func(id int64, err error) int64 {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	byVault := id(d.CreateStorageDestination(db.StorageDestination{Name: "vault", Type: "pbs", Config: `{"retention_mode":"vault"}`}))
+	byPBS := id(d.CreateStorageDestination(db.StorageDestination{Name: "pbs", Type: "pbs", Config: `{}`}))
+	empty := id(d.CreateStorageDestination(db.StorageDestination{Name: "empty", Type: "pbs", Config: `{"retention_mode":"vault"}`}))
+	for name, tc := range map[string]struct {
+		points []int64
+		want   int
+	}{
+		"both":        {[]int64{byVault, byPBS, byVault}, 2},
+		"only by PBS": {[]int64{byPBS}, 0},
+		"no backups":  {nil, 0},
+	} {
+		job := id(d.CreateJob(db.Job{Name: name, StorageDestID: empty}))
+		run := id(d.CreateJobRun(db.JobRun{JobID: job, Status: "completed"}))
+		for _, dest := range tc.points {
+			id(d.CreateRestorePoint(db.RestorePoint{JobRunID: run, JobID: job, StorageDestID: dest}))
+		}
+		fake := &recordingCleanupRunner{}
+		outcome, err := jobs.New(d, fake, nil, nil, nil).Delete(job, jobs.DeleteOptions{DeleteFiles: true})
+		if err != nil || outcome.CleanupStarted != (tc.want > 0) {
+			t.Errorf("%s: %+v, %v", name, outcome, err)
+		}
+		if len(fake.cleanups[byVault]) != tc.want || len(fake.cleanups[byPBS]) != 0 || len(fake.cleanups[empty]) != 0 {
+			t.Errorf("%s: cleanups = %v", name, fake.cleanups)
+		}
+	}
+}
