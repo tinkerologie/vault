@@ -170,7 +170,7 @@ A Proxmox Backup Server (PBS) destination holds no copy of the Vault database, s
 3. In Vault, open **Storage**, click **Add Storage** and select **Proxmox Backup Server**. Enter the same datastore and namespace as before. For encrypted backups, click **Import keyfile**. Click **Test connection**, then save. See [Proxmox Backup Server](storage-destinations.md#proxmox-backup-server).
 4. Click **Import** on the card of the destination. Vault lists the backups with the server and the Job that made them.
 5. Select the backups and click **Import**. For each old Job, Vault adds a Job with the same name. It is disabled.
-6. Open **Restore**, select the Job, a Restore Point and the items, and restore them. You can also browse a backup and restore single files. Restore a Flash Drive Backup as in [Restoring a Flash Drive Backup](#restoring-a-flash-drive-backup).
+6. Open **Restore**. Select the items, then a Restore Point, then where to restore them. To restore only some files, browse the contents in the last step. Click **Run checks**, then **Start Restore**. Restore a Flash Drive Backup as in [Restoring a Flash Drive Backup](#restoring-a-flash-drive-backup).
 7. Open each Job in **Jobs**. Check its items, its paths and its schedule, then enable it.
 
 A container with access to the host, such as privileged mode, a device or the Docker socket, needs your approval in the Restore wizard, because the backup comes from another server.
